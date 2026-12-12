@@ -32,44 +32,99 @@ pub fn load_modelopt_linear(
     out_dim: usize,
     bias: bool,
     quant_conf: &QuantizedConfig,
-    quantized_layers: &std::collections::HashMap<String, crate::ModelOptLayerConfig>,
+    _quantized_layers: &std::collections::HashMap<String, crate::ModelOptLayerConfig>,
     vb: &ShardedVarBuilder,
 ) -> Result<Arc<dyn QuantMethod>> {
-    let layer_cfg = crate::recipe_entry(quantized_layers, &vb.prefix());
-    match layer_cfg.and_then(|c| c.quant_algo.as_deref()) {
-        Some("NVFP4") => crate::NVFP4Layer::linear_b(in_dim, out_dim, bias, vb.clone()),
-        Some("FP8") => pertensor_fp8_linear_b(
-            in_dim,
-            out_dim,
-            quant_conf,
-            bias,
-            Default::default(),
-            vb.clone(),
-        ),
+    match quant_conf.resolve_module_scheme(&vb.prefix()) {
+        Some(crate::ModuleQuantScheme::Nvfp4 { .. })
+            if vb.contains_tensor("weight_packed")
+                || (vb.contains_tensor("weight") && vb.contains_tensor("weight_scale")) =>
+        {
+            crate::NVFP4Layer::linear_b(in_dim, out_dim, bias, vb.clone())
+        }
+        Some(crate::ModuleQuantScheme::Fp8) if vb.contains_tensor("weight_scale") => {
+            pertensor_fp8_linear_b(
+                in_dim,
+                out_dim,
+                quant_conf,
+                bias,
+                Default::default(),
+                vb.clone(),
+            )
+        }
         // Route by the tensors present, not the config: a ModelOpt checkpoint may carry
         // block-FP8 side layers its (stale) `exclude_modules` still lists as unquantized.
-        _ => {
-            if !vb.contains_tensor("weight") {
-                crate::linear_b(in_dim, out_dim, bias, &None, vb.clone())
-            } else if vb.contains_tensor("weight_scale") {
-                if vb.contains_tensor("weight_scale_2") {
-                    crate::NVFP4Layer::linear_b(in_dim, out_dim, bias, vb.clone())
-                } else {
-                    pertensor_fp8_linear_b(
-                        in_dim,
-                        out_dim,
-                        quant_conf,
-                        bias,
-                        Default::default(),
-                        vb.clone(),
-                    )
-                }
-            } else if vb.contains_tensor("weight_scale_inv") {
+        _ => load_mixed_precision_by_tensors(in_dim, out_dim, bias, quant_conf, vb),
+    }
+}
+
+/// Load a linear layer from a `compressed-tensors` checkpoint (e.g. `nvfp4-pack-quantized`),
+/// honoring per-module `ignore` / `targets` routing with tensor-driven safety guards.
+pub fn load_compressed_tensors_linear(
+    in_dim: usize,
+    out_dim: usize,
+    bias: bool,
+    quant_conf: &QuantizedConfig,
+    vb: &ShardedVarBuilder,
+) -> Result<Arc<dyn QuantMethod>> {
+    match quant_conf.resolve_module_scheme(&vb.prefix()) {
+        Some(crate::ModuleQuantScheme::Nvfp4 { .. })
+            if vb.contains_tensor("weight_packed")
+                || (vb.contains_tensor("weight")
+                    && vb.contains_tensor("weight_scale")
+                    && (vb.contains_tensor("weight_scale_2")
+                        || vb.contains_tensor("weight_global_scale"))) =>
+        {
+            crate::NVFP4Layer::linear_b(in_dim, out_dim, bias, vb.clone())
+        }
+        Some(crate::ModuleQuantScheme::Fp8) => {
+            if vb.contains_tensor("weight_scale_inv") {
                 modelopt_block_fp8(in_dim, out_dim, bias, vb)
+            } else if vb.contains_tensor("weight_scale") {
+                pertensor_fp8_linear_b(
+                    in_dim,
+                    out_dim,
+                    quant_conf,
+                    bias,
+                    Default::default(),
+                    vb.clone(),
+                )
             } else {
-                modelopt_unquantized(in_dim, out_dim, bias, vb)
+                load_mixed_precision_by_tensors(in_dim, out_dim, bias, quant_conf, vb)
             }
         }
+        _ => load_mixed_precision_by_tensors(in_dim, out_dim, bias, quant_conf, vb),
+    }
+}
+
+fn load_mixed_precision_by_tensors(
+    in_dim: usize,
+    out_dim: usize,
+    bias: bool,
+    quant_conf: &QuantizedConfig,
+    vb: &ShardedVarBuilder,
+) -> Result<Arc<dyn QuantMethod>> {
+    if vb.contains_tensor("weight_packed") {
+        crate::NVFP4Layer::linear_b(in_dim, out_dim, bias, vb.clone())
+    } else if !vb.contains_tensor("weight") {
+        crate::linear_b(in_dim, out_dim, bias, &None, vb.clone())
+    } else if vb.contains_tensor("weight_scale") {
+        if vb.contains_tensor("weight_scale_2") || vb.contains_tensor("weight_global_scale") {
+            crate::NVFP4Layer::linear_b(in_dim, out_dim, bias, vb.clone())
+        } else {
+            pertensor_fp8_linear_b(
+                in_dim,
+                out_dim,
+                quant_conf,
+                bias,
+                Default::default(),
+                vb.clone(),
+            )
+        }
+    } else if vb.contains_tensor("weight_scale_inv") {
+        modelopt_block_fp8(in_dim, out_dim, bias, vb)
+    } else {
+        modelopt_unquantized(in_dim, out_dim, bias, vb)
     }
 }
 
@@ -225,6 +280,9 @@ impl RowParallelLayer {
                     quantized_layers, ..
                 } => {
                     load_modelopt_linear(in_dim, out_dim, bias, quant_conf, quantized_layers, &vb)?
+                }
+                QuantizedConfig::CompressedTensors { .. } => {
+                    load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
                 }
             }
         } else {
@@ -532,6 +590,9 @@ impl ColumnParallelLayer {
                     quantized_layers, ..
                 } => {
                     load_modelopt_linear(in_dim, out_dim, bias, quant_conf, quantized_layers, &vb)?
+                }
+                QuantizedConfig::CompressedTensors { .. } => {
+                    load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
                 }
             }
         } else {
@@ -899,6 +960,9 @@ impl ReplicatedLayer {
                 } => {
                     load_modelopt_linear(in_dim, out_dim, bias, quant_conf, quantized_layers, &vb)?
                 }
+                QuantizedConfig::CompressedTensors { .. } => {
+                    load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
+                }
             }
         } else {
             if !vb.contains_tensor("weight") {
@@ -984,6 +1048,9 @@ impl ReplicatedLayer {
                     quantized_layers, ..
                 } => {
                     load_modelopt_linear(in_dim, out_dim, bias, quant_conf, quantized_layers, &vb)?
+                }
+                QuantizedConfig::CompressedTensors { .. } => {
+                    load_compressed_tensors_linear(in_dim, out_dim, bias, quant_conf, &vb)?
                 }
             }
         } else {
@@ -2242,6 +2309,7 @@ mod tests {
             QuantizedConfig::ModelOpt {
                 quant_algo: Some("MIXED_PRECISION".into()),
                 quantized_layers: HashMap::new(),
+                ignore: Vec::new(),
             }
         }
 

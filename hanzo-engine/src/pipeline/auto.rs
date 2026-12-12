@@ -408,6 +408,9 @@ impl AutoLoader {
                 "qwen3_5_moe" | "qwen3_5moe" => {
                     return Ok(Detected::Multimodal(MultimodalLoaderType::Qwen3_5Moe));
                 }
+                "qwen4_moe" | "zen6" => {
+                    return Ok(Detected::Normal(NormalLoaderType::Zen6));
+                }
                 _ => {}
             }
         }

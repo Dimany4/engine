@@ -311,6 +311,7 @@ impl Loader for MultimodalLoader {
         if !self.inner.supports_paged_attention(&config) {
             paged_attn_config = None;
         }
+        QuantizationConfigShim::reject_isq_for_nvfp4(&config, in_situ_quant)?;
 
         debug!("Prompt chunk size is {ATTENTION_CHUNK_SIZE}.");
 

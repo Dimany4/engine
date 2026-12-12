@@ -106,7 +106,7 @@ pub use lora::{
     LoraAdapter, LoraConfig, StaticLoraConfig, MULTI_LORA_DELIMITER,
 };
 pub use mxfp4::MXFP4Layer;
-pub use nvfp4::NVFP4Layer;
+pub use nvfp4::{NVFP4Layer, Nvfp4FusedExperts, Nvfp4Layout};
 pub use pending_layer::PendingIsqLayer;
 pub use pertensor_fp8::PerTensorFP8Linear;
 pub use unquantized::UnquantLinear;
@@ -352,7 +352,136 @@ pub enum QuantizedConfig {
     ModelOpt {
         quant_algo: Option<String>,
         quantized_layers: std::collections::HashMap<String, ModelOptLayerConfig>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ignore: Vec<String>,
     },
+    #[serde(rename = "compressed-tensors")]
+    CompressedTensors {
+        #[serde(default)]
+        format: Option<String>,
+        #[serde(default)]
+        quantization_status: Option<String>,
+        #[serde(default)]
+        config_groups: std::collections::HashMap<String, CompressedTensorsGroup>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ignore: Vec<String>,
+    },
+}
+
+/// Per-module quantization scheme resolved from a mixed-precision config (`modelopt` or
+/// `compressed-tensors`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleQuantScheme {
+    Unquantized,
+    Nvfp4 { group_size: usize },
+    Fp8,
+    Other,
+}
+
+/// Quantization parameters for weights or activations in a `compressed-tensors` config group.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompressedTensorsQuantArgs {
+    #[serde(default)]
+    pub num_bits: Option<usize>,
+    #[serde(default, rename = "type")]
+    pub quant_type: Option<String>,
+    #[serde(default)]
+    pub strategy: Option<String>,
+    #[serde(default)]
+    pub group_size: Option<usize>,
+    #[serde(default)]
+    pub symmetric: Option<bool>,
+    /// Boolean (`false`/`true`) or string (e.g. `"local"` for NVFP4 dynamic block activations).
+    #[serde(default)]
+    pub dynamic: Option<serde_json::Value>,
+    #[serde(default)]
+    pub observer: Option<String>,
+}
+
+/// One target group in a `compressed-tensors` `config_groups` map.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompressedTensorsGroup {
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub weights: Option<CompressedTensorsQuantArgs>,
+    #[serde(default)]
+    pub input_activations: Option<CompressedTensorsQuantArgs>,
+    #[serde(default)]
+    pub output_activations: Option<CompressedTensorsQuantArgs>,
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// Match a `modelopt` or `compressed-tensors` module pattern against a VarBuilder module path.
+///
+/// Supports:
+/// - Regex patterns prefixed with `re:` (e.g. `re:.*\.mlp\.experts\.\d+\.(gate_proj|up_proj|down_proj)$`)
+/// - Glob patterns containing `*` (e.g. `model.language_model.layers.0.linear_attn*`, `model.visual*`)
+/// - Exact module names and `.`-delimited suffix matches (e.g. `lm_head` matches `lm_head` and
+///   `language_model.lm_head`).
+pub fn matches_module_pattern(pattern: &str, module_path: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    static REGEX_CACHE: OnceLock<Mutex<HashMap<String, Option<Regex>>>> = OnceLock::new();
+    let regex_match = |expr: &str, text: &str| -> bool {
+        let cache = REGEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().expect("module pattern regex cache poisoned");
+        let compiled = guard
+            .entry(expr.to_string())
+            .or_insert_with(|| Regex::new(expr).ok());
+        compiled.as_ref().is_some_and(|re| re.is_match(text))
+    };
+
+    if let Some(re_pat) = pattern.strip_prefix("re:") {
+        return regex_match(re_pat, module_path);
+    }
+    if pattern.contains('*') {
+        let mut expr = String::with_capacity(pattern.len() * 2 + 2);
+        expr.push('^');
+        for part in pattern.split('*') {
+            if expr.len() > 1 {
+                expr.push_str(".*");
+            }
+            expr.push_str(&regex::escape(part));
+        }
+        expr.push('$');
+        return regex_match(&expr, module_path);
+    }
+    module_path == pattern
+        || module_path.ends_with(&format!(".{pattern}"))
+        || pattern.ends_with(&format!(".{module_path}"))
+}
+
+fn compressed_tensors_group_scheme(
+    group: &CompressedTensorsGroup,
+    top_format: Option<&str>,
+) -> ModuleQuantScheme {
+    let fmt = group.format.as_deref().or(top_format);
+    let weights = group.weights.as_ref();
+    let is_nvfp4 = matches!(fmt, Some(f) if f.eq_ignore_ascii_case("nvfp4-pack-quantized"))
+        || weights.is_some_and(|w| {
+            w.num_bits == Some(4)
+                && w.quant_type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("float"))
+                && w.group_size.unwrap_or(16) == 16
+        });
+    if is_nvfp4 {
+        let group_size = weights.and_then(|w| w.group_size).unwrap_or(16);
+        return ModuleQuantScheme::Nvfp4 { group_size };
+    }
+    let is_fp8 = weights.is_some_and(|w| {
+        w.num_bits == Some(8)
+            && w.quant_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("float"))
+    }) || matches!(fmt, Some(f) if f.to_ascii_lowercase().contains("fp8"));
+    if is_fp8 {
+        return ModuleQuantScheme::Fp8;
+    }
+    ModuleQuantScheme::Other
 }
 
 /// One module's entry in an MLX `quantization` block.
@@ -443,6 +572,134 @@ impl QuantizedConfig {
             }
         }
     }
+
+    /// Returns true if `module_path` is excluded by a mixed-precision `ignore` list (`modelopt`
+    /// or `compressed-tensors`).
+    pub fn is_module_ignored(&self, module_path: &str) -> bool {
+        match self {
+            Self::ModelOpt { ignore, .. } | Self::CompressedTensors { ignore, .. } => ignore
+                .iter()
+                .any(|p| matches_module_pattern(p, module_path)),
+            _ => false,
+        }
+    }
+
+    /// Returns true when this quantization config uses NVFP4 weights (either `modelopt` or
+    /// `compressed-tensors`).
+    pub fn is_nvfp4(&self) -> bool {
+        match self {
+            Self::ModelOpt {
+                quant_algo,
+                quantized_layers,
+                ..
+            } => {
+                quant_algo
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case("NVFP4"))
+                    || quantized_layers.values().any(|l| {
+                        l.quant_algo
+                            .as_deref()
+                            .is_some_and(|a| a.eq_ignore_ascii_case("NVFP4"))
+                    })
+            }
+            Self::CompressedTensors {
+                format,
+                config_groups,
+                ..
+            } => {
+                format
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("nvfp4-pack-quantized"))
+                    || config_groups.values().any(|g| {
+                        matches!(
+                            compressed_tensors_group_scheme(g, format.as_deref()),
+                            ModuleQuantScheme::Nvfp4 { .. }
+                        )
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Resolve the quantization scheme for `module_path` under `modelopt` or `compressed-tensors`.
+    /// Returns `None` for other `QuantizedConfig` variants.
+    pub fn resolve_module_scheme(&self, module_path: &str) -> Option<ModuleQuantScheme> {
+        match self {
+            Self::CompressedTensors {
+                format,
+                config_groups,
+                ignore,
+                ..
+            } => {
+                if ignore
+                    .iter()
+                    .any(|p| matches_module_pattern(p, module_path))
+                {
+                    return Some(ModuleQuantScheme::Unquantized);
+                }
+                // Prefer explicit module/regex target matches over generic class target "Linear".
+                let mut linear_fallback: Option<&CompressedTensorsGroup> = None;
+                for group in config_groups.values() {
+                    for target in &group.targets {
+                        if target == "Linear" {
+                            if linear_fallback.is_none() {
+                                linear_fallback = Some(group);
+                            }
+                        } else if matches_module_pattern(target, module_path) {
+                            return Some(compressed_tensors_group_scheme(group, format.as_deref()));
+                        }
+                    }
+                }
+                if let Some(group) = linear_fallback {
+                    return Some(compressed_tensors_group_scheme(group, format.as_deref()));
+                }
+                Some(ModuleQuantScheme::Unquantized)
+            }
+            Self::ModelOpt {
+                quant_algo,
+                quantized_layers,
+                ignore,
+            } => {
+                if ignore
+                    .iter()
+                    .any(|p| matches_module_pattern(p, module_path))
+                {
+                    return Some(ModuleQuantScheme::Unquantized);
+                }
+                let entry = recipe_entry(quantized_layers, module_path).or_else(|| {
+                    // ModelOpt checkpoints (e.g. Qwen4-35B-A3B-NVFP4) often key parent containers
+                    // like `model.language_model.layers.0.mlp.experts` rather than individual
+                    // expert projections `...experts.0.gate_proj`.
+                    quantized_layers
+                        .iter()
+                        .filter(|(k, _)| {
+                            module_path.starts_with(&format!("{k}."))
+                                || module_path.contains(&format!(".{k}."))
+                        })
+                        .max_by_key(|(k, _)| k.len())
+                        .map(|(_, v)| v)
+                });
+                if let Some(cfg) = entry {
+                    return Some(match cfg.quant_algo.as_deref() {
+                        Some("NVFP4") => ModuleQuantScheme::Nvfp4 {
+                            group_size: cfg.group_size.unwrap_or(16),
+                        },
+                        Some("FP8") => ModuleQuantScheme::Fp8,
+                        _ => ModuleQuantScheme::Other,
+                    });
+                }
+                if quantized_layers.is_empty() {
+                    return Some(match quant_algo.as_deref() {
+                        Some("NVFP4") => ModuleQuantScheme::Nvfp4 { group_size: 16 },
+                        Some("FP8") => ModuleQuantScheme::Fp8,
+                        _ => ModuleQuantScheme::Unquantized,
+                    });
+                }
+                Some(ModuleQuantScheme::Unquantized)
+            }
+            _ => None,
+        }
+    }
 }
 
 type AfqParsedRest = (
@@ -512,6 +769,10 @@ struct RawConfig {
     quant_method: Option<String>,
     quant_algo: Option<String>,
     quantized_layers: Option<std::collections::HashMap<String, ModelOptLayerConfig>>,
+    format: Option<String>,
+    quantization_status: Option<String>,
+    config_groups: Option<std::collections::HashMap<String, CompressedTensorsGroup>>,
+    ignore: Option<Vec<String>>,
     bits: Option<usize>,
     group_size: Option<usize>,
     checkpoint_format: Option<String>,
@@ -576,6 +837,15 @@ impl<'de> Deserialize<'de> for QuantizedConfig {
                 Ok(QuantizedConfig::ModelOpt {
                     quant_algo: raw.quant_algo,
                     quantized_layers: raw.quantized_layers.unwrap_or_default(),
+                    ignore: raw.ignore.unwrap_or_default(),
+                })
+            }
+            Some(m) if m == "compressed-tensors" => {
+                Ok(QuantizedConfig::CompressedTensors {
+                    format: raw.format,
+                    quantization_status: raw.quantization_status,
+                    config_groups: raw.config_groups.unwrap_or_default(),
+                    ignore: raw.ignore.unwrap_or_default(),
                 })
             }
             None => {
@@ -596,7 +866,7 @@ impl<'de> Deserialize<'de> for QuantizedConfig {
             }
             Some(unknown_method) => {
                 Err(serde::de::Error::custom(format!(
-                    "Unknown quantization method: {unknown_method}. Expected one of: gptq, fp8, bitsandbytes, afq, mxfp4, modelopt, or not specified"
+                    "Unknown quantization method: {unknown_method}. Expected one of: gptq, fp8, bitsandbytes, afq, mxfp4, modelopt, compressed-tensors, or not specified"
                 )))
             },
         }
@@ -612,6 +882,7 @@ impl QuantizedConfig {
             Self::Afq { .. } => "afq",
             Self::MXFP4 { .. } => "mxfp4",
             Self::ModelOpt { .. } => "modelopt",
+            Self::CompressedTensors { .. } => "compressed-tensors",
         }
     }
 
@@ -627,24 +898,12 @@ impl QuantizedConfig {
             } => "8 bits".to_string(),
             Self::Afq { bits, .. } => format!("{bits} bits"),
             Self::MXFP4 {} => format!("{} bits", mxfp4::N_BITS),
-            Self::ModelOpt {
-                quantized_layers, ..
-            } => {
-                let prefix = vb.prefix();
-                if let Some(cfg) = quantized_layers.iter().find_map(|(k, v)| {
-                    if k == &prefix || k.ends_with(&format!(".{prefix}")) || prefix.ends_with(k) {
-                        Some(v)
-                    } else {
-                        None
-                    }
-                }) {
-                    match cfg.quant_algo.as_deref() {
-                        Some("NVFP4") => "4 bits (NVFP4)".to_string(),
-                        Some("FP8") => "8 bits (FP8)".to_string(),
-                        _ => "mixed precision".to_string(),
-                    }
-                } else {
-                    "16 bits".to_string()
+            Self::ModelOpt { .. } | Self::CompressedTensors { .. } => {
+                match self.resolve_module_scheme(&vb.prefix()) {
+                    Some(ModuleQuantScheme::Nvfp4 { .. }) => "4 bits (NVFP4)".to_string(),
+                    Some(ModuleQuantScheme::Fp8) => "8 bits (FP8)".to_string(),
+                    Some(ModuleQuantScheme::Other) => "mixed precision".to_string(),
+                    Some(ModuleQuantScheme::Unquantized) | None => "16 bits".to_string(),
                 }
             }
         }
@@ -671,6 +930,13 @@ impl QuantizedConfig {
             } => IsqType::Q4K.pack_factor(dtype),
             Self::MXFP4 {} => IsqType::Q4_0.pack_factor(dtype),
             Self::ModelOpt { .. } => 4,
+            Self::CompressedTensors { .. } => {
+                if self.is_nvfp4() {
+                    4
+                } else {
+                    IsqType::Q8_0.pack_factor(dtype)
+                }
+            }
         }
     }
 }
@@ -1886,6 +2152,11 @@ pub fn linear_no_bias(
                 quantized_layers,
                 &vb,
             )?,
+            QuantizedConfig::CompressedTensors { .. } => {
+                distributed::layers::load_compressed_tensors_linear(
+                    in_dim, out_dim, false, quant_conf, &vb,
+                )?
+            }
         }
     } else {
         if !vb.contains_tensor("weight") {
@@ -1959,6 +2230,11 @@ pub fn linear(
                 quantized_layers,
                 &vb,
             )?,
+            QuantizedConfig::CompressedTensors { .. } => {
+                distributed::layers::load_compressed_tensors_linear(
+                    in_dim, out_dim, true, quant_conf, &vb,
+                )?
+            }
         }
     } else {
         if has_missing_required_tensors(&vb, &["weight", "bias"]) {
@@ -2182,5 +2458,252 @@ mod afq_recipe_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn compressed_tensors_and_modelopt_qwen4_configs_parse_and_route() {
+        // Exact quantization_config from RadixArk/Qwen4-35B-A3B-NVFP4 (ModelOpt)
+        let radix_modelopt = r#"{
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "producer": {"name": "modelopt", "version": "0.48.0"},
+            "quantized_layers": {
+                "model.language_model.layers.0.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding": {"quant_algo": "FP8"},
+                "model.language_model.layers.39.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
+            },
+            "ignore": [
+                "lm_head",
+                "model.language_model.embed_tokens",
+                "model.language_model.hyper_connection_mixer*",
+                "model.language_model.layers.0.attn_hyper_connection*",
+                "model.language_model.layers.0.linear_attn*",
+                "model.language_model.layers.0.mlp.gate",
+                "model.language_model.layers.0.mlp.shared_expert*",
+                "model.language_model.layers.0.mlp.shared_expert_gate",
+                "model.language_model.layers.0.mlp_hyper_connection*",
+                "model.language_model.layers.1.ple.conv1d",
+                "model.language_model.layers.1.ple.key_proj",
+                "model.language_model.layers.1.ple.value_proj",
+                "model.language_model.layers.3.self_attn*",
+                "model.visual*",
+                "mtp*"
+            ]
+        }"#;
+
+        // Exact quantization_config from primitive-ai/Qwen4-35B-A3B-NVFP4 (compressed-tensors)
+        let primitive_ct = r#"{
+            "quant_method": "compressed-tensors",
+            "format": "nvfp4-pack-quantized",
+            "quantization_status": "compressed",
+            "kv_cache_scheme": null,
+            "config_groups": {
+                "group_0": {
+                    "targets": [
+                        "re:.*\\.mlp\\.experts\\.\\d+\\.(gate_proj|up_proj|down_proj)$"
+                    ],
+                    "weights": {
+                        "num_bits": 4,
+                        "type": "float",
+                        "strategy": "tensor_group",
+                        "group_size": 16,
+                        "symmetric": true,
+                        "dynamic": false,
+                        "observer": "minmax"
+                    },
+                    "input_activations": {
+                        "num_bits": 4,
+                        "type": "float",
+                        "strategy": "tensor_group",
+                        "group_size": 16,
+                        "symmetric": true,
+                        "dynamic": "local",
+                        "observer": null
+                    },
+                    "output_activations": null,
+                    "format": "nvfp4-pack-quantized"
+                }
+            },
+            "ignore": [
+                "re:.*\\.ple\\..*",
+                "re:.*visual.*",
+                "re:.*embed_tokens.*",
+                "re:.*mtp.*",
+                "re:.*norm.*",
+                "re:.*\\.mlp\\.gate$",
+                "re:.*shared_expert.*",
+                "re:.*hyper_connection.*",
+                "re:.*hc_norm.*",
+                "re:.*indexer.*",
+                "re:.*conv1d.*",
+                "re:.*(A_log|dt_bias|in_proj_a|in_proj_b)$",
+                "re:.*input_mix_weight.*",
+                "re:.*block_inject.*",
+                "lm_head",
+                "re:.*lm_head$",
+                "re:.*\\.self_attn\\..*",
+                "re:.*\\.linear_attn\\..*"
+            ]
+        }"#;
+
+        // Exact quantization_config shape from sakamakismile/Qwen3.8-27B-MTP-NVFP4 (issue #190)
+        let issue_190_ct = r#"{
+            "quant_method": "compressed-tensors",
+            "format": "nvfp4-pack-quantized",
+            "quantization_status": "compressed",
+            "kv_cache_scheme": null,
+            "version": "0.17.1",
+            "config_groups": {
+                "group_0": {
+                    "format": "nvfp4-pack-quantized",
+                    "targets": ["Linear"],
+                    "weights": {
+                        "num_bits": 4,
+                        "type": "float",
+                        "group_size": 16,
+                        "strategy": "tensor_group",
+                        "symmetric": true,
+                        "dynamic": false
+                    },
+                    "input_activations": {
+                        "num_bits": 4,
+                        "type": "float",
+                        "group_size": 16,
+                        "strategy": "tensor_group",
+                        "symmetric": true,
+                        "dynamic": "local"
+                    }
+                }
+            },
+            "ignore": [
+                "lm_head",
+                "model.visual.blocks.0.attn.qkv",
+                "mtp.layers.0.mlp.gate_proj",
+                "mtp.norm"
+            ]
+        }"#;
+
+        let radix: QuantizedConfig = serde_json::from_str(radix_modelopt).unwrap();
+        let prim: QuantizedConfig = serde_json::from_str(primitive_ct).unwrap();
+        let i190: QuantizedConfig = serde_json::from_str(issue_190_ct).unwrap();
+
+        assert_eq!(radix.name(), "modelopt");
+        assert_eq!(prim.name(), "compressed-tensors");
+        assert_eq!(i190.name(), "compressed-tensors");
+        assert!(radix.is_nvfp4());
+        assert!(prim.is_nvfp4());
+        assert!(i190.is_nvfp4());
+        assert_eq!(radix.pack_factor(DType::BF16), 4);
+        assert_eq!(prim.pack_factor(DType::BF16), 4);
+
+        // Both Qwen4 configs must route routed MoE experts to NVFP4 (group_size=16)
+        for cfg in [&radix, &prim] {
+            for path in [
+                "model.language_model.layers.0.mlp.experts.0.gate_proj",
+                "model.language_model.layers.0.mlp.experts.127.up_proj",
+                "model.language_model.layers.39.mlp.experts.255.down_proj",
+            ] {
+                assert_eq!(
+                    cfg.resolve_module_scheme(path),
+                    Some(ModuleQuantScheme::Nvfp4 { group_size: 16 }),
+                    "{}: {path} should be NVFP4",
+                    cfg.name()
+                );
+            }
+            // Non-expert layers must NOT be routed to NVFP4
+            for path in [
+                "model.language_model.layers.1.ple.key_proj",
+                "model.language_model.layers.1.ple.value_proj",
+                "model.language_model.layers.1.ple.conv1d",
+                "model.language_model.layers.3.self_attn.q_proj",
+                "model.language_model.layers.3.self_attn.indexer.index_qk_proj",
+                "model.language_model.layers.0.linear_attn.in_proj_qkv",
+                "model.language_model.layers.0.mlp.shared_expert.gate_proj",
+                "model.language_model.layers.0.mlp.shared_expert_gate",
+                "model.language_model.layers.0.mlp.gate",
+                "model.language_model.embed_tokens",
+                "lm_head",
+                "model.visual.blocks.0.attn.qkv",
+                "mtp.layers.0.mlp.gate",
+                "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down",
+            ] {
+                assert_eq!(
+                    cfg.resolve_module_scheme(path),
+                    Some(ModuleQuantScheme::Unquantized),
+                    "{}: {path} should stay non-NVFP4",
+                    cfg.name()
+                );
+            }
+        }
+
+        // RadixArk explicitly marks PLE n-gram table as FP8; primitive-ai ignores `.ple.`
+        assert_eq!(
+            radix.resolve_module_scheme(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+            ),
+            Some(ModuleQuantScheme::Fp8)
+        );
+        assert_eq!(
+            prim.resolve_module_scheme(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+            ),
+            Some(ModuleQuantScheme::Unquantized)
+        );
+
+        // Issue #190: targets=["Linear"] quantizes dense MLP & linear_attn while honoring ignore
+        assert_eq!(
+            i190.resolve_module_scheme("model.language_model.layers.0.mlp.gate_proj"),
+            Some(ModuleQuantScheme::Nvfp4 { group_size: 16 })
+        );
+        assert_eq!(
+            i190.resolve_module_scheme("model.language_model.layers.0.linear_attn.in_proj_qkv"),
+            Some(ModuleQuantScheme::Nvfp4 { group_size: 16 })
+        );
+        assert_eq!(
+            i190.resolve_module_scheme("lm_head"),
+            Some(ModuleQuantScheme::Unquantized)
+        );
+        assert_eq!(
+            i190.resolve_module_scheme("model.visual.blocks.0.attn.qkv"),
+            Some(ModuleQuantScheme::Unquantized)
+        );
+        assert_eq!(
+            i190.resolve_module_scheme("mtp.layers.0.mlp.gate_proj"),
+            Some(ModuleQuantScheme::Unquantized)
+        );
+    }
+
+    #[test]
+    fn existing_quant_methods_remain_intact() {
+        let gptq: QuantizedConfig =
+            serde_json::from_str(r#"{"quant_method": "gptq", "bits": 4, "group_size": 128}"#)
+                .unwrap();
+        assert_eq!(gptq.name(), "gptq");
+        assert!(!gptq.is_nvfp4());
+
+        let fp8: QuantizedConfig =
+            serde_json::from_str(r#"{"quant_method": "fp8", "weight_block_size": [128, 128]}"#)
+                .unwrap();
+        assert_eq!(fp8.name(), "fp8");
+        assert!(!fp8.is_nvfp4());
+
+        let bnb: QuantizedConfig = serde_json::from_str(
+            r#"{"quant_method": "bitsandbytes", "bnb_4bit_quant_type": "nf4"}"#,
+        )
+        .unwrap();
+        assert_eq!(bnb.name(), "bitsandbytes");
+
+        let afq: QuantizedConfig =
+            serde_json::from_str(r#"{"quant_method": "afq", "bits": 4, "group_size": 64}"#)
+                .unwrap();
+        assert_eq!(afq.name(), "afq");
+
+        let mxfp4: QuantizedConfig = serde_json::from_str(r#"{"quant_method": "mxfp4"}"#).unwrap();
+        assert_eq!(mxfp4.name(), "mxfp4");
+
+        let err = serde_json::from_str::<QuantizedConfig>(r#"{"quant_method": "bogus"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("compressed-tensors"), "{err}");
     }
 }

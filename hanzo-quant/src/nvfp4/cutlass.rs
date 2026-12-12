@@ -19,9 +19,22 @@ use crate::utils::slice_ptr;
 const K_GRANULE: usize = 64;
 /// Column alignment the collective requires of N.
 const N_GRANULE: usize = 32;
-/// The Blackwell consumer part that carries the block-scaled MMA.
+/// The Blackwell consumer/workstation/Spark part that carries the block-scaled MMA
+/// (`sm_120a` for RTX 5090 / RTX PRO 6000 Blackwell; `sm_121a` for DGX Spark GB10).
 const SM_MAJOR: i32 = 12;
+#[cfg(nvfp4_cutlass_sm = "120")]
+const SM_MINOR: i32 = 0;
+#[cfg(not(nvfp4_cutlass_sm = "120"))]
 const SM_MINOR: i32 = 1;
+
+/// The family-specific SM architecture this CUTLASS library was compiled for (`sm_120a` or `sm_121a`).
+pub fn compiled_arch_name() -> &'static str {
+    if SM_MINOR == 0 {
+        "sm_120a"
+    } else {
+        "sm_121a"
+    }
+}
 
 const DTYPE_BF16: i32 = 0;
 const DTYPE_F16: i32 = 1;

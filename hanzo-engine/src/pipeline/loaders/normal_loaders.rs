@@ -5976,10 +5976,14 @@ impl Zen6Loader {
         }
         let n: usize = e.shape.iter().product();
         let name = e.name.as_str();
-        if name.ends_with("weight_scale_2") || name.ends_with("input_scale") {
+        if name.ends_with("weight_scale_2")
+            || name.ends_with("input_scale")
+            || name.ends_with("weight_global_scale")
+            || name.ends_with("input_global_scale")
+        {
             // one f32 of alpha and one of the global scale per expert per bank, taken on the
-            // weight_scale_2 entry
-            return if name.ends_with("weight_scale_2") {
+            // weight_scale_2 / weight_global_scale entry
+            return if name.ends_with("weight_scale_2") || name.ends_with("weight_global_scale") {
                 8
             } else {
                 0
@@ -6008,10 +6012,31 @@ impl Zen6Loader {
     pub(crate) fn sizes(config: &str) -> Result<(Vec<usize>, usize)> {
         let cfg = Self::cfg(config)?;
         let text = cfg.text();
+        let quant = cfg.quant()?;
         let mut layers = vec![0usize; text.num_hidden_layers];
         let mut rest = 0usize;
         for e in crate::models::zen6::manifest(text)? {
-            let b = Self::device_bytes(&e);
+            // When dense layers (self_attn, linear_attn, shared_expert) are listed in `ignore`
+            // (e.g. RadixArk & primitive-ai Qwen4-35B-A3B-NVFP4 keep dense layers in BF16 rather
+            // than block-FP8), account for BF16 weight bytes and skip phantom weight_scale_inv.
+            let module_path = e
+                .name
+                .strip_suffix(".weight")
+                .or_else(|| e.name.strip_suffix(".weight_scale_inv"));
+            let dense_is_bf16 = e.dtype == DType::F8E4M3
+                && e.role == crate::models::zen6::Role::Device
+                && module_path
+                    .is_some_and(|p| quant.as_ref().is_some_and(|q| q.is_module_ignored(p)));
+            let skip_scale_inv = e.name.ends_with(".weight_scale_inv")
+                && module_path
+                    .is_some_and(|p| quant.as_ref().is_some_and(|q| q.is_module_ignored(p)));
+            let b = if skip_scale_inv {
+                0
+            } else if dense_is_bf16 {
+                e.shape.iter().product::<usize>() * DType::BF16.size_in_bytes()
+            } else {
+                Self::device_bytes(&e)
+            };
             let layer = e
                 .name
                 .strip_prefix(&format!("{}layers.", crate::models::zen6::PREFIX))

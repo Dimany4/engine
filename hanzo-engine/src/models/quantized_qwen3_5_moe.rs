@@ -647,8 +647,10 @@ impl Gemm {
 pub(crate) enum Banks {
     /// GGUF stacked banks for the indexed matmul.
     Gguf([QMatMul; 3]),
-    /// Quantized stacked banks (NVFP4 experts), run through `gather_forward`.
+    /// Quantized stacked banks (NVFP4/AFQ experts), run through `gather_forward`.
     Quant([Arc<dyn QuantMethod>; 3]),
+    /// Native Blackwell SM120/SM121 CUTLASS block-scaled NVFP4 fused MoE (`kernels/moe/nvfp4.cu`).
+    Nvfp4Fused(hanzo_quant::Nvfp4FusedExperts),
 }
 
 pub(crate) struct FusedMoe {
@@ -762,6 +764,29 @@ impl FusedMoe {
         let lin = |i: usize, o: usize, q: &Option<hanzo_quant::QuantizedConfig>, name: &str| {
             hanzo_quant::linear_no_bias(i, o, q, vb.pp(name))
         };
+        let load_nvfp4_banks = |experts: &hanzo_quant::ShardedVarBuilder| -> Result<Banks> {
+            if let Some(fused) = hanzo_quant::Nvfp4FusedExperts::try_load(experts, e, h, ff, dtype)?
+            {
+                return Ok(Banks::Nvfp4Fused(fused));
+            }
+            let bank =
+                |proj: &str, share: &[&str], n: usize, k: usize| -> Result<Arc<dyn QuantMethod>> {
+                    Ok(Arc::new(hanzo_quant::NVFP4Layer::experts(
+                        experts.clone(),
+                        proj,
+                        share,
+                        e,
+                        n,
+                        k,
+                        dtype,
+                    )?))
+                };
+            Ok(Banks::Quant([
+                bank("gate_proj", &["up_proj"], ff, h)?,
+                bank("up_proj", &["gate_proj"], ff, h)?,
+                bank("down_proj", &[], h, ff)?,
+            ]))
+        };
         let banks = if let Some(q) = quant
             .as_ref()
             .filter(|q| matches!(q, hanzo_quant::QuantizedConfig::Afq { .. }))
@@ -794,47 +819,10 @@ impl FusedMoe {
                     )?,
                 ])
             } else {
-                let experts = vb.pp("experts");
-                let bank = |proj: &str,
-                            share: &[&str],
-                            n: usize,
-                            k: usize|
-                 -> Result<Arc<dyn QuantMethod>> {
-                    Ok(Arc::new(hanzo_quant::NVFP4Layer::experts(
-                        experts.clone(),
-                        proj,
-                        share,
-                        e,
-                        n,
-                        k,
-                        dtype,
-                    )?))
-                };
-                Banks::Quant([
-                    bank("gate_proj", &["up_proj"], ff, h)?,
-                    bank("up_proj", &["gate_proj"], ff, h)?,
-                    bank("down_proj", &[], h, ff)?,
-                ])
+                load_nvfp4_banks(&vb.pp("experts"))?
             }
         } else {
-            let experts = vb.pp("experts");
-            let bank =
-                |proj: &str, share: &[&str], n: usize, k: usize| -> Result<Arc<dyn QuantMethod>> {
-                    Ok(Arc::new(hanzo_quant::NVFP4Layer::experts(
-                        experts.clone(),
-                        proj,
-                        share,
-                        e,
-                        n,
-                        k,
-                        dtype,
-                    )?))
-                };
-            Banks::Quant([
-                bank("gate_proj", &["up_proj"], ff, h)?,
-                bank("up_proj", &["gate_proj"], ff, h)?,
-                bank("down_proj", &[], h, ff)?,
-            ])
+            load_nvfp4_banks(&vb.pp("experts"))?
         };
         // The shared expert runs inside the served MoE custom op, where the
         // standalone QuantFP8 kernel quantizes its inputs (amax div.full 448): a block-FP8
@@ -967,6 +955,14 @@ impl FusedMoe {
             &xs_e
         };
         let routed = match &self.banks {
+            Banks::Nvfp4Fused(fused) => {
+                let out = fused.forward(xs, ids, weights, shared)?;
+                return if out.dtype() == xs.dtype() {
+                    Ok(out)
+                } else {
+                    out.to_dtype(xs.dtype())
+                };
+            }
             Banks::Gguf([gate, up, down]) => {
                 if !xs.device().is_cpu() && crate::models::compiled_graph::compiled_graph_enabled()
                 {

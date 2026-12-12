@@ -2125,6 +2125,377 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    fn write_raw_safetensors(
+        path: &std::path::Path,
+        entries: &[(String, Vec<u8>, Vec<usize>, &str)],
+    ) -> Result<()> {
+        let mut header = serde_json::Map::new();
+        let mut at = 0usize;
+        let mut data: Vec<u8> = Vec::new();
+        for (name, bytes, shape, dtype) in entries {
+            header.insert(
+                name.clone(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [at, at + bytes.len()]
+                }),
+            );
+            at += bytes.len();
+            data.extend_from_slice(bytes);
+        }
+        let json = serde_json::to_vec(&header).map_err(hanzo_ml::Error::wrap)?;
+        let mut file = (json.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(&json);
+        file.extend_from_slice(&data);
+        std::fs::write(path, &file).map_err(hanzo_ml::Error::wrap)
+    }
+
+    /// Build a miniature Qwen4-35B-A3B-NVFP4 checkpoint with BF16 dense layers (`self_attn`,
+    /// `linear_attn`, `shared_expert`), multi-file sharded FP8 PLE table (shards split across two
+    /// files, `weight_scale` in either BF16 or F32 and optionally in a third file), and routed
+    /// NVFP4 experts in either ModelOpt (`weight`/`weight_scale_2`/`input_scale`) or
+    /// `compressed-tensors` (`weight_packed`/`weight_global_scale`/`input_global_scale`,
+    /// reciprocal `[1]` scales) layout.
+    fn tiny_qwen4_nvfp4_checkpoint(
+        dir: &std::path::Path,
+        compressed_tensors: bool,
+    ) -> Result<(Vec<std::path::PathBuf>, String)> {
+        let base_dir = dir.join("base");
+        std::fs::create_dir_all(&base_dir).map_err(hanzo_ml::Error::wrap)?;
+        let base_files = tiny_checkpoint(&base_dir)?;
+        let mut tensors = std::collections::HashMap::new();
+        for f in &base_files {
+            tensors.extend(hanzo_ml::safetensors::load(f, &Device::Cpu)?);
+        }
+
+        // Convert block-FP8 dense layers (self_attn, linear_attn, shared_expert) into BF16 dense
+        // weights without `weight_scale_inv`, matching RadixArk and primitive-ai Qwen4-35B-A3B-NVFP4.
+        let scale_inv_keys: Vec<String> = tensors
+            .keys()
+            .filter(|k| k.ends_with(".weight_scale_inv"))
+            .cloned()
+            .collect();
+        for sk in scale_inv_keys {
+            let prefix = sk.strip_suffix(".weight_scale_inv").unwrap();
+            let wk = format!("{prefix}.weight");
+            let w_fp8 = tensors.remove(&wk).expect("weight for weight_scale_inv");
+            let sc = tensors.remove(&sk).expect("weight_scale_inv");
+            let (rows, cols) = w_fp8.dims2()?;
+            let (sr, sc_cols) = sc.dims2()?;
+            let sc_exp = sc
+                .to_dtype(DType::F32)?
+                .reshape((sr, 1, sc_cols, 1))?
+                .broadcast_as((sr, 128, sc_cols, 128))?
+                .reshape((sr * 128, sc_cols * 128))?
+                .narrow(0, 0, rows)?
+                .narrow(1, 0, cols)?;
+            let w_bf16 = (w_fp8.to_dtype(DType::F32)? * sc_exp)?.to_dtype(DType::BF16)?;
+            tensors.insert(wk, w_bf16);
+        }
+
+        // Extract PLE shards and weight_scale to write them across multiple safetensors files.
+        let mut ple_shards: Vec<(usize, String, Vec<u8>, Vec<usize>)> = Vec::new();
+        let shard_keys: Vec<String> = tensors
+            .keys()
+            .filter(|k| k.contains(".ngram_embedding.shard_"))
+            .cloned()
+            .collect();
+        for k in shard_keys {
+            let t = tensors.remove(&k).unwrap();
+            let idx: usize = k
+                .split(".shard_")
+                .nth(1)
+                .unwrap()
+                .strip_suffix(".weight")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let bytes: Vec<u8> = t
+                .flatten_all()?
+                .to_vec1::<float8::F8E4M3>()?
+                .into_iter()
+                .map(|v| v.to_bits())
+                .collect();
+            ple_shards.push((idx, k, bytes, t.dims().to_vec()));
+        }
+        ple_shards.sort_by_key(|(i, _, _, _)| *i);
+
+        let ple_scale_key = tensors
+            .keys()
+            .find(|k| k.ends_with("ngram_embedding.weight_scale"))
+            .cloned()
+            .expect("ple weight_scale");
+        let ple_scale_val = tensors
+            .remove(&ple_scale_key)
+            .unwrap()
+            .flatten_all()?
+            .to_dtype(DType::F32)?
+            .to_vec1::<f32>()?[0];
+
+        // If compressed-tensors, rewrite routed expert keys and invert global scales to F32 [1].
+        if compressed_tensors {
+            let expert_w_keys: Vec<String> = tensors
+                .keys()
+                .filter(|k| k.contains(".mlp.experts.") && k.ends_with(".weight"))
+                .cloned()
+                .collect();
+            for wk in expert_w_keys {
+                let p = wk.strip_suffix(".weight").unwrap();
+                let q = tensors.remove(&wk).unwrap();
+                tensors.insert(format!("{p}.weight_packed"), q);
+
+                let ws2 = tensors
+                    .remove(&format!("{p}.weight_scale_2"))
+                    .unwrap()
+                    .to_scalar::<f32>()?;
+                tensors.insert(
+                    format!("{p}.weight_global_scale"),
+                    Tensor::from_vec(vec![1.0f32 / ws2], (1,), &Device::Cpu)?,
+                );
+
+                let is = tensors
+                    .remove(&format!("{p}.input_scale"))
+                    .unwrap()
+                    .to_scalar::<f32>()?;
+                tensors.insert(
+                    format!("{p}.input_global_scale"),
+                    Tensor::from_vec(vec![1.0f32 / is], (1,), &Device::Cpu)?,
+                );
+            }
+        }
+
+        let main_file = dir.join("model-main.safetensors");
+        hanzo_ml::safetensors::save(&tensors, &main_file)?;
+
+        // Split 4 PLE shards across 2 files; put weight_scale in ple-000 as BF16 (primitive-ai)
+        // or in a separate 3rd file as F32 (RadixArk).
+        let mid = ple_shards.len() / 2;
+        let mut ple0: Vec<(String, Vec<u8>, Vec<usize>, &str)> = Vec::new();
+        let mut ple1: Vec<(String, Vec<u8>, Vec<usize>, &str)> = Vec::new();
+        for (idx, k, bytes, shape) in ple_shards {
+            if idx < mid {
+                ple0.push((k, bytes, shape, "F8_E4M3"));
+            } else {
+                ple1.push((k, bytes, shape, "F8_E4M3"));
+            }
+        }
+        let mut files = vec![main_file];
+        if compressed_tensors {
+            // primitive-ai layout: BF16 [1] weight_scale in ple-000, shards spread across ple-000 & ple-001.
+            ple0.push((
+                ple_scale_key,
+                half::bf16::from_f32(ple_scale_val).to_le_bytes().to_vec(),
+                vec![1],
+                "BF16",
+            ));
+            let f0 = dir.join("ple-000.safetensors");
+            let f1 = dir.join("ple-001.safetensors");
+            write_raw_safetensors(&f0, &ple0)?;
+            write_raw_safetensors(&f1, &ple1)?;
+            files.extend([f0, f1]);
+        } else {
+            // RadixArk layout: shards spread across model-00001 & model-00002, F32 [1] weight_scale in model-00003.
+            let f0 = dir.join("model-00001.safetensors");
+            let f1 = dir.join("model-00002.safetensors");
+            let f2 = dir.join("model-00003.safetensors");
+            write_raw_safetensors(&f0, &ple0)?;
+            write_raw_safetensors(&f1, &ple1)?;
+            write_raw_safetensors(
+                &f2,
+                &[(
+                    ple_scale_key,
+                    ple_scale_val.to_le_bytes().to_vec(),
+                    vec![1],
+                    "F32",
+                )],
+            )?;
+            files.extend([f0, f1, f2]);
+        }
+
+        let quant_json = if compressed_tensors {
+            serde_json::json!({
+                "quant_method": "compressed-tensors",
+                "format": "nvfp4-pack-quantized",
+                "quantization_status": "compressed",
+                "kv_cache_scheme": null,
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["re:.*\\.mlp\\.experts\\.\\d+\\.(gate_proj|up_proj|down_proj)$"],
+                        "weights": {
+                            "num_bits": 4,
+                            "type": "float",
+                            "strategy": "tensor_group",
+                            "group_size": 16,
+                            "symmetric": true,
+                            "dynamic": false,
+                            "observer": "minmax"
+                        },
+                        "input_activations": {
+                            "num_bits": 4,
+                            "type": "float",
+                            "strategy": "tensor_group",
+                            "group_size": 16,
+                            "symmetric": true,
+                            "dynamic": "local",
+                            "observer": null
+                        },
+                        "output_activations": null,
+                        "format": "nvfp4-pack-quantized"
+                    }
+                },
+                "ignore": [
+                    "re:.*\\.ple\\..*",
+                    "re:.*visual.*",
+                    "re:.*embed_tokens.*",
+                    "re:.*mtp.*",
+                    "re:.*norm.*",
+                    "re:.*\\.mlp\\.gate$",
+                    "re:.*shared_expert.*",
+                    "re:.*hyper_connection.*",
+                    "re:.*indexer.*",
+                    "re:.*conv1d.*",
+                    "lm_head",
+                    "re:.*lm_head$",
+                    "re:.*\\.self_attn\\..*",
+                    "re:.*\\.linear_attn\\..*"
+                ]
+            })
+        } else {
+            serde_json::json!({
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.language_model.layers.0.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+                    "model.language_model.layers.1.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+                    "model.language_model.layers.2.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+                    "model.language_model.layers.3.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding": {"quant_algo": "FP8"}
+                },
+                "ignore": [
+                    "lm_head",
+                    "model.language_model.embed_tokens",
+                    "model.language_model.hyper_connection_mixer*",
+                    "model.language_model.layers.*.self_attn*",
+                    "model.language_model.layers.*.linear_attn*",
+                    "model.language_model.layers.*.mlp.gate",
+                    "model.language_model.layers.*.mlp.shared_expert*",
+                    "model.language_model.layers.*.mlp.shared_expert_gate",
+                    "model.language_model.layers.*.attn_hyper_connection*",
+                    "model.language_model.layers.*.mlp_hyper_connection*",
+                    "model.language_model.layers.1.ple.key_proj",
+                    "model.language_model.layers.1.ple.value_proj",
+                    "model.language_model.layers.1.ple.conv1d",
+                    "model.visual*",
+                    "mtp*"
+                ]
+            })
+        };
+
+        let mut cfg = tiny_config();
+        cfg.architectures = vec!["Qwen4MoeForConditionalGeneration".into()];
+        cfg.quantization_config = Some(quant_json);
+        let cfg_str = serde_json::to_string(&cfg).expect("config serializes");
+        Ok((files, cfg_str))
+    }
+
+    /// End-to-end Qwen4MoeForConditionalGeneration (`Zen6Loader`) parity test across BOTH
+    /// `modelopt` (RadixArk) and `compressed-tensors` (primitive-ai) layouts:
+    /// - BF16 dense layers (`self_attn`, `linear_attn`, `shared_expert`, `mlp.gate`, `lm_head`)
+    /// - Multi-file sharded FP8 PLE table (BF16 scale in shard 0 vs F32 scale in separate shard)
+    /// - Routed NVFP4 experts (`weight`/`weight_scale_2`/`input_scale` vs
+    ///   `weight_packed`/`weight_global_scale`/`input_global_scale` reciprocal scales)
+    /// Both checkpoints must load cleanly and produce matching logits!
+    #[test]
+    fn qwen4_moe_nvfp4_modelopt_and_compressed_tensors_parity() -> Result<()> {
+        use crate::pipeline::text_models_inputs_processor::FlashParams;
+        use crate::pipeline::QuantizationConfigShim;
+        use crate::pipeline::{
+            ModelForwardContext, NormalLoaderType, NormalLoadingMetadata, NormalModel,
+            NormalModelLoader,
+        };
+        assert_eq!(
+            NormalLoaderType::from_causal_lm_name("Qwen4MoeForConditionalGeneration").unwrap(),
+            NormalLoaderType::Zen6
+        );
+
+        let dev = Device::Cpu;
+        let run_variant = |compressed_tensors: bool| -> Result<Vec<f32>> {
+            let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+            let (files, cfg_json) = tiny_qwen4_nvfp4_checkpoint(dir.path(), compressed_tensors)?;
+
+            // Verify pack_factor and ISQ guard on both NVFP4 config formats.
+            assert_eq!(
+                QuantizationConfigShim::get_quant_config_pack_factor(&cfg_json, DType::BF16)
+                    .map_err(hanzo_ml::Error::msg)?,
+                4
+            );
+            assert!(
+                QuantizationConfigShim::reject_isq_for_nvfp4(
+                    &cfg_json,
+                    Some(hanzo_quant::IsqType::Q4K)
+                )
+                .is_err(),
+                "--isq must be refused over pre-quantized NVFP4 checkpoints"
+            );
+            QuantizationConfigShim::reject_isq_for_nvfp4(&cfg_json, None)
+                .map_err(hanzo_ml::Error::msg)?;
+
+            let vb = unsafe {
+                hanzo_quant::ShardedSafeTensors::sharded(
+                    &files,
+                    DType::F32,
+                    &dev,
+                    None,
+                    Arc::new(|_| true),
+                )?
+            };
+            let meta = NormalLoadingMetadata {
+                weights: files.clone(),
+                mapper: Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                loading_isq: false,
+                real_device: dev.clone(),
+                multi_progress: Arc::new(indicatif::MultiProgress::new()),
+                matformer_slicing_config: None,
+            };
+            let model = crate::pipeline::Zen6Loader
+                .load(&cfg_json, vb, meta, AttentionImplementation::Eager)
+                .map_err(hanzo_ml::Error::msg)?;
+            {
+                let mut cache = model.cache().hybrid();
+                let slot = cache.allocate_seq().expect("a free recurrent slot") as u32;
+                cache.set_state_indices(Some(Tensor::new(&[slot], &dev)?));
+                cache.set_state_indices_host(Some(vec![slot]));
+            }
+            const T: [u32; 5] = [1, 5, 9, 3, 7];
+            let ids = Tensor::new(&T, &dev)?.unsqueeze(0)?;
+            let (offsets, lens, pos, prior) = ([0usize], [(T.len() - 1, 1)], [0usize], [vec![]]);
+            let flash = FlashParams::empty(true);
+            let mut ctx =
+                ModelForwardContext::new(&offsets, &lens, &pos, None, &flash).with_prior(&prior);
+            let out = NormalModel::forward(model.as_ref(), &ids, &mut ctx)?;
+            out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()
+        };
+
+        let modelopt_logits = run_variant(false)?;
+        let ct_logits = run_variant(true)?;
+        assert!(modelopt_logits.iter().all(|v| v.is_finite()));
+        assert!(ct_logits.iter().all(|v| v.is_finite()));
+        assert_eq!(modelopt_logits.len(), ct_logits.len());
+        let max_diff = modelopt_logits
+            .iter()
+            .zip(&ct_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_diff <= 1e-4,
+            "ModelOpt and compressed-tensors Qwen4Moe logits diverged by {max_diff:e}"
+        );
+        Ok(())
+    }
+
     /// Only the attention layers hold paged K/V, each followed past the decoder depth by its QSA
     /// index entry (one head of the indexer's width, on the attention layer's device), and the
     /// device charge is the manifest's device entries: the n-gram table and hash are host-side and

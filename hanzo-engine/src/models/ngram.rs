@@ -192,38 +192,49 @@ impl Hash {
     }
 }
 
-/// The FP8 n-gram table of a safetensors checkpoint, read from its file mapping row by row.
+/// The FP8 n-gram table of a safetensors checkpoint, read from its file mapping(s) row by row.
 ///
-/// The checkpoint splits the table into `shard_{i}` tensors of `rows_per_shard` rows that sit end
-/// to end in one file; row `r` is `width` bytes at `shards[r / rows_per_shard] + (r %
-/// rows_per_shard) · width`. The table's data starts at an arbitrary (only 2-byte aligned) file
-/// offset, so rows are copied as bytes. Every row is E4M3 over one global BF16 scale.
+/// The checkpoint splits the table into `shard_{i}` tensors of `rows_per_shard` rows that may
+/// reside in one safetensors file or span multiple shard files (`ple-000..004.safetensors`,
+/// `model-00001..00005-of-00011.safetensors`); `ngram_embedding.weight_scale` may be `BF16` or
+/// `F32` and may live in any checkpoint file. Row `r` is `width` bytes in shard `r /
+/// rows_per_shard` at offset `(r % rows_per_shard) · width`.
 pub(crate) struct Fp8Table {
-    map: Arc<memmap2::Mmap>,
-    /// Absolute byte offset of each shard's data in the mapping.
-    shards: Vec<usize>,
+    /// Per-shard `(mmap, absolute byte offset)` indexed by shard id `0..num_shards`.
+    shards: Vec<(Arc<memmap2::Mmap>, usize)>,
     rows_per_shard: usize,
     width: usize,
-    /// `ngram_embedding.weight_scale`, BF16, as f32.
+    /// `ngram_embedding.weight_scale` (BF16 or F32), as f32.
     scale: f32,
 }
 
 impl Fp8Table {
-    /// The table under `prefix` (`...ngram_embedding`) in `weights`: headers parsed, the file
-    /// holding `shard_0` mapped, and the table's byte range advised random access.
+    /// The table under `prefix` (`...ngram_embedding`) across `weights`: headers parsed across all
+    /// shard files, every file holding table shards mapped once and advised random access, and
+    /// `weight_scale` read as BF16 or F32 from whichever shard holds it.
     pub(crate) fn open(weights: &[std::path::PathBuf], prefix: &str) -> Result<Self> {
+        use std::collections::{BTreeMap, HashMap};
         use std::io::Read;
-        for path in weights {
+
+        let shard_prefix = format!("{prefix}.shard_");
+        let scale_name = format!("{prefix}.weight_scale");
+
+        // shard_idx -> (file_idx, dtype, shape, start, stop)
+        let mut found_shards: BTreeMap<usize, (usize, String, Vec<usize>, usize, usize)> =
+            BTreeMap::new();
+        // (file_idx, dtype, start, stop)
+        let mut found_scale: Option<(usize, String, usize, usize)> = None;
+
+        for (file_idx, path) in weights.iter().enumerate() {
             let mut f = std::fs::File::open(path).map_err(hanzo_ml::Error::wrap)?;
             let mut len = [0u8; 8];
             f.read_exact(&mut len).map_err(hanzo_ml::Error::wrap)?;
             let n = u64::from_le_bytes(len) as usize;
             let mut buf = vec![0u8; n];
             f.read_exact(&mut buf).map_err(hanzo_ml::Error::wrap)?;
-            let header: std::collections::HashMap<String, serde_json::Value> =
+            let header: HashMap<String, serde_json::Value> =
                 serde_json::from_slice(&buf).map_err(hanzo_ml::Error::wrap)?;
-            let entry = |name: &str| -> Option<(String, Vec<usize>, usize, usize)> {
-                let v = header.get(name)?;
+            let parse_meta = |v: &serde_json::Value| -> Option<(String, Vec<usize>, usize, usize)> {
                 let off = v["data_offsets"].as_array()?;
                 Some((
                     v["dtype"].as_str()?.to_string(),
@@ -236,57 +247,124 @@ impl Fp8Table {
                     8 + n + off[1].as_u64()? as usize,
                 ))
             };
-            let Some((dtype, shape, _, _)) = entry(&format!("{prefix}.shard_0.weight")) else {
-                continue;
-            };
-            if dtype != "F8_E4M3" || shape.len() != 2 {
-                bail!("{prefix}.shard_0 is {dtype} {shape:?}, expected 2-D F8_E4M3");
-            }
-            let (rows_per_shard, width) = (shape[0], shape[1]);
-            let mut shards = Vec::new();
-            let mut end = 0usize;
-            while let Some((dtype, shape, start, stop)) =
-                entry(&format!("{prefix}.shard_{}.weight", shards.len()))
-            {
-                if dtype != "F8_E4M3" || shape != [rows_per_shard, width] {
-                    bail!("{prefix}.shard_{} is {dtype} {shape:?}", shards.len());
-                }
-                shards.push(start);
-                end = end.max(stop);
-            }
-            let Some((sdtype, _, sstart, _)) = entry(&format!("{prefix}.weight_scale")) else {
-                bail!("{prefix}.weight_scale is missing beside the table");
-            };
-            let map = unsafe { memmap2::Mmap::map(&f).map_err(hanzo_ml::Error::wrap)? };
-            let raw = &map[sstart..sstart + 4];
-            let scale = match sdtype.as_str() {
-                "BF16" => half::bf16::from_le_bytes([raw[0], raw[1]]).to_f32(),
-                "F32" => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-                d => bail!("{prefix}.weight_scale is {d}"),
-            };
-            #[cfg(unix)]
-            {
-                let first = shards[0];
-                let page = 4096;
-                let lo = first / page * page;
-                let hi = end;
-                unsafe {
-                    libc::madvise(
-                        map.as_ptr().add(lo) as *mut libc::c_void,
-                        hi - lo,
-                        libc::MADV_RANDOM,
-                    );
+            if let Some(v) = header.get(&scale_name) {
+                if let Some((sdtype, _, sstart, sstop)) = parse_meta(v) {
+                    found_scale = Some((file_idx, sdtype, sstart, sstop));
                 }
             }
-            return Ok(Self {
-                map: Arc::new(map),
-                shards,
-                rows_per_shard,
-                width,
-                scale,
-            });
+            for (name, v) in &header {
+                let Some(rest) = name.strip_prefix(&shard_prefix) else {
+                    continue;
+                };
+                let Some(idx_str) = rest.strip_suffix(".weight") else {
+                    continue;
+                };
+                let Ok(shard_idx) = idx_str.parse::<usize>() else {
+                    continue;
+                };
+                let Some((dtype, shape, start, stop)) = parse_meta(v) else {
+                    continue;
+                };
+                found_shards.insert(shard_idx, (file_idx, dtype, shape, start, stop));
+            }
         }
-        bail!("no weight file holds {prefix}.shard_0.weight")
+
+        let Some((_, dtype0, shape0, _, _)) = found_shards.get(&0) else {
+            bail!("no weight file holds {prefix}.shard_0.weight");
+        };
+        if dtype0 != "F8_E4M3" || shape0.len() != 2 {
+            bail!("{prefix}.shard_0 is {dtype0} {shape0:?}, expected 2-D F8_E4M3");
+        }
+        let (rows_per_shard, width) = (shape0[0], shape0[1]);
+
+        let Some((scale_file_idx, sdtype, sstart, sstop)) = found_scale else {
+            bail!("{prefix}.weight_scale is missing from checkpoint weight files");
+        };
+
+        // Map each file that holds at least one shard (or the weight_scale), tracking shard byte
+        // ranges per file so we can advise MADV_RANDOM once per file.
+        let mut maps: HashMap<usize, Arc<memmap2::Mmap>> = HashMap::new();
+        let mut file_ranges: HashMap<usize, (usize, usize)> = HashMap::new();
+        let mut shards = Vec::with_capacity(found_shards.len());
+        for expected_idx in 0..found_shards.len() {
+            let Some((file_idx, dtype, shape, start, stop)) = found_shards.get(&expected_idx)
+            else {
+                bail!("{prefix}.shard_{expected_idx}.weight is missing (non-contiguous shards)");
+            };
+            if dtype != "F8_E4M3" || shape.as_slice() != [rows_per_shard, width] {
+                bail!("{prefix}.shard_{expected_idx} is {dtype} {shape:?}");
+            }
+            let map = match maps.get(file_idx) {
+                Some(m) => m.clone(),
+                None => {
+                    let f =
+                        std::fs::File::open(&weights[*file_idx]).map_err(hanzo_ml::Error::wrap)?;
+                    let m =
+                        Arc::new(unsafe { memmap2::Mmap::map(&f).map_err(hanzo_ml::Error::wrap)? });
+                    maps.insert(*file_idx, m.clone());
+                    m
+                }
+            };
+            file_ranges
+                .entry(*file_idx)
+                .and_modify(|(lo, hi)| {
+                    *lo = (*lo).min(*start);
+                    *hi = (*hi).max(*stop);
+                })
+                .or_insert((*start, *stop));
+            shards.push((map, *start));
+        }
+
+        #[cfg(unix)]
+        for (file_idx, (first, end)) in &file_ranges {
+            let map = &maps[file_idx];
+            let page = 4096;
+            let lo = first / page * page;
+            let hi = *end;
+            unsafe {
+                libc::madvise(
+                    map.as_ptr().add(lo) as *mut libc::c_void,
+                    hi - lo,
+                    libc::MADV_RANDOM,
+                );
+            }
+        }
+
+        let scale_map = match maps.get(&scale_file_idx) {
+            Some(m) => m.clone(),
+            None => {
+                let f =
+                    std::fs::File::open(&weights[scale_file_idx]).map_err(hanzo_ml::Error::wrap)?;
+                Arc::new(unsafe { memmap2::Mmap::map(&f).map_err(hanzo_ml::Error::wrap)? })
+            }
+        };
+        let scale = match sdtype.as_str() {
+            "BF16" => {
+                if sstop < sstart + 2 || sstart + 2 > scale_map.len() {
+                    bail!("{prefix}.weight_scale BF16 data truncated");
+                }
+                half::bf16::from_le_bytes([scale_map[sstart], scale_map[sstart + 1]]).to_f32()
+            }
+            "F32" => {
+                if sstop < sstart + 4 || sstart + 4 > scale_map.len() {
+                    bail!("{prefix}.weight_scale F32 data truncated");
+                }
+                f32::from_le_bytes([
+                    scale_map[sstart],
+                    scale_map[sstart + 1],
+                    scale_map[sstart + 2],
+                    scale_map[sstart + 3],
+                ])
+            }
+            d => bail!("{prefix}.weight_scale is {d}, expected BF16 or F32"),
+        };
+
+        Ok(Self {
+            shards,
+            rows_per_shard,
+            width,
+            scale,
+        })
     }
 
     /// The raw E4M3 bytes of `rows`, `width` each.
@@ -295,11 +373,11 @@ impl Fp8Table {
         for &r in rows {
             let r = r as usize;
             let shard = r / self.rows_per_shard;
-            let Some(&base) = self.shards.get(shard) else {
+            let Some((map, base)) = self.shards.get(shard) else {
                 bail!("n-gram row {r} is past the table");
             };
             let at = base + (r % self.rows_per_shard) * self.width;
-            out.extend_from_slice(&self.map[at..at + self.width]);
+            out.extend_from_slice(&map[at..at + self.width]);
         }
         Ok(out)
     }

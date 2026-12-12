@@ -48,7 +48,32 @@ fn cuda_version_from_build_system() -> (usize, usize) {
 #[cfg(feature = "cuda")]
 const CUTLASS_COMMIT: &str = "b46b16d003484063bca4ed365e44095c4c6ed633";
 
-/// The CUTLASS sm_121a libs need Blackwell tensor cores and the CUDA 13 toolkit
+/// Resolve the CUTLASS SM12x family-specific arch (`120a` for RTX 5090 / RTX PRO 6000 Blackwell,
+/// `121a` for DGX Spark GB10) for block-scaled NVFP4 GEMM & fused MoE kernels.
+///
+/// - `sm_120a` (compute capability 12.0) requires CUDA >= 12.8 on Linux.
+/// - `sm_121a` (compute capability 12.1, GB10) requires CUDA >= 13.0 on Linux.
+/// - `sm_100a` (compute capability 10.0, B200/GB200) uses UMMA / tcgen05 (`cutlass::arch::Sm100`),
+///   which is distinct from `cutlass::arch::Sm120` warp-level MMA; it returns `None` here so it
+///   uses the CUDA WMMA/vecmat NVFP4 kernels cleanly with an explicit build & runtime warning.
+#[cfg(feature = "cuda")]
+fn cutlass_nvfp4_sm12x_arch(
+    cuda_major: usize,
+    cuda_minor: usize,
+    compute_cap: usize,
+    target: &str,
+) -> Option<(&'static str, &'static str, usize)> {
+    if !target.contains("linux") {
+        return None;
+    }
+    match compute_cap {
+        121 if cuda_major >= 13 => Some(("121a", "121", 1)),
+        120 if cuda_major > 12 || (cuda_major == 12 && cuda_minor >= 8) => Some(("120a", "120", 0)),
+        _ => None,
+    }
+}
+
+/// The CUTLASS sm_121a block-FP8 lib needs Blackwell tensor cores and the CUDA 13 toolkit
 /// that can target them. Measured on a GB10 with CUDA 13.0.
 #[cfg(feature = "cuda")]
 fn cutlass_sm121_supported(cuda_major: usize, compute_cap: usize, target: &str) -> bool {
@@ -66,6 +91,7 @@ fn main() -> Result<(), String> {
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_kernels)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_wmma_kernels)");
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_cutlass_kernels)");
+    println!("cargo::rustc-check-cfg=cfg(nvfp4_cutlass_sm, values(\"120\", \"121\"))");
     println!("cargo::rustc-check-cfg=cfg(has_blockwise_fp8_cutlass_kernels)");
 
     #[cfg(feature = "cuda")]
@@ -197,8 +223,8 @@ fn main() -> Result<(), String> {
 
         println!("cargo:rustc-cfg=feature=\"cuda-{cuda_major}0{cuda_minor}0\"");
 
-        let cutlass_sm121 = cutlass_sm121_supported(cuda_major, compute_cap, &target);
-        if cutlass_sm121 {
+        let nvfp4_sm12x = cutlass_nvfp4_sm12x_arch(cuda_major, cuda_minor, compute_cap, &target);
+        if let Some((arch_flag, sm_cfg, sm_minor)) = nvfp4_sm12x {
             let mut nvfp4_builder = cudaforge::KernelBuilder::new()
                 .source_files([
                     "kernels/nvfp4_cutlass/nvfp4_cutlass.cu",
@@ -208,10 +234,11 @@ fn main() -> Result<(), String> {
                 .watch(["kernels/nvfp4_cutlass", "kernels/quantize"])
                 .watch(["kernels/moe"])
                 .out_dir(build_dir.clone())
-                // Block-scaled MMA is a family-specific feature: plain sm_121 will not do.
-                .compute_cap_arch("121a")
+                // Block-scaled MMA is a family-specific feature: plain sm_120/sm_121 will not do.
+                .compute_cap_arch(arch_flag)
                 .arg("-std=c++17")
                 .arg("-O3")
+                .arg(format!("-DHANZO_NVFP4_TARGET_SM_MINOR={sm_minor}"))
                 .arg("-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
                 .arg("--expt-relaxed-constexpr")
                 .arg("--expt-extended-lambda")
@@ -231,7 +258,14 @@ fn main() -> Result<(), String> {
                 .expect("Build hanzo NVFP4 block-scaled lib failed!");
             println!("cargo:rustc-link-lib=hanzonvfp4");
             println!("cargo:rustc-cfg=has_nvfp4_cutlass_kernels");
+            println!("cargo:rustc-cfg=nvfp4_cutlass_sm=\"{sm_cfg}\"");
+        } else if compute_cap == 100 {
+            println!(
+                "cargo:warning=CUDA sm_100 (B200/GB200) detected: CUTLASS NVFP4 block-scaled kernels currently target cutlass::arch::Sm120 (sm_120a/sm_121a); NVFP4 will use CUDA WMMA/vecmat kernels on sm_100 until SM100 UMMA collectives are added."
+            );
         }
+
+        let cutlass_sm121 = cutlass_sm121_supported(cuda_major, compute_cap, &target);
 
         if cutlass_sm121 {
             // The three sm_12x blockwise FP8 tiles (swap-AB, pingpong, cooperative), one per

@@ -395,6 +395,7 @@ impl Loader for NormalLoader {
     ) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
         let _progress_guard = ProgressScopeGuard::new(silent);
         let config = std::fs::read_to_string(paths.get_config_filename())?;
+        QuantizationConfigShim::reject_isq_for_nvfp4(&config, in_situ_quant)?;
 
         if !self.inner.supports_paged_attention(&config)? {
             paged_attn_config = None;

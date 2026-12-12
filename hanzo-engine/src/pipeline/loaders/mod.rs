@@ -450,6 +450,28 @@ impl QuantizationConfigShim {
             Ok(1)
         }
     }
+
+    /// Refuse in-situ quantization (`--isq`) over a pre-quantized NVFP4 checkpoint (`modelopt` or
+    /// `compressed-tensors`) so users receive an explicit error rather than silently dequantizing
+    /// or re-quantizing NVFP4 weights.
+    pub fn reject_isq_for_nvfp4(config: &str, in_situ_quant: Option<IsqType>) -> Result<()> {
+        let Some(isq) = in_situ_quant else {
+            return Ok(());
+        };
+        let QuantizationConfigShim {
+            quantization_config,
+            quantization,
+        } = serde_json::from_str(config)?;
+        if let Some(qcfg) = quantization_config.or(quantization) {
+            if qcfg.is_nvfp4() {
+                anyhow::bail!(
+                    "Cannot apply in-situ quantization (--isq {isq:?}) over a pre-quantized NVFP4 checkpoint (quant_method: `{}`). Remove --isq / --quant to load NVFP4 natively.",
+                    qcfg.name()
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 pub trait DeviceMappedModelLoader {
