@@ -62,4 +62,7 @@ pub(crate) mod qwen3_next;
 pub mod replay_gdn;
 pub(crate) mod smollm3;
 pub(crate) mod starcoder2;
+pub mod zen5;
 pub(crate) mod zen6;
+pub mod zen7;
+pub mod zen_family;

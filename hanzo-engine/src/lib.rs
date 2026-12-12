@@ -106,7 +106,9 @@ pub mod zen;
 /// Load a llama-family base model into a `hanzo_train::BaseModel` from an engine-loaded
 /// `Llama`, for engine-backed LoRA training.
 pub use models::llama_train::load_llama_base_for_training;
+pub use models::ngram::ModeServingSession;
 pub use models::replay_gdn;
+pub use models::{zen5, zen7, zen_family};
 mod paged_attention;
 mod perf_flags;
 mod pipeline;

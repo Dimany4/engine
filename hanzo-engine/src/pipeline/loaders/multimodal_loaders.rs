@@ -236,21 +236,35 @@ impl MultimodalLoaderType {
             "LlavaNextForConditionalGeneration" => Ok(Self::LLaVANext),
             "LlavaForConditionalGeneration" => Ok(Self::LLaVA),
             "MllamaForConditionalGeneration" => Ok(Self::VLlama),
-            "Qwen2VLForConditionalGeneration" => Ok(Self::Qwen2VL),
+            "Qwen2VLForConditionalGeneration" | "Zen1VLForConditionalGeneration" => {
+                Ok(Self::Qwen2VL)
+            }
             "Idefics3ForConditionalGeneration" => Ok(Self::Idefics3),
             "MiniCPMO" => Ok(Self::MiniCpmO),
             "Phi4MMForCausalLM" => Ok(Self::Phi4MM),
-            "Qwen2_5_VLForConditionalGeneration" => Ok(Self::Qwen2_5VL),
+            "Qwen2_5_VLForConditionalGeneration" | "Zen2VLForConditionalGeneration" => {
+                Ok(Self::Qwen2_5VL)
+            }
             "Gemma3ForConditionalGeneration" | "Gemma3ForCausalLM" => Ok(Self::Gemma3),
             "Mistral3ForConditionalGeneration" => Ok(Self::Mistral3),
             "Llama4ForConditionalGeneration" => Ok(Self::Llama4),
             "Gemma3nForConditionalGeneration" => Ok(Self::Gemma3n),
             "Gemma4ForConditionalGeneration" => Ok(Self::Gemma4),
-            "Qwen3VLForConditionalGeneration" => Ok(Self::Qwen3VL),
-            "Qwen3VLMoeForConditionalGeneration" => Ok(Self::Qwen3VLMoE),
-            "Qwen3_5ForConditionalGeneration" => Ok(Self::Qwen3_5),
-            "Qwen3_5MoeForConditionalGeneration" => Ok(Self::Qwen3_5Moe),
-            "Qwen3OmniMoeForConditionalGeneration" => Ok(Self::Qwen3Omni),
+            "Qwen3VLForConditionalGeneration" | "Zen3VLForConditionalGeneration" => {
+                Ok(Self::Qwen3VL)
+            }
+            "Qwen3VLMoeForConditionalGeneration" | "Zen3VLMoeForConditionalGeneration" => {
+                Ok(Self::Qwen3VLMoE)
+            }
+            "Qwen3_5ForConditionalGeneration" | "Zen6NanoForConditionalGeneration" => {
+                Ok(Self::Qwen3_5)
+            }
+            "Qwen3_5MoeForConditionalGeneration" | "Zen6FlashForConditionalGeneration" => {
+                Ok(Self::Qwen3_5Moe)
+            }
+            "Qwen3OmniMoeForConditionalGeneration" | "Zen3OmniMoeForConditionalGeneration" => {
+                Ok(Self::Qwen3Omni)
+            }
             "VoxtralForConditionalGeneration"
             | "VoxtralRealtimeForConditionalGeneration" => Ok(Self::Voxtral),
             other => anyhow::bail!(
@@ -269,21 +283,21 @@ impl FromStr for MultimodalLoaderType {
             "llava_next" => Ok(Self::LLaVANext),
             "llava" => Ok(Self::LLaVA),
             "vllama" => Ok(Self::VLlama),
-            "qwen2vl" => Ok(Self::Qwen2VL),
+            "qwen2vl" | "zen1vl" | "zen1-vl" => Ok(Self::Qwen2VL),
             "idefics3" => Ok(Self::Idefics3),
             "minicpmo" => Ok(Self::MiniCpmO),
             "phi4mm" => Ok(Self::Phi4MM),
-            "qwen2_5vl" => Ok(Self::Qwen2_5VL),
+            "qwen2_5vl" | "zen2vl" | "zen2-vl" => Ok(Self::Qwen2_5VL),
             "gemma3" => Ok(Self::Gemma3),
             "mistral3" => Ok(Self::Mistral3),
             "llama4" => Ok(Self::Llama4),
             "gemma3n" => Ok(Self::Gemma3n),
             "gemma4" => Ok(Self::Gemma4),
-            "qwen3vl" => Ok(Self::Qwen3VL),
-            "qwen3vlmoe" => Ok(Self::Qwen3VLMoE),
-            "qwen3_5" | "prism_hadamard_qwen35" => Ok(Self::Qwen3_5),
-            "qwen3_5moe" => Ok(Self::Qwen3_5Moe),
-            "qwen3_omni_moe" => Ok(Self::Qwen3Omni),
+            "qwen3vl" | "qwen3-vl" | "zen3vl" | "zen3-vl" => Ok(Self::Qwen3VL),
+            "qwen3vlmoe" | "qwen3-vl-moe" | "zen3vlmoe" | "zen3-vl-moe" => Ok(Self::Qwen3VLMoE),
+            "qwen3_5" | "prism_hadamard_qwen35" | "zen6-nano" => Ok(Self::Qwen3_5),
+            "qwen3_5moe" | "zen6-flash" => Ok(Self::Qwen3_5Moe),
+            "qwen3_omni_moe" | "qwen3-omni" | "zen3omni" | "zen3-omni" => Ok(Self::Qwen3Omni),
             "voxtral" => Ok(Self::Voxtral),
             a => Err(format!("Unknown architecture `{a}`. Possible architectures: `phi3v`, `idefics2`, `llava_next`, `llava`, `vllama`, `qwen2vl`, `idefics3`, `minicpmo`, `phi4mm`, `qwen2_5vl`, `gemma3`, `mistral3`, `llama4`, `gemma3n`, `gemma4`, `qwen3vl`, `qwen3vlmoe`, `qwen3_5`, `qwen3_5moe`, `qwen3_omni_moe`, `voxtral`.")),
         }

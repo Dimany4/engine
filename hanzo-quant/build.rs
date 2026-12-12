@@ -20,6 +20,7 @@ fn cuda_version_from_build_system() -> (usize, usize) {
     let version_number = release_section.split(' ').nth(1).unwrap();
 
     match version_number {
+        "13.5" => (13, 5),
         "13.4" => (13, 4),
         "13.3" => (13, 3),
         "13.2" => (13, 2),

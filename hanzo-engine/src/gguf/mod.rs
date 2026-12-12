@@ -32,8 +32,11 @@ pub enum GGUFArchitecture {
     #[strum(serialize = "minimax-m2")]
     MiniMaxM2,
     Starcoder2,
+    #[strum(to_string = "qwen2", serialize = "zen1", serialize = "zen2")]
     Qwen2,
+    #[strum(to_string = "qwen3", serialize = "zen3", serialize = "zen4")]
     Qwen3,
+    #[strum(to_string = "qwen3moe", serialize = "zen4moe", serialize = "zen5")]
     Qwen3MoE,
     /// Qwen3-VL text backbone (dense 2/4/8/32B). Structurally identical to `Qwen3`
     /// (same `blk.*` tensor names, q/k-norm, GQA); the only VL-specific bits —
@@ -46,12 +49,14 @@ pub enum GGUFArchitecture {
     Qwen3VlMoE,
     /// Qwen3-Next (80B-A3B) hybrid: Gated-DeltaNet linear attention (3:1) + gated
     /// full attention + 512-expert sparse MoE. Own loader `quantized_qwen3_next`.
+    #[strum(to_string = "qwen3next", serialize = "zen4next")]
     Qwen3Next,
     Qwen35,
     Qwen35MoE,
-    /// zen6 (Qwen3.8-Flash-Next): Qwen3.5 blocks behind hyper-connections, plus a hashed n-gram
-    /// memory. Upstream's converter writes `general.architecture = qwen4exp`; that spelling reads
-    /// as this variant, `Content` moves the file's keys under `zen6`, and nothing writes it back.
+    /// zen6 / zen7 (Qwen3.8-Flash-Next / Qwen4): Qwen3.5 blocks behind hyper-connections, plus a
+    /// hashed n-gram memory. Upstream's converter writes `general.architecture = qwen4exp` or
+    /// `qwen4moe`; those spellings and `zen7` read as this variant, `Content` moves the file's
+    /// keys under `zen6`, and nothing writes it back.
     #[strum(
         to_string = "zen6",
         serialize = "qwen4exp",
@@ -69,6 +74,7 @@ pub enum GGUFArchitecture {
     #[strum(serialize = "glm-dsa")]
     GlmDsa,
     Deepseek2,
+    #[strum(to_string = "deepseek4", serialize = "zen5pro", serialize = "zen5max")]
     Deepseek4,
     /// The DeepSeek-V4 MTP draft-head GGUF (a separate file). Never loaded as a
     /// standalone model — opened only by the MTP speculative loader, which reads its

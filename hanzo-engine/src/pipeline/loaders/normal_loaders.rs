@@ -245,29 +245,38 @@ impl NormalLoaderType {
             "PhiForCausalLM" => Ok(Self::Phi2),
             "Phi3ForCausalLM" => Ok(Self::Phi3),
             "LlamaForCausalLM" => Ok(Self::Llama),
-            "Qwen2ForCausalLM" => Ok(Self::Qwen2),
+            "Qwen2ForCausalLM" | "Zen1ForCausalLM" | "Zen2ForCausalLM" => Ok(Self::Qwen2),
             "Starcoder2ForCausalLM" => Ok(Self::Starcoder2),
             "PhiMoEForCausalLM" => Ok(Self::Phi3_5MoE),
             "DeepseekV2ForCausalLM" => Ok(Self::DeepSeekV2),
             "DeepseekV3ForCausalLM" => Ok(Self::DeepSeekV3),
             "DeepseekV32ForCausalLM" => Ok(Self::DeepSeekV32),
-            "DeepseekV4ForCausalLM" => Ok(Self::DeepSeekV4),
-            "Qwen3ForCausalLM" => Ok(Self::Qwen3),
+            "DeepseekV4ForCausalLM"
+            | "Zen5ForCausalLM"
+            | "Zen5ProForCausalLM"
+            | "Zen5MaxForCausalLM" => Ok(Self::DeepSeekV4),
+            "Qwen3ForCausalLM" | "Zen3ForCausalLM" | "Zen4ForCausalLM" => Ok(Self::Qwen3),
             "Glm4ForCausalLM" => Ok(Self::GLM4),
             "Glm4MoeLiteForCausalLM" => Ok(Self::GLM4MoeLite),
             "Glm4MoeForCausalLM" => Ok(Self::GLM4Moe),
             "GlmMoeDsaForCausalLM" => Ok(Self::Glm5Moe),
-            "Qwen3MoeForCausalLM" => Ok(Self::Qwen3Moe),
+            "Qwen3MoeForCausalLM" | "Zen4MoeForCausalLM" | "Zen5MoeForCausalLM" => {
+                Ok(Self::Qwen3Moe)
+            }
             "SmolLM3ForCausalLM" => Ok(Self::SmolLm3),
             "GraniteMoeHybridForCausalLM" => Ok(Self::GraniteMoeHybrid),
             "GptOssForCausalLM" => Ok(Self::GptOss),
             "HunYuanDenseV1ForCausalLM" => Ok(Self::HunYuanDenseV1),
             "HunYuanMoEV1ForCausalLM" => Ok(Self::HunYuanMoEV1),
-            "Qwen3NextForCausalLM" => Ok(Self::Qwen3Next),
-            // Upstream's class for the zen6 / Qwen4 architecture (Qwen3.8-Flash-Next / Qwen4-35B-A3B).
-            "Qwen4ExpForConditionalGeneration" | "Qwen4MoeForConditionalGeneration" => {
-                Ok(Self::Zen6)
-            }
+            "Qwen3NextForCausalLM" | "Zen4NextForCausalLM" => Ok(Self::Qwen3Next),
+            // Upstream and Zen-branded classes for zen6 / zen7 (Qwen3.8-Flash-Next / Qwen4-35B-A3B).
+            "Qwen4ExpForConditionalGeneration"
+            | "Qwen4MoeForConditionalGeneration"
+            | "Zen6ForCausalLM"
+            | "Zen6ForConditionalGeneration"
+            | "Zen7ForCausalLM"
+            | "Zen7ForConditionalGeneration"
+            | "Zen7MoeForConditionalGeneration" => Ok(Self::Zen6),
             "MiniMaxM2ForCausalLM" => Ok(Self::MiniMaxM2),
             "GPT2LMHeadModel" => Ok(Self::GPT2),
             "FalconForCausalLM" | "RWForCausalLM" => Ok(Self::Falcon),
@@ -290,33 +299,33 @@ impl FromStr for NormalLoaderType {
             "llama" => Ok(Self::Llama),
             "phi2" => Ok(Self::Phi2),
             "phi3" => Ok(Self::Phi3),
-            "qwen2" => Ok(Self::Qwen2),
+            "qwen2" | "zen1" | "zen2" => Ok(Self::Qwen2),
             "gemma2" => Ok(Self::Gemma2),
             "starcoder2" => Ok(Self::Starcoder2),
             "phi3.5moe" => Ok(Self::Phi3_5MoE),
             "deepseekv2" => Ok(Self::DeepSeekV2),
             "deepseekv3" => Ok(Self::DeepSeekV3),
             "deepseekv32" => Ok(Self::DeepSeekV32),
-            "deepseekv4" => Ok(Self::DeepSeekV4),
-            "qwen3" => Ok(Self::Qwen3),
+            "deepseekv4" | "zen5pro" | "zen5max" | "zen5-pro" | "zen5-max" => Ok(Self::DeepSeekV4),
+            "qwen3" | "zen3" | "zen4" => Ok(Self::Qwen3),
             "glm4" => Ok(Self::GLM4),
             "glm4moelite" => Ok(Self::GLM4MoeLite),
             "glm4moe" => Ok(Self::GLM4Moe),
             "glm5moe" => Ok(Self::Glm5Moe),
-            "qwen3moe" => Ok(Self::Qwen3Moe),
+            "qwen3moe" | "zen4moe" | "zen5" => Ok(Self::Qwen3Moe),
             "smollm3" => Ok(Self::SmolLm3),
             "granitemoehybrid" => Ok(Self::GraniteMoeHybrid),
             "gpt_oss" => Ok(Self::GptOss),
             "hunyuanv1dense" => Ok(Self::HunYuanDenseV1),
             "hunyuanv1moe" => Ok(Self::HunYuanMoEV1),
-            "qwen3next" => Ok(Self::Qwen3Next),
+            "qwen3next" | "zen4next" => Ok(Self::Qwen3Next),
             "minimax_m2" => Ok(Self::MiniMaxM2),
             "gpt2" => Ok(Self::GPT2),
             "falcon" => Ok(Self::Falcon),
             "olmo" => Ok(Self::Olmo),
             "mamba" => Ok(Self::Mamba),
             "zen6" | "zen7" => Ok(Self::Zen6),
-            a => Err(format!("Unknown architecture `{a}`. Possible architectures: `mistral`, `gemma`, `mixtral`, `llama`, `phi2`, `phi3`, `qwen2`, `gemma2`, `starcoder2`, `phi3.5moe`, `deepseekv2`, `deepseekv3`, `deepseekv32`, `deepseekv4`, `qwen3`, `glm4`, `glm4moelite`, `glm4moe`, `glm5moe`, `qwen3moe`, `smollm3`, `granitemoehybrid`, `gpt_oss`, `qwen3next`, `minimax_m2`, `gpt2`, `falcon`, `olmo`, `mamba`, `zen6`, `zen7`.")),
+            a => Err(format!("Unknown architecture `{a}`. Possible architectures: `mistral`, `gemma`, `mixtral`, `llama`, `phi2`, `phi3`, `qwen2`, `gemma2`, `starcoder2`, `phi3.5moe`, `deepseekv2`, `deepseekv3`, `deepseekv32`, `deepseekv4`, `qwen3`, `glm4`, `glm4moelite`, `glm4moe`, `glm5moe`, `qwen3moe`, `smollm3`, `granitemoehybrid`, `gpt_oss`, `qwen3next`, `minimax_m2`, `gpt2`, `falcon`, `olmo`, `mamba`, `zen1`, `zen2`, `zen3`, `zen4`, `zen5`, `zen6`, `zen7`.")),
         }
     }
 }

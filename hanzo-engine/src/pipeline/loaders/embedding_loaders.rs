@@ -107,7 +107,10 @@ impl EmbeddingLoaderType {
         match name {
             "Gemma3TextModel" => Ok(Self::EmbeddingGemma),
             "EmbeddingGemma2Model" => Ok(Self::EmbeddingGemma2),
-            "Qwen3ForCausalLM" => Ok(Self::Qwen3Embedding),
+            "Qwen3ForCausalLM"
+            | "ZenEmbeddingModel"
+            | "Zen3EmbeddingModel"
+            | "Zen5EmbeddingModel" => Ok(Self::Qwen3Embedding),
             "BertModel" | "BertForMaskedLM" => Ok(Self::Bert),
             other => anyhow::bail!(
                 "Unsupported Hugging Face Transformers model class `{other}`. Please raise an issue."
@@ -122,7 +125,9 @@ impl FromStr for EmbeddingLoaderType {
         match s {
             "embeddinggemma" => Ok(Self::EmbeddingGemma),
             "embeddinggemma2" => Ok(Self::EmbeddingGemma2),
-            "qwen3embedding" => Ok(Self::Qwen3Embedding),
+            "qwen3embedding" | "zen-embedding" | "zen3-embedding" | "zen5-embedding" => {
+                Ok(Self::Qwen3Embedding)
+            }
             "ijepa" => Ok(Self::Ijepa),
             "bert" => Ok(Self::Bert),
             a => Err(format!(
