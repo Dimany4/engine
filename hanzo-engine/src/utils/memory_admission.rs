@@ -101,8 +101,8 @@ impl PhysicalMemory {
             }
         }
 
-        let total_kb = mem_total_kb
-            .ok_or_else(|| anyhow::anyhow!("missing MemTotal in /proc/meminfo"))?;
+        let total_kb =
+            mem_total_kb.ok_or_else(|| anyhow::anyhow!("missing MemTotal in /proc/meminfo"))?;
         // Strictly physical RAM: MemAvailable (or MemFree fallback), NEVER SwapFree/SwapTotal.
         let avail_kb = mem_avail_kb.or(mem_free_kb).unwrap_or(0);
         let swap_used_kb = swap_total_kb.saturating_sub(swap_free_kb);
@@ -234,7 +234,8 @@ impl AdmissionPolicy {
             .unwrap_or(0.85);
 
         let frac_budget = (phys.total_bytes as f64 * fraction) as usize;
-        let host_budget_bytes = frac_budget.min(phys.total_bytes.saturating_sub(infra_reserve_bytes));
+        let host_budget_bytes =
+            frac_budget.min(phys.total_bytes.saturating_sub(infra_reserve_bytes));
 
         let max_concurrent_large_models = std::env::var("HANZO_MAX_CONCURRENT_LARGE_MODELS")
             .ok()
@@ -337,7 +338,9 @@ fn is_dir_writable(dir: &Path) -> bool {
             return unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 };
         }
     }
-    dir.metadata().map(|m| !m.permissions().readonly()).unwrap_or(false)
+    dir.metadata()
+        .map(|m| !m.permissions().readonly())
+        .unwrap_or(false)
 }
 
 fn now_unix() -> u64 {
@@ -400,7 +403,10 @@ fn live_pid_rss_bytes(pid: u32) -> usize {
         };
         for line in status.lines() {
             if let Some(rest) = line.strip_prefix("VmRSS:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok())
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
                 {
                     return usize::try_from(kb.saturating_mul(1024)).unwrap_or(0);
                 }
@@ -736,7 +742,14 @@ fn format_holders(leases: &[&MemoryLeaseRecord]) -> String {
     }
     let items: Vec<String> = leases
         .iter()
-        .map(|l| format!("pid={} {}={:.2}GiB", l.pid, l.model_id, to_gib(l.total_bytes)))
+        .map(|l| {
+            format!(
+                "pid={} {}={:.2}GiB",
+                l.pid,
+                l.model_id,
+                to_gib(l.total_bytes)
+            )
+        })
         .collect();
     format!(" [{}]", items.join(", "))
 }
@@ -758,7 +771,10 @@ impl AdmissionGuard {
         if !*rel {
             *rel = true;
             if let Err(e) = self.controller.release(&self.lease_id) {
-                warn!("unified-memory admission release failed for {}: {e}", self.lease_id);
+                warn!(
+                    "unified-memory admission release failed for {}: {e}",
+                    self.lease_id
+                );
             }
         }
     }
@@ -1045,9 +1061,14 @@ SwapFree:        72351744 kB
                 |_, _| true,
                 |pid| if pid == 1001 { 38 * GIB } else { 0 },
             )
-            .expect_err("second large model MUST be denied by default max_concurrent_large_models=1")
+            .expect_err(
+                "second large model MUST be denied by default max_concurrent_large_models=1",
+            )
             .to_string();
-        assert!(err_cap.contains("max_concurrent_large_models=1"), "{err_cap}");
+        assert!(
+            err_cap.contains("max_concurrent_large_models=1"),
+            "{err_cap}"
+        );
 
         // 2c. A small sidecar (2 GiB < 8 GiB threshold) still coexists cleanly within budget.
         ctrl.acquire_with_probes(
@@ -1112,8 +1133,16 @@ SwapFree:        72351744 kB
         for h in handles {
             h.join().unwrap();
         }
-        assert_eq!(admitted.load(Ordering::SeqCst), 1, "exactly one racer may be admitted");
-        assert_eq!(denied.load(Ordering::SeqCst), 3, "other three racers must be atomically denied");
+        assert_eq!(
+            admitted.load(Ordering::SeqCst),
+            1,
+            "exactly one racer may be admitted"
+        );
+        assert_eq!(
+            denied.load(Ordering::SeqCst),
+            3,
+            "other three racers must be atomically denied"
+        );
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

@@ -56,6 +56,7 @@ use lora::merge_lora_weights;
 use regex::Regex;
 pub use safetensors::{Shard, ShardedSafeTensors, ShardedVarBuilder};
 
+pub use afq::ops::afq_dequantize_op;
 #[cfg(feature = "metal")]
 pub use afq::ops::{
     afq_gather_qmm_rhs_sorted, afq_gather_qmm_rhs_sorted_gate_up, afq_moe_down_weighted_decode,
@@ -64,7 +65,6 @@ pub use afq::ops::{
     metal_moe_softmax_topk_renorm, metal_moe_weighted_reduce_add_shared,
     metal_moe_weighted_reduce_flat,
 };
-pub use afq::ops::afq_dequantize_op;
 pub use afq::{AfqBits, AfqGroupSize, AfqInner, AfqLayer};
 pub use bitsandbytes::{BnbLinear, BnbQuantParams, BnbQuantType};
 pub use blockwise_fp8::{

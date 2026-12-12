@@ -382,7 +382,11 @@ mod tests {
         let s_ids: HashSet<&str> = s_calls.iter().map(|c| c.id.as_str()).collect();
         let ns_ids: HashSet<&str> = ns_calls.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(s_ids.len(), 2, "streaming tool call IDs must be unique");
-        assert_eq!(ns_ids.len(), 2, "non-streaming tool call IDs must be unique");
+        assert_eq!(
+            ns_ids.len(),
+            2,
+            "non-streaming tool call IDs must be unique"
+        );
         assert!(s_calls.iter().all(|c| c.id.starts_with("call-")));
 
         for i in 0..2 {
@@ -545,7 +549,8 @@ mod tests {
     }
 
     #[test]
-    fn malformed_sibling_and_hallucinated_tool_calls_preserve_valid_calls_with_contiguous_indices() {
+    fn malformed_sibling_and_hallucinated_tool_calls_preserve_valid_calls_with_contiguous_indices()
+    {
         let tools = quote_and_fx_tools();
         let matcher = ToolCallingMatcher::new(ToolChoice::Auto, Some(&tools)).unwrap();
 
@@ -628,4 +633,3 @@ mod tests {
         assert_eq!(ns_calls[1].function.name, s_calls[1].function.name);
     }
 }
-

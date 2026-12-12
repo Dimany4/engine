@@ -29,14 +29,11 @@ pub fn validate_structured_json(content: Option<&str>, schema: &Value) -> Result
     };
 
     let parsed: Value = serde_json::from_str(raw).map_err(|e| {
-        format!(
-            "{STRUCTURED_OUTPUT_INVALID_PREFIX} output is not valid or complete JSON ({e})"
-        )
+        format!("{STRUCTURED_OUTPUT_INVALID_PREFIX} output is not valid or complete JSON ({e})")
     })?;
 
-    validate_value(schema, schema, &parsed, "$", 0).map_err(|reason| {
-        format!("{STRUCTURED_OUTPUT_INVALID_PREFIX} {reason}")
-    })
+    validate_value(schema, schema, &parsed, "$", 0)
+        .map_err(|reason| format!("{STRUCTURED_OUTPUT_INVALID_PREFIX} {reason}"))
 }
 
 fn resolve_ref<'a>(root: &'a Value, reference: &str) -> Result<&'a Value, String> {
@@ -278,7 +275,8 @@ fn matches_single_type(value: &Value, ty: &str) -> bool {
             Value::Number(n) => {
                 n.is_i64()
                     || n.is_u64()
-                    || n.as_f64().is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+                    || n.as_f64()
+                        .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
             }
             _ => false,
         },
@@ -341,7 +339,9 @@ mod tests {
     fn schema_violations_are_caught() {
         let schema = quote_card_schema();
         // Missing required field
-        assert!(validate_structured_json(Some(r#"{"symbol":"AAPL","price":225.5}"#), &schema).is_err());
+        assert!(
+            validate_structured_json(Some(r#"{"symbol":"AAPL","price":225.5}"#), &schema).is_err()
+        );
         // Invalid enum value
         assert!(validate_structured_json(
             Some(r#"{"symbol":"AAPL","price":225.5,"stance":"moon"}"#),

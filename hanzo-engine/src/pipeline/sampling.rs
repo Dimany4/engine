@@ -338,26 +338,24 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                     should_send_chunk = false;
                 }
             } else {
-                seq.add_streaming_completion_chunk_choice_to_group(
-                    crate::CompletionChunkChoice {
-                        text: fixup_sentencepiece!(delta),
-                        index: seq.get_response_index(),
-                        finish_reason: is_done.map(|x| x.to_string()),
-                        logprobs: if seq.return_logprobs() {
-                            Some(crate::CompletionLogprobs::new(
-                                &[crate::ResponseLogprob {
-                                    token: delta,
-                                    bytes: logprobs.bytes.clone().map(|b| b.into_bytes()),
-                                    logprob: logprobs.logprob,
-                                    top_logprobs: logprobs.top_logprobs.unwrap().clone(),
-                                }],
-                                0,
-                            ))
-                        } else {
-                            None
-                        },
+                seq.add_streaming_completion_chunk_choice_to_group(crate::CompletionChunkChoice {
+                    text: fixup_sentencepiece!(delta),
+                    index: seq.get_response_index(),
+                    finish_reason: is_done.map(|x| x.to_string()),
+                    logprobs: if seq.return_logprobs() {
+                        Some(crate::CompletionLogprobs::new(
+                            &[crate::ResponseLogprob {
+                                token: delta,
+                                bytes: logprobs.bytes.clone().map(|b| b.into_bytes()),
+                                logprob: logprobs.logprob,
+                                top_logprobs: logprobs.top_logprobs.unwrap().clone(),
+                            }],
+                            0,
+                        ))
+                    } else {
+                        None
                     },
-                );
+                });
             }
 
             if should_send_chunk {
@@ -391,8 +389,9 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                         } else {
                             status_for_stop_reason(reason)
                         };
-                        let structured = matches!(seq.recognizer, SequenceRecognizer::Llguidance(_))
-                            && !seq.is_tool_grammar_active();
+                        let structured =
+                            matches!(seq.recognizer, SequenceRecognizer::Llguidance(_))
+                                && !seq.is_tool_grammar_active();
                         crate::engine::ledger::record_with_trace(
                             &usage,
                             this.drafter().as_ref().map(|d| d.name()),

@@ -613,7 +613,8 @@ mod tests {
         ] {
             let (b, s) = check(bad);
             assert!(
-                b.as_deref().is_some_and(|m| m.starts_with(STRUCTURED_FAILED)),
+                b.as_deref()
+                    .is_some_and(|m| m.starts_with(STRUCTURED_FAILED)),
                 "body must reject schema violation {bad}, got {b:?}"
             );
             assert_eq!(b, s, "stream and body verdicts must match for {bad}");

@@ -355,9 +355,9 @@ pub use search::{SearchCallback, SearchFunctionParameters, SearchResult};
 use serde::Serialize;
 pub use speculative::{MtpConfig, SpeculativeConfig};
 pub use speech_models::{utils as speech_utils, SpeechGenerationConfig, SpeechLoaderType};
+pub use structured_output::{validate_structured_json, STRUCTURED_OUTPUT_INVALID_PREFIX};
 use tokio::runtime::Runtime;
 use toml_selector::{TomlLoaderArgs, TomlSelector};
-pub use structured_output::{validate_structured_json, STRUCTURED_OUTPUT_INVALID_PREFIX};
 pub use tools::{
     ToolCallResponse, ToolCallType, ToolCallbacks, ToolChoice, ToolStreamState, ToolStreamStep,
     FORCED_CALL_DECLINED,

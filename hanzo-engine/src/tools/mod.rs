@@ -7,12 +7,12 @@ pub mod stream;
 use hanzo_ml::Result;
 pub use request::*;
 pub use response::*;
-pub use stream::{ToolStreamState, ToolStreamStep};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+pub use stream::{ToolStreamState, ToolStreamStep};
 use uuid::Uuid;
 
 use hanzo_llm_mcp::CalledFunction;

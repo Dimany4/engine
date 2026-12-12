@@ -328,8 +328,7 @@ impl Branch {
                     "merged down_inject width {total} smaller than stream count {n}"
                 ))
             })?;
-            if let Some((r_act, inj_gate)) =
-                hanzo_ml::zen6::try_hyper_split_silu_inj(&di, rank, n)?
+            if let Some((r_act, inj_gate)) = hanzo_ml::zen6::try_hyper_split_silu_inj(&di, rank, n)?
             {
                 let g = self.mixer.up.forward(&r_act)?.reshape((b, s, n, h))?;
                 let u = mean(&xn, &g)?;

@@ -623,38 +623,105 @@ impl CandidateSelector {
                 }
                 (cands, uns)
             } else if logits.device().is_metal()
-            && matches!(logits.dtype(), DType::F32 | DType::BF16 | DType::F16)
-            && top_k > 0
-            && top_k <= crate::metal::dflash2::DFLASH2_MAX_TOPK
-        {
-            #[cfg(feature = "metal")]
+                && matches!(logits.dtype(), DType::F32 | DType::BF16 | DType::F16)
+                && top_k > 0
+                && top_k <= crate::metal::dflash2::DFLASH2_MAX_TOPK
             {
-                let (vals, ids) = crate::metal::dflash2::dflash2_topk_metal(logits, top_k)?;
-                if temperature < 1e-5
-                    && !need_logits
-                    && self.predecessor_codebook.dim(1)?
-                        <= crate::metal::dflash2::DFLASH2_MAX_WALK_RANK
-                    && matches!(hidden.dtype(), DType::F32 | DType::BF16 | DType::F16)
+                #[cfg(feature = "metal")]
                 {
-                    let gate_hidden = self.hidden_projection.forward(hidden)?;
-                    let out_tokens = crate::metal::dflash2::dflash2_greedy_walk_metal(
-                        crate::metal::dflash2::DFlash2GreedyWalkParams {
-                            topk_values: &vals,
-                            topk_indices: &ids,
-                            gate_hidden: &gate_hidden,
-                            pred_codebook: &self.predecessor_codebook,
-                            succ_codebook: &self.successor_codebook,
-                            anchor_token,
-                        },
-                    )?;
-                    let toks = out_tokens.to_vec1::<u32>()?;
-                    if let Some(bad_slot) = toks.iter().position(|&t| t == u32::MAX) {
-                        hanzo_ml::bail!("slot {bad_slot} has no finite logit");
+                    let (vals, ids) = crate::metal::dflash2::dflash2_topk_metal(logits, top_k)?;
+                    if temperature < 1e-5
+                        && !need_logits
+                        && self.predecessor_codebook.dim(1)?
+                            <= crate::metal::dflash2::DFLASH2_MAX_WALK_RANK
+                        && matches!(hidden.dtype(), DType::F32 | DType::BF16 | DType::F16)
+                    {
+                        let gate_hidden = self.hidden_projection.forward(hidden)?;
+                        let out_tokens = crate::metal::dflash2::dflash2_greedy_walk_metal(
+                            crate::metal::dflash2::DFlash2GreedyWalkParams {
+                                topk_values: &vals,
+                                topk_indices: &ids,
+                                gate_hidden: &gate_hidden,
+                                pred_codebook: &self.predecessor_codebook,
+                                succ_codebook: &self.successor_codebook,
+                                anchor_token,
+                            },
+                        )?;
+                        let toks = out_tokens.to_vec1::<u32>()?;
+                        if let Some(bad_slot) = toks.iter().position(|&t| t == u32::MAX) {
+                            hanzo_ml::bail!("slot {bad_slot} has no finite logit");
+                        }
+                        return Ok((toks, None));
                     }
-                    return Ok((toks, None));
+                    let vals_h = vals.to_vec2::<f32>()?;
+                    let ids_h = ids.to_vec2::<u32>()?;
+                    let mut cands = Vec::with_capacity(slots);
+                    let mut uns = Vec::with_capacity(slots);
+                    let mut all_finite = true;
+                    for s in 0..slots {
+                        let mut sc = Vec::with_capacity(top_k);
+                        let mut su = Vec::with_capacity(top_k);
+                        for (&id, &v) in ids_h[s].iter().zip(vals_h[s].iter()) {
+                            if id != u32::MAX && v.is_finite() {
+                                sc.push(id);
+                                su.push(v);
+                            } else {
+                                all_finite = false;
+                            }
+                        }
+                        cands.push(sc);
+                        uns.push(su);
+                    }
+                    if all_finite {
+                        cuda_flat_ids = Some(ids.flatten_all()?);
+                    }
+                    (cands, uns)
                 }
-                let vals_h = vals.to_vec2::<f32>()?;
-                let ids_h = ids.to_vec2::<u32>()?;
+                #[cfg(not(feature = "metal"))]
+                {
+                    let rows_h = logits
+                        .contiguous()?
+                        .to_dtype(DType::F32)?
+                        .to_vec2::<f32>()?;
+                    rows_h.iter().map(|row| top_k_of(row, top_k)).unzip()
+                }
+            } else if logits.device().is_cuda()
+                && matches!(logits.dtype(), DType::F32 | DType::BF16 | DType::F16)
+                && top_k > 0
+            {
+                let (values, indices) = if top_k <= crate::cuda::dflash2::DFLASH2_MAX_TOPK {
+                    let (vals, ids) = crate::cuda::dflash2::dflash2_topk_cuda(logits, top_k)?;
+                    if temperature < 1e-5
+                        && !need_logits
+                        && self.predecessor_codebook.dim(1)?
+                            <= crate::cuda::dflash2::DFLASH2_MAX_WALK_RANK
+                        && matches!(hidden.dtype(), DType::F32 | DType::BF16 | DType::F16)
+                    {
+                        let gate_hidden = self.hidden_projection.forward(hidden)?;
+                        let out_tokens = crate::cuda::dflash2::dflash2_greedy_walk_cuda(
+                            crate::cuda::dflash2::DFlash2GreedyWalkParams {
+                                topk_values: &vals,
+                                topk_indices: &ids,
+                                gate_hidden: &gate_hidden,
+                                pred_codebook: &self.predecessor_codebook,
+                                succ_codebook: &self.successor_codebook,
+                                anchor_token,
+                            },
+                        )?;
+                        let toks = out_tokens.to_vec1::<u32>()?;
+                        if let Some(bad_slot) = toks.iter().position(|&t| t == u32::MAX) {
+                            hanzo_ml::bail!("slot {bad_slot} has no finite logit");
+                        }
+                        return Ok((toks, None));
+                    }
+                    (vals, ids)
+                } else {
+                    let crate::ops::TopKOutput { values, indices } =
+                        crate::ops::TopKLastDimOp::topk(&logits.contiguous()?, top_k)?;
+                    (values.to_dtype(DType::F32)?, indices)
+                };
+                let vals_h = values.to_vec2::<f32>()?;
+                let ids_h = indices.to_vec2::<u32>()?;
                 let mut cands = Vec::with_capacity(slots);
                 let mut uns = Vec::with_capacity(slots);
                 let mut all_finite = true;
@@ -673,83 +740,16 @@ impl CandidateSelector {
                     uns.push(su);
                 }
                 if all_finite {
-                    cuda_flat_ids = Some(ids.flatten_all()?);
+                    cuda_flat_ids = Some(indices.flatten_all()?);
                 }
                 (cands, uns)
-            }
-            #[cfg(not(feature = "metal"))]
-            {
+            } else {
                 let rows_h = logits
                     .contiguous()?
                     .to_dtype(DType::F32)?
                     .to_vec2::<f32>()?;
                 rows_h.iter().map(|row| top_k_of(row, top_k)).unzip()
-            }
-        } else if logits.device().is_cuda()
-            && matches!(logits.dtype(), DType::F32 | DType::BF16 | DType::F16)
-            && top_k > 0
-        {
-            let (values, indices) = if top_k <= crate::cuda::dflash2::DFLASH2_MAX_TOPK {
-                let (vals, ids) = crate::cuda::dflash2::dflash2_topk_cuda(logits, top_k)?;
-                if temperature < 1e-5
-                    && !need_logits
-                    && self.predecessor_codebook.dim(1)?
-                        <= crate::cuda::dflash2::DFLASH2_MAX_WALK_RANK
-                    && matches!(hidden.dtype(), DType::F32 | DType::BF16 | DType::F16)
-                {
-                    let gate_hidden = self.hidden_projection.forward(hidden)?;
-                    let out_tokens = crate::cuda::dflash2::dflash2_greedy_walk_cuda(
-                        crate::cuda::dflash2::DFlash2GreedyWalkParams {
-                            topk_values: &vals,
-                            topk_indices: &ids,
-                            gate_hidden: &gate_hidden,
-                            pred_codebook: &self.predecessor_codebook,
-                            succ_codebook: &self.successor_codebook,
-                            anchor_token,
-                        },
-                    )?;
-                    let toks = out_tokens.to_vec1::<u32>()?;
-                    if let Some(bad_slot) = toks.iter().position(|&t| t == u32::MAX) {
-                        hanzo_ml::bail!("slot {bad_slot} has no finite logit");
-                    }
-                    return Ok((toks, None));
-                }
-                (vals, ids)
-            } else {
-                let crate::ops::TopKOutput { values, indices } =
-                    crate::ops::TopKLastDimOp::topk(&logits.contiguous()?, top_k)?;
-                (values.to_dtype(DType::F32)?, indices)
             };
-            let vals_h = values.to_vec2::<f32>()?;
-            let ids_h = indices.to_vec2::<u32>()?;
-            let mut cands = Vec::with_capacity(slots);
-            let mut uns = Vec::with_capacity(slots);
-            let mut all_finite = true;
-            for s in 0..slots {
-                let mut sc = Vec::with_capacity(top_k);
-                let mut su = Vec::with_capacity(top_k);
-                for (&id, &v) in ids_h[s].iter().zip(vals_h[s].iter()) {
-                    if id != u32::MAX && v.is_finite() {
-                        sc.push(id);
-                        su.push(v);
-                    } else {
-                        all_finite = false;
-                    }
-                }
-                cands.push(sc);
-                uns.push(su);
-            }
-            if all_finite {
-                cuda_flat_ids = Some(indices.flatten_all()?);
-            }
-            (cands, uns)
-        } else {
-            let rows_h = logits
-                .contiguous()?
-                .to_dtype(DType::F32)?
-                .to_vec2::<f32>()?;
-            rows_h.iter().map(|row| top_k_of(row, top_k)).unzip()
-        };
 
         let gate_hidden = self.hidden_projection.forward(hidden)?; // [slots, rank]
         let rank = gate_hidden.dim(1)?;
