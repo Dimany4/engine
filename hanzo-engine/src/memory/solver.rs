@@ -665,6 +665,32 @@ pub struct PleGateParams {
     pub eps: f64,
 }
 
+/// Exact signed-sqrt function matching `hanzo_ml::Tensor::sign() * abs().maximum(1e-6).sqrt()`.
+#[inline]
+pub fn ple_signed_sqrt(score: f64) -> f64 {
+    let sgn = if score > 0.0 {
+        1.0
+    } else if score < 0.0 {
+        -1.0
+    } else {
+        0.0
+    };
+    sgn * score.abs().max(1e-6).sqrt()
+}
+
+/// Exact piecewise derivative of [`ple_signed_sqrt`] with respect to `score`.
+/// Inside `|score| <= 1e-6`, `max(|score|, 1e-6)` is constant on each side of zero,
+/// so the true derivative is `0.0` (matching finite differences at `score = ±1e-8`).
+#[inline]
+pub fn ple_signed_sqrt_deriv(score: f64) -> f64 {
+    let a = score.abs();
+    if a <= 1e-6 {
+        0.0
+    } else {
+        0.5 / a.sqrt()
+    }
+}
+
 /// Evaluates Qwen4/Zen7's exact per-stream PLE gate and gated value `gv_s = g_s * (W_v e)`.
 /// Returns `(gates [streams], value [hidden], gv [streams * hidden])`.
 pub fn eval_ple_gate(
@@ -692,7 +718,6 @@ pub fn eval_ple_gate(
     let mut gv = vec![0.0f64; n * h];
     for s_idx in 0..n {
         let off = s_idx * h;
-        // key_s = (W_key @ e)[off..off+h]
         let mut k_s = vec![0.0f64; h];
         let mut k_sq = 0.0;
         let mut q_sq = 0.0;
@@ -715,7 +740,7 @@ pub fn eval_ple_gate(
             dot += kn * qn;
         }
         let score = dot * scale;
-        let signed_sqrt = score.signum() * score.abs().max(1e-6).sqrt();
+        let signed_sqrt = ple_signed_sqrt(score);
         let gate = 1.0 / (1.0 + (-signed_sqrt).exp());
         gates.push(gate);
         for i in 0..h {
@@ -725,11 +750,75 @@ pub fn eval_ple_gate(
     Ok((gates, value, gv))
 }
 
+/// Computes the exact analytical Jacobian `d(gv)/d(e)` (`[streams * hidden, e_dim]`)
+/// of [`eval_ple_gate`] via per-stream RMSNorm + piecewise-clamped `ple_signed_sqrt` + sigmoid.
+pub fn ple_gate_jacobian(
+    params: &PleGateParams,
+    x_streams: &[f64],
+    e: &[f64],
+) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, Mat)> {
+    let n = params.streams;
+    let h = params.hidden;
+    let e_dim = e.len();
+    let (gates, value, gv) = eval_ple_gate(params, x_streams, e)?;
+    let mut j_mat = Mat::zeros(n * h, e_dim);
+    let scale = 1.0 / (h as f64).sqrt();
+    for s_idx in 0..n {
+        let off = s_idx * h;
+        let mut k_s = vec![0.0f64; h];
+        let mut k_sq = 0.0;
+        let mut q_sq = 0.0;
+        for i in 0..h {
+            let mut acc = 0.0;
+            for j in 0..e_dim {
+                acc += params.w_key[(off + i, j)] * e[j];
+            }
+            k_s[i] = acc;
+            k_sq += acc * acc;
+            let xi = x_streams[off + i];
+            q_sq += xi * xi;
+        }
+        let krstd = 1.0 / (k_sq / h as f64 + params.eps).sqrt();
+        let qrstd = 1.0 / (q_sq / h as f64 + params.eps).sqrt();
+        let mut qn_w = vec![0.0f64; h];
+        let mut dot = 0.0;
+        for i in 0..h {
+            let qn = x_streams[off + i] * qrstd * params.norm_query[off + i];
+            qn_w[i] = qn * params.norm_key[off + i];
+            dot += k_s[i] * krstd * qn_w[i];
+        }
+        let score = dot * scale;
+        let d_signed_d_score = ple_signed_sqrt_deriv(score);
+        let g = gates[s_idx];
+        let d_gate_d_score = g * (1.0 - g) * d_signed_d_score;
+
+        let coeff = (dot * krstd * krstd) / (h as f64);
+        let mut d_gate_de = vec![0.0f64; e_dim];
+        if d_gate_d_score != 0.0 {
+            for i in 0..h {
+                let d_score_dk = scale * (krstd * qn_w[i] - coeff * k_s[i]);
+                let w_factor = d_gate_d_score * d_score_dk;
+                for j in 0..e_dim {
+                    d_gate_de[j] += w_factor * params.w_key[(off + i, j)];
+                }
+            }
+        }
+        for i in 0..h {
+            let row = off + i;
+            let vi = value[i];
+            for j in 0..e_dim {
+                j_mat[(row, j)] = g * params.w_value[(i, j)] + vi * d_gate_de[j];
+            }
+        }
+    }
+    Ok((gates, value, gv, j_mat))
+}
+
 /// Gate-aware local Jacobian + bounded trust-region solver for Qwen4/Zen7's nonlinear PLE block.
 ///
 /// Finds a bounded N-gram embedding delta `Δe` (`||Δe||_2 <= max_norm`) such that:
 /// `gv_s(e_0 + Δe) ≈ target_gv_s` across all `streams` (opening the nonlinear PLE gate AND
-/// aligning the projected value simultaneously), using central-difference/exact local Jacobians
+/// aligning the projected value simultaneously), using exact per-stream analytical Jacobians
 /// with damped Gauss-Newton steps and trust-region projection.
 pub fn solve_ple_gate_aware_delta(
     params: &PleGateParams,
@@ -769,69 +858,15 @@ pub fn solve_ple_gate_aware_delta(
     let mut de = vec![0.0f64; e_dim];
     let (loss_before, _, _) = loss_fn(&de)?;
 
-    // Analytical Jacobian of gv(e) with respect to e via exact chain rule through RMSNorm + sign*sqrt + sigmoid.
     let mut cur_damp = damping.max(1e-4);
     for _ in 0..iters {
         let e_cur: Vec<f64> = e_base.iter().zip(&de).map(|(a, b)| a + b).collect();
-        let (gates, value, gv) = eval_ple_gate(params, x_streams, &e_cur)?;
+        let (_gates, _value, gv, j_mat) = ple_gate_jacobian(params, x_streams, &e_cur)?;
         let cur_err_sq: f64 = gv
             .iter()
             .zip(&target_gv)
             .map(|(a, b)| (a - b) * (a - b))
             .sum();
-
-        // Compute J [n*h × e_dim]
-        let mut j_mat = Mat::zeros(n * h, e_dim);
-        let scale = 1.0 / (h as f64).sqrt();
-        for s_idx in 0..n {
-            let off = s_idx * h;
-            let mut k_s = vec![0.0f64; h];
-            let mut k_sq = 0.0;
-            let mut q_sq = 0.0;
-            for i in 0..h {
-                let mut acc = 0.0;
-                for j in 0..e_dim {
-                    acc += params.w_key[(off + i, j)] * e_cur[j];
-                }
-                k_s[i] = acc;
-                k_sq += acc * acc;
-                let xi = x_streams[off + i];
-                q_sq += xi * xi;
-            }
-            let krstd = 1.0 / (k_sq / h as f64 + params.eps).sqrt();
-            let qrstd = 1.0 / (q_sq / h as f64 + params.eps).sqrt();
-            let mut qn_w = vec![0.0f64; h];
-            let mut dot = 0.0;
-            for i in 0..h {
-                let qn = x_streams[off + i] * qrstd * params.norm_query[off + i];
-                qn_w[i] = qn * params.norm_key[off + i];
-                dot += k_s[i] * krstd * qn_w[i];
-            }
-            let score = dot * scale;
-            let abs_s = score.abs().max(1e-6);
-            let d_signed_d_score = 0.5 / abs_s.sqrt();
-            let g = gates[s_idx];
-            let d_gate_d_score = g * (1.0 - g) * d_signed_d_score;
-
-            // d(dot)/d(k_s[i]) = krstd * qn_w[i] - (dot * krstd^2 / h) * k_s[i]
-            let coeff = (dot * krstd * krstd) / (h as f64);
-            let mut d_gate_de = vec![0.0f64; e_dim];
-            for i in 0..h {
-                let d_score_dk = scale * (krstd * qn_w[i] - coeff * k_s[i]);
-                let w_factor = d_gate_d_score * d_score_dk;
-                for j in 0..e_dim {
-                    d_gate_de[j] += w_factor * params.w_key[(off + i, j)];
-                }
-            }
-            // d(gv[off + i])/d(e[j]) = g * W_v[i, j] + value[i] * d_gate_de[j]
-            for i in 0..h {
-                let row = off + i;
-                let vi = value[i];
-                for j in 0..e_dim {
-                    j_mat[(row, j)] = g * params.w_value[(i, j)] + vi * d_gate_de[j];
-                }
-            }
-        }
 
         // Gauss-Newton step: (J^T J + damp * I) step = -J^T r
         let mut r_mat = Mat::zeros(n * h, 1);
@@ -901,15 +936,19 @@ pub fn fwht_inplace(x: &mut [f64]) -> Result<()> {
 /// Candidate quantization precision for Workstream B decomposition `W ≈ Q_b(W) + U V^T + S`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuantPrecision {
-    /// 1.58-bit ternary `{-1, 0, +1}` with per-group scale (PTQ1_0 / BitNet-style).
+    /// 1.58-bit absmean ternary `{-1, 0, +1}` with per-group FP16 scale.
     Ternary1_58,
-    /// 2-bit asymmetric/symmetric per-group quantization (PQ2_0).
+    /// Exact production GGUF `PTQ1_0` packed 128-element base-3 ternary (28 bytes / 128 = 1.75 bpw).
+    Ptq1_0,
+    /// Exact production GGUF `PQ2_0` packed 128-element 2-bit codec `{-1, 0, +1, +2}*d` (34 bytes / 128 = 2.125 bpw).
+    Pq2_0,
+    /// 2-bit per-group 4-level affine `[min, max]` (`q in {0,1,2,3}`, exact parity with Python `int2`).
     Int2,
-    /// 3-bit per-group quantization.
+    /// 3-bit per-group 8-level affine `[min, max]`.
     Int3,
-    /// 4-bit per-group quantization.
+    /// 4-bit per-group 16-level affine `[min, max]`.
     Int4,
-    /// 8-bit per-group quantization.
+    /// 8-bit per-group 256-level affine `[min, max]`.
     Int8,
 }
 
@@ -917,10 +956,22 @@ impl QuantPrecision {
     pub fn bits_per_weight(self) -> f64 {
         match self {
             Self::Ternary1_58 => 1.585,
+            Self::Ptq1_0 => 1.75,
+            Self::Pq2_0 => 2.125,
             Self::Int2 => 2.0,
             Self::Int3 => 3.0,
             Self::Int4 => 4.0,
             Self::Int8 => 8.0,
+        }
+    }
+
+    /// Overhead bytes per group beyond raw weight bits (0 for exact packed GGUF block formats whose
+    /// `bits_per_weight` already includes the block header scale).
+    pub fn group_header_bytes(self) -> usize {
+        match self {
+            Self::Ptq1_0 | Self::Pq2_0 => 0,
+            Self::Ternary1_58 => 2, // FP16 scale
+            Self::Int2 | Self::Int3 | Self::Int4 | Self::Int8 => 4, // FP16 scale + FP16 zero/min
         }
     }
 }
@@ -941,12 +992,18 @@ pub struct QuantDecompositionReport {
     pub compression_ratio: f64,
 }
 
-fn quantize_dequantize_group(vals: &[f64], prec: QuantPrecision) -> Vec<f64> {
+/// Quantize and dequantize one group of weights with explicit, documented semantics.
+/// `Int2`/`Int3`/`Int4`/`Int8` use exact `2^b`-level affine `[min, max]` scaling matching
+/// `scripts/zen7_math_qual.py`. `Pq2_0` and `Ptq1_0` are handled at tensor level via
+/// `hanzo_ml::quantized::QTensor::quantize` so they exercise the exact production GGUF codecs.
+pub fn quantize_dequantize_group(vals: &[f64], prec: QuantPrecision) -> Vec<f64> {
     let mut out = vec![0.0f64; vals.len()];
+    if vals.is_empty() {
+        return out;
+    }
     match prec {
         QuantPrecision::Ternary1_58 => {
-            // Absmean scaling: scale = mean(|w|), q = round(clip(w / scale, -1, 1)).
-            let mean_abs = vals.iter().map(|v| v.abs()).sum::<f64>() / vals.len().max(1) as f64;
+            let mean_abs = vals.iter().map(|v| v.abs()).sum::<f64>() / vals.len() as f64;
             if mean_abs <= 1e-12 {
                 return out;
             }
@@ -959,23 +1016,41 @@ fn quantize_dequantize_group(vals: &[f64], prec: QuantPrecision) -> Vec<f64> {
         | QuantPrecision::Int3
         | QuantPrecision::Int4
         | QuantPrecision::Int8 => {
-            let bits = match prec {
-                QuantPrecision::Int2 => 2,
-                QuantPrecision::Int3 => 3,
-                QuantPrecision::Int4 => 4,
-                QuantPrecision::Int8 => 8,
+            let levels = match prec {
+                QuantPrecision::Int2 => 3.0f64,   // 4 levels: {0, 1, 2, 3}
+                QuantPrecision::Int3 => 7.0f64,   // 8 levels
+                QuantPrecision::Int4 => 15.0f64,  // 16 levels
+                QuantPrecision::Int8 => 255.0f64, // 256 levels
                 _ => unreachable!(),
             };
-            let qmax = ((1i32 << (bits - 1)) - 1) as f64;
-            let qmin = -(1i32 << (bits - 1)) as f64;
-            let max_abs = vals.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
-            if max_abs <= 1e-12 {
+            let mn = vals.iter().copied().fold(f64::INFINITY, f64::min);
+            let mx = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let span = mx - mn;
+            if span <= 1e-12 {
+                for o in &mut out {
+                    *o = mn;
+                }
                 return out;
             }
-            let scale = max_abs / qmax;
+            let scale = span / levels;
             for (o, &v) in out.iter_mut().zip(vals) {
-                let q = (v / scale).round().clamp(qmin, qmax);
-                *o = q * scale;
+                let q = ((v - mn) / scale).round().clamp(0.0, levels);
+                *o = mn + q * scale;
+            }
+        }
+        QuantPrecision::Pq2_0 | QuantPrecision::Ptq1_0 => {
+            // Handled via exact production `QTensor::quantize` in `decompose_quant_lowrank_sparse`;
+            // fallback to per-block exact formula if called directly on a slice.
+            let amax = vals.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+            let d = f64::from(half::f16::from_f32(amax as f32).to_f32());
+            if d <= 0.0 {
+                return out;
+            }
+            let id = 1.0 / d;
+            let max_code: i32 = if prec == QuantPrecision::Pq2_0 { 3 } else { 2 };
+            for (o, &v) in out.iter_mut().zip(vals) {
+                let q = ((v * id).round() as i32 + 1).clamp(0, max_code);
+                *o = (q - 1) as f64 * d;
             }
         }
     }
@@ -984,6 +1059,10 @@ fn quantize_dequantize_group(vals: &[f64], prec: QuantPrecision) -> Vec<f64> {
 
 /// Decompose a weight matrix as `W ≈ Q_b(W) + U V^T + S` with optional QuaRot Walsh-Hadamard
 /// rotation on the input dimension (when `cols` is a power of two).
+///
+/// For `QuantPrecision::Pq2_0` and `QuantPrecision::Ptq1_0` (when `cols % 128 == 0`), this
+/// round-trips directly through `hanzo_ml::quantized::QTensor::quantize` and `dequantize` so
+/// the reported error reflects the exact production GGUF block packing and FP16 block scales.
 pub fn decompose_quant_lowrank_sparse(
     w: &Mat,
     precision: QuantPrecision,
@@ -1005,15 +1084,38 @@ pub fn decompose_quant_lowrank_sparse(
     }
 
     // 1. Base low-bit quantization Q_b(W_work)
-    let gs = group_size.max(1);
+    let gs = if matches!(precision, QuantPrecision::Pq2_0 | QuantPrecision::Ptq1_0) {
+        128
+    } else {
+        group_size.max(1)
+    };
     let mut q_work = Mat::zeros(w.rows, w.cols);
-    for r in 0..w.rows {
-        let src = &w_work.data[r * w.cols..(r + 1) * w.cols];
-        let dst = &mut q_work.data[r * w.cols..(r + 1) * w.cols];
-        for start in (0..w.cols).step_by(gs) {
-            let end = (start + gs).min(w.cols);
-            let dq = quantize_dequantize_group(&src[start..end], precision);
-            dst[start..end].copy_from_slice(&dq);
+    if matches!(precision, QuantPrecision::Pq2_0 | QuantPrecision::Ptq1_0) && w.cols % 128 == 0 {
+        let ggml_dt = match precision {
+            QuantPrecision::Pq2_0 => hanzo_ml::quantized::GgmlDType::PQ2_0,
+            QuantPrecision::Ptq1_0 => hanzo_ml::quantized::GgmlDType::PTQ1_0,
+            _ => unreachable!(),
+        };
+        let t = hanzo_ml::Tensor::from_vec(
+            w_work.to_f32_vec(),
+            (w.rows, w.cols),
+            &hanzo_ml::Device::Cpu,
+        )?;
+        let qt = hanzo_ml::quantized::QTensor::quantize(&t, ggml_dt)?;
+        let dq: Vec<f32> = qt
+            .dequantize(&hanzo_ml::Device::Cpu)?
+            .flatten_all()?
+            .to_vec1()?;
+        q_work = Mat::from_f32_slice(w.rows, w.cols, &dq)?;
+    } else {
+        for r in 0..w.rows {
+            let src = &w_work.data[r * w.cols..(r + 1) * w.cols];
+            let dst = &mut q_work.data[r * w.cols..(r + 1) * w.cols];
+            for start in (0..w.cols).step_by(gs) {
+                let end = (start + gs).min(w.cols);
+                let dq = quantize_dequantize_group(&src[start..end], precision);
+                dst[start..end].copy_from_slice(&dq);
+            }
         }
     }
 
@@ -1058,13 +1160,9 @@ pub fn decompose_quant_lowrank_sparse(
     }
     let rel_err_full = w.sub(&recon)?.frobenius_norm() / w_norm;
 
-    // Exact compressed storage accounting:
-    // - Base weights: bits_per_weight * total / 8 + 2 bytes per group (FP16 scale)
-    // - Low-rank U (m×r) + V (n×r) in BF16 (2 bytes each)
-    // - Sparse residual S: 2 bytes value (BF16) + 4 bytes index (u32) = 6 bytes/nnz
     let n_groups = w.rows * w.cols.div_ceil(gs);
-    let base_bytes =
-        ((total as f64) * precision.bits_per_weight() / 8.0).ceil() as usize + n_groups * 2;
+    let base_bytes = ((total as f64) * precision.bits_per_weight() / 8.0).ceil() as usize
+        + n_groups * precision.group_header_bytes();
     let lr_bytes = (w.rows + w.cols) * low_rank.min(w.rows.min(w.cols)) * 2;
     let sparse_bytes = sparse_nnz * 6;
     let compressed_bytes = base_bytes + lr_bytes + sparse_bytes;
@@ -1110,39 +1208,23 @@ mod tests {
 
         let w = rand_mat(&mut rng, d_out, d_in, 0.5);
         let k_pres = rand_mat(&mut rng, d_in, n_preserve, 1.0);
-        let cov = k_pres.matmul(&k_pres.transpose())?; // rank-6 preservation subspace in R^16
+        let cov = k_pres.matmul(&k_pres.transpose())?;
         let k_new = rand_mat(&mut rng, d_in, n_edits, 1.0);
         let v_new = rand_mat(&mut rng, d_out, n_edits, 1.0);
 
-        // 1. Ridge / MEMIT reduces residual cleanly
         let (dw_ridge, diag_ridge) = solve_ridge_memit(&w, &k_new, &v_new, Some(&cov), 0.5, 1e-4)?;
-        assert!(
-            diag_ridge.residual_after < 0.35 * diag_ridge.residual_before,
-            "ridge residual did not drop: {diag_ridge:?}"
-        );
+        assert!(diag_ridge.residual_after < 0.35 * diag_ridge.residual_before);
 
-        // 2. EMMET achieves near-exact equality constraint (W + dW) K = V
         let (_dw_emmet, diag_emmet) = solve_emmet(&w, &k_new, &v_new, Some(&cov), 1.0, 1e-3, 1e-9)?;
-        assert!(
-            diag_emmet.residual_after < 1e-6,
-            "EMMET equality residual too large: {diag_emmet:?}"
-        );
+        assert!(diag_emmet.residual_after < 1e-6);
 
-        // 3. AlphaEdit null-space projection guarantees near-zero drift on preserved keys
         let (dw_alpha, protected_dim, diag_alpha) =
             solve_alpha_edit(&w, &k_new, &v_new, &cov, 1e-6, 1e-6)?;
         assert_eq!(protected_dim, n_preserve);
         let drift_on_preserved = dw_alpha.matmul(&k_pres)?.frobenius_norm();
-        assert!(
-            drift_on_preserved < 1e-10,
-            "AlphaEdit leaked into preserved subspace: {drift_on_preserved:e}"
-        );
-        assert!(
-            diag_alpha.residual_after < 1e-4,
-            "AlphaEdit failed to fit new keys inside 10-D null space: {diag_alpha:?}"
-        );
+        assert!(drift_on_preserved < 1e-10);
+        assert!(diag_alpha.residual_after < 1e-4);
 
-        // 4. Incremental Woodbury RLS matches full-batch solve_ridge_memit to < 1e-8!
         let mut rls = WoodburyRlsState::new(d_out, d_in, Some(&cov), 0.5, 1e-4)?;
         for col in 0..n_edits {
             let mut kc = Mat::zeros(d_in, 1);
@@ -1156,9 +1238,71 @@ mod tests {
             rls.update_batch(&w, &kc, &vc)?;
         }
         let rls_vs_batch = rls.dw.sub(&dw_ridge)?.max_abs();
+        assert!(rls_vs_batch < 1e-8);
+        Ok(())
+    }
+
+    #[test]
+    fn ple_gate_jacobian_clamp_boundary_and_unequal_streams_match_finite_diff() -> Result<()> {
+        // 1. Explicit clamp boundary test at score = ±1e-8, 0.0, and active region 0.25
+        for &s in &[1e-8_f64, -1e-8_f64, 5e-7_f64, -5e-7_f64] {
+            let eps = 1e-10;
+            let fd = (ple_signed_sqrt(s + eps) - ple_signed_sqrt(s - eps)) / (2.0 * eps);
+            let an = ple_signed_sqrt_deriv(s);
+            assert!(
+                (fd - an).abs() < 1e-9 && an == 0.0,
+                "clamp boundary mismatch at s={s:e}: fd={fd:e}, an={an:e}"
+            );
+        }
+        assert_eq!(ple_signed_sqrt(0.0), 0.0);
+        let s_act = 0.25_f64;
+        let fd_act = (ple_signed_sqrt(s_act + 1e-7) - ple_signed_sqrt(s_act - 1e-7)) / 2e-7;
+        assert!((fd_act - ple_signed_sqrt_deriv(s_act)).abs() < 1e-8);
+
+        // 2. Full Jacobian finite-difference check with UNEQUAL stream magnitudes [0.05, 1.0, 10.0, 200.0]
+        let mut rng = StdRng::seed_from_u64(31415);
+        let streams = 4;
+        let hidden = 6;
+        let e_dim = 8;
+        let params = PleGateParams {
+            streams,
+            hidden,
+            w_key: rand_mat(&mut rng, streams * hidden, e_dim, 0.5),
+            w_value: rand_mat(&mut rng, hidden, e_dim, 0.5),
+            norm_query: (0..streams * hidden)
+                .map(|i| 0.5 + 0.1 * (i % 5) as f64)
+                .collect(),
+            norm_key: (0..streams * hidden)
+                .map(|i| 0.7 + 0.08 * (i % 4) as f64)
+                .collect(),
+            eps: 1e-6,
+        };
+        let scales = [0.05_f64, 1.0, 10.0, 200.0];
+        let mut x_streams = vec![0.0; streams * hidden];
+        for s in 0..streams {
+            for i in 0..hidden {
+                x_streams[s * hidden + i] = scales[s] * rng.random_range(-1.0..1.0);
+            }
+        }
+        let e: Vec<f64> = (0..e_dim).map(|_| rng.random_range(-0.6..0.6)).collect();
+        let (_, _, _, j_an) = ple_gate_jacobian(&params, &x_streams, &e)?;
+        let h_fd = 1e-6;
+        let mut max_err = 0.0f64;
+        for j in 0..e_dim {
+            let mut ep = e.clone();
+            let mut em = e.clone();
+            ep[j] += h_fd;
+            em[j] -= h_fd;
+            let (_, _, gvp) = eval_ple_gate(&params, &x_streams, &ep)?;
+            let (_, _, gvm) = eval_ple_gate(&params, &x_streams, &em)?;
+            for row in 0..(streams * hidden) {
+                let fd = (gvp[row] - gvm[row]) / (2.0 * h_fd);
+                max_err = max_err.max((fd - j_an[(row, j)]).abs());
+            }
+        }
         assert!(
-            rls_vs_batch < 1e-8,
-            "Woodbury RLS diverged from full-batch solve: max_abs={rls_vs_batch:e}"
+            max_err < 1e-6,
+            "analytical PLE Jacobian diverged from central finite diff under unequal streams: max_err={max_err:e}"
         );
         Ok(())
     }
@@ -1204,10 +1348,58 @@ mod tests {
     }
 
     #[test]
+    fn quant_int2_four_level_parity_and_production_pq2_ptq1_roundtrip() -> Result<()> {
+        // Exact 4-level affine parity check on [-1, -1/3, 1/3, 1]
+        let probe = [-1.0_f64, -1.0 / 3.0, 1.0 / 3.0, 1.0];
+        let recon = quantize_dequantize_group(&probe, QuantPrecision::Int2);
+        for (a, b) in probe.iter().zip(&recon) {
+            assert!(
+                (a - b).abs() < 1e-12,
+                "Int2 4-level affine reconstruction mismatch: expected {a}, got {b}"
+            );
+        }
+
+        // Exact production QTensor::quantize round-trip for PQ2_0 and PTQ1_0 on 128-col matrix,
+        // verifying exact block byte accounting and monotonic residual error reduction
+        // (W_q -> W_q + UV^T -> W_q + UV^T + S).
+        let mut rng = StdRng::seed_from_u64(99);
+        let mut w = rand_mat(&mut rng, 16, 128, 0.25);
+        for i in 0..8 {
+            w[(i * 2, i * 11)] = 3.5;
+        }
+        for &prec in &[QuantPrecision::Pq2_0, QuantPrecision::Ptq1_0] {
+            let (_, r_plain) = decompose_quant_lowrank_sparse(&w, prec, 128, 2, 0.01, false)?;
+            assert!(
+                r_plain.rel_err_quant_only.is_finite() && r_plain.rel_err_quant_only < 1.0,
+                "{prec:?}: invalid quant error {}",
+                r_plain.rel_err_quant_only
+            );
+            assert!(r_plain.rel_err_quant_plus_lowrank < r_plain.rel_err_quant_only);
+            assert!(r_plain.rel_err_full < r_plain.rel_err_quant_plus_lowrank);
+            assert!(
+                r_plain.compression_ratio > 2.5,
+                "{prec:?}: compression_ratio={:.2}",
+                r_plain.compression_ratio
+            );
+        }
+        // QuaRot Hadamard reduces outlier error on 4-level affine Int2
+        let (_, r_i2_plain) =
+            decompose_quant_lowrank_sparse(&w, QuantPrecision::Int2, 128, 4, 0.02, false)?;
+        let (_, r_i2_had) =
+            decompose_quant_lowrank_sparse(&w, QuantPrecision::Int2, 128, 4, 0.02, true)?;
+        assert!(
+            r_i2_had.rel_err_quant_only < r_i2_plain.rel_err_quant_only,
+            "Int2 affine QuaRot should reduce outlier error: plain={:.4}, had={:.4}",
+            r_i2_plain.rel_err_quant_only,
+            r_i2_had.rel_err_quant_only
+        );
+        Ok(())
+    }
+
+    #[test]
     fn quant_lowrank_sparse_with_hadamard_reduces_error_monotonically() -> Result<()> {
         let mut rng = StdRng::seed_from_u64(99);
         let mut w = rand_mat(&mut rng, 32, 64, 0.25);
-        // Inject heavy-tailed activation/weight outliers (like real transformer weights)
         for i in 0..8 {
             w[(i * 3, i * 7)] = 4.5;
         }
@@ -1215,12 +1407,7 @@ mod tests {
             decompose_quant_lowrank_sparse(&w, QuantPrecision::Ternary1_58, 32, 4, 0.02, false)?;
         let (_, r_had) =
             decompose_quant_lowrank_sparse(&w, QuantPrecision::Ternary1_58, 32, 4, 0.02, true)?;
-        assert!(
-            r_had.rel_err_quant_only < r_plain.rel_err_quant_only,
-            "QuaRot Hadamard should reduce outlier quantization error: plain={:.4} had={:.4}",
-            r_plain.rel_err_quant_only,
-            r_had.rel_err_quant_only
-        );
+        assert!(r_had.rel_err_quant_only < r_plain.rel_err_quant_only);
         assert!(r_had.rel_err_quant_plus_lowrank < r_had.rel_err_quant_only);
         assert!(r_had.rel_err_full < r_had.rel_err_quant_plus_lowrank);
         assert!(r_had.compression_ratio > 2.5);

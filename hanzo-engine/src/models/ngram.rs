@@ -561,13 +561,47 @@ pub(crate) struct Ngram {
     overlay: Arc<crate::memory::SparseMemoryOverlay>,
 }
 
-fn load_env_memory_overlay() -> Arc<crate::memory::SparseMemoryOverlay> {
+fn hash_fingerprint(hash: &Hash) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&hash.eos.to_le_bytes());
+    mix(&(hash.heads as u64).to_le_bytes());
+    for &m in &hash.mult {
+        mix(&m.to_le_bytes());
+    }
+    for &o in &hash.offset {
+        mix(&o.to_le_bytes());
+    }
+    for &s in &hash.size {
+        mix(&s.to_le_bytes());
+    }
+    format!("{h:016x}")
+}
+
+fn load_env_memory_overlay(
+    expected_head_width: usize,
+    hash: &Hash,
+) -> Arc<crate::memory::SparseMemoryOverlay> {
     let overlay = Arc::new(crate::memory::SparseMemoryOverlay::new());
+    let ple_fp = hash_fingerprint(hash);
     if let Ok(paths) = std::env::var("HANZO_MEMORY_BANKS") {
         for raw in paths.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             let p = std::path::Path::new(raw);
             match crate::memory::MemoryBank::load_hmem(p) {
                 Ok(bank) => {
+                    if let Err(e) = bank.check_compatibility(expected_head_width, Some(&ple_fp)) {
+                        tracing::warn!(
+                            path = %p.display(),
+                            error = %e,
+                            "Rejected incompatible .hmem bank from HANZO_MEMORY_BANKS"
+                        );
+                        continue;
+                    }
                     let id = bank.bank_id.clone();
                     let ns = bank.namespace.clone();
                     let rows = bank.rows.len();
@@ -579,6 +613,7 @@ fn load_env_memory_overlay() -> Arc<crate::memory::SparseMemoryOverlay> {
                             mvcc_rev = rev,
                             sparse_rows = rows,
                             bytes,
+                            ple_fp = %ple_fp,
                             path = %p.display(),
                             "Mounted Zen7 .hmem SparseMemoryOverlay bank"
                         ),
@@ -610,11 +645,12 @@ impl Ngram {
         dev: &Device,
     ) -> Result<Self> {
         let table = ct.tensor("per_layer_token_embd.weight", &Device::Cpu)?;
-        let (rows, _) = table.shape().dims2()?;
+        let (rows, head_width) = table.shape().dims2()?;
         let reach = hash.offset.last().zip(hash.size.last()).map(|(o, s)| o + s);
         if reach.is_none_or(|reach| reach > rows as u64) {
             bail!("n-gram table has {rows} rows; the hash reaches {reach:?}");
         }
+        let overlay = load_env_memory_overlay(head_width, &hash);
         let mut get = |name: &str| ct.tensor(&format!("blk.{layer}.ple_{name}.weight"), dev);
         Ok(Self {
             key: gguf_qmm(get("key")?)?,
@@ -627,7 +663,7 @@ impl Ngram {
             hash,
             table: Table::Gguf(table),
             eps,
-            overlay: load_env_memory_overlay(),
+            overlay,
         })
     }
 
@@ -687,6 +723,12 @@ impl Ngram {
         }
         .to_dtype(DType::BF16)?
         .to_device(&dev)?;
+        let head_width = match &table {
+            Table::Gguf(t) => t.shape().dims2()?.1,
+            Table::Fp8(t) => t.width,
+            Table::Afq(t) => t.w_cols * (32 / t.bits as usize),
+        };
+        let overlay = load_env_memory_overlay(head_width, &hash);
         Ok(Self {
             key: hanzo_quant::linear_no_bias(
                 embed_dim,
@@ -702,13 +744,19 @@ impl Ngram {
             hash,
             table,
             eps,
-            overlay: load_env_memory_overlay(),
+            overlay,
         })
     }
 
     /// Handle to this PLE block's MVCC [`crate::memory::SparseMemoryOverlay`].
     pub(crate) fn overlay(&self) -> &Arc<crate::memory::SparseMemoryOverlay> {
         &self.overlay
+    }
+
+    /// Deterministic hex fingerprint of this model's PLE hash parameters (`eos`, `heads`, `mult`,
+    /// `offset`, `size`) for validating `.hmem` bank compatibility before mount.
+    pub(crate) fn ple_hash_fingerprint(&self) -> String {
+        hash_fingerprint(&self.hash)
     }
 
     /// Per-head embedding width of the immutable PLE table.
@@ -752,6 +800,19 @@ impl Ngram {
         prior: &[Vec<u32>],
         ids: &[Vec<u32>],
         dev: &Device,
+    ) -> Result<Tensor> {
+        self.embed_selected(prior, ids, dev, None)
+    }
+
+    /// Same as [`Self::embed`], applying sparse overlay deltas from an already-pinned
+    /// [`crate::memory::OverlaySelection`] (sharing immutable snapshot, tenant authorization,
+    /// `top_k_banks`, and contextual MoDE routing with [`Self::forward_with_selection`]).
+    pub(crate) fn embed_selected(
+        &self,
+        prior: &[Vec<u32>],
+        ids: &[Vec<u32>],
+        dev: &Device,
+        selection: Option<&crate::memory::OverlaySelection>,
     ) -> Result<Tensor> {
         let seq = ids.first().map_or(0, Vec::len);
         if prior.len() != ids.len() || ids.iter().any(|c| c.len() != seq) {
@@ -797,7 +858,22 @@ impl Ngram {
                 table.gather_dequant(&rows, &self.hash.offset, ids.len(), seq, dev)?
             }
         };
-        if self.overlay.is_active() {
+        if let Some(sel) = selection {
+            if sel.snapshot.is_active() {
+                let head_width = self.head_width()?;
+                if let Some(delta) = sel.snapshot.eval_row_deltas_selected(
+                    sel,
+                    &rows,
+                    self.hash.size.len(),
+                    head_width,
+                    ids.len(),
+                    seq,
+                    dev,
+                )? {
+                    return base.add(&delta.to_dtype(base.dtype())?);
+                }
+            }
+        } else if self.overlay.is_active() {
             let head_width = self.head_width()?;
             if let Some(delta) = self.overlay.eval_row_deltas(
                 &rows,
@@ -848,13 +924,37 @@ impl Ngram {
         self.forward_probed(x, e, cache, None)
     }
 
+    /// Same as [`Self::forward`], consuming an already-pinned [`crate::memory::OverlaySelection`]
+    /// so sparse rows and low-rank `ple_value` deltas execute from the exact same snapshot,
+    /// tenant scope, and contextual/top-k MoDE selection without redundant host transfers.
+    pub(crate) fn forward_with_selection(
+        &self,
+        x: &Tensor,
+        e: &Tensor,
+        cache: &mut GdnLayerCache,
+        selection: Option<&crate::memory::OverlaySelection>,
+    ) -> Result<Tensor> {
+        self.forward_inner(x, e, cache, None, selection)
+    }
+
     /// [`Self::forward`], noting each stored stage in `probe` when given (for the goldens).
     pub(crate) fn forward_probed(
         &self,
         x: &Tensor,
         e: &Tensor,
         cache: &mut GdnLayerCache,
+        probe: Option<&mut Vec<(&'static str, Tensor)>>,
+    ) -> Result<Tensor> {
+        self.forward_inner(x, e, cache, probe, None)
+    }
+
+    fn forward_inner(
+        &self,
+        x: &Tensor,
+        e: &Tensor,
+        cache: &mut GdnLayerCache,
         mut probe: Option<&mut Vec<(&'static str, Tensor)>>,
+        selection: Option<&crate::memory::OverlaySelection>,
     ) -> Result<Tensor> {
         let no_probe = probe.is_none();
         let mut note = |name: &'static str, t: &Tensor| {
@@ -865,14 +965,30 @@ impl Ngram {
         let (b, s, n, h) = x.dims4()?;
         let dtype = x.dtype();
         let e = e.to_dtype(dtype)?;
-        let value_overlay_delta = if self.overlay.is_active() {
-            let h_mean: Vec<f32> = x
-                .to_dtype(DType::F32)?
-                .mean(2)?
-                .to_device(&Device::Cpu)?
-                .flatten_all()?
-                .to_vec1()?;
-            self.overlay.eval_value_proj_delta(&e, Some(&h_mean), h)?
+        let value_overlay_delta = if let Some(sel) = selection {
+            if sel.snapshot.has_value_proj_delta {
+                sel.snapshot.eval_value_proj_delta_selected(sel, &e, h)?
+            } else {
+                None
+            }
+        } else if self.overlay.is_active() {
+            let snap = self.overlay.snapshot()?;
+            if snap.has_value_proj_delta {
+                let h_tok = if snap.has_contextual_gate {
+                    Some(x.to_dtype(DType::F32)?.mean(2)?)
+                } else {
+                    None
+                };
+                let sel = snap.select_banks_from_device_hidden(
+                    h_tok.as_ref(),
+                    b * s,
+                    None,
+                    &crate::memory::RequestMemoryScope::all(),
+                )?;
+                snap.eval_value_proj_delta_selected(&sel, &e, h)?
+            } else {
+                None
+            }
         } else {
             None
         };

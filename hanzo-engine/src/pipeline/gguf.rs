@@ -168,6 +168,7 @@ impl Model {
     }
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
+    #[allow(dead_code)]
     fn overlay_rev(&self) -> u32 {
         match self {
             Model::Zen6(model) => model.overlay_rev(),
@@ -1658,9 +1659,14 @@ impl GGUFPipeline {
             return Ok(None);
         };
         let block_size = cache_config.block_size;
+        let overlay_snap = match self.model {
+            Model::Zen6(ref model) => model.memory_overlay_snapshot()?,
+            _ => None,
+        };
+        let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
         let key = CudaDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
-            .with_overlay_rev(self.model.overlay_rev());
+            .with_overlay_rev(overlay_rev);
 
         let mut state = self
             .cuda_decode_graph
@@ -1684,7 +1690,11 @@ impl GGUFPipeline {
         }
 
         let ngram_embed = match self.model {
-            Model::Zen6(ref model) => Some(model.compute_decode_ngram_embed(prior, input_ids)?),
+            Model::Zen6(ref model) => Some(model.compute_decode_ngram_embed_pinned(
+                prior,
+                input_ids,
+                overlay_snap.as_ref(),
+            )?),
             _ => None,
         };
 
@@ -2131,12 +2141,21 @@ impl GGUFPipeline {
             return Ok(None);
         };
         let block_size = cache_config.block_size;
+        let overlay_snap = match self.model {
+            Model::Zen6(ref model) => model.memory_overlay_snapshot()?,
+            _ => None,
+        };
+        let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
         let key = RocmDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
-            .with_overlay_rev(self.model.overlay_rev());
+            .with_overlay_rev(overlay_rev);
 
         let ngram_embed = match self.model {
-            Model::Zen6(ref model) => Some(model.compute_decode_ngram_embed(prior, input_ids)?),
+            Model::Zen6(ref model) => Some(model.compute_decode_ngram_embed_pinned(
+                prior,
+                input_ids,
+                overlay_snap.as_ref(),
+            )?),
             _ => None,
         };
 

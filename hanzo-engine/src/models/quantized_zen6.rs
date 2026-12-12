@@ -72,6 +72,8 @@ struct Step<'a> {
     /// When `Some`, captures the pre-attention hyper-connection block input `u` (`[B, S, H]`)
     /// for DFlash2 speculative decoding without any extra projection.
     capture_attn_in: Option<Option<Tensor>>,
+    /// Request-pinned shared MoDE selection used by both sparse rows and low-rank `ple_value`.
+    overlay_selection: Option<&'a crate::memory::OverlaySelection>,
 }
 
 /// A QSA forward: its sequences, the eager index caches from `eager` on in the hybrid cache, and
@@ -214,7 +216,7 @@ impl Layer {
             };
             let g = g.to_device(x.device())?;
             let delta = forward_pooled(pool, (step.slots)()?, step.side, step.trail, |cache| {
-                ngram.forward(&x, &g, cache)
+                ngram.forward_with_selection(&x, &g, cache, step.overlay_selection)
             })?;
             // The served graph adds the f32 delta inside one kernel and rounds only the sum.
             x = (x.to_dtype(DType::F32)? + delta)?.to_dtype(x.dtype())?;
@@ -894,6 +896,21 @@ impl ModelWeights {
                 return false;
             }
         }
+        // Contextual MoDE gates and per-token low-rank gain uploads perform host-side per-token
+        // routing; stay eager for those until full device-side graph-capture kernels are qualified.
+        // Constant row-only overlays remain capture-safe because `ngram_embed` is refreshed on host
+        // into a stable buffer before `graph.launch()`.
+        if let Some(overlay) = self.memory_overlay() {
+            if overlay.is_active() {
+                match overlay.snapshot() {
+                    Ok(snap) if snap.has_contextual_gate || snap.has_value_proj_delta => {
+                        return false;
+                    }
+                    Err(_) => return false,
+                    _ => {}
+                }
+            }
+        }
         true
     }
 
@@ -935,10 +952,38 @@ impl ModelWeights {
     /// `graph.launch()` so graph capture and replay perform zero `DtoH` syncs.
     #[allow(dead_code)]
     pub fn embed_ngram(&self, prior: &[Vec<u32>], input_ids: &Tensor) -> Result<Tensor> {
+        self.embed_ngram_with_snapshot(prior, input_ids, None)
+    }
+
+    /// Same as [`Self::embed_ngram`], binding the sparse row overlay lookup to a specific
+    /// request-pinned [`crate::memory::OverlaySnapshot`] so graph keying and staged rows
+    /// cannot race across concurrent mounts/unmounts.
+    #[allow(dead_code)]
+    pub(crate) fn embed_ngram_with_snapshot(
+        &self,
+        prior: &[Vec<u32>],
+        input_ids: &Tensor,
+        snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
+    ) -> Result<Tensor> {
         let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
             hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
         };
-        ngram.embed(prior, &input_ids.to_vec2::<u32>()?, &self.device)
+        let ids = input_ids.to_vec2::<u32>()?;
+        let tokens = ids.len() * ids.first().map_or(0, Vec::len);
+        if let Some(snap) = snapshot {
+            if snap.is_active() {
+                let sel = snap.select_banks(
+                    tokens,
+                    Some(ngram.head_width()?),
+                    &crate::memory::RequestMemoryScope::all(),
+                    None,
+                    0,
+                );
+                return ngram.embed_selected(prior, &ids, &self.device, Some(&sel));
+            }
+            return ngram.embed_selected(prior, &ids, &self.device, None);
+        }
+        ngram.embed(prior, &ids, &self.device)
     }
 
     /// Handle to the MVCC [`crate::memory::SparseMemoryOverlay`] attached to this model's PLE
@@ -948,6 +993,14 @@ impl ModelWeights {
             .get(self.ngram_layer)
             .and_then(|l| l.ngram.as_ref())
             .map(|n| Arc::clone(n.overlay()))
+    }
+
+    /// Pin the current immutable [`crate::memory::OverlaySnapshot`] for a request or decode step.
+    pub fn memory_overlay_snapshot(&self) -> Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
+        match self.memory_overlay() {
+            Some(overlay) => Ok(Some(overlay.snapshot()?)),
+            None => Ok(None),
+        }
     }
 
     /// Current monotone MVCC revision of the mounted memory overlay (`0` = pure immutable base).
@@ -961,6 +1014,14 @@ impl ModelWeights {
             hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
         };
         ngram.head_width()
+    }
+
+    /// Deterministic hex fingerprint of this model's PLE hash parameters.
+    pub fn ple_hash_fingerprint(&self) -> Result<String> {
+        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
+            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
+        };
+        Ok(ngram.ple_hash_fingerprint())
     }
 
     /// Hash `chunk` after `prior` using this model's exact PLE n-gram hash constants.
@@ -982,6 +1043,17 @@ impl ModelWeights {
         self.embed_ngram(prior, input_ids)
     }
 
+    /// Computes the PLE n-gram embedding tensor pinned to `snapshot` for atomic graph keying.
+    #[allow(dead_code)]
+    pub(crate) fn compute_decode_ngram_embed_pinned(
+        &self,
+        prior: &[Vec<u32>],
+        input_ids: &Tensor,
+        snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
+    ) -> Result<Tensor> {
+        self.embed_ngram_with_snapshot(prior, input_ids, snapshot)
+    }
+
     /// Single-token decode forward for CUDA/ROCm graph capture, taking precomputed `ngram_embed`
     /// from a stable device buffer and skipping host-side `slot_mappings` DtoH syncs.
     #[allow(dead_code)]
@@ -1001,6 +1073,8 @@ impl ModelWeights {
             context_lens,
             metadata,
             true,
+            &crate::memory::RequestMemoryScope::all(),
+            None,
         )
     }
 
@@ -1022,6 +1096,34 @@ impl ModelWeights {
             context_lens,
             metadata,
             false,
+            &crate::memory::RequestMemoryScope::all(),
+            None,
+        )
+    }
+
+    /// Same as [`Self::forward`], pinning an explicit tenant [`crate::memory::RequestMemoryScope`]
+    /// and optional immutable [`crate::memory::OverlaySnapshot`] across the entire forward pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_scope(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        scope: &crate::memory::RequestMemoryScope,
+        pinned_snapshot: Option<Arc<crate::memory::OverlaySnapshot>>,
+    ) -> Result<Tensor> {
+        self.forward_inner(
+            input_ids,
+            prior,
+            None,
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            false,
+            scope,
+            pinned_snapshot,
         )
     }
 
@@ -1045,6 +1147,8 @@ impl ModelWeights {
             context_lens,
             metadata,
             false,
+            &crate::memory::RequestMemoryScope::all(),
+            None,
         )
     }
 
@@ -1058,11 +1162,51 @@ impl ModelWeights {
         context_lens: Vec<(usize, usize)>,
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
         graph_decode: bool,
+        scope: &crate::memory::RequestMemoryScope,
+        pinned_snapshot: Option<Arc<crate::memory::OverlaySnapshot>>,
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
         let qprof = qwen4_prof::enabled() && seq_len == 1;
         let t_total = qwen4_prof::begin(qprof, &self.device)?;
         let e = self.tok_embeddings.forward(input_ids)?;
+
+        // Pin ONE immutable OverlaySnapshot and compute ONE shared OverlaySelection for this
+        // forward pass so sparse rows AND low-rank value_proj_delta share identical tenant
+        // authorization, top_k_banks, contextual MoDE gains, and MVCC revision.
+        let overlay_selection = if !graph_decode {
+            if let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() {
+                let snap_opt = match pinned_snapshot {
+                    Some(snap) => Some(snap),
+                    None if ngram.overlay().is_active() => Some(ngram.overlay().snapshot()?),
+                    None => None,
+                };
+                if let Some(snap) = snap_opt {
+                    if snap.is_active() {
+                        let hw = ngram.head_width()?;
+                        let h_ctx = if snap.has_contextual_gate {
+                            Some(&e)
+                        } else {
+                            None
+                        };
+                        Some(snap.select_banks_from_device_hidden(
+                            h_ctx,
+                            b_sz * seq_len,
+                            Some(hw),
+                            scope,
+                        )?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let owned_g;
         let g = match precomputed_ngram {
             Some(g) => g,
@@ -1070,7 +1214,12 @@ impl ModelWeights {
                 let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
                     hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
                 };
-                owned_g = ngram.embed(prior, &input_ids.to_vec2::<u32>()?, e.device())?;
+                owned_g = ngram.embed_selected(
+                    prior,
+                    &input_ids.to_vec2::<u32>()?,
+                    e.device(),
+                    overlay_selection.as_ref(),
+                )?;
                 &owned_g
             }
         };
@@ -1122,6 +1271,7 @@ impl ModelWeights {
         } else {
             DeviceMappedMask::from_single(mask)
         };
+
         let rope_positions = metadata
             .as_ref()
             .and_then(|(_, meta)| meta.rope_positions.as_ref())
@@ -1166,6 +1316,7 @@ impl ModelWeights {
             side,
             index,
             capture_attn_in: None,
+            overlay_selection: overlay_selection.as_ref(),
         };
         let capture_layers = self.spec_capture.layers_for(b_sz);
         let mut captured: Vec<Option<Tensor>> = vec![None; capture_layers.len()];
@@ -2279,6 +2430,7 @@ pub(crate) mod tests {
                     side: layers,
                     index: None,
                     capture_attn_in: None,
+                    overlay_selection: None,
                 };
                 outs.push(layer.forward(i, xi, &mut step)?);
                 at += len;
@@ -3025,6 +3177,304 @@ pub(crate) mod tests {
             restored_logits, base_logits,
             "rollback_to(0) must restore bit-identical immutable foundation logits"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_memory_overlay_contextual_routing_scope_and_snapshot_pinning_e2e() -> Result<()> {
+        use crate::memory::{MemoryBank, MoDEGate, RequestMemoryScope, RowQuant};
+        let bytes = gguf(23)?;
+        let m = model(&bytes)?;
+        let overlay = m
+            .memory_overlay()
+            .expect("zen6 model has PLE memory overlay");
+        let prompt = [1u32, 5, 3, 7];
+
+        let run_scoped = |scope: &RequestMemoryScope,
+                          snap: Option<Arc<crate::memory::OverlaySnapshot>>|
+         -> Result<Vec<f32>> {
+            m.cache.hybrid().reset();
+            let ids = Tensor::from_vec(prompt.to_vec(), (1, prompt.len()), &Device::Cpu)?;
+            let logits = m.forward_with_scope(
+                &ids,
+                &[Vec::new()],
+                &[0],
+                vec![(prompt.len() - 1, 1)],
+                None,
+                scope,
+                snap,
+            )?;
+            logits.to_dtype(DType::F32)?.flatten_all()?.to_vec1()
+        };
+
+        let base_logits = run_scoped(&RequestMemoryScope::all(), None)?;
+
+        // Compute the actual token embedding direction of token 7 (last token of prompt)
+        let last_emb: Vec<f32> = m
+            .tok_embeddings
+            .forward(&Tensor::from_vec(vec![7u32], (1, 1), &Device::Cpu)?)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1()?;
+        let neg_emb: Vec<f32> = last_emb.iter().map(|&v| -v).collect();
+
+        let head_width = m.ple_head_width()?;
+        let ple_fp = m.ple_hash_fingerprint()?;
+        assert_eq!(ple_fp.len(), 16);
+        let all_rows = m.ple_hash_rows(&[], &prompt)?;
+        let heads_per_tok = all_rows.len() / prompt.len();
+        // Target ONLY the last token's hashed rows so contextual gating on token 7 is cleanly isolated
+        let last_tok_rows = &all_rows[all_rows.len() - heads_per_tok..];
+        let delta: Vec<f32> = (0..head_width)
+            .map(|i| if i % 2 == 0 { 2.0 } else { -2.0 })
+            .collect();
+
+        // Contextual bank aligned WITH token 7's embedding (+last_emb) vs anti-aligned (-last_emb)
+        // Both have identical bias=-4.0, so if contextual routing were bypassed (h_mean=None),
+        // both would produce identical logits! With live hidden-state routing wired, aligned >> anti.
+        let mut bank_aligned = MemoryBank::new(
+            "ctx-bank",
+            "tenant/alpha",
+            head_width,
+            RowQuant::Int8,
+            MoDEGate::Contextual {
+                router_key: last_emb,
+                temperature: 0.05,
+                bias: -4.0,
+                gain: 1.0,
+            },
+        );
+        for &r in last_tok_rows {
+            bank_aligned.insert_row(r, &delta)?;
+        }
+
+        let mut bank_anti = MemoryBank::new(
+            "ctx-bank",
+            "tenant/beta",
+            head_width,
+            RowQuant::Int8,
+            MoDEGate::Contextual {
+                router_key: neg_emb,
+                temperature: 0.05,
+                bias: -4.0,
+                gain: 1.0,
+            },
+        );
+        for &r in last_tok_rows {
+            bank_anti.insert_row(r, &delta)?;
+        }
+
+        // Same bank_id in distinct namespaces MUST coexist
+        overlay.mount(bank_aligned)?;
+        overlay.mount(bank_anti)?;
+        assert_eq!(overlay.stats()?.mounted_banks, 2);
+
+        let logits_alpha = run_scoped(&RequestMemoryScope::namespaces(["tenant/alpha"]), None)?;
+        let logits_beta = run_scoped(&RequestMemoryScope::namespaces(["tenant/beta"]), None)?;
+        let logits_unauth = run_scoped(&RequestMemoryScope::namespaces(["tenant/gamma"]), None)?;
+
+        // 1. Unauthorized tenant receives BIT-EXACT base logits (zero leakage)
+        assert_eq!(
+            logits_unauth, base_logits,
+            "unauthorized namespace must receive bit-exact immutable base logits"
+        );
+
+        // 2. Live contextual hidden-state routing differentiates aligned vs anti-aligned banks
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let shift_alpha = max_diff(&logits_alpha, &base_logits);
+        let shift_beta = max_diff(&logits_beta, &base_logits);
+        assert!(
+            shift_alpha > 5.0 * shift_beta && shift_alpha > 1e-3,
+            "live contextual routing must strongly prefer aligned bank: shift_alpha={shift_alpha:e}, shift_beta={shift_beta:e}"
+        );
+
+        // 3. Pinned snapshot stays immune to concurrent rollback_to(0)!
+        let pinned = overlay.snapshot()?;
+        overlay.rollback_to(0)?;
+        assert!(!overlay.is_active());
+        let logits_pinned_after_rollback = run_scoped(
+            &RequestMemoryScope::namespaces(["tenant/alpha"]),
+            Some(pinned),
+        )?;
+        assert_eq!(
+            logits_pinned_after_rollback, logits_alpha,
+            "request-pinned snapshot must remain bit-exact after concurrent rollback"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_memory_overlay_end_to_end_target_token_recall_and_control_preservation() -> Result<()>
+    {
+        use crate::memory::{MemoryBank, MoDEGate, RequestMemoryScope, RowQuant};
+        let bytes = gguf(41)?;
+        let m = model(&bytes)?;
+        let overlay = m
+            .memory_overlay()
+            .expect("zen6 model has PLE memory overlay");
+        let head_width = m.ple_head_width()?;
+        let ple_fp = m.ple_hash_fingerprint()?;
+
+        let cue_prompt = [2u32, 9, 4, 11];
+        let ctrl_prompt = [1u32, 6, 3, 8];
+        let cue_all = m.ple_hash_rows(&[], &cue_prompt)?;
+        let ctrl_all = m.ple_hash_rows(&[], &ctrl_prompt)?;
+        // In the small synthetic fixture table (~24 rows), keep cue rows disjoint from
+        // `ctrl_prompt` (deduplicated) so control preservation is strictly testable.
+        let mut cue_rows: Vec<u32> = Vec::new();
+        for &r in &cue_all {
+            if !ctrl_all.contains(&r) && !cue_rows.contains(&r) {
+                cue_rows.push(r);
+            }
+        }
+        assert!(
+            !cue_rows.is_empty(),
+            "cue prompt must have at least one PLE row disjoint from control prompt"
+        );
+
+        let eval_logits = |prompt: &[u32], scope: &RequestMemoryScope| -> Result<Vec<f32>> {
+            m.cache.hybrid().reset();
+            let ids = Tensor::from_vec(prompt.to_vec(), (1, prompt.len()), &Device::Cpu)?;
+            let logits = m.forward_with_scope(
+                &ids,
+                &[Vec::new()],
+                &[0],
+                vec![(prompt.len() - 1, 1)],
+                None,
+                scope,
+                None,
+            )?;
+            logits.to_dtype(DType::F32)?.flatten_all()?.to_vec1()
+        };
+        let argmax = |v: &[f32]| -> usize {
+            v.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i)
+                .unwrap()
+        };
+
+        let base_cue = eval_logits(&cue_prompt, &RequestMemoryScope::all())?;
+        let base_ctrl = eval_logits(&ctrl_prompt, &RequestMemoryScope::all())?;
+        let base_tok = argmax(&base_cue);
+        let target_tok = (base_tok + 1) % base_cue.len();
+        assert_ne!(base_tok, target_tok);
+
+        // Stage 1 (end-to-end target latent optimization through all 4 model layers):
+        // Estimate gradient of margin `logit[target_tok] - max_other` w.r.t. each coordinate of
+        // `cue_rows`'s per-row deltas via finite differences and take backtracking ascent steps.
+        let n_params = cue_rows.len() * head_width;
+        let mut params = vec![0.0f32; n_params];
+        let margin = |logits: &[f32]| -> f32 {
+            let best_other = logits
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != target_tok)
+                .map(|(_, &v)| v)
+                .fold(f32::NEG_INFINITY, f32::max);
+            logits[target_tok] - best_other
+        };
+        let build_bank = |p: &[f32]| -> Result<MemoryBank> {
+            let mut b = MemoryBank::new(
+                "e2e-recall-bank",
+                "tenant/private",
+                head_width,
+                RowQuant::Int8,
+                MoDEGate::Constant { gain: 1.0 },
+            );
+            b.provenance.ple_hash_fingerprint = Some(ple_fp.clone());
+            for (idx, &r) in cue_rows.iter().enumerate() {
+                b.insert_row(r, &p[idx * head_width..(idx + 1) * head_width])?;
+            }
+            Ok(b)
+        };
+
+        for _step in 0..16 {
+            overlay.mount(build_bank(&params)?)?;
+            let cur_logits = eval_logits(&cue_prompt, &RequestMemoryScope::all())?;
+            if argmax(&cur_logits) == target_tok {
+                break;
+            }
+            let cur_m = margin(&cur_logits);
+            let mut grad = vec![0.0f32; n_params];
+            let eps = 0.25f32;
+            for j in 0..n_params {
+                let mut p_try = params.clone();
+                p_try[j] += eps;
+                overlay.mount(build_bank(&p_try)?)?;
+                let m_try = margin(&eval_logits(&cue_prompt, &RequestMemoryScope::all())?);
+                grad[j] = (m_try - cur_m) / eps;
+            }
+            let gnorm = grad.iter().map(|v| v * v).sum::<f32>().sqrt();
+            if gnorm <= 1e-6 {
+                break;
+            }
+            let mut accepted = false;
+            for &lr in &[2.0f32, 1.0, 0.5, 0.25, 0.1] {
+                let mut cand = params.clone();
+                for j in 0..n_params {
+                    cand[j] += lr * grad[j] / gnorm;
+                }
+                overlay.mount(build_bank(&cand)?)?;
+                let cand_logits = eval_logits(&cue_prompt, &RequestMemoryScope::all())?;
+                if margin(&cand_logits) > cur_m {
+                    params = cand;
+                    accepted = true;
+                    break;
+                }
+            }
+            if !accepted {
+                break;
+            }
+        }
+        overlay.rollback_to(0)?;
+
+        // Stage 2: Serialize solved Int8 bank to `.hmem`, reload + validate compatibility, and mount!
+        let hmem_path = std::env::temp_dir().join("zen7_e2e_recall_test.hmem");
+        build_bank(&params)?.save_hmem(&hmem_path)?;
+        let reloaded = MemoryBank::load_hmem(&hmem_path)?;
+        let _ = std::fs::remove_file(&hmem_path);
+        reloaded.check_compatibility(head_width, Some(&ple_fp))?;
+        overlay.mount(reloaded)?;
+
+        let mounted_cue = eval_logits(
+            &cue_prompt,
+            &RequestMemoryScope::namespaces(["tenant/private"]),
+        )?;
+        let mounted_ctrl = eval_logits(
+            &ctrl_prompt,
+            &RequestMemoryScope::namespaces(["tenant/private"]),
+        )?;
+        let unauth_cue = eval_logits(
+            &cue_prompt,
+            &RequestMemoryScope::namespaces(["tenant/other"]),
+        )?;
+
+        // 1. Mounted `.hmem` bank flips generated argmax token to the programmed target token!
+        assert_eq!(
+            argmax(&mounted_cue),
+            target_tok,
+            "mounted .hmem bank must flip generated token from {base_tok} to {target_tok}"
+        );
+        // 2. Unrelated control prompt is BIT-EXACTLY preserved!
+        assert_eq!(
+            mounted_ctrl, base_ctrl,
+            "unrelated control prompt must be bit-exact with mounted .hmem bank"
+        );
+        // 3. Unauthorized tenant receives BIT-EXACT base logits!
+        assert_eq!(
+            unauth_cue, base_cue,
+            "unauthorized tenant must receive bit-exact base logits"
+        );
+        // 4. Rollback restores BIT-EXACT base logits!
+        overlay.rollback_to(0)?;
+        let restored_cue = eval_logits(&cue_prompt, &RequestMemoryScope::all())?;
+        assert_eq!(restored_cue, base_cue);
         Ok(())
     }
 }

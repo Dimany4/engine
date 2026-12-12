@@ -144,23 +144,55 @@ def ple_hash_rows(ple: dict[str, Any], token_ids: list[int]) -> list[int]:
     return rows
 
 
-def load_tokenizer(tokenizer_json: Path):
-    """Load real Qwen4 BPE tokenizer via `tokenizers` (falls back to greedy vocab)."""
+def ple_hash_fingerprint(ple: dict[str, Any]) -> str:
+    """Exact bit-identical FNV-1a 64-bit fingerprint matching `ngram.rs::Ngram::ple_hash_fingerprint`."""
+    h = 0xCBF29CE484222325
+    mask = (1 << 64) - 1
+
+    def mix(b: bytes) -> None:
+        nonlocal h
+        for byte in b:
+            h ^= byte
+            h = (h * 0x00000100000001B3) & mask
+
+    mix(struct.pack("<I", int(ple["eos_token_id"])))
+    mix(struct.pack("<Q", int(ple["heads_per_ngram"])))
+    for m in ple["layer_multipliers"]:
+        mix(struct.pack("<Q", int(m)))
+    for o in ple["head_offsets"]:
+        mix(struct.pack("<Q", int(o)))
+    for s in ple["head_vocab_sizes"]:
+        mix(struct.pack("<Q", int(s)))
+    return f"{h:016x}"
+
+
+def load_tokenizer(tokenizer_json: Path, allow_fixture_fallback: bool = False):
+    """Load exact Qwen4 BPE tokenizer via `tokenizers`.
+
+    Fails closed when `tokenizers` cannot load `tokenizer_json` unless
+    `allow_fixture_fallback=True` (explicit fixture-only mode).
+    """
+    tok_sha256 = hashlib.sha256(tokenizer_json.read_bytes()).hexdigest()
     try:
         from tokenizers import Tokenizer  # type: ignore
 
-        return ("hf", Tokenizer.from_file(str(tokenizer_json)))
-    except Exception:
+        return ("hf", Tokenizer.from_file(str(tokenizer_json)), tok_sha256)
+    except Exception as exc:
+        if not allow_fixture_fallback:
+            raise RuntimeError(
+                f"Failed to load exact HuggingFace BPE tokenizer from {tokenizer_json}: {exc}. "
+                "Install `tokenizers` or pass --allow-fixture-tokenizer for non-production fixtures."
+            ) from exc
         data = json.loads(tokenizer_json.read_text(encoding="utf-8"))
         vocab: dict[str, int] = dict(data.get("model", {}).get("vocab", {}))
         for tok in data.get("added_tokens", []):
             vocab[tok["content"]] = int(tok["id"])
-        return ("greedy", vocab)
+        return ("greedy-fixture", vocab, tok_sha256)
 
 
 def tokenize_cue(text: str, tok_handle) -> list[int]:
-    """Tokenize cue using Qwen4's exact BPE tokenizer."""
-    mode, obj = tok_handle
+    """Tokenize cue using Qwen4's exact BPE tokenizer (or explicit fixture mode)."""
+    mode, obj, _ = tok_handle
     if mode == "hf":
         return list(obj.encode(text, add_special_tokens=False).ids)
     vocab: dict[str, int] = obj
@@ -331,6 +363,7 @@ def measure_scale_and_compile(
     emit_hmem_path: Path | None,
     emit_count: int,
     emit_quant: str,
+    collision_policy: str = "reject",
 ) -> dict[str, Any]:
     num_heads = len(ple["head_vocab_sizes"])
     head_width = int(ple["head_width"])
@@ -384,27 +417,60 @@ def measure_scale_and_compile(
             "est_int4_mb": round(unique_rows * (head_width // 2 + 16) / (1024 * 1024), 2),
         }
 
-    # Emit one real `.hmem` bank natively readable by `hanzo-engine::memory::MemoryBank::load_hmem`
+    # Emit one structural `.hmem` fixture bank natively readable by `MemoryBank::load_hmem`.
+    # Enforces an explicit collision policy (`reject` or `average`) — NEVER silently drops entries!
     if emit_hmem_path is not None and entries:
         subset = entries[:emit_count]
-        rows_map: dict[str, Any] = {}
+        tok_mode, _, tok_sha256 = vocab
+        ple_fp = ple_hash_fingerprint(ple)
+        sig_owners: dict[tuple[int, ...], str] = {}
+        full_sig_conflicts: list[tuple[str, str]] = []
+        row_accum: dict[int, list[float]] = {}
+        row_counts: dict[int, int] = {}
         sym_index: dict[str, str] = {}
-        collisions = 0
+        partial_row_merges = 0
+
         for e in subset:
+            sym_key = f"{e['repo']}::{e['symbol']}"
             toks = tokenize_cue(e["cue"], vocab)
-            sig = ple_hash_rows(ple, toks)[-num_heads:]
-            sym_index[f"{e['repo']}::{e['symbol']}"] = e["l3_ptr"]
+            sig = tuple(ple_hash_rows(ple, toks)[-num_heads:])
+            if sig in sig_owners:
+                full_sig_conflicts.append((sig_owners[sig], sym_key))
+                if collision_policy == "reject":
+                    continue
+            else:
+                sig_owners[sig] = sym_key
+            sym_index[sym_key] = e["l3_ptr"]
+            # Structural fixture vector (explicitly NOT a solver-fitted factual memory delta;
+            # use `scripts/zen7_compile_semantic_bank.py` for real activation-captured semantic banks).
             digest = hashlib.sha256(e["l3_ptr"].encode()).digest()
             vec = [((digest[i % 32] / 127.5) - 1.0) * 0.05 for i in range(head_width)]
-            qrow = encode_quant_row(vec, emit_quant)
             for r in sig:
-                rk = str(r)
-                if rk in rows_map:
-                    collisions += 1
+                if r in row_accum:
+                    partial_row_merges += 1
+                    acc = row_accum[r]
+                    for j in range(head_width):
+                        acc[j] += vec[j]
+                    row_counts[r] += 1
                 else:
-                    rows_map[rk] = qrow
+                    row_accum[r] = list(vec)
+                    row_counts[r] = 1
+
+        if collision_policy == "reject" and full_sig_conflicts:
+            sample = "; ".join(f"{a} <-> {b}" for a, b in full_sig_conflicts[:5])
+            raise RuntimeError(
+                f"Refusing to silently drop {len(full_sig_conflicts)} full-signature colliding entries "
+                f"(examples: {sample}). Disambiguate cues, split banks, or pass --collision-policy average."
+            )
+
+        rows_map: dict[str, Any] = {}
+        for r, acc in row_accum.items():
+            cnt = row_counts[r]
+            avg = [v / cnt for v in acc] if cnt > 1 else acc
+            rows_map[str(r)] = encode_quant_row(avg, emit_quant)
+
         bank = {
-            "bank_id": f"hanzo-ecosystem-{emit_count}",
+            "bank_id": f"hanzo-ecosystem-fixture-{len(sym_index)}",
             "namespace": "org/hanzo-ecosystem",
             "version": 1,
             "head_width": head_width,
@@ -412,12 +478,23 @@ def measure_scale_and_compile(
             "gate": {"Constant": {"gain": 1.0}},
             "provenance": {
                 "source_repo": "hanzo+lux+zoo+zen",
-                "git_commit": "local-workspace-2026-12-11",
+                "git_commit": "local-workspace-2026-12-12",
                 "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "compiler_version": "zen7-memory-compiler/0.1.0",
-                "entry_count": len(subset),
-                "collision_count": collisions,
-                "notes": "Compiled with exact Qwen4/Zen7 GGUF ple.* hash constants + real Qwen4 BPE",
+                "compiler_version": "zen7-memory-compiler/0.2.0",
+                "entry_count": len(sym_index),
+                "collision_count": partial_row_merges,
+                "notes": (
+                    f"STRUCTURAL ADDRESSING FIXTURE ONLY (SHA-256 test vectors, collision_policy={collision_policy}, "
+                    f"full_sig_conflicts={len(full_sig_conflicts)}, partial_row_merges={partial_row_merges}). "
+                    "Not a solver-fitted factual memory bank."
+                ),
+                "model_arch": "zen6",
+                "tokenizer_sha256": tok_sha256,
+                "tokenizer_mode": tok_mode,
+                "ple_hash_fingerprint": ple_fp,
+                "corpus_sha256": hashlib.sha256(
+                    "\n".join(sorted(sym_index.values())).encode("utf-8")
+                ).hexdigest(),
             },
             "rows": rows_map,
             "symbol_index": sym_index,
@@ -431,9 +508,14 @@ def measure_scale_and_compile(
             f.write(raw)
         results["emitted_hmem"] = {
             "path": str(emit_hmem_path),
-            "entries": len(subset),
+            "entries": len(sym_index),
             "unique_rows": len(rows_map),
             "quant": emit_quant,
+            "collision_policy": collision_policy,
+            "full_sig_conflicts": len(full_sig_conflicts),
+            "partial_row_merges": partial_row_merges,
+            "ple_hash_fingerprint": ple_fp,
+            "tokenizer_mode": tok_mode,
             "file_bytes": emit_hmem_path.stat().st_size,
         }
 
@@ -452,14 +534,16 @@ def main() -> None:
         type=Path,
         default=Path("/data/models/qwen4-35b-a3b/hf-ref/tokenizer-compat/tokenizer.json"),
     )
+    ap.add_argument("--allow-fixture-tokenizer", action="store_true")
+    ap.add_argument("--collision-policy", choices=["reject", "average"], default="reject")
     ap.add_argument("--max-entries", type=int, default=100_000)
-    ap.add_argument("--emit-hmem", type=Path, default=Path("/tmp/zen7_hanzo_ecosystem_1000.hmem"))
+    ap.add_argument("--emit-hmem", type=Path, default=None)
     ap.add_argument("--emit-count", type=int, default=1000)
     ap.add_argument("--emit-quant", choices=["F32", "Int8", "Int4"], default="Int8")
     args = ap.parse_args()
 
     ple = read_gguf_ple_hash(args.gguf)
-    tok = load_tokenizer(args.tokenizer)
+    tok = load_tokenizer(args.tokenizer, allow_fixture_fallback=args.allow_fixture_tokenizer)
     roots = [
         ("hanzo", Path("/home/z/work/hanzo")),
         ("lux", Path("/home/z/work/lux")),
@@ -483,15 +567,18 @@ def main() -> None:
         args.emit_hmem,
         args.emit_count,
         args.emit_quant,
+        args.collision_policy,
     )
     out = {
         "tokenizer_mode": tok[0],
+        "tokenizer_sha256": tok[2],
         "ple_hash_summary": {
             "ngram_size": ple["ngram_size"],
             "heads_per_ngram": ple["heads_per_ngram"],
             "total_heads": len(ple["head_vocab_sizes"]),
             "head_width": ple["head_width"],
             "total_base_table_rows": ple["total_rows"],
+            "ple_hash_fingerprint": ple_hash_fingerprint(ple),
         },
         "repo_inventory": repo_counts,
         "extracted_entries": len(entries),

@@ -67,9 +67,25 @@ def load_gguf_tensor(reader: gguf.GGUFReader, name: str, max_rows: int | None = 
 # Workstream A: Mathematical Weight-Space Editing + Gate-Aware PLE Solver
 # =============================================================================
 
-def rms_norm(x: np.ndarray, w: np.ndarray, eps: float = 1e-6) -> np.ndarray:
-    ms = np.mean(x * x, axis=-1, keepdims=True)
-    return (x / np.sqrt(ms + eps)) * w
+def rms_norm_per_stream(x: np.ndarray, w: np.ndarray, streams: int, eps: float = 1e-6) -> np.ndarray:
+    """Exact per-stream RMSNorm matching `ngram.rs::norm_f32` on shape `(streams, hidden)`."""
+    h = x.shape[-1] // streams
+    xs = x.reshape(streams, h)
+    ws = w.reshape(streams, h)
+    ms = np.mean(xs * xs, axis=-1, keepdims=True)
+    return ((xs / np.sqrt(ms + eps)) * ws).reshape(x.shape)
+
+
+def ple_signed_sqrt(score: float) -> float:
+    """Exact match to `hanzo_ml::Tensor::sign() * abs().maximum(1e-6).sqrt()`."""
+    sgn = 1.0 if score > 0.0 else (-1.0 if score < 0.0 else 0.0)
+    return sgn * math.sqrt(max(abs(score), 1e-6))
+
+
+def ple_signed_sqrt_deriv(score: float) -> float:
+    """Exact piecewise derivative of `ple_signed_sqrt`: 0.0 inside `|score| <= 1e-6`."""
+    a = abs(score)
+    return 0.0 if a <= 1e-6 else (0.5 / math.sqrt(a))
 
 
 def eval_ple_gate_real(
@@ -80,17 +96,16 @@ def eval_ple_gate_real(
     norm_key: np.ndarray,
     norm_query: np.ndarray,
     eps: float = 1e-6,
+    stream_idx: int = 0,
 ) -> tuple[float, np.ndarray]:
-    """Exact Qwen4/Zen7 PLE nonlinear gate (matches `ngram.rs::Ngram::forward_probed`)."""
-    # w_key: [8192, 2048], e: [2048] -> k_raw: [8192]
-    k_raw = w_key @ e
-    k_n = rms_norm(k_raw, norm_key, eps)
-    q_n = rms_norm(h_streams, norm_query, eps)
-    # Per-stream score (4 streams of 2048); evaluate stream 0 [0:2048] for focused scalar gate
+    """Exact Qwen4/Zen7 per-stream PLE nonlinear gate (matches `ngram.rs:932-947`)."""
     h_dim = w_value.shape[0]
-    score = float(np.dot(k_n[:h_dim], q_n[:h_dim]) / math.sqrt(h_dim))
-    signed_sqrt = math.copysign(math.sqrt(max(abs(score), 1e-6)), score)
-    gate = 1.0 / (1.0 + math.exp(-signed_sqrt))
+    streams = w_key.shape[0] // h_dim
+    k_raw = w_key @ e
+    k_n = rms_norm_per_stream(k_raw, norm_key, streams, eps).reshape(streams, h_dim)
+    q_n = rms_norm_per_stream(h_streams, norm_query, streams, eps).reshape(streams, h_dim)
+    score = float(np.dot(k_n[stream_idx], q_n[stream_idx]) / math.sqrt(h_dim))
+    gate = 1.0 / (1.0 + math.exp(-ple_signed_sqrt(score)))
     v = w_value @ e
     return gate, gate * v
 
@@ -204,23 +219,20 @@ def run_workstream_a(qwen_reader: gguf.GGUFReader, ple_reader: gguf.GGUFReader) 
     h_unrel = rng.normal(0.0, 1.0, size=8192)
     # Make initial score slightly negative so gate starts partially closed (realistic hard case!)
     k0_raw = w_key_full @ e0
-    k0_n = rms_norm(k0_raw, norm_key)
+    k0_n = rms_norm_per_stream(k0_raw, norm_key, 4)
     h_target[:2048] = -0.35 * k0_n[:2048] + 0.65 * rng.normal(0.0, 1.0, size=2048)
 
     g_before, out_before = eval_ple_gate_real(e0, h_target, w_key_full, w_value_full, norm_key, norm_query)
     g_unrel_before, out_unrel_before = eval_ple_gate_real(e0, h_unrel, w_key_full, w_value_full, norm_key, norm_query)
 
-    # Desired gated output: shift output in a known target direction with magnitude 2.0 * ||out_before||
+    # Desired gated output: shift output in a known target direction with magnitude 1.5 * ||out_before||
     target_dir = rng.normal(0.0, 1.0, size=2048)
     target_dir = target_dir / np.linalg.norm(target_dir)
     target_out = out_before + target_dir * max(np.linalg.norm(out_before) * 1.5, 1.0)
 
     # Naive linear edit: solves W_value (e0 + de) = target_out / max(g_before, 0.1) ignoring gate Jacobian!
     v_resid = target_out / max(g_before, 0.1) - (w_value_full @ e0)
-    # Minimum-norm linear solve via W_value^T (W_value W_value^T + 1e-2 I)^-1
     t0 = time.perf_counter()
-    # Use truncated least squares via damped normal eq on W_value [2048, 2048]
-    # Fast randomized/exact solve with numpy float32 for 2048x2048
     Wv32 = w_value_full.astype(np.float32)
     de_naive = np.linalg.solve(
         Wv32.T @ Wv32 + 1e-2 * np.eye(2048, dtype=np.float32),
@@ -232,14 +244,12 @@ def run_workstream_a(qwen_reader: gguf.GGUFReader, ple_reader: gguf.GGUFReader) 
     naive_err = float(np.linalg.norm(out_naive - target_out))
     init_err = float(np.linalg.norm(out_before - target_out))
 
-    # Gate-Aware Nonlinear PLE Edit (coupled gate-opening + exact analytical Jacobian
-    # through Qwen4's nonlinear gate `sigmoid(sign(s) * sqrt(|s|)) * (W_value e)`
-    # WITH unrelated-context preservation penalty so `h_unrel` stays undisturbed!)
+    # Gate-Aware Nonlinear PLE Edit using exact per-stream RMSNorm + piecewise clamp derivative
     t0 = time.perf_counter()
     e0_32 = e0.astype(np.float32)
     de = np.zeros(2048, dtype=np.float32)
-    q_n_h = rms_norm(h_target, norm_query)[:2048].astype(np.float32)
-    q_u_h = rms_norm(h_unrel, norm_query)[:2048].astype(np.float32)
+    q_n_h = rms_norm_per_stream(h_target, norm_query, 4)[:2048].astype(np.float32)
+    q_u_h = rms_norm_per_stream(h_unrel, norm_query, 4)[:2048].astype(np.float32)
     Wk_h = np.ascontiguousarray(w_key_full[:2048, :], dtype=np.float32)
     Wk_h_T = np.ascontiguousarray(Wk_h.T)
     Wv32_c = np.ascontiguousarray(w_value_full, dtype=np.float32)
@@ -254,14 +264,12 @@ def run_workstream_a(qwen_reader: gguf.GGUFReader, ple_reader: gguf.GGUFReader) 
         inv_rms = float(1.0 / math.sqrt(float(np.mean(k_raw * k_raw)) + 1e-6))
         k_n = (k_raw * inv_rms) * nk_h
         score = float(np.dot(k_n, q_ctx) * float(inv_sqrt_h))
-        abs_s = max(abs(score), 1e-6)
-        signed_sqrt = math.copysign(math.sqrt(abs_s), score)
-        g = 1.0 / (1.0 + math.exp(-signed_sqrt))
+        g = 1.0 / (1.0 + math.exp(-ple_signed_sqrt(score)))
         val = Wv32_c @ e_cur
         pred = np.float32(g) * val
         diff = pred - y_tgt
         grad_v = np.float32(g) * (Wv32_T @ diff)
-        dg_ds = g * (1.0 - g) * (0.5 / math.sqrt(abs_s))
+        dg_ds = g * (1.0 - g) * ple_signed_sqrt_deriv(score)
         coeff = float(np.dot(diff, val)) * dg_ds * float(inv_sqrt_h)
         u = q_ctx * nk_h
         dot_uk = float(np.dot(u, k_raw))
@@ -408,15 +416,33 @@ def quantize_dequantize_rows(W: np.ndarray, mode: str) -> tuple[np.ndarray, floa
     g = min(128, cols)
     Wg = W.reshape(rows, cols // g, g)
     if mode == "ternary_1.58":
-        # Absmean ternary {-1, 0, +1} (BitNet / PTQ1_0)
         scale = np.mean(np.abs(Wg), axis=-1, keepdims=True)
         scale = np.where(scale < 1e-12, 1.0, scale)
         q = np.clip(np.round(Wg / scale), -1.0, 1.0)
         W_hat = (q * scale).reshape(rows, cols)
         bpw = 1.585 + 16.0 / g  # FP16 scale per 128-group
         return W_hat, bpw
+    if mode == "pq2_0":
+        # Exact match to `hanzo-ml/src/quantized/iq_quants.rs::BlockPQ2_0`:
+        # 128 weights per block, d = f16(amax), code = clamp(round(w/d) + 1, 0, 3), w_hat = (code - 1) * d.
+        # 34 bytes / 128 weights = 2.125 bpw (header already included).
+        amax = np.max(np.abs(Wg), axis=-1, keepdims=True)
+        d = amax.astype(np.float16).astype(np.float32)
+        id_ = np.where(d > 0.0, 1.0 / np.where(d > 0.0, d, 1.0), 0.0)
+        q = np.clip(np.round(Wg * id_) + 1.0, 0.0, 3.0)
+        W_hat = ((q - 1.0) * d).reshape(rows, cols)
+        return W_hat, 2.125
+    if mode == "ptq1_0":
+        # Exact match to `hanzo-ml/src/quantized/iq_quants.rs::BlockPTQ1_0`:
+        # 128 weights per block, base-3 {-1, 0, +1} * f16(amax), 28 bytes / 128 weights = 1.75 bpw.
+        amax = np.max(np.abs(Wg), axis=-1, keepdims=True)
+        d = amax.astype(np.float16).astype(np.float32)
+        id_ = np.where(d > 0.0, 1.0 / np.where(d > 0.0, d, 1.0), 0.0)
+        q = np.clip(np.round(Wg * id_) + 1.0, 0.0, 2.0)
+        W_hat = ((q - 1.0) * d).reshape(rows, cols)
+        return W_hat, 1.75
     if mode == "int2":
-        # 2-bit asymmetric (4 levels: 0, 1, 2, 3) like PQ2_0
+        # 2-bit 4-level affine [min, max] matching Rust `QuantPrecision::Int2`
         mn = np.min(Wg, axis=-1, keepdims=True)
         mx = np.max(Wg, axis=-1, keepdims=True)
         scale = np.where((mx - mn) < 1e-12, 1.0, (mx - mn) / 3.0)
@@ -443,6 +469,45 @@ def quantize_dequantize_rows(W: np.ndarray, mode: str) -> tuple[np.ndarray, floa
     raise ValueError(mode)
 
 
+def verify_math_reference_parity() -> dict[str, Any]:
+    """Explicit boundary & parity checks before running real-weight sweeps."""
+    # 1. Clamp boundary: finite diff vs analytical derivative at score = ±1e-8
+    for s in (1e-8, -1e-8, 5e-7, -5e-7):
+        eps = 1e-10
+        fd = (ple_signed_sqrt(s + eps) - ple_signed_sqrt(s - eps)) / (2.0 * eps)
+        an = ple_signed_sqrt_deriv(s)
+        assert abs(fd - an) < 1e-9 and an == 0.0, f"clamp deriv mismatch at {s}: fd={fd}, an={an}"
+    assert ple_signed_sqrt(0.0) == 0.0
+    fd_act = (ple_signed_sqrt(0.25 + 1e-7) - ple_signed_sqrt(0.25 - 1e-7)) / 2e-7
+    assert abs(fd_act - ple_signed_sqrt_deriv(0.25)) < 1e-8
+
+    # 2. Per-stream RMSNorm invariance to unequal stream magnitudes [0.05, 1.0, 10.0, 200.0]
+    rng = np.random.default_rng(12345)
+    h = 16
+    streams = 4
+    w_key = rng.normal(0.0, 0.5, size=(streams * h, h))
+    w_val = rng.normal(0.0, 0.5, size=(h, h))
+    nk = np.ones(streams * h)
+    nq = np.ones(streams * h)
+    e = rng.normal(0.0, 0.5, size=h)
+    x_base = rng.normal(0.0, 1.0, size=(streams, h))
+    x_scaled = x_base * np.array([0.05, 1.0, 10.0, 200.0])[:, None]
+    g1, _ = eval_ple_gate_real(e, x_base.ravel(), w_key, w_val, nk, nq, eps=0.0, stream_idx=0)
+    g2, _ = eval_ple_gate_real(e, x_scaled.ravel(), w_key, w_val, nk, nq, eps=0.0, stream_idx=0)
+    assert abs(g1 - g2) < 1e-12, f"per-stream gate failed scale invariance: {g1} vs {g2}"
+
+    # 3. Int2 4-level affine reconstruction parity on [-1, -1/3, 1/3, 1]
+    probe = np.array([[-1.0, -1.0 / 3.0, 1.0 / 3.0, 1.0]], dtype=np.float32)
+    recon, _ = quantize_dequantize_rows(probe, "int2")
+    assert float(np.max(np.abs(recon - probe))) < 1e-6, f"int2 4-level mismatch: {recon}"
+
+    return {
+        "clamp_boundary_deriv_at_1e-8": ple_signed_sqrt_deriv(1e-8),
+        "per_stream_unequal_scale_max_diff": float(f"{abs(g1 - g2):.3e}"),
+        "int2_4level_max_err": float(f"{float(np.max(np.abs(recon - probe))):.3e}"),
+    }
+
+
 def decompose_eval(
     W: np.ndarray,
     mode: str,
@@ -466,7 +531,6 @@ def decompose_eval(
 
     # Low-rank numerical SVD correction U V^T (FP16 storage)
     if rank > 0:
-        # Randomized SVD for speed on 512x2048 matrices (exact to ~1e-4)
         k = min(rank, min(rows, cols))
         oversample = min(k + 8, min(rows, cols))
         rng = np.random.default_rng(42)
@@ -504,7 +568,6 @@ def decompose_eval(
 
 
 def run_workstream_b(qwen_reader: gguf.GGUFReader, ple_reader: gguf.GGUFReader) -> dict[str, Any]:
-    # Load 6 real Qwen4/Zen7 tensor classes (bounded slices where huge so run finishes in <15s)
     moe_gate_all = load_gguf_tensor(qwen_reader, "blk.0.ffn_gate_exps.weight")
     tensors: list[tuple[str, str, np.ndarray]] = [
         ("routed_moe_expert", "blk.0.ffn_gate_exps[0] (Q4_K->f32)", moe_gate_all[0].astype(np.float32)),
@@ -522,7 +585,7 @@ def run_workstream_b(qwen_reader: gguf.GGUFReader, ple_reader: gguf.GGUFReader) 
         ("svd_r16", False, 16, 0.0),
         ("quarot_svd16_sp0.5%", True, 16, 0.005),
     ]
-    modes = ["ternary_1.58", "int2", "int3", "int4"]
+    modes = ["ptq1_0", "pq2_0", "ternary_1.58", "int2", "int3", "int4"]
 
     for key, desc, W in tensors:
         entry: dict[str, Any] = {
@@ -542,6 +605,7 @@ def run_workstream_b(qwen_reader: gguf.GGUFReader, ple_reader: gguf.GGUFReader) 
 
 def main() -> None:
     t0 = time.perf_counter()
+    parity = verify_math_reference_parity()
     qwen_reader = gguf.GGUFReader(str(QWEN4_SHARD1))
     ple_reader = gguf.GGUFReader(str(ZEN7_PLE))
 
@@ -552,6 +616,7 @@ def main() -> None:
             "backbone": str(QWEN4_SHARD1),
             "ple_table": str(ZEN7_PLE),
         },
+        "reference_parity_checks": parity,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
         "workstream_a": wa,
         "workstream_b": wb,
