@@ -30,13 +30,14 @@ test:
   # forward wrote. A security boundary, so it runs before the workspace-wide check, which a crate
   # it does not build could turn red.
   - name: kv-isolation
-    run: cargo test -p hanzo-engine -p hanzo-server-core -p hanzo-router --features hanzo-router/proxy --lib -- kv_isolation tenant::tests
+    run: CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 cargo test -p hanzo-engine -p hanzo-server-core -p hanzo-router --features hanzo-router/proxy --lib -- kv_isolation tenant::tests
   # Pinned Zen models: digests, tampered and partial downloads against a local hub, offline resolve.
   - name: zen-bootstrap
     run: |
+      export CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
       cargo test -p hanzo-engine --lib zen:: && cargo test -p hanzo-engine --test zen_pull && cargo test -p hanzo-cli --bin hanzo-engine zen
   - name: check
-    run: cargo check --workspace
+    run: CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 cargo check --workspace
 
 # Built by the build door, one BuildKit Job per platform.
 images:
