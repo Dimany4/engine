@@ -738,7 +738,18 @@ impl Engine {
                 eos_toks,
             );
 
-            seq.set_cache_salt(request.cache_salt.clone());
+            let pinned_memory_snapshot = {
+                let pipeline = get_mut_arcmutex!(self.pipeline);
+                pipeline.memory_overlay_snapshot().ok().flatten()
+            };
+            let memory_salt_tag = pinned_memory_snapshot
+                .as_ref()
+                .and_then(|snap| snap.cache_salt_tag(seq.memory_scope()));
+            seq.set_memory_snapshot(pinned_memory_snapshot);
+            seq.set_cache_salt(crate::memory::combine_cache_salt(
+                request.cache_salt.clone(),
+                memory_salt_tag,
+            ));
             if let Some(params) = animation_params {
                 seq.set_animation_params(params);
             }

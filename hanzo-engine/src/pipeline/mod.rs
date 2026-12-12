@@ -1127,6 +1127,14 @@ pub trait Pipeline:
         None
     }
 
+    /// Capture an immutable request-pinned snapshot of the model's active programmable memory
+    /// overlay (if any) at request admission time.
+    fn memory_overlay_snapshot(
+        &self,
+    ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
+        Ok(None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn try_sample_speculative_causal_gen(
         &mut self,

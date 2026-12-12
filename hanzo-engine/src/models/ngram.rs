@@ -773,6 +773,92 @@ impl Ngram {
         self.hash.rows(prior, chunk)
     }
 
+    /// Number of PLE hash heads per token.
+    pub(crate) fn num_heads(&self) -> usize {
+        self.hash.size.len()
+    }
+
+    /// Gather the immutable base PLE embeddings `e_0` (`[seq, embed_dim]`, F32 CPU) and base
+    /// `ple_value(e_0)` (`[seq, hidden]`, F32 CPU) without any mounted overlay applied.
+    pub(crate) fn base_embed_and_value_f32(
+        &self,
+        prior: &[u32],
+        chunk: &[u32],
+        dev: &Device,
+        dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        let rows = self.hash.rows(prior, chunk);
+        let seq = chunk.len();
+        let base = match &self.table {
+            Table::Gguf(table) => {
+                let row_t =
+                    Tensor::from_vec(rows.clone(), (1, seq, self.hash.size.len()), &Device::Cpu)?;
+                table
+                    .embedding(&row_t)?
+                    .reshape((1, seq, ()))?
+                    .to_device(dev)?
+            }
+            Table::Fp8(table) => {
+                let bytes = table.bytes(&rows)?;
+                Tensor::from_raw_buffer(
+                    &bytes,
+                    DType::F8E4M3,
+                    &[1, seq, self.hash.size.len() * table.width],
+                    &Device::Cpu,
+                )?
+                .to_device(dev)?
+                .to_dtype(DType::F32)?
+                .affine(f64::from(table.scale), 0.0)?
+                .to_dtype(DType::BF16)?
+            }
+            Table::Afq(table) => table.gather_dequant(&rows, &self.hash.offset, 1, seq, dev)?,
+        };
+        let v = self.value.forward(&base.to_dtype(dtype)?)?;
+        let e_cpu = base
+            .squeeze(0)?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        let v_cpu = v
+            .squeeze(0)?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        Ok((e_cpu, v_cpu))
+    }
+
+    /// Recover `(w_key [c, embed_dim], w_value [hidden, embed_dim], norm_query [c], norm_key [c])`
+    /// as F32 CPU tensors for closed-form per-stream PLE gate and null-space compilation.
+    pub(crate) fn key_value_norm_weights_f32(
+        &self,
+        dev: &Device,
+        dtype: DType,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        let embed_dim = self.head_width()? * self.hash.size.len();
+        let eye = Tensor::eye(embed_dim, dtype, dev)?;
+        let w_key = self
+            .key
+            .forward(&eye)?
+            .t()?
+            .contiguous()?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        let w_val = self
+            .value
+            .forward(&eye)?
+            .t()?
+            .contiguous()?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        let nq = self
+            .norm_query
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        let nk = self
+            .norm_key
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        Ok((w_key, w_val, nq, nk))
+    }
+
     /// The conv history a sequence carries: (channels, rows), rows = (kernel - 1) · dilation, and
     /// the dilation is the n-gram order.
     pub(crate) fn history(&self) -> Result<(usize, usize)> {

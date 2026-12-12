@@ -107,8 +107,39 @@ pub mod zen;
 /// `Llama`, for engine-backed LoRA training.
 pub use models::llama_train::load_llama_base_for_training;
 pub use models::ngram::ModeServingSession;
+pub use models::quantized_zen6::ModelWeights as Zen6ModelWeights;
 pub use models::replay_gdn;
 pub use models::{zen5, zen7, zen_family};
+
+/// Load a Zen6/Zen7/Qwen4 GGUF model (optionally split across main + PLE GGUF files) with an
+/// eager single-slot hybrid cache for offline Stage-1/Stage-2 programmable memory compilation.
+pub fn load_zen6_gguf_for_compile(
+    gguf_paths: &[std::path::PathBuf],
+    device: &hanzo_ml::Device,
+    dtype: hanzo_ml::DType,
+) -> hanzo_ml::Result<Zen6ModelWeights> {
+    use crate::utils::model_config::FromGGUF;
+    use std::fs::File;
+    let mut files: Vec<File> = gguf_paths
+        .iter()
+        .map(|p| File::open(p).map_err(hanzo_ml::Error::wrap))
+        .collect::<hanzo_ml::Result<_>>()?;
+    let mut readers: Vec<&mut File> = files.iter_mut().collect();
+    let ct = gguf::Content::from_readers(&mut readers)?;
+    let mapper: Box<dyn crate::device_map::DeviceMapper + Send + Sync> =
+        Box::new(crate::device_map::DummyDeviceMapper {
+            nm_device: device.clone(),
+        });
+    let model = Zen6ModelWeights::from_gguf(
+        ct,
+        device,
+        mapper,
+        crate::paged_attention::AttentionImplementation::Eager,
+        dtype,
+    )?;
+    model.reset_single_slot_cache()?;
+    Ok(model)
+}
 mod paged_attention;
 mod perf_flags;
 mod pipeline;

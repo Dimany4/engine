@@ -635,6 +635,45 @@ impl RequestMemoryScope {
             Some(set) => set.contains(namespace),
         }
     }
+
+    #[inline]
+    pub fn is_all(&self) -> bool {
+        self.allowed_namespaces.is_none()
+    }
+
+    /// Deterministic 64-bit FNV-1a fingerprint of the authorized namespace set (`0` for `all()`).
+    pub fn fingerprint(&self) -> u64 {
+        let Some(set) = &self.allowed_namespaces else {
+            return 0;
+        };
+        let mut sorted: Vec<&str> = set.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        mix(&(sorted.len() as u64).to_le_bytes());
+        for ns in sorted {
+            mix(&(ns.len() as u64).to_le_bytes());
+            mix(ns.as_bytes());
+        }
+        h
+    }
+}
+
+/// Fold an optional memory-overlay cache tag into an existing request `cache_salt`, isolating
+/// KV blocks, prefix-cache entries, and recurrent GDN/conv snapshots across overlay revisions,
+/// routing policies, and tenant scopes without altering unmounted (`None`) cache keys.
+pub fn combine_cache_salt(user_salt: Option<String>, memory_tag: Option<String>) -> Option<String> {
+    match (user_salt, memory_tag) {
+        (None, None) => None,
+        (Some(u), None) => Some(u),
+        (None, Some(m)) => Some(m),
+        (Some(u), Some(m)) => Some(format!("{u}|{m}")),
+    }
 }
 
 /// Lazily materialized device tensors for one bank's `LowRankWeightDelta` (`U` and `V`),
@@ -726,6 +765,29 @@ impl OverlaySnapshot {
     #[inline]
     pub fn is_active(&self) -> bool {
         !self.banks.is_empty()
+    }
+
+    /// Deterministic cache-isolation salt for KV blocks, prefix caches, and recurrent GDN/conv
+    /// snapshots. Returns `None` when no banks are mounted (preserving existing unmounted keys),
+    /// and uniquely identifies `(rev, content_fingerprint, top_k_banks, scope)` when active.
+    pub fn cache_salt_tag(&self, scope: &RequestMemoryScope) -> Option<String> {
+        if !self.is_active() {
+            return None;
+        }
+        // Only emit a salt if at least one bank is visible to this request's authorized scope,
+        // so an unauthorized tenant shares clean unedited prefixes (or stays isolated from authorized
+        // tenants whose salt is non-None).
+        let authorized_any = self.banks.iter().any(|b| scope.allows(&b.namespace));
+        if !authorized_any {
+            return None;
+        }
+        Some(format!(
+            "hmem:r{}:fp{:016x}:k{}:ns{:016x}",
+            self.rev,
+            self.content_fingerprint,
+            self.top_k_banks.unwrap_or(0),
+            scope.fingerprint()
+        ))
     }
 
     /// Compute the shared per-token bank selection `(bank_idx, gain)` ONCE for a token batch,
@@ -1544,6 +1606,66 @@ mod tests {
         let decoded = bank.rows[&42].decode();
         assert!((decoded[0] - 0.10).abs() < 1e-5);
         assert!((decoded[1] + 0.10).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_cache_salt_isolates_revisions_policy_and_tenants() -> Result<()> {
+        let overlay = SparseMemoryOverlay::new();
+        let all = RequestMemoryScope::all();
+        let alpha = RequestMemoryScope::namespaces(["tenant/alpha"]);
+        let beta = RequestMemoryScope::namespaces(["tenant/beta"]);
+
+        // Unmounted base returns None so unedited prefix-cache keys stay untouched.
+        let s0 = overlay.snapshot()?;
+        assert_eq!(s0.cache_salt_tag(&all), None);
+        assert_eq!(
+            combine_cache_salt(Some("user-a".into()), s0.cache_salt_tag(&all)),
+            Some("user-a".into())
+        );
+
+        let mut b_a = MemoryBank::new(
+            "bank",
+            "tenant/alpha",
+            4,
+            RowQuant::F32,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        b_a.insert_row(1, &[0.5, 0.0, 0.0, 0.0])?;
+        overlay.mount(b_a)?;
+        let s1 = overlay.snapshot()?;
+        let tag_all_r1 = s1.cache_salt_tag(&all).expect("active rev 1 salt");
+        let tag_alpha_r1 = s1.cache_salt_tag(&alpha).expect("alpha authorized salt");
+        // Beta has no authorized banks in s1 -> returns None (strictly isolated from alpha's salt!).
+        assert_eq!(s1.cache_salt_tag(&beta), None);
+        assert_ne!(tag_all_r1, tag_alpha_r1);
+
+        // Changing top_k_banks advances rev and changes the salt!
+        overlay.set_top_k_banks(Some(1))?;
+        let s2 = overlay.snapshot()?;
+        let tag_alpha_r2 = s2.cache_salt_tag(&alpha).expect("rev 2 salt");
+        assert_ne!(tag_alpha_r1, tag_alpha_r2);
+
+        // Mounting a second tenant bank gives beta a distinct salt from alpha.
+        let mut b_b = MemoryBank::new(
+            "bank",
+            "tenant/beta",
+            4,
+            RowQuant::F32,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        b_b.insert_row(1, &[-0.5, 0.0, 0.0, 0.0])?;
+        overlay.mount(b_b)?;
+        let s3 = overlay.snapshot()?;
+        let tag_alpha_r3 = s3.cache_salt_tag(&alpha).expect("alpha rev 3 salt");
+        let tag_beta_r3 = s3.cache_salt_tag(&beta).expect("beta rev 3 salt");
+        assert_ne!(tag_alpha_r3, tag_beta_r3);
+
+        // Verify combine_cache_salt preserves user salt and prevents cross-tenant collisions.
+        assert_ne!(
+            combine_cache_salt(Some("sess".into()), Some(tag_alpha_r3)),
+            combine_cache_salt(Some("sess".into()), Some(tag_beta_r3)),
+        );
         Ok(())
     }
 }

@@ -237,6 +237,7 @@ impl InputsProcessor for Phi4MMInputsProcessor {
                         paged_attn_meta,
                         flash_meta,
                         flash_meta_full: _,
+                        ..
                     } = *inputs
                         .downcast::<text_models_inputs_processor::ModelInputs>()
                         .expect("Downcast failed.");

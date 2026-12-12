@@ -952,18 +952,24 @@ impl ModelWeights {
     /// `graph.launch()` so graph capture and replay perform zero `DtoH` syncs.
     #[allow(dead_code)]
     pub fn embed_ngram(&self, prior: &[Vec<u32>], input_ids: &Tensor) -> Result<Tensor> {
-        self.embed_ngram_with_snapshot(prior, input_ids, None)
+        self.embed_ngram_with_snapshot(
+            prior,
+            input_ids,
+            None,
+            &crate::memory::RequestMemoryScope::all(),
+        )
     }
 
     /// Same as [`Self::embed_ngram`], binding the sparse row overlay lookup to a specific
-    /// request-pinned [`crate::memory::OverlaySnapshot`] so graph keying and staged rows
-    /// cannot race across concurrent mounts/unmounts.
+    /// request-pinned [`crate::memory::OverlaySnapshot`] and [`crate::memory::RequestMemoryScope`]
+    /// so graph keying and staged rows cannot race across concurrent mounts/unmounts or tenants.
     #[allow(dead_code)]
     pub(crate) fn embed_ngram_with_snapshot(
         &self,
         prior: &[Vec<u32>],
         input_ids: &Tensor,
         snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
+        scope: &crate::memory::RequestMemoryScope,
     ) -> Result<Tensor> {
         let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
             hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
@@ -972,13 +978,7 @@ impl ModelWeights {
         let tokens = ids.len() * ids.first().map_or(0, Vec::len);
         if let Some(snap) = snapshot {
             if snap.is_active() {
-                let sel = snap.select_banks(
-                    tokens,
-                    Some(ngram.head_width()?),
-                    &crate::memory::RequestMemoryScope::all(),
-                    None,
-                    0,
-                );
+                let sel = snap.select_banks(tokens, Some(ngram.head_width()?), scope, None, 0);
                 return ngram.embed_selected(prior, &ids, &self.device, Some(&sel));
             }
             return ngram.embed_selected(prior, &ids, &self.device, None);
@@ -1032,6 +1032,116 @@ impl ModelWeights {
         Ok(ngram.hash_rows(prior, chunk))
     }
 
+    /// Number of PLE heads per token.
+    pub fn ple_num_heads(&self) -> Result<usize> {
+        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
+            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
+        };
+        Ok(ngram.num_heads())
+    }
+
+    /// Number of Hyper-Connection residual streams (4 on Zen7/Qwen4).
+    pub fn num_streams(&self) -> usize {
+        self.streams
+    }
+
+    /// Reset the hybrid recurrent + KV cache and bind single-sequence slot `0` (for standalone
+    /// evaluation and Stage-1 semantic memory compilation).
+    pub fn reset_single_slot_cache(&self) -> Result<()> {
+        let mut cache = self.cache.hybrid();
+        cache.reset();
+        let slot = cache.allocate_seq().unwrap_or(0) as u32;
+        cache.set_state_indices(Some(Tensor::new(&[slot], &self.device)?));
+        cache.set_state_indices_host(Some(vec![slot]));
+        Ok(())
+    }
+
+    /// Gather immutable base PLE embeddings `e_0` (`[seq, embed_dim]`, F32 CPU) and base
+    /// `ple_value(e_0)` (`[seq, hidden]`, F32 CPU) without mounted overlays.
+    pub fn ple_base_embed_and_value(
+        &self,
+        prior: &[u32],
+        chunk: &[u32],
+    ) -> Result<(Tensor, Tensor)> {
+        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
+            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
+        };
+        ngram.base_embed_and_value_f32(prior, chunk, &self.device, self.dtype)
+    }
+
+    /// Extract `(w_key, w_value, norm_query, norm_key)` in F32 on CPU from the live PLE block.
+    pub fn ple_weights_f32(&self) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
+            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
+        };
+        ngram.key_value_norm_weights_f32(&self.device, self.dtype)
+    }
+
+    /// Run `tok_embeddings -> expand -> layers[0..ngram_layer]` on a fresh slot-0 cache and return
+    /// the exact 4-stream tensor `[1, seq, streams, hidden]` (F32 CPU) entering the PLE layer.
+    pub fn capture_ple_layer_input(&self, input_ids: &Tensor) -> Result<Tensor> {
+        self.reset_single_slot_cache()?;
+        let (b_sz, seq_len) = input_ids.dims2()?;
+        let e = self.tok_embeddings.forward(input_ids)?;
+        let mut x = expand(&e, self.streams)?;
+        let mut hybrid_cache = self.cache.hybrid();
+        let trail = hybrid_cache.records_trail(seq_len);
+        let state_indices = hybrid_cache.state_indices().cloned();
+        let state_indices_host: Option<Vec<u32>> =
+            hybrid_cache.state_indices_host().map(|s| s.to_vec());
+        let slots = || -> Result<PoolSlots<'_>> {
+            if b_sz == 1 {
+                let slot = state_indices_host
+                    .as_ref()
+                    .and_then(|s| s.first().copied())
+                    .ok_or_else(|| hanzo_ml::Error::msg("missing host recurrent state index"))?;
+                Ok(PoolSlots::One {
+                    slot: slot as usize,
+                    offset: 0,
+                })
+            } else {
+                state_indices
+                    .as_ref()
+                    .map(PoolSlots::Many)
+                    .ok_or_else(|| hanzo_ml::Error::msg("missing recurrent state indices"))
+            }
+        };
+        let mask = CausalMasker.make_causal_mask(
+            input_ids,
+            &*hybrid_cache as &dyn PastKvLenCache,
+            self.dtype,
+            &CausalMaskConfig::gguf(),
+        )?;
+        let mask = if let Some(ref mapper) = self.mapper {
+            DeviceMappedMask::new(mask, &**mapper)?
+        } else {
+            DeviceMappedMask::from_single(mask)
+        };
+        let cos_sin = text_mrope(&self.rotary, &self.device, &[0], seq_len, e.dtype(), None)?;
+        let side = self.layers.len();
+        let mut step = Step {
+            cache: &mut *hybrid_cache,
+            slots: &slots,
+            trail,
+            mask: &mask,
+            cos_sin: &cos_sin,
+            paged: None,
+            kv_layer: 0,
+            ngram: None,
+            side,
+            index: None,
+            capture_attn_in: None,
+            overlay_selection: None,
+        };
+        for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
+            if let Some(ref mapper) = self.mapper {
+                x = mapper.map(x, i)?;
+            }
+            x = layer.forward(i, x, &mut step)?;
+        }
+        x.to_dtype(DType::F32)?.to_device(&Device::Cpu)
+    }
+
     /// Computes the PLE n-gram embedding tensor on the model's device outside graph capture/replay
     /// so the captured forward never performs a DtoH `input_ids.to_vec2()` sync.
     #[allow(dead_code)]
@@ -1043,15 +1153,17 @@ impl ModelWeights {
         self.embed_ngram(prior, input_ids)
     }
 
-    /// Computes the PLE n-gram embedding tensor pinned to `snapshot` for atomic graph keying.
+    /// Computes the PLE n-gram embedding tensor pinned to `snapshot` and `scope` for atomic graph
+    /// keying and tenant-isolated staged rows.
     #[allow(dead_code)]
     pub(crate) fn compute_decode_ngram_embed_pinned(
         &self,
         prior: &[Vec<u32>],
         input_ids: &Tensor,
         snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
+        scope: &crate::memory::RequestMemoryScope,
     ) -> Result<Tensor> {
-        self.embed_ngram_with_snapshot(prior, input_ids, snapshot)
+        self.embed_ngram_with_snapshot(prior, input_ids, snapshot, scope)
     }
 
     /// Single-token decode forward for CUDA/ROCm graph capture, taking precomputed `ngram_embed`
@@ -3113,6 +3225,207 @@ pub(crate) mod tests {
             replays >= 8,
             "expected >=8 CUDA graph replays across 24 decode steps, got {replays}"
         );
+
+        // Mounted-bank CUDA decode-graph qualification:
+        // 1. Constant Int8 overlay bank stays capture-safe and matches eager CUDA across decode
+        //    replays when keyed on `overlay_rev` and staged with `compute_decode_ngram_embed_pinned`.
+        // 2. Mounting a contextual or `value_proj_delta` bank forces `can_use_decode_graph == false`
+        //    (safe eager GPU-native execution with zero capture hazard).
+        {
+            use crate::memory::{
+                LowRankWeightDelta, MemoryBank, MoDEGate, RequestMemoryScope, RowQuant,
+            };
+            let (eager_m, eager_kv2) = load_cuda_model()?;
+            let (graph_m, graph_kv2) = load_cuda_model()?;
+            let hw = eager_m.ple_head_width()?;
+            let mut bank = MemoryBank::new(
+                "cuda-graph-const",
+                "tenant/cuda",
+                hw,
+                RowQuant::Int8,
+                MoDEGate::Constant { gain: 1.0 },
+            );
+            for r in 0..24u32 {
+                bank.insert_row(r, &vec![0.4f32; hw])?;
+            }
+            eager_m
+                .memory_overlay()
+                .expect("overlay")
+                .mount(bank.clone())?;
+            graph_m.memory_overlay().expect("overlay").mount(bank)?;
+            assert!(graph_m.can_use_decode_graph(&[5]));
+
+            let scope = RequestMemoryScope::namespaces(["tenant/cuda"]);
+            let snap = graph_m.memory_overlay_snapshot()?.expect("pinned snapshot");
+            assert_eq!(snap.rev, 1);
+
+            let p_toks: Vec<u32> = vec![1, 5, 11, 3, 7];
+            let p_ids = Tensor::from_vec(p_toks.clone(), (1, p_toks.len()), &dev)?;
+            let p_meta = make_meta(0, p_toks.len())?;
+            let e_p = eager_m.forward_with_scope(
+                &p_ids,
+                &[vec![]],
+                &[0],
+                vec![(p_toks.len() - 1, 1)],
+                Some((eager_kv2.clone(), &p_meta)),
+                &scope,
+                Some(Arc::clone(&snap)),
+            )?;
+            let g_p = graph_m.forward_with_scope(
+                &p_ids,
+                &[vec![]],
+                &[0],
+                vec![(p_toks.len() - 1, 1)],
+                Some((graph_kv2.clone(), &p_meta)),
+                &scope,
+                Some(Arc::clone(&snap)),
+            )?;
+            dev.synchronize()?;
+            let mut tok = e_p.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?[0];
+            assert_eq!(
+                tok,
+                g_p.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?[0]
+            );
+
+            let mut hist = p_toks;
+            let mut m_entries: Vec<GraphEntry> = Vec::new();
+            let mut m_replays = 0usize;
+            for step in 0..6usize {
+                let pos = hist.len();
+                let prior = vec![hist[pos.saturating_sub(2)..pos].to_vec()];
+                let ids = Tensor::from_vec(vec![tok], (1, 1), &dev)?;
+                let meta = make_meta(pos, 1)?;
+                let e_out = eager_m.forward_with_scope(
+                    &ids,
+                    &prior,
+                    &[pos],
+                    vec![(0, 1)],
+                    Some((eager_kv2.clone(), &meta)),
+                    &scope,
+                    Some(Arc::clone(&snap)),
+                )?;
+                dev.synchronize()?;
+                let g_out = if graph_m.can_use_decode_graph(&[pos]) {
+                    let key = CudaDecodeGraphKey::new(&ids, &meta, BLOCK_SIZE)?
+                        .with_recurrent_slot(graph_m.active_recurrent_slot())
+                        .with_overlay_rev(snap.rev);
+                    let embed = graph_m.compute_decode_ngram_embed_pinned(
+                        &prior,
+                        &ids,
+                        Some(&snap),
+                        &scope,
+                    )?;
+                    if let Some(idx) = m_entries.iter().position(|e| e.key == key) {
+                        let entry = &mut m_entries[idx];
+                        entry.input_ids.set(&ids)?;
+                        entry.ngram_embed.set(&embed)?;
+                        entry.meta_buffers.copy_from(&meta, &[pos])?;
+                        entry.graph.launch()?;
+                        graph_m.advance_hybrid_seqlen_offset(&[pos]);
+                        m_replays += 1;
+                        entry.logits.clone()
+                    } else {
+                        let _htod = cuda_dev.enable_cuda_graph_htod_cache();
+                        let warmup = graph_m.forward_decode_graph(
+                            &ids,
+                            &embed,
+                            &[pos],
+                            vec![(0, 1)],
+                            Some((graph_kv2.clone(), &meta)),
+                        )?;
+                        dev.synchronize()?;
+                        let input_var = Var::from_tensor(&ids)?;
+                        let embed_var = Var::from_tensor(&embed)?;
+                        let (meta_buffers, rebound_meta) =
+                            CudaDecodeGraphMetadataBuffers::new(&meta, &[pos], BLOCK_SIZE)?;
+                        let g_ids = input_var.as_detached_tensor();
+                        let g_embed = embed_var.as_detached_tensor();
+                        let (graph, logits) =
+                            capture_cuda_graph_with_output(&dev, &warmup, || {
+                                graph_m.forward_decode_graph(
+                                    &g_ids,
+                                    &g_embed,
+                                    &[pos],
+                                    vec![(0, 1)],
+                                    Some((graph_kv2.clone(), &rebound_meta)),
+                                )
+                            })?;
+                        m_entries.push(GraphEntry {
+                            key,
+                            graph,
+                            input_ids: input_var,
+                            ngram_embed: embed_var,
+                            meta_buffers,
+                            _meta: rebound_meta,
+                            logits,
+                        });
+                        warmup
+                    }
+                } else {
+                    graph_m.forward_with_scope(
+                        &ids,
+                        &prior,
+                        &[pos],
+                        vec![(0, 1)],
+                        Some((graph_kv2.clone(), &meta)),
+                        &scope,
+                        Some(Arc::clone(&snap)),
+                    )?
+                };
+                dev.synchronize()?;
+                let ev = e_out
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let gv = g_out
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let md = ev
+                    .iter()
+                    .zip(&gv)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let et = e_out.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?[0];
+                let gt = g_out.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?[0];
+                assert_eq!(
+                    gt, et,
+                    "mounted-bank CUDA graph token mismatch at step {step}: graph={gt} eager={et} max_diff={md}"
+                );
+                assert!(
+                    md < 2e-2,
+                    "mounted-bank CUDA graph logit divergence at step {step}: max_diff={md}"
+                );
+                hist.push(tok);
+                tok = et;
+            }
+            assert!(
+                m_replays >= 2,
+                "expected >=2 mounted-bank CUDA graph replays, got {m_replays}"
+            );
+
+            // Mounting a low-rank value_proj_delta bank must force decode-graph bypass cleanly
+            // while executing GPU-native matmul eagerly.
+            let mut lr_bank = MemoryBank::new(
+                "cuda-lr",
+                "tenant/cuda",
+                hw,
+                RowQuant::F32,
+                MoDEGate::Constant { gain: 1.0 },
+            );
+            lr_bank.value_proj_delta = Some(LowRankWeightDelta {
+                rank: 1,
+                d_out: C_HIDDEN,
+                d_in: hw * 4,
+                u: vec![0.05; C_HIDDEN],
+                v: vec![0.05; hw * 4],
+            });
+            graph_m.memory_overlay().expect("overlay").mount(lr_bank)?;
+            assert!(
+                !graph_m.can_use_decode_graph(&[6]),
+                "low-rank value_proj_delta bank must bypass CUDA decode graph capture"
+            );
+        }
         Ok(())
     }
 
