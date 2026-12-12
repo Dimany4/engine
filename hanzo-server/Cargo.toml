@@ -37,6 +37,7 @@ cuda = ["hanzo-engine/cuda", "hanzo-server-core/cuda"]
 vulkan = ["hanzo-engine/vulkan", "hanzo-server-core/vulkan"]
 rocm = ["hanzo-engine/rocm", "hanzo-server-core/rocm"]
 cudnn = ["hanzo-engine/cudnn", "hanzo-server-core/cudnn"]
+cutile = ["hanzo-engine/cutile", "hanzo-server-core/cutile"]
 metal = ["hanzo-engine/metal", "hanzo-server-core/metal"]
 flash-attn = [
   "cuda",
