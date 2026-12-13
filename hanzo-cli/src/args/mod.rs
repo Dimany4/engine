@@ -25,7 +25,7 @@ use std::str::FromStr;
 /// Fast LLM inference engine
 #[derive(Parser)]
 #[command(name = "hanzo")]
-#[command(version, about, long_about = None)]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("HANZO_ENGINE_COMMIT"), ")"), about, long_about = None)]
 #[command(propagate_version = true)]
 pub struct Cli {
     #[command(subcommand)]
