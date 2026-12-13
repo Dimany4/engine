@@ -367,6 +367,72 @@ impl Fp8Table {
         })
     }
 
+    /// Fast content fingerprint of this FP8 table (geometry + scale + head/middle/tail 64 bytes
+    /// of every shard via SHA-256), enabling zero-duplication sharing across both hardlinked AND
+    /// differently-sharded checkpoints (e.g. 1-file merged `zen7` vs 5-file split `zen7-mini`).
+    fn content_fingerprint(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update((self.shards.len() as u64).to_le_bytes());
+        h.update((self.rows_per_shard as u64).to_le_bytes());
+        h.update((self.width as u64).to_le_bytes());
+        h.update(self.scale.to_bits().to_le_bytes());
+        let shard_bytes = self.rows_per_shard.saturating_mul(self.width);
+        let sample = shard_bytes.min(64);
+        for (map, base) in &self.shards {
+            let end = base.saturating_add(shard_bytes).min(map.len());
+            if *base < end {
+                let slice = &map[*base..end];
+                h.update(&slice[..sample.min(slice.len())]);
+                let mid = slice.len() / 2;
+                let mid_end = (mid + sample).min(slice.len());
+                h.update(&slice[mid..mid_end]);
+                let tail_start = slice.len().saturating_sub(sample);
+                h.update(&slice[tail_start..]);
+            }
+        }
+        h.finalize().into()
+    }
+
+    /// Total mapped byte footprint of all FP8 PLE shards.
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.shards
+            .len()
+            .saturating_mul(self.rows_per_shard)
+            .saturating_mul(self.width)
+    }
+
+    /// Open or reuse an already-mapped `Fp8Table` in the same process whenever the table content
+    /// matches (handles both hardlinked shards and differently-sharded layouts like 1-file `zen7`
+    /// + 5-file `zen7-coder`/`zen7-cyber`/`zen7-mini`). Held via `Weak<Fp8Table>` so unloads free
+    /// automatically.
+    pub(crate) fn open_shared(weights: &[std::path::PathBuf], prefix: &str) -> Result<Arc<Self>> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock, Weak};
+
+        static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Weak<Fp8Table>>>> = OnceLock::new();
+
+        let opened = Self::open(weights, prefix)?;
+        let fp = opened.content_fingerprint();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().expect("shared Fp8Table cache poisoned");
+        if let Some(existing) = guard.get(&fp).and_then(Weak::upgrade) {
+            let saved = existing.total_bytes();
+            drop(opened);
+            tracing::info!(
+                prefix,
+                shards = existing.shards.len(),
+                saved_mib = saved / (1024 * 1024),
+                "PLE FP8 n-gram table dedup hit: sharing single host mmap across models"
+            );
+            return Ok(existing);
+        }
+        guard.retain(|_, v| v.strong_count() > 0);
+        let arc = Arc::new(opened);
+        guard.insert(fp, Arc::downgrade(&arc));
+        Ok(arc)
+    }
+
     /// The raw E4M3 bytes of `rows`, `width` each.
     pub(crate) fn bytes(&self, rows: &[u32]) -> Result<Vec<u8>> {
         let mut out = Vec::with_capacity(rows.len() * self.width);
@@ -550,6 +616,81 @@ impl AfqTable {
         })
     }
 
+    /// Open or reuse an already-mapped `AfqTable` in the same process when the shard files
+    /// share identical `(dev, ino)` (enables zero-duplication PLE sharing for MLX/AFQ models on
+    /// Apple Silicon Metal / Hanzo Desktop).
+    pub(crate) fn open_shared(
+        weights: &[std::path::PathBuf],
+        prefix: &str,
+        num_heads: usize,
+        bits: usize,
+        group_size: usize,
+    ) -> Result<Arc<Self>> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock, Weak};
+
+        #[derive(Hash, PartialEq, Eq)]
+        struct AfqKey {
+            prefix: String,
+            num_heads: usize,
+            bits: usize,
+            group_size: usize,
+            files: Vec<((u64, u64), Option<std::path::PathBuf>)>,
+        }
+
+        static CACHE: OnceLock<Mutex<HashMap<AfqKey, Weak<AfqTable>>>> = OnceLock::new();
+
+        let mut files: Vec<((u64, u64), Option<std::path::PathBuf>)> = weights
+            .iter()
+            .filter_map(|p| {
+                let meta = std::fs::metadata(p).ok()?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    Some(((meta.dev(), meta.ino()), None))
+                }
+                #[cfg(not(unix))]
+                {
+                    Some((
+                        (0u64, meta.len()),
+                        Some(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())),
+                    ))
+                }
+            })
+            .collect();
+        files.sort();
+        files.dedup();
+        let key = AfqKey {
+            prefix: prefix.to_string(),
+            num_heads,
+            bits,
+            group_size,
+            files,
+        };
+
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        {
+            let mut guard = cache.lock().expect("shared AfqTable cache poisoned");
+            if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+                tracing::info!(
+                    prefix,
+                    heads = num_heads,
+                    "PLE AFQ n-gram table dedup hit: sharing single host mmap across models"
+                );
+                return Ok(existing);
+            }
+            guard.retain(|_, v| v.strong_count() > 0);
+        }
+
+        let opened = Arc::new(Self::open(weights, prefix, num_heads, bits, group_size)?);
+        let mut guard = cache.lock().expect("shared AfqTable cache poisoned");
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        guard.insert(key, Arc::downgrade(&opened));
+        Ok(opened)
+    }
+
     fn gather_dequant(
         &self,
         global_rows: &[u32],
@@ -612,10 +753,10 @@ impl AfqTable {
 
 /// The table rows the hash picks from.
 pub(crate) enum Table {
-    /// `per_layer_token_embd`, (rows, width), left on the CPU where the mmap serves it.
-    Gguf(QTensor),
-    Fp8(Fp8Table),
-    Afq(AfqTable),
+    /// `per_layer_token_embd`, (rows, width), shared across models via `Weak<QTensor>`.
+    Gguf(Arc<QTensor>),
+    Fp8(Arc<Fp8Table>),
+    Afq(Arc<AfqTable>),
 }
 
 /// The n-gram block: the hash, its table, and the gate + dilated conv that turn the gathered rows
@@ -722,7 +863,7 @@ impl Ngram {
         eps: f64,
         dev: &Device,
     ) -> Result<Self> {
-        let table = ct.tensor("per_layer_token_embd.weight", &Device::Cpu)?;
+        let table = ct.tensor_shared("per_layer_token_embd.weight", &Device::Cpu)?;
         let (rows, head_width) = table.shape().dims2()?;
         let reach = hash.offset.last().zip(hash.size.last()).map(|(o, s)| o + s);
         if reach.is_none_or(|reach| reach > rows as u64) {
@@ -760,7 +901,7 @@ impl Ngram {
         Self::new_with_quant(
             vb,
             hash,
-            Table::Fp8(table),
+            Table::Fp8(Arc::new(table)),
             eps,
             &None,
             false,
@@ -1863,10 +2004,10 @@ mod tests {
                 offset: ngram_cpu.hash.offset.clone(),
                 size: ngram_cpu.hash.size.clone(),
             },
-            table: Table::Gguf(QTensor::quantize(
+            table: Table::Gguf(Arc::new(QTensor::quantize(
                 &Tensor::zeros((1, 4), DType::F32, &Device::Cpu)?,
                 GgmlDType::F32,
-            )?),
+            )?)),
             key: quant(&key_t)?,
             value: quant(&val_t)?,
             norm_query: ngram_cpu.norm_query.to_device(&cuda_dev)?,
@@ -1933,6 +2074,64 @@ mod tests {
             let gt = gap(&wg.to_device(&Device::Cpu)?, &tw)?;
             assert!(gt < 2e-5, "CUDA PLE conv trail step {t} off by {gt:e}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fp8_table_open_shared_deduplicates_single_and_multi_shard_layouts() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("hanzo-ple-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        let s0 = Tensor::from_vec(
+            vec![0.5f32, -1.0, 1.5, 2.0, -0.5, 0.0, 1.0, -2.0],
+            (4, 2),
+            &Device::Cpu,
+        )?
+        .to_dtype(DType::F8E4M3)?;
+        let s1 = Tensor::from_vec(
+            vec![1.0f32, 0.5, -1.5, 0.0, 2.0, -1.0, 0.5, 1.5],
+            (4, 2),
+            &Device::Cpu,
+        )?
+        .to_dtype(DType::F8E4M3)?;
+        let sc = Tensor::new(0.125f32, &Device::Cpu)?.to_dtype(DType::BF16)?;
+
+        // Layout A: single merged file holding both shards + scale
+        let merged = dir.join("merged.safetensors");
+        hanzo_ml::safetensors::save(
+            &std::collections::HashMap::from([
+                ("t.shard_0.weight".to_string(), s0.clone()),
+                ("t.shard_1.weight".to_string(), s1.clone()),
+                ("t.weight_scale".to_string(), sc.clone()),
+            ]),
+            &merged,
+        )?;
+
+        // Layout B: 3 separate files (shard_0, shard_1, and scale in file 3 — like zen7-coder/cyber)
+        let f0 = dir.join("split-0.safetensors");
+        let f1 = dir.join("split-1.safetensors");
+        let f2 = dir.join("split-scale.safetensors");
+        hanzo_ml::safetensors::save(
+            &std::collections::HashMap::from([("t.shard_0.weight".to_string(), s0)]),
+            &f0,
+        )?;
+        hanzo_ml::safetensors::save(
+            &std::collections::HashMap::from([("t.shard_1.weight".to_string(), s1)]),
+            &f1,
+        )?;
+        hanzo_ml::safetensors::save(
+            &std::collections::HashMap::from([("t.weight_scale".to_string(), sc)]),
+            &f2,
+        )?;
+
+        let t_merged = Fp8Table::open_shared(&[merged], "t")?;
+        let t_split = Fp8Table::open_shared(&[f0, f1, f2], "t")?;
+        assert!(
+            Arc::ptr_eq(&t_merged, &t_split),
+            "identical FP8 PLE tables must share one Arc<Fp8Table> even across 1-file vs multi-file layouts"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

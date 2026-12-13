@@ -156,7 +156,7 @@ impl Layer {
                 let Some((bits, group_size)) = qcfg.afq_at(&head0) else {
                     hanzo_ml::bail!("{head0} missing AFQ recipe");
                 };
-                Table::Afq(AfqTable::open(
+                Table::Afq(AfqTable::open_shared(
                     weights,
                     &table_prefix,
                     text.ngram_heads(),
@@ -164,7 +164,7 @@ impl Layer {
                     group_size,
                 )?)
             } else {
-                Table::Fp8(Fp8Table::open(weights, &table_prefix)?)
+                Table::Fp8(Fp8Table::open_shared(weights, &table_prefix)?)
             };
             Some(Ngram::new_with_quant(
                 &ple_vb,
@@ -1524,6 +1524,73 @@ impl crate::pipeline::NormalModel for ModelWeights {
     }
     fn config(&self) -> &crate::paged_attention::ModelConfigMetadata {
         self.meta.as_ref().expect("a safetensors zen6").inner()
+    }
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    fn supports_cuda_decode_graphs(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            crate::pipeline::cuda_graph::zen6_cuda_decode_graphs_enabled()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+    #[cfg(feature = "cuda")]
+    fn can_use_cuda_decode_graph(&self, seqlen_offsets: &[usize]) -> bool {
+        self.can_use_decode_graph(seqlen_offsets)
+    }
+    #[cfg(feature = "cuda")]
+    fn cuda_decode_graph_single_seq_only(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "cuda")]
+    fn active_recurrent_slot(&self) -> Option<usize> {
+        self.active_recurrent_slot()
+    }
+    #[cfg(feature = "cuda")]
+    fn memory_overlay_snapshot(&self) -> Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
+        self.memory_overlay_snapshot()
+    }
+    #[cfg(feature = "cuda")]
+    fn compute_decode_ngram_embed(
+        &self,
+        prior: &[Vec<u32>],
+        input_ids: &Tensor,
+        snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
+    ) -> Result<Option<Tensor>> {
+        Ok(Some(self.compute_decode_ngram_embed_pinned(
+            prior, input_ids, snapshot,
+        )?))
+    }
+    #[cfg(feature = "cuda")]
+    fn forward_decode_graph(
+        &self,
+        input_ids: &Tensor,
+        ngram_embed: Option<&Tensor>,
+        ctx: &mut crate::pipeline::ModelForwardContext<'_>,
+    ) -> Result<Tensor> {
+        if let Some(embed) = ngram_embed {
+            self.forward_decode_graph(
+                input_ids,
+                embed,
+                ctx.seqlen_offsets(),
+                ctx.context_lens_vec(),
+                ctx.paged_metadata(),
+            )
+        } else {
+            self.forward(
+                input_ids,
+                ctx.prior(),
+                ctx.seqlen_offsets(),
+                ctx.context_lens_vec(),
+                ctx.paged_metadata(),
+            )
+        }
+    }
+    #[cfg(feature = "cuda")]
+    fn advance_hybrid_seqlen_offset(&self, seqlen_offsets: &[usize]) {
+        self.advance_hybrid_seqlen_offset(seqlen_offsets);
     }
     fn model_config(&self) -> Arc<dyn crate::paged_attention::ModelConfigLike + Send + Sync> {
         Arc::new(self.meta.clone().expect("a safetensors zen6"))

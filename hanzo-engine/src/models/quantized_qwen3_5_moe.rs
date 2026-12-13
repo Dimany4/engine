@@ -650,7 +650,7 @@ pub(crate) enum Banks {
     /// Quantized stacked banks (NVFP4/AFQ experts), run through `gather_forward`.
     Quant([Arc<dyn QuantMethod>; 3]),
     /// Native Blackwell SM120/SM121 CUTLASS block-scaled NVFP4 fused MoE (`kernels/moe/nvfp4.cu`).
-    Nvfp4Fused(hanzo_quant::Nvfp4FusedExperts),
+    Nvfp4Fused(Arc<hanzo_quant::Nvfp4FusedExperts>),
 }
 
 pub(crate) struct FusedMoe {
@@ -765,13 +765,15 @@ impl FusedMoe {
             hanzo_quant::linear_no_bias(i, o, q, vb.pp(name))
         };
         let load_nvfp4_banks = |experts: &hanzo_quant::ShardedVarBuilder| -> Result<Banks> {
-            if let Some(fused) = hanzo_quant::Nvfp4FusedExperts::try_load(experts, e, h, ff, dtype)?
+            if let Some((fused, saved_bytes)) =
+                hanzo_quant::Nvfp4FusedExperts::try_load_shared(experts, e, h, ff, dtype)?
             {
+                let _ = saved_bytes;
                 return Ok(Banks::Nvfp4Fused(fused));
             }
             let bank =
                 |proj: &str, share: &[&str], n: usize, k: usize| -> Result<Arc<dyn QuantMethod>> {
-                    Ok(Arc::new(hanzo_quant::NVFP4Layer::experts(
+                    let (layer, saved_bytes) = hanzo_quant::NVFP4Layer::experts_shared(
                         experts.clone(),
                         proj,
                         share,
@@ -779,7 +781,9 @@ impl FusedMoe {
                         n,
                         k,
                         dtype,
-                    )?))
+                    )?;
+                    let _ = saved_bytes;
+                    Ok(layer)
                 };
             Ok(Banks::Quant([
                 bank("gate_proj", &["up_proj"], ff, h)?,

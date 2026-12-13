@@ -307,6 +307,10 @@ impl Loader for MultimodalLoader {
     ) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
         let _progress_guard = ProgressScopeGuard::new(silent);
         let config = std::fs::read_to_string(paths.get_config_filename())?;
+        let config = QuantizationConfigShim::merge_sibling_hf_quant_config(
+            paths.get_config_filename(),
+            config,
+        )?;
 
         if !self.inner.supports_paged_attention(&config) {
             paged_attn_config = None;

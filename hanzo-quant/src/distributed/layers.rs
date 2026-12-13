@@ -2309,6 +2309,7 @@ mod tests {
             QuantizedConfig::ModelOpt {
                 quant_algo: Some("MIXED_PRECISION".into()),
                 quantized_layers: HashMap::new(),
+                config_groups: HashMap::new(),
                 ignore: Vec::new(),
             }
         }

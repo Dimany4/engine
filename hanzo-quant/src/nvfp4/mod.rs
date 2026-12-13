@@ -55,6 +55,9 @@ enum Weight {
         /// The checkpoint's activation `input_scale`: when present the layer is W4A4 at every M,
         /// quantizing activations as the server does.
         input_scale: Option<f32>,
+        /// Pre-uploaded `[1]` F32 device tensor holding `input_scale * global` for the W4A4
+        /// non-CUTLASS fallback (eliminates a synchronous HtoD copy on every decode step).
+        w4a4_alpha: Option<Tensor>,
         /// Present when the device and the checkpoint both allow FP4 activations.
         #[cfg(has_nvfp4_cutlass_kernels)]
         blockscaled: Option<cutlass::Weights>,
@@ -173,7 +176,8 @@ fn log_nvfp4_backend_once(kind: &'static str, backend: &'static str, layout: Opt
 #[cfg(feature = "cuda")]
 fn cuda_sm_cap(dev: &hanzo_ml::CudaDevice) -> Option<(i32, i32)> {
     use hanzo_ml::cuda::cudarc::driver::sys::CUdevice_attribute as Attr;
-    let ctx = dev.cuda_stream().context();
+    let stream = dev.cuda_stream();
+    let ctx = stream.context();
     let major = ctx
         .attribute(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
         .ok()?;
@@ -234,6 +238,151 @@ fn log_cuda_sm_audit_once(dev: &hanzo_ml::CudaDevice) {
 /// Native Blackwell `sm_121a` CUTLASS block-scaled NVFP4 fused MoE experts (`kernels/moe/nvfp4.cu`),
 /// loaded directly from either ModelOpt or `compressed-tensors` checkpoints.
 #[derive(Debug)]
+/// Minimal zero-dependency SHA-256 (FIPS 180-4) used to content-address GPU NVFP4 expert banks
+/// across multi-model slots (e.g. `zen7`, `zen7-coder`, `zen7-cyber`) without adding crate deps.
+struct Sha256Mini {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256Mini {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let blk = self.buf;
+                Self::compress(&mut self.state, &blk);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let blk: [u8; 64] = data[..64].try_into().unwrap();
+            Self::compress(&mut self.state, &blk);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        if self.buf_len > 56 {
+            let pad = [0u8; 64];
+            self.update(&pad[..64 - self.buf_len]);
+        }
+        let pad = [0u8; 56];
+        self.update(&pad[..56 - self.buf_len]);
+        self.update(&bit_len.to_be_bytes());
+        let mut out = [0u8; 32];
+        for (i, w) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+        }
+        out
+    }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct Nvfp4ExpertBankKey {
+    device_key: String,
+    dtype_tag: u8,
+    experts: usize,
+    n: usize,
+    k: usize,
+    digest: [u8; 32],
+}
+
+fn dtype_tag(dt: DType) -> u8 {
+    match dt {
+        DType::BF16 => 1,
+        DType::F16 => 2,
+        DType::F32 => 3,
+        _ => 0,
+    }
+}
+
 pub struct Nvfp4FusedExperts {
     #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
     inner: crate::experts::nvfp4::Experts,
@@ -248,13 +397,16 @@ impl Nvfp4FusedExperts {
     /// Returns `Ok(None)` when the device is not `sm_121`, the binary lacks `sm_121a` CUTLASS
     /// kernels, shapes/dtype are unsupported, or gate/up global scales differ on any expert —
     /// allowing callers to fall back to stacked `NVFP4Layer::experts`.
-    pub fn try_load(
+    /// Load or reuse a content-addressed `Arc<Nvfp4FusedExperts>` bank across multiple models in
+    /// the same unified process (`zen7`, `zen7-coder`, `zen7-cyber`). Returns `(bank, saved_bytes)`
+    /// where `saved_bytes > 0` when an identical GPU bank was reused with zero new VRAM allocation.
+    pub fn try_load_shared(
         vb: &ShardedVarBuilder,
         experts: usize,
         hidden: usize,
         inter: usize,
         dtype: DType,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Option<(Arc<Self>, usize)>> {
         #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
         {
             let Device::Cuda(cuda_dev) = vb.device() else {
@@ -366,6 +518,51 @@ impl Nvfp4FusedExperts {
                 w2_sc_buf.extend(sc.flatten_all()?.to_vec1::<float8::F8E4M3>()?);
             }
 
+            // Content-address the assembled expert bank BEFORE GPU upload & CUTLASS scale swizzle
+            // so identical routed-expert layers across `zen7`, `zen7-coder`, `zen7-cyber` share
+            // ONE resident GPU bank via `Weak<Nvfp4FusedExperts>` (0 bytes extra VRAM).
+            use std::collections::HashMap;
+            use std::sync::Weak;
+            static FUSED_CACHE: OnceLock<
+                Mutex<HashMap<Nvfp4ExpertBankKey, Weak<Nvfp4FusedExperts>>>,
+            > = OnceLock::new();
+
+            let bank_bytes = w13_buf.len() + w13_sc_buf.len() + w2_buf.len() + w2_sc_buf.len();
+            let mut hasher = Sha256Mini::new();
+            hasher.update(&w13_buf);
+            let w13_sc_bytes: Vec<u8> = w13_sc_buf.iter().map(|v| v.to_bits()).collect();
+            hasher.update(&w13_sc_bytes);
+            hasher.update(&w2_buf);
+            let w2_sc_bytes: Vec<u8> = w2_sc_buf.iter().map(|v| v.to_bits()).collect();
+            hasher.update(&w2_sc_bytes);
+            for v in g13.iter().chain(&i13).chain(&g2).chain(&i2) {
+                hasher.update(&v.to_bits().to_le_bytes());
+            }
+            let key = Nvfp4ExpertBankKey {
+                device_key: format!("{:?}", dev.location()),
+                dtype_tag: dtype_tag(dtype),
+                experts,
+                n: inter,
+                k: hidden,
+                digest: hasher.finalize(),
+            };
+
+            let cache = FUSED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            {
+                let mut guard = cache
+                    .lock()
+                    .expect("nvfp4 fused expert bank cache poisoned");
+                if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+                    tracing::debug!(
+                        prefix = vb.prefix(),
+                        saved_mib = bank_bytes / (1024 * 1024),
+                        "NVFP4 fused expert bank dedup hit: reusing GPU weights"
+                    );
+                    return Ok(Some((existing, bank_bytes)));
+                }
+                guard.retain(|_, v| v.strong_count() > 0);
+            }
+
             let w13 = Tensor::from_vec(w13_buf, (experts, 2 * inter, hidden / 2), &Device::Cpu)?
                 .to_device(&dev)?;
             let w13_scale = Tensor::from_vec(
@@ -402,7 +599,15 @@ impl Nvfp4FusedExperts {
                 _ => "fused_moe_nvfp4_cutlass_sm121a",
             };
             log_nvfp4_backend_once("moe", backend, Some(layout));
-            Ok(Some(Self { inner }))
+            let arc = Arc::new(Self { inner });
+            let mut guard = cache
+                .lock()
+                .expect("nvfp4 fused expert bank cache poisoned");
+            if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+                return Ok(Some((existing, bank_bytes)));
+            }
+            guard.insert(key, Arc::downgrade(&arc));
+            Ok(Some((arc, 0)))
         }
         #[cfg(not(all(feature = "cuda", has_nvfp4_cutlass_kernels)))]
         {
@@ -414,6 +619,16 @@ impl Nvfp4FusedExperts {
             let _ = vb;
             Ok(None)
         }
+    }
+
+    pub fn try_load(
+        vb: &ShardedVarBuilder,
+        experts: usize,
+        hidden: usize,
+        inter: usize,
+        dtype: DType,
+    ) -> Result<Option<Arc<Self>>> {
+        Ok(Self::try_load_shared(vb, experts, hidden, inter, dtype)?.map(|(bank, _)| bank))
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -550,6 +765,10 @@ impl QuantMethod for NVFP4Layer {
                         }
                         None => None,
                     };
+                    let w4a4_alpha = match activation {
+                        Some(s) => Some(Tensor::new(&[s * global], weight.device())?),
+                        None => None,
+                    };
                     #[cfg(has_nvfp4_cutlass_kernels)]
                     let blockscaled = blockscaled_weights(
                         &weight,
@@ -569,6 +788,7 @@ impl QuantMethod for NVFP4Layer {
                             global,
                             dtype: dequant_dtype,
                             input_scale: activation,
+                            w4a4_alpha,
                             #[cfg(has_nvfp4_cutlass_kernels)]
                             blockscaled,
                         },
@@ -842,18 +1062,25 @@ impl NVFP4Layer {
             ..
         } = &self.weight
         {
-            if x.dim(0)? > DECODE_ROWS {
-                let out = cutlass::matmul(x, q, blockscaled)?;
-                return match &self.bias {
-                    Some(bias) => out.broadcast_add(bias),
-                    None => Ok(out),
-                };
-            }
+            // CUTLASS dispatches weight-first `DECODE_DP32` (`128x32x256`) for M <= 32 and
+            // cooperative `PREFILL` (`128x128x128`) for M > 32, keeping all M on Blackwell
+            // block-scaled FP4 tensor cores.
+            let out = cutlass::matmul(x, q, blockscaled)?;
+            return match &self.bias {
+                Some(bias) => out.broadcast_add(bias),
+                None => Ok(out),
+            };
         }
         let m = x.dim(0)?;
         let gs = 1.0 / input_scale;
         let (codes, scales) = crate::quantize::nvfp4(x, gs)?;
-        let alpha = Tensor::new(&[input_scale * global], x.device())?;
+        let alpha = match &self.weight {
+            Weight::Packed {
+                w4a4_alpha: Some(a),
+                ..
+            } => a.clone(),
+            _ => Tensor::new(&[input_scale * global], x.device())?,
+        };
         let ids = Tensor::zeros((m, 1), DType::U32, x.device())?;
         let out = ops::nvfp4_moe_gemm(
             &codes,
@@ -971,6 +1198,133 @@ impl NVFP4Layer {
         };
         log_nvfp4_backend_once("moe", layer.active_backend_name(), Some(layout));
         Ok(layer)
+    }
+
+    /// Content-addressed variant of [`Self::experts`]: shares a resident `Arc<NVFP4Layer>` across
+    /// models in the same unified process whenever the packed weights, block scales, and global
+    /// scales match bit-for-bit. Returns `(layer, dedup_saved_bytes)`.
+    pub fn experts_shared(
+        vb: ShardedVarBuilder,
+        proj: &str,
+        share: &[&str],
+        experts: usize,
+        n: usize,
+        k: usize,
+        dtype: DType,
+    ) -> Result<(Arc<Self>, usize)> {
+        use std::collections::HashMap;
+        use std::sync::Weak;
+
+        static STACKED_CACHE: OnceLock<Mutex<HashMap<Nvfp4ExpertBankKey, Weak<NVFP4Layer>>>> =
+            OnceLock::new();
+
+        let host = vb.clone().set_device(Device::Cpu);
+        let dev = vb.device().clone();
+        let layout = Nvfp4Layout::detect(&host.pp(0).pp(proj));
+        let w_key = layout.weight_key();
+        let wg_key = layout.weight_global_key();
+        let ig_key = layout.input_global_key();
+
+        let mut input_scale = 0f32;
+        let mut saw_input_scale = false;
+        for e in 0..experts {
+            for p in share.iter().chain(std::iter::once(&proj)) {
+                let pvb = host.pp(e).pp(*p);
+                if let Some(s) = read_global_multiplier(&pvb, layout, ig_key)? {
+                    saw_input_scale = true;
+                    input_scale = input_scale.max(s);
+                }
+            }
+        }
+        if !saw_input_scale {
+            if layout == Nvfp4Layout::CompressedTensors {
+                input_scale = 1.0;
+            } else {
+                hanzo_ml::bail!("{}: NVFP4 experts missing required `{ig_key}`", vb.prefix());
+            }
+        }
+        if input_scale <= 0.0 {
+            hanzo_ml::bail!("{}: NVFP4 experts need a positive input_scale", vb.prefix());
+        }
+        let mut global = Vec::with_capacity(experts);
+        let mut alpha = Vec::with_capacity(experts);
+        for e in 0..experts {
+            let pvb = host.pp(e).pp(proj);
+            let g = read_global_multiplier(&pvb, layout, wg_key)?.ok_or_else(|| {
+                hanzo_ml::Error::Msg(format!("{}.{e}.{proj}.{wg_key} missing", vb.prefix()))
+            })?;
+            global.push(g);
+            alpha.push(input_scale * g);
+        }
+
+        let mut q_buf: Vec<u8> = Vec::with_capacity(experts * n * (k / 2));
+        let mut sc_buf: Vec<float8::F8E4M3> =
+            Vec::with_capacity(experts * n * (k / NVFP4_BLOCK_SIZE));
+        for e in 0..experts {
+            let pvb = host.pp(e).pp(proj);
+            let qt = pvb.get_with_hints_dtype((n, k / 2), w_key, Default::default(), DType::U8)?;
+            q_buf.extend(qt.flatten_all()?.to_vec1::<u8>()?);
+            let st = pvb.get_with_hints_dtype(
+                (n, k / NVFP4_BLOCK_SIZE),
+                "weight_scale",
+                Default::default(),
+                DType::F8E4M3,
+            )?;
+            sc_buf.extend(st.flatten_all()?.to_vec1::<float8::F8E4M3>()?);
+        }
+
+        let bank_bytes = q_buf.len() + sc_buf.len();
+        let mut hasher = Sha256Mini::new();
+        hasher.update(&q_buf);
+        let sc_bytes: Vec<u8> = sc_buf.iter().map(|v| v.to_bits()).collect();
+        hasher.update(&sc_bytes);
+        hasher.update(&input_scale.to_bits().to_le_bytes());
+        for g in &global {
+            hasher.update(&g.to_bits().to_le_bytes());
+        }
+        let key = Nvfp4ExpertBankKey {
+            device_key: format!("{:?}", dev.location()),
+            dtype_tag: dtype_tag(dtype),
+            experts,
+            n,
+            k,
+            digest: hasher.finalize(),
+        };
+
+        let cache = STACKED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        {
+            let mut guard = cache
+                .lock()
+                .expect("nvfp4 stacked expert bank cache poisoned");
+            if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+                return Ok((existing, bank_bytes));
+            }
+            guard.retain(|_, v| v.strong_count() > 0);
+        }
+
+        let q = Tensor::from_vec(q_buf, (experts, n, k / 2), &Device::Cpu)?.to_device(&dev)?;
+        let scale = Tensor::from_vec(sc_buf, (experts, n, k / NVFP4_BLOCK_SIZE), &Device::Cpu)?
+            .to_device(&dev)?;
+        let layer = Arc::new(Self {
+            weight: Weight::Stacked {
+                q,
+                scale,
+                global: Tensor::from_vec(global, experts, &dev)?,
+                alpha: Tensor::from_vec(alpha, experts, &dev)?,
+                gs: 1.0 / input_scale,
+                dtype,
+            },
+            bias: None,
+        });
+        log_nvfp4_backend_once("moe", layer.active_backend_name(), Some(layout));
+        let mut guard = cache
+            .lock()
+            .expect("nvfp4 stacked expert bank cache poisoned");
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return Ok((existing, bank_bytes));
+        }
+        guard.insert(key, Arc::downgrade(&layer));
+        Ok((layer, 0))
     }
 
     /// Load an NVFP4 linear layer from the VarBuilder (ModelOpt or `compressed-tensors`).
@@ -1532,6 +1886,175 @@ mod tests {
             // the block-scaled tensor cores add one more summation order past decode sizes
             assert_within_ulp(&format!("m={m}"), &got, &want)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn experts_shared_deduplicates_identical_banks() -> Result<()> {
+        let e = 2usize;
+        let n = 16usize;
+        let k = 32usize;
+        let mut st = HashMap::new();
+        for i in 0..e {
+            let p = format!("experts.{i}.gate_proj");
+            let q_vals: Vec<u8> = (0..n * (k / 2))
+                .map(|j| ((j + i * 7) % 256) as u8)
+                .collect();
+            let s_vals: Vec<f32> = (0..n * (k / 16))
+                .map(|j| 0.01 * ((j % 5) + 1) as f32)
+                .collect();
+            st.insert(
+                format!("{p}.weight"),
+                Tensor::from_vec(q_vals, (n, k / 2), &Device::Cpu)?,
+            );
+            st.insert(
+                format!("{p}.weight_scale"),
+                Tensor::from_vec(s_vals, (n, k / 16), &Device::Cpu)?.to_dtype(DType::F8E4M3)?,
+            );
+            st.insert(
+                format!("{p}.weight_scale_2"),
+                Tensor::new(0.25f32, &Device::Cpu)?,
+            );
+            st.insert(
+                format!("{p}.input_scale"),
+                Tensor::new(0.5f32, &Device::Cpu)?,
+            );
+        }
+        let dir = std::env::temp_dir().join(format!("hanzo-nvfp4-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let f1 = dir.join("model_a.safetensors");
+        let f2 = dir.join("model_b.safetensors");
+        hanzo_ml::safetensors::save(&st, &f1)?;
+        hanzo_ml::safetensors::save(&st, &f2)?;
+        let vb1 = unsafe {
+            crate::ShardedSafeTensors::sharded(
+                &[&f1],
+                DType::BF16,
+                &Device::Cpu,
+                None,
+                Arc::new(|_| true),
+            )?
+        };
+        let vb2 = unsafe {
+            crate::ShardedSafeTensors::sharded(
+                &[&f2],
+                DType::BF16,
+                &Device::Cpu,
+                None,
+                Arc::new(|_| true),
+            )?
+        };
+        let (b1, saved1) =
+            NVFP4Layer::experts_shared(vb1.pp("experts"), "gate_proj", &[], e, n, k, DType::BF16)?;
+        let (b2, saved2) =
+            NVFP4Layer::experts_shared(vb2.pp("experts"), "gate_proj", &[], e, n, k, DType::BF16)?;
+        assert_eq!(saved1, 0);
+        assert!(
+            saved2 > 0,
+            "second identical bank must report deduplicated bytes"
+        );
+        assert!(
+            Arc::ptr_eq(&b1, &b2),
+            "second identical bank must reuse exact Arc<NVFP4Layer>"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
+    #[test]
+    fn fused_nvfp4_experts_dedup_and_reusable_workspace_on_blackwell() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let Device::Cuda(cuda_dev) = &dev else {
+            unreachable!()
+        };
+        if !cutlass::device_supported(cuda_dev) {
+            return Ok(());
+        }
+        let e = 4usize;
+        let h = 128usize;
+        let inter = 128usize;
+        let mut st = HashMap::new();
+        for i in 0..e {
+            for (proj, rows, cols) in [
+                ("gate_proj", inter, h),
+                ("up_proj", inter, h),
+                ("down_proj", h, inter),
+            ] {
+                let p = format!("experts.{i}.{proj}");
+                let q_vals: Vec<u8> = (0..rows * (cols / 2))
+                    .map(|j| ((j * 17 + i * 31 + rows) % 256) as u8)
+                    .collect();
+                let s_vals: Vec<f32> = (0..rows * (cols / 16))
+                    .map(|j| 0.01 * ((j % 7) + 1) as f32)
+                    .collect();
+                st.insert(
+                    format!("{p}.weight"),
+                    Tensor::from_vec(q_vals, (rows, cols / 2), &Device::Cpu)?,
+                );
+                st.insert(
+                    format!("{p}.weight_scale"),
+                    Tensor::from_vec(s_vals, (rows, cols / 16), &Device::Cpu)?
+                        .to_dtype(DType::F8E4M3)?,
+                );
+                st.insert(
+                    format!("{p}.weight_scale_2"),
+                    Tensor::new(0.25f32, &Device::Cpu)?,
+                );
+                st.insert(
+                    format!("{p}.input_scale"),
+                    Tensor::new(0.5f32, &Device::Cpu)?,
+                );
+            }
+        }
+        let dir =
+            std::env::temp_dir().join(format!("hanzo-nvfp4-fused-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let f1 = dir.join("m1.safetensors");
+        let f2 = dir.join("m2.safetensors");
+        hanzo_ml::safetensors::save(&st, &f1)?;
+        hanzo_ml::safetensors::save(&st, &f2)?;
+        let vb1 = unsafe {
+            crate::ShardedSafeTensors::sharded(&[&f1], DType::BF16, &dev, None, Arc::new(|_| true))?
+        };
+        let vb2 = unsafe {
+            crate::ShardedSafeTensors::sharded(&[&f2], DType::BF16, &dev, None, Arc::new(|_| true))?
+        };
+        let (bank1, saved1) =
+            Nvfp4FusedExperts::try_load_shared(&vb1.pp("experts"), e, h, inter, DType::BF16)?
+                .expect("Blackwell SM12x must load Nvfp4FusedExperts");
+        let (bank2, saved2) =
+            Nvfp4FusedExperts::try_load_shared(&vb2.pp("experts"), e, h, inter, DType::BF16)?
+                .expect("Blackwell SM12x must reuse Nvfp4FusedExperts");
+        assert_eq!(saved1, 0);
+        assert!(
+            saved2 > 0,
+            "second model must deduplicate GPU fused expert bank"
+        );
+        assert!(
+            Arc::ptr_eq(&bank1, &bank2),
+            "must share exact Arc<Nvfp4FusedExperts>"
+        );
+
+        // Run multiple forward passes (m=1 decode and m=8 prefill) to exercise reusable workspace cache.
+        for m in [1usize, 8, 1] {
+            let x = Tensor::randn(0f32, 0.5f32, (m, h), &dev)?.to_dtype(DType::BF16)?;
+            let ids = Tensor::from_vec(vec![0u32, 2u32].repeat(m), (m, 2), &dev)?;
+            let weights = Tensor::from_vec(vec![0.6f32, 0.4f32].repeat(m), (m, 2), &dev)?;
+            let y1 = bank1.forward(&x, &ids, &weights, None)?;
+            let y2 = bank2.forward(&x, &ids, &weights, None)?;
+            let diff = (y1.to_dtype(DType::F32)? - y2.to_dtype(DType::F32)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert_eq!(
+                diff, 0.0,
+                "shared fused bank outputs must be bit-identical (m={m})"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

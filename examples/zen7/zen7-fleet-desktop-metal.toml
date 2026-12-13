@@ -1,0 +1,48 @@
+# Unified single-process Zen 7 4-model fleet for Hanzo Desktop (Apple Silicon Metal).
+# Main session runs zen7 / zen7-coder / zen7-cyber while sub-agents run zen7-mini concurrently
+# with zero reload lag, sharing one mmap'd PLE table (`AfqTable::open_shared` / `Fp8Table::open_shared`
+# / `Content::tensor_shared`) and per-model isolated prefix caches.
+#
+# Launch:
+#   hanzo-engine from-config -f examples/zen7/zen7-fleet-desktop-metal.toml
+
+command = "serve"
+default_model_id = "zen7"
+
+[global]
+token_source = "none"
+
+[server]
+host = "127.0.0.1"
+port = 36900
+no_ui = false
+no_advertise = true
+
+[runtime]
+max_seqs = 4
+prefix_cache_n = 16
+
+[paged_attn]
+mode = "on"
+context_len = 65536
+cache_type = "auto"
+
+[[models]]
+kind = "text"
+alias = "zen7"
+model_id = "zenlm/zen7-35b-a3b-mlx-4bit"
+
+[[models]]
+kind = "text"
+alias = "zen7-mini"
+model_id = "zenlm/zen7-mini-35b-a3b-mlx-4bit"
+
+[[models]]
+kind = "text"
+alias = "zen7-coder"
+model_id = "zenlm/zen7-coder-35b-a3b-mlx-4bit"
+
+[[models]]
+kind = "text"
+alias = "zen7-cyber"
+model_id = "zenlm/zen7-cyber-35b-a3b-mlx-4bit"

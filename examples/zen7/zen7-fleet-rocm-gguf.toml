@@ -1,0 +1,51 @@
+# Unified single-process Zen 7 4-model fleet for AMD Strix Halo ROCm (gfx1151, 128 GiB unified).
+#
+# Launch:
+#   hanzo-engine from-config -f examples/zen7/zen7-fleet-rocm-gguf.toml
+#
+# Memory sharing (automatic inside one process):
+#   - 20 GiB `Zen7-35B-A3B-PLE-Q8_0.gguf` (`per_layer_token_embd.weight`) loaded ONCE via
+#     `Content::tensor_shared` across all 4 variants (saves 60 GiB host RAM).
+#   - Deduplicated unified-memory admission credits shared `(dev, ino)` shards cleanly.
+#   - Per-model isolated paged KV & prefix caches (`prefix_cache_n = 16`).
+
+command = "serve"
+default_model_id = "zen7"
+
+[global]
+token_source = "none"
+
+[server]
+host = "0.0.0.0"
+port = 36900
+no_ui = true
+no_advertise = true
+
+[runtime]
+max_seqs = 4
+prefix_cache_n = 16
+
+[paged_attn]
+mode = "on"
+context_len = 131072
+cache_type = "f8e4m3"
+
+[[models]]
+kind = "text"
+alias = "zen7"
+model_id = "/data/models/zen7-35b-a3b"
+tokenizer = "/data/models/zen7-35b-a3b/tokenizer-compat/tokenizer.json"
+chat_template = "/data/models/zen7-35b-a3b/tokenizer-compat/chat_template.jinja"
+[models.format]
+format = "gguf"
+quantized_file = "Zen7-35B-A3B-Q4_K_M.gguf;Zen7-35B-A3B-PLE-Q8_0.gguf"
+
+[[models]]
+kind = "text"
+alias = "zen7-mini"
+model_id = "/data/models/zen7-mini-35b-a3b-gguf"
+tokenizer = "/data/models/zen7-35b-a3b/tokenizer-compat/tokenizer.json"
+chat_template = "/data/models/zen7-35b-a3b/tokenizer-compat/chat_template.jinja"
+[models.format]
+format = "gguf"
+quantized_file = "Zen7-Mini-35B-A3B-PQ2_0.gguf;Zen7-35B-A3B-PLE-Q8_0.gguf"

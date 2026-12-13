@@ -39,6 +39,10 @@ pub fn compiled_arch_name() -> &'static str {
 const DTYPE_BF16: i32 = 0;
 const DTYPE_F16: i32 = 1;
 const KERNEL_PREFILL: i32 = 0;
+const KERNEL_DECODE_DP32: i32 = 1;
+/// Decode tile (`128x32x256`, weight-first persistent) wins up to M = 32; larger batches switch to
+/// the `128x128x128` cooperative prefill tile.
+const DECODE_DP32_MAX_ROWS: usize = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -168,22 +172,25 @@ pub fn shape_supported(n: usize, k: usize) -> bool {
 
 /// Prepared once per (device, dtype): sets the kernel's shared-memory attribute
 /// and reports the SM count the scheduler needs.
-fn context_for(dev: &CudaDevice, dtype: DType) -> Result<Context> {
-    static PREPARED: OnceLock<Mutex<Vec<(i32, i32, Context)>>> = OnceLock::new();
+fn context_for(dev: &CudaDevice, dtype: DType, kernel: i32) -> Result<Context> {
+    static PREPARED: OnceLock<Mutex<Vec<(i32, i32, i32, Context)>>> = OnceLock::new();
     let cache = PREPARED.get_or_init(|| Mutex::new(Vec::new()));
     let device = dev.cuda_stream().context().ordinal() as i32;
     let code = dtype_code(dtype)?;
 
     let mut guard = cache.lock().expect("NVFP4 context cache poisoned");
-    if let Some((_, _, context)) = guard.iter().find(|(d, t, _)| *d == device && *t == code) {
+    if let Some((_, _, _, context)) = guard
+        .iter()
+        .find(|(d, t, k, _)| *d == device && *t == code && *k == kernel)
+    {
         return Ok(*context);
     }
     let mut resources = Resources::default();
     check(
-        unsafe { hanzo_nvfp4_prepare(device, code, KERNEL_PREFILL, &mut resources) },
+        unsafe { hanzo_nvfp4_prepare(device, code, kernel, &mut resources) },
         "prepare",
     )?;
-    guard.push((device, code, resources.context));
+    guard.push((device, code, kernel, resources.context));
     Ok(resources.context)
 }
 
@@ -279,10 +286,17 @@ pub fn matmul(input: &Tensor, weight: &Tensor, weights: &Weights) -> Result<Tens
     }
     let n = weights.n;
 
-    let context = context_for(&dev, weights.dtype)?;
+    let kernel = if m <= DECODE_DP32_MAX_ROWS {
+        KERNEL_DECODE_DP32
+    } else {
+        KERNEL_PREFILL
+    };
+    let context = context_for(&dev, weights.dtype, kernel)?;
     let cu_stream = dev.cuda_stream().cu_stream() as *mut c_void;
 
-    let a_packed = dev.alloc_zeros::<u8>(m * k / 2)?;
+    // `nvfp4_quantize_activations_*` overwrites every byte of `a_packed`, so avoid a redundant
+    // cuMemset; `a_scale` must arrive zeroed because padded scale rows are left untouched.
+    let a_packed = unsafe { dev.alloc::<u8>(m * k / 2) }?;
     let a_scale_bytes = unsafe { nvfp4_quantize_scale_bytes(m as i32, k as i32) };
     let a_scale = dev.alloc_zeros::<u8>(a_scale_bytes)?;
 
@@ -363,12 +377,20 @@ pub fn matmul(input: &Tensor, weight: &Tensor, weights: &Weights) -> Result<Tens
         unsafe { hanzo_nvfp4_workspace_size(&context, &shape, &mut workspace_bytes) },
         "workspace size",
     )?;
-    let workspace = dev.alloc_zeros::<u8>(workspace_bytes.max(1))?;
-    let (work_ptr, _work_guard) = slice_ptr(&workspace, 0);
+    let workspace = if workspace_bytes > 0 {
+        Some(unsafe { dev.alloc::<u8>(workspace_bytes) }?)
+    } else {
+        None
+    };
+    let work_binding = workspace.as_ref().map(|w| slice_ptr(w, 0));
+    let work_ptr = work_binding
+        .as_ref()
+        .map_or(std::ptr::null_mut(), |(ptr, _)| *ptr as *mut c_void);
 
     macro_rules! run {
         ($ty:ty) => {{
-            let output = dev.alloc_zeros::<$ty>(m * n)?;
+            // CUTLASS epilogue (beta = 0) writes every output element; skip cuMemset.
+            let output = unsafe { dev.alloc::<$ty>(m * n) }?;
             {
                 let (o_ptr, _o_guard) = slice_ptr(&output, 0);
                 let launch = Launch {
@@ -381,11 +403,7 @@ pub fn matmul(input: &Tensor, weight: &Tensor, weights: &Weights) -> Result<Tens
                     weight_global: wg_ptr as *const f32,
                     activation_global: ag_ptr as *const f32,
                     output: o_ptr as *mut c_void,
-                    workspace: if workspace_bytes == 0 {
-                        std::ptr::null_mut()
-                    } else {
-                        work_ptr as *mut c_void
-                    },
+                    workspace: work_ptr,
                     workspace_bytes,
                     stream: cu_stream,
                 };
@@ -519,7 +537,7 @@ mod tests {
         for (n, k) in [(64usize, 128usize), (512, 5120), (256, 17408)] {
             let (q, s, dense) = packed_weights(n, k, &dev)?;
             let weights = Weights::new(&s, GLOBAL, 1.0, n, k, DType::BF16)?;
-            for m in [17usize, 64, 512] {
+            for m in [1usize, 2, 4, 17, 32, 64, 512] {
                 let x_cpu = Tensor::from_vec(lossless_activations(m, k), (m, k), &Device::Cpu)?;
                 let want: Vec<f32> = x_cpu.matmul(&dense)?.flatten_all()?.to_vec1()?;
                 let x = x_cpu.to_device(&dev)?.to_dtype(DType::BF16)?;

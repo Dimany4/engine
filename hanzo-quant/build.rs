@@ -19,28 +19,19 @@ fn cuda_version_from_build_system() -> (usize, usize) {
     let release_section = version_line.split(", ").nth(1).unwrap();
     let version_number = release_section.split(' ').nth(1).unwrap();
 
-    match version_number {
-        "13.4" => (13, 4),
-        "13.3" => (13, 3),
-        "13.2" => (13, 2),
-        "13.1" => (13, 1),
-        "13.0" => (13, 0),
-        "12.9" => (12, 9),
-        "12.8" => (12, 8),
-        "12.6" => (12, 6),
-        "12.5" => (12, 5),
-        "12.4" => (12, 4),
-        "12.3" => (12, 3),
-        "12.2" => (12, 2),
-        "12.1" => (12, 1),
-        "12.0" => (12, 0),
-        "11.8" => (11, 8),
-        "11.7" => (11, 7),
-        "11.6" => (11, 6),
-        "11.5" => (11, 5),
-        "11.4" => (11, 4),
-        v => panic!("Unsupported cuda toolkit version: `{v}`. Please raise a github issue."),
+    let mut parts = version_number.split('.');
+    let major: usize = parts
+        .next()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("Unsupported cuda toolkit version: `{version_number}`"));
+    let minor: usize = parts
+        .next()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("Unsupported cuda toolkit version: `{version_number}`"));
+    if major < 11 || (major == 11 && minor < 4) {
+        panic!("Unsupported cuda toolkit version: `{version_number}`. Minimum supported is 11.4.");
     }
+    (major, minor)
 }
 
 /// CUTLASS commit carrying the sm_120 block-scaled and blockwise collectives
@@ -225,6 +216,11 @@ fn main() -> Result<(), String> {
 
         let nvfp4_sm12x = cutlass_nvfp4_sm12x_arch(cuda_major, cuda_minor, compute_cap, &target);
         if let Some((arch_flag, sm_cfg, sm_minor)) = nvfp4_sm12x {
+            let sm_minor_define = match sm_minor {
+                0 => "-DHANZO_NVFP4_TARGET_SM_MINOR=0",
+                1 => "-DHANZO_NVFP4_TARGET_SM_MINOR=1",
+                other => panic!("unexpected SM12x minor version: {other}"),
+            };
             let mut nvfp4_builder = cudaforge::KernelBuilder::new()
                 .source_files([
                     "kernels/nvfp4_cutlass/nvfp4_cutlass.cu",
@@ -238,7 +234,7 @@ fn main() -> Result<(), String> {
                 .compute_cap_arch(arch_flag)
                 .arg("-std=c++17")
                 .arg("-O3")
-                .arg(format!("-DHANZO_NVFP4_TARGET_SM_MINOR={sm_minor}"))
+                .arg(sm_minor_define)
                 .arg("-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
                 .arg("--expt-relaxed-constexpr")
                 .arg("--expt-extended-lambda")

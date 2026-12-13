@@ -82,6 +82,10 @@ pub enum ModelKind {
 pub struct ModelEntry {
     pub kind: ModelKind,
     pub model_id: String,
+    /// Optional public API name exposed via `/v1/models` (e.g. `"zen7"`, `"zen7-mini"`,
+    /// `"zen7-coder"`, `"zen7-cyber"` when `model_id` is a local directory or HF repo).
+    #[serde(default, alias = "served_name")]
+    pub alias: Option<String>,
     #[serde(default)]
     pub tokenizer: Option<PathBuf>,
     #[serde(default)]

@@ -89,6 +89,53 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn supports_metal_decode_graphs(&self) -> bool {
         self.supports_cuda_decode_graphs()
     }
+    /// Dynamic per-step eligibility check for CUDA decode graphs (e.g. hybrid recurrent/QSA
+    /// models such as Zen6 / Qwen4Moe NVFP4 skip group-close boundary steps).
+    #[cfg(feature = "cuda")]
+    fn can_use_cuda_decode_graph(&self, _seqlen_offsets: &[usize]) -> bool {
+        true
+    }
+    /// Whether CUDA decode graph capture/replay is restricted to batch size 1.
+    #[cfg(feature = "cuda")]
+    fn cuda_decode_graph_single_seq_only(&self) -> bool {
+        false
+    }
+    /// Active recurrent/hybrid state slot index folded into the CUDA decode graph key.
+    #[cfg(feature = "cuda")]
+    fn active_recurrent_slot(&self) -> Option<usize> {
+        None
+    }
+    /// Optional immutable memory overlay snapshot pinned for the decode step.
+    #[cfg(feature = "cuda")]
+    fn memory_overlay_snapshot(
+        &self,
+    ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
+        Ok(None)
+    }
+    /// Optional host-computed PLE n-gram embedding staged outside CUDA graph capture/replay.
+    #[cfg(feature = "cuda")]
+    fn compute_decode_ngram_embed(
+        &self,
+        _prior: &[Vec<u32>],
+        _input_ids: &Tensor,
+        _snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
+    ) -> hanzo_ml::Result<Option<Tensor>> {
+        Ok(None)
+    }
+    /// Single-token decode forward for CUDA graph capture/warmup with optional precomputed
+    /// `ngram_embed` tensor. Defaults to [`Self::forward`].
+    #[cfg(feature = "cuda")]
+    fn forward_decode_graph(
+        &self,
+        input_ids: &Tensor,
+        _ngram_embed: Option<&Tensor>,
+        ctx: &mut ModelForwardContext<'_>,
+    ) -> hanzo_ml::Result<Tensor> {
+        self.forward(input_ids, ctx)
+    }
+    /// Advances host-tracked recurrent metadata after a captured CUDA decode graph replays.
+    #[cfg(feature = "cuda")]
+    fn advance_hybrid_seqlen_offset(&self, _seqlen_offsets: &[usize]) {}
     fn model_config(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
         Arc::new(self.config().clone())
     }

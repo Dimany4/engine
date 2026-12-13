@@ -451,6 +451,62 @@ impl QuantizationConfigShim {
         }
     }
 
+    /// Merge NVIDIA ModelOpt's sibling `hf_quant_config.json` into `config.json` in memory when
+    /// `config.json` omits `quantization_config`/`quantization`.
+    ///
+    /// Official NVIDIA ModelOpt NVFP4 checkpoints (e.g. `nvidia/Llama-3.3-70B-Instruct-NVFP4`)
+    /// often store their quantization recipe only in `hf_quant_config.json` (`producer.name =
+    /// "modelopt"`, `quantization = { quant_algo, quantized_layers, exclude_modules, ... }`).
+    pub fn merge_sibling_hf_quant_config(
+        config_path: &std::path::Path,
+        config: String,
+    ) -> Result<String> {
+        let Some(parent) = config_path.parent() else {
+            return Ok(config);
+        };
+        let hf_quant_path = parent.join("hf_quant_config.json");
+        if !hf_quant_path.is_file() {
+            return Ok(config);
+        }
+        let mut root: serde_json::Value = serde_json::from_str(&config)?;
+        let Some(obj) = root.as_object_mut() else {
+            return Ok(config);
+        };
+        if obj.get("quantization_config").is_some_and(|v| !v.is_null())
+            || obj.get("quantization").is_some_and(|v| !v.is_null())
+        {
+            return Ok(config);
+        }
+        let raw_hf = std::fs::read_to_string(&hf_quant_path)?;
+        let hf_val: serde_json::Value = serde_json::from_str(&raw_hf)?;
+        let producer_is_modelopt = hf_val
+            .get("producer")
+            .and_then(|p| p.get("name"))
+            .and_then(|n| n.as_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("modelopt"));
+        let Some(mut quant_obj) = hf_val
+            .get("quantization")
+            .and_then(|q| q.as_object())
+            .cloned()
+        else {
+            return Ok(config);
+        };
+        if producer_is_modelopt && !quant_obj.contains_key("quant_method") {
+            quant_obj.insert(
+                "quant_method".to_string(),
+                serde_json::Value::String("modelopt".to_string()),
+            );
+        }
+        if !quant_obj.contains_key("quant_method") {
+            return Ok(config);
+        }
+        obj.insert(
+            "quantization_config".to_string(),
+            serde_json::Value::Object(quant_obj),
+        );
+        Ok(serde_json::to_string(&root)?)
+    }
+
     /// Refuse in-situ quantization (`--isq`) over a pre-quantized NVFP4 checkpoint (`modelopt` or
     /// `compressed-tensors`) so users receive an explicit error rather than silently dequantizing
     /// or re-quantizing NVFP4 weights.
@@ -604,4 +660,44 @@ pub trait Loader: Send + Sync {
 
     fn get_id(&self) -> String;
     fn get_kind(&self) -> ModelKind;
+}
+
+#[cfg(test)]
+mod hf_quant_config_tests {
+    use super::QuantizationConfigShim;
+
+    #[test]
+    fn merges_sibling_modelopt_hf_quant_config_when_config_json_omits_it() {
+        let dir = std::env::temp_dir().join(format!("hanzo-hf-quant-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let base_cfg = r#"{"model_type":"llama","hidden_size":4096}"#;
+        std::fs::write(&cfg_path, base_cfg).unwrap();
+        std::fs::write(
+            dir.join("hf_quant_config.json"),
+            r#"{
+                "producer": {"name": "modelopt", "version": "0.48.0"},
+                "quantization": {
+                    "quant_algo": "NVFP4",
+                    "exclude_modules": ["lm_head"]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let merged =
+            QuantizationConfigShim::merge_sibling_hf_quant_config(&cfg_path, base_cfg.to_string())
+                .unwrap();
+        let err =
+            QuantizationConfigShim::reject_isq_for_nvfp4(&merged, Some(hanzo_quant::IsqType::Q4K))
+                .expect_err("merged NVFP4 config must reject --isq");
+        assert!(err.to_string().contains("modelopt"));
+        assert_eq!(
+            QuantizationConfigShim::get_quant_config_pack_factor(&merged, hanzo_ml::DType::BF16)
+                .unwrap(),
+            4
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

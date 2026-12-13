@@ -352,6 +352,8 @@ pub enum QuantizedConfig {
     ModelOpt {
         quant_algo: Option<String>,
         quantized_layers: std::collections::HashMap<String, ModelOptLayerConfig>,
+        #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+        config_groups: std::collections::HashMap<String, CompressedTensorsGroup>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ignore: Vec<String>,
     },
@@ -591,6 +593,7 @@ impl QuantizedConfig {
             Self::ModelOpt {
                 quant_algo,
                 quantized_layers,
+                config_groups,
                 ..
             } => {
                 quant_algo
@@ -600,6 +603,12 @@ impl QuantizedConfig {
                         l.quant_algo
                             .as_deref()
                             .is_some_and(|a| a.eq_ignore_ascii_case("NVFP4"))
+                    })
+                    || config_groups.values().any(|g| {
+                        matches!(
+                            compressed_tensors_group_scheme(g, None),
+                            ModuleQuantScheme::Nvfp4 { .. }
+                        )
                     })
             }
             Self::CompressedTensors {
@@ -658,6 +667,7 @@ impl QuantizedConfig {
             Self::ModelOpt {
                 quant_algo,
                 quantized_layers,
+                config_groups,
                 ignore,
             } => {
                 if ignore
@@ -688,7 +698,29 @@ impl QuantizedConfig {
                         _ => ModuleQuantScheme::Other,
                     });
                 }
-                if quantized_layers.is_empty() {
+                // ModelOpt 0.48.0+ mixed-precision configs may also express per-layer targets via
+                // `config_groups` (with or without a populated `quantized_layers` map).
+                if !config_groups.is_empty() {
+                    let mut linear_fallback: Option<&CompressedTensorsGroup> = None;
+                    for group in config_groups.values() {
+                        for target in &group.targets {
+                            if target == "Linear" {
+                                if linear_fallback.is_none() {
+                                    linear_fallback = Some(group);
+                                }
+                            } else if matches_module_pattern(target, module_path)
+                                || module_path.starts_with(&format!("{target}."))
+                                || module_path.contains(&format!(".{target}."))
+                            {
+                                return Some(compressed_tensors_group_scheme(group, None));
+                            }
+                        }
+                    }
+                    if let Some(group) = linear_fallback {
+                        return Some(compressed_tensors_group_scheme(group, None));
+                    }
+                }
+                if quantized_layers.is_empty() && config_groups.is_empty() {
                     return Some(match quant_algo.as_deref() {
                         Some("NVFP4") => ModuleQuantScheme::Nvfp4 { group_size: 16 },
                         Some("FP8") => ModuleQuantScheme::Fp8,
@@ -772,6 +804,7 @@ struct RawConfig {
     format: Option<String>,
     quantization_status: Option<String>,
     config_groups: Option<std::collections::HashMap<String, CompressedTensorsGroup>>,
+    #[serde(alias = "exclude_modules")]
     ignore: Option<Vec<String>>,
     bits: Option<usize>,
     group_size: Option<usize>,
@@ -837,6 +870,7 @@ impl<'de> Deserialize<'de> for QuantizedConfig {
                 Ok(QuantizedConfig::ModelOpt {
                     quant_algo: raw.quant_algo,
                     quantized_layers: raw.quantized_layers.unwrap_or_default(),
+                    config_groups: raw.config_groups.unwrap_or_default(),
                     ignore: raw.ignore.unwrap_or_default(),
                 })
             }
@@ -2671,6 +2705,44 @@ mod afq_recipe_tests {
             i190.resolve_module_scheme("mtp.layers.0.mlp.gate_proj"),
             Some(ModuleQuantScheme::Unquantized)
         );
+    }
+
+    #[test]
+    fn modelopt_048_config_groups_and_exclude_modules_parse_and_route() {
+        // ModelOpt 0.48.0 checkpoint with config_groups and exclude_modules (no quantized_layers)
+        let json = r#"{
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "config_groups": {
+                "group_0": {
+                    "weights": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16},
+                    "input_activations": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16},
+                    "targets": ["model.language_model.layers.0.mlp.experts"]
+                },
+                "group_1": {
+                    "weights": {"dynamic": false, "num_bits": 8, "type": "float"},
+                    "targets": ["model.language_model.layers.1.ple.ple_embedding.ngram_embedding"]
+                }
+            },
+            "exclude_modules": ["lm_head", "model.language_model.layers.0.linear_attn*"]
+        }"#;
+        let cfg: QuantizedConfig = serde_json::from_str(json).expect("modelopt 0.48 config_groups");
+        assert!(cfg.is_nvfp4());
+        assert_eq!(
+            cfg.resolve_module_scheme("model.language_model.layers.0.mlp.experts.7.gate_proj"),
+            Some(ModuleQuantScheme::Nvfp4 { group_size: 16 })
+        );
+        assert_eq!(
+            cfg.resolve_module_scheme(
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+            ),
+            Some(ModuleQuantScheme::Fp8)
+        );
+        assert_eq!(
+            cfg.resolve_module_scheme("model.language_model.layers.0.linear_attn.in_proj_qkv"),
+            Some(ModuleQuantScheme::Unquantized)
+        );
+        assert!(cfg.is_module_ignored("lm_head"));
     }
 
     #[test]
