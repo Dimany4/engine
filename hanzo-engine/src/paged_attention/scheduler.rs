@@ -210,6 +210,12 @@ impl PagedAttentionScheduler {
     }
 
     pub fn schedule(&mut self, logger: &IntervalLogger) -> PagedAttentionSchedulerOutput {
+        // Reap any finished or errored sequences left in `self.running` (e.g. when a
+        // pipeline forward error sets `SequenceState::Error` and `continue`s `'lp` before
+        // the end-of-loop cleanup). Without this, the completion loop below would overwrite
+        // `SequenceState::Error` back to `RunningCompletion` and retry the failed request
+        // indefinitely.
+        self.free_finished_sequence_groups();
         // Everything scheduled by the previous call has run its forward since.
         self.admitted.clear();
         let mut scheduled: VecDeque<Arc<Mutex<Sequence>>> = VecDeque::new();
@@ -860,5 +866,33 @@ mod continuous_batching_tests {
             n,
             "no sequence lost: running + waiting conserves the full set"
         );
+    }
+
+    /// Regression test for the infinite-retry engine bug: when a forward error marks a
+    /// running sequence `SequenceState::Error` and jumps back to `'lp` before end-of-loop
+    /// cleanup, the very next `schedule()` must reap it instead of overwriting `Error` back
+    /// to `RunningCompletion` and re-dispatching the failed request forever.
+    #[test]
+    fn errored_sequence_is_reaped_not_resurrected_on_next_schedule() {
+        let mut sched = scheduler(4, 16);
+        let (tx, _rx) = channel::<Response>(1);
+
+        prefill_each(&mut sched, &[BLOCK_SIZE], &tx);
+        assert_eq!(sched.running_len(), 1);
+
+        // Simulate `handle_pipeline_forward_error!` setting `SequenceState::Error` + `continue 'lp`.
+        {
+            let seq = sched.running.front().unwrap().clone();
+            get_mut_arcmutex!(seq).set_state(SequenceState::Error);
+        }
+
+        let out = sched.schedule(&logger());
+        assert!(
+            out.scheduled.is_empty(),
+            "errored sequence must NOT be rescheduled (got {} scheduled)",
+            out.scheduled.len()
+        );
+        assert_eq!(sched.running_len(), 0, "errored sequence must be reaped");
+        assert_eq!(sched.waiting_len(), 0);
     }
 }
