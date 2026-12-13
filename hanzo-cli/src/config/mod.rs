@@ -160,10 +160,12 @@ fn validate_config(config: &CliConfig) -> Result<()> {
     }
 
     if let Some(default_id) = default_model_id {
-        let has_model = models.iter().any(|model| model.model_id == *default_id);
+        let has_model = models.iter().any(|model| {
+            model.model_id == *default_id || model.alias.as_deref() == Some(default_id.as_str())
+        });
         if !has_model {
             anyhow::bail!(
-                "default_model_id '{}' does not match any model_id in [[models]]",
+                "default_model_id '{}' does not match any model_id or alias in [[models]]",
                 default_id
             );
         }
@@ -292,5 +294,54 @@ mod tests {
             cfg.sandbox.network.is_none(),
             "network is left to the profile"
         );
+    }
+
+    #[test]
+    fn multi_model_zen7_gguf_toml_parses_with_alias_default_and_no_xlora_order() {
+        let toml_text = r#"
+command = "serve"
+default_model_id = "zen7"
+
+[server]
+host = "0.0.0.0"
+port = 1234
+
+[[models]]
+kind = "text"
+alias = "zen7"
+model_id = "/data/models/zen7-gguf"
+format = { format = "gguf", quantized_file = "Zen7-35B-A3B-Q4_K_M.gguf;Zen7-35B-A3B-PLE-Q8_0.gguf", tok_model_id = "/data/models/zen7-gguf" }
+
+[[models]]
+kind = "text"
+alias = "zen7-coder"
+model_id = "/data/models/zen7-gguf"
+format = { format = "gguf", quantized_file = "Zen7-35B-A3B-Q4_K_M.gguf;Zen7-35B-A3B-PLE-Q8_0.gguf", tok_model_id = "/data/models/zen7-gguf" }
+adapter = { lora = "/data/adapters/zen7-coder" }
+
+[[models]]
+kind = "text"
+alias = "zen7-cyber"
+model_id = "/data/models/zen7-gguf"
+format = { format = "gguf", quantized_file = "Zen7-35B-A3B-Q4_K_M.gguf;Zen7-35B-A3B-PLE-Q8_0.gguf", tok_model_id = "/data/models/zen7-gguf" }
+adapter = { lora = "/data/adapters/zen7-cyber" }
+
+[[models]]
+kind = "text"
+alias = "zen7-mini"
+model_id = "/data/models/zen7-mini-gguf"
+format = { format = "gguf", quantized_file = "Zen7-Mini-35B-A3B-PQ2_0.gguf;Zen7-35B-A3B-PLE-Q8_0.gguf", tok_model_id = "/data/models/zen7-gguf" }
+"#;
+        let parsed: CliConfig = toml::from_str(toml_text).expect("TOML must parse");
+        validate_config(&parsed).expect("default_model_id matching alias 'zen7' must validate");
+        let CliConfig::Serve(cfg) = parsed else {
+            panic!("expected serve config");
+        };
+        assert_eq!(cfg.models.len(), 4);
+        assert_eq!(
+            cfg.models[1].adapter.lora.as_deref(),
+            Some("/data/adapters/zen7-coder")
+        );
+        assert!(cfg.models[1].adapter.xlora_order.is_none());
     }
 }

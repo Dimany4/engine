@@ -93,6 +93,21 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn recurrence(&self) -> Option<crate::recurrence::Limits> {
         None
     }
+    /// Registers a per-expert SwitchLinear MoE LoRA adapter on this model.
+    fn register_switch_linear_adapter(
+        &mut self,
+        _spec: crate::models::zen7_adapters::SwitchLinearAdapterSpec,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("This model does not support SwitchLinear MoE LoRA adapters")
+    }
+    fn set_default_switch_linear_adapter(&mut self, _sku: String) {}
+    fn has_switch_linear_adapter(&self, _sku: &str) -> bool {
+        false
+    }
+    #[allow(dead_code)]
+    fn has_default_switch_linear_adapter(&self) -> bool {
+        false
+    }
     /// Dynamic per-step eligibility check for CUDA decode graphs (e.g. hybrid recurrent/QSA
     /// models such as Zen 7 NVFP4 skip group-close boundary steps).
     #[cfg(feature = "cuda")]
@@ -161,6 +176,9 @@ pub struct NormalLoadingMetadata {
     pub multi_progress: Arc<MultiProgress>,
     // Optional Matryoshka Transformer slicing configuration
     pub matformer_slicing_config: Option<MatformerSliceConfig>,
+    /// Layers covered by SwitchLinear MoE LoRA adapters so NVFP4 models keep 3-bank `Banks::Quant`
+    /// on adapted layers while keeping `Banks::Nvfp4Fused` on unadapted layers.
+    pub switch_linear_adapter_layers: Vec<std::ops::RangeInclusive<usize>>,
 }
 
 pub trait NormalModelLoader: IsqModelLoader + Send + Sync + DeviceMappedModelLoader {
@@ -6121,14 +6139,17 @@ impl NormalModelLoader for Zen6Loader {
     ) -> Result<Box<dyn NormalModel + Send + Sync>> {
         let cfg = Self::cfg(config)?;
         let dtype = vb.dtype();
-        Ok(Box::new(models::quantized_zen6::ModelWeights::new(
-            &cfg,
-            vb,
-            &normal_loading_metadata.weights,
-            normal_loading_metadata.mapper,
-            attention_mechanism,
-            dtype,
-        )?))
+        Ok(Box::new(
+            models::quantized_zen6::ModelWeights::new_with_adapter_layers(
+                &cfg,
+                vb,
+                &normal_loading_metadata.weights,
+                normal_loading_metadata.mapper,
+                attention_mechanism,
+                dtype,
+                &normal_loading_metadata.switch_linear_adapter_layers,
+            )?,
+        ))
     }
     fn load_xlora(
         &self,

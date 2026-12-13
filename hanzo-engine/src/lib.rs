@@ -604,6 +604,9 @@ pub struct Hanzo {
     default_engine_id: RwLock<Option<String>>,
     /// Alternate IDs that resolve to primary model IDs.
     model_aliases: RwLock<HashMap<String, String>>,
+    /// Adapter-backed virtual model SKUs (`"zen7-coder"`, `"zen7-cyber"`) routed to one shared
+    /// resident base model engine (`"zen7"`).
+    adapter_models: RwLock<HashMap<String, String>>,
     log: Option<String>,
     id: String,
     creation_time: u64,
@@ -1359,6 +1362,7 @@ impl Hanzo {
             reloading_models: RwLock::new(HashSet::new()),
             default_engine_id: RwLock::new(Some(id.clone())),
             model_aliases: RwLock::new(alias_map),
+            adapter_models: RwLock::new(HashMap::new()),
             log,
             id,
             creation_time: SystemTime::now()
@@ -1627,6 +1631,15 @@ impl Hanzo {
     }
 
     fn resolve_alias(&self, model_id: &str) -> Result<String, Error> {
+        {
+            let adapters = self
+                .adapter_models
+                .read()
+                .map_err(|_| Error::SenderPoisoned)?;
+            if let Some(base_id) = adapters.get(model_id) {
+                return Ok(base_id.clone());
+            }
+        }
         let aliases = self
             .model_aliases
             .read()
@@ -1636,6 +1649,51 @@ impl Hanzo {
         } else {
             Ok(model_id.to_string())
         }
+    }
+
+    /// Register a lightweight per-expert SwitchLinear MoE LoRA adapter SKU (e.g. `"zen7-coder"`,
+    /// `"zen7-cyber"`) onto an already-loaded base model engine (`"zen7"`), sharing ONE copy of
+    /// the base weights, PLE table, and KV cache.
+    pub async fn register_adapter_model(
+        &self,
+        sku: impl Into<String>,
+        base_model_id: &str,
+        spec: crate::models::zen7_adapters::SwitchLinearAdapterSpec,
+    ) -> Result<(), String> {
+        let sku = sku.into();
+        let resolved_base = self
+            .resolve_alias(base_model_id)
+            .map_err(|e| e.to_string())?;
+        let pipeline = {
+            let engines = self
+                .engines
+                .read()
+                .map_err(|_| "Failed to acquire read lock on engines")?;
+            if engines.contains_key(&sku) {
+                return Err(format!(
+                    "Adapter SKU '{sku}' conflicts with a loaded model ID"
+                ));
+            }
+            let inst = engines
+                .get(&resolved_base)
+                .ok_or_else(|| format!("Base model '{resolved_base}' not found"))?;
+            inst.reboot_state.pipeline.clone()
+        };
+
+        pipeline
+            .lock()
+            .await
+            .register_switch_linear_adapter(spec)
+            .map_err(|e| {
+                format!("Failed to attach SwitchLinear adapter '{sku}' onto '{resolved_base}': {e}")
+            })?;
+
+        let mut adapters = self
+            .adapter_models
+            .write()
+            .map_err(|_| "Failed to acquire write lock on adapter_models")?;
+        adapters.insert(sku, resolved_base);
+        Ok(())
     }
 
     fn resolve_alias_or_default(&self, model_id: Option<&str>) -> Result<String, Error> {
@@ -1920,12 +1978,19 @@ impl Hanzo {
             drop(default_lock);
             drop(engines);
 
-            // Remove any aliases pointing to the removed model
+            // Remove any aliases or adapter SKUs pointing to the removed model
             let mut aliases = self
                 .model_aliases
                 .write()
                 .map_err(|_| "Failed to acquire write lock on model_aliases")?;
             aliases.retain(|_, target| target != &resolved_model_id);
+            drop(aliases);
+
+            let mut adapters = self
+                .adapter_models
+                .write()
+                .map_err(|_| "Failed to acquire write lock on adapter_models")?;
+            adapters.retain(|_, target| target != &resolved_model_id);
 
             Ok(())
         } else {
@@ -1933,13 +1998,25 @@ impl Hanzo {
         }
     }
 
-    /// List all available model IDs
+    /// List all available model IDs (including adapter-backed SKUs sharing a resident base)
     pub fn list_models(&self) -> Result<Vec<String>, String> {
         let engines = self
             .engines
             .read()
             .map_err(|_| "Failed to acquire read lock on engines")?;
-        Ok(engines.keys().cloned().collect())
+        let mut ids: Vec<String> = engines.keys().cloned().collect();
+        drop(engines);
+
+        let adapters = self
+            .adapter_models
+            .read()
+            .map_err(|_| "Failed to acquire read lock on adapter_models")?;
+        for sku in adapters.keys() {
+            if !ids.contains(sku) {
+                ids.push(sku.clone());
+            }
+        }
+        Ok(ids)
     }
 
     /// Get the current default model ID
@@ -2455,6 +2532,23 @@ impl Hanzo {
             // Skip if already in reloading
             if !result.iter().any(|(id, _)| id == model_id) {
                 result.push((model_id.clone(), ModelStatus::Unloaded));
+            }
+        }
+        drop(unloaded);
+
+        // Include SwitchLinear adapter-backed SKUs inheriting their base model's live status
+        let adapters = self
+            .adapter_models
+            .read()
+            .map_err(|_| Error::EnginePoisoned)?;
+        for (sku, base_id) in adapters.iter() {
+            if !result.iter().any(|(id, _)| id == sku) {
+                let status = result
+                    .iter()
+                    .find(|(id, _)| id == base_id)
+                    .map(|(_, st)| *st)
+                    .unwrap_or(ModelStatus::Loaded);
+                result.push((sku.clone(), status));
             }
         }
 

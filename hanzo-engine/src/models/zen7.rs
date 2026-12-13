@@ -23,9 +23,10 @@ pub use crate::models::quantized_zen6::ModelWeights as Zen7ModelWeights;
 #[allow(unused_imports)]
 pub(crate) use crate::models::zen6::{Config as Zen7Config, TextConfig as Zen7TextConfig};
 pub use crate::models::zen7_adapters::{
-    compute_canonical_base_sha256, read_adapter_parent_base_sha256, AdapterLineageError,
-    AdapterPin, LazyAdapterPool, LoadedSwitchLinearAdapter, SwitchLinearAdapterRegistry,
-    SwitchLinearAdapterSpec, SwitchLinearExpertDelta, SwitchLinearProjection,
+    compute_canonical_base_sha256, is_switch_linear_adapter_path, read_adapter_parent_base_sha256,
+    resolve_switch_linear_safetensors_file, AdapterLineageError, AdapterPin, LazyAdapterPool,
+    LoadedSwitchLinearAdapter, SwitchLinearAdapterRegistry, SwitchLinearAdapterSpec,
+    SwitchLinearExpertDelta, SwitchLinearProjection,
 };
 pub use hanzo_ml::ple_ngram::{
     Int4Group64Row, ModeBankRegistry, ModeMemoryBank, ModeNamespace, ModeVerificationReport,

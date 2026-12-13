@@ -27,6 +27,7 @@ pub struct LoaderBuilder {
     chat_template: Option<String>,
     jinja_explicit: Option<String>,
     lsa: Option<crate::attention::LsaConfig>,
+    switch_linear_adapter_layers: Vec<std::ops::RangeInclusive<usize>>,
 }
 
 impl LoaderBuilder {
@@ -37,6 +38,7 @@ impl LoaderBuilder {
             chat_template: None,
             jinja_explicit: None,
             lsa: None,
+            switch_linear_adapter_layers: Vec::new(),
         }
     }
 
@@ -61,6 +63,16 @@ impl LoaderBuilder {
     /// Optionally configure Latent Sparse Attention (D-LSA / N-LSA).
     pub fn with_lsa_optional(mut self, lsa: Option<crate::attention::LsaConfig>) -> Self {
         self.lsa = lsa;
+        self
+    }
+
+    /// Layers covered by SwitchLinear MoE LoRA adapters attached to this base model so NVFP4
+    /// keeps 3-bank `Banks::Quant` on adapted layers while keeping `Banks::Nvfp4Fused` elsewhere.
+    pub fn with_switch_linear_adapter_layers(
+        mut self,
+        layers: Vec<std::ops::RangeInclusive<usize>>,
+    ) -> Self {
+        self.switch_linear_adapter_layers = layers;
         self
     }
 
@@ -291,6 +303,7 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
             args.no_kv_cache,
             args.jinja_explicit,
         )
+        .with_switch_linear_adapter_layers(args.switch_linear_adapter_layers)
         .build(arch)?,
         ModelSelected::Run {
             model_id,
@@ -361,7 +374,8 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
                 model_id,
                 args.no_kv_cache,
                 args.jinja_explicit,
-            );
+            )
+            .with_switch_linear_adapter_layers(args.switch_linear_adapter_layers);
             let builder = if let Some(ref path) = hf_cache_path {
                 builder.hf_cache_path(path.clone())
             } else {
@@ -496,36 +510,54 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
             max_seq_len: _,
             max_batch_size: _,
             hf_cache_path,
-        } => NormalLoaderBuilder::new(
-            NormalSpecificConfig {
-                topology: Topology::from_option_path(topology)?,
-                organization: Default::default(),
-                write_uqff,
-                from_uqff: from_uqff.map(|x| {
-                    x.split(UQFF_MULTI_FILE_DELIMITER)
-                        .map(PathBuf::from_str)
-                        .map(|x| x.unwrap())
-                        .collect::<Vec<_>>()
-                }),
-                imatrix: None,
-                calibration_file: None,
-                hf_cache_path,
-                matformer_config_path: None,
-                matformer_slice_name: None,
-            },
-            args.chat_template,
-            tokenizer_json,
-            model_id,
-            args.no_kv_cache,
-            args.jinja_explicit,
-        )
-        .with_lora(
-            adapter_model_id
-                .split(MULTI_LORA_DELIMITER)
-                .map(ToString::to_string)
-                .collect(),
-        )
-        .build(arch)?,
+        } => {
+            let mut builder = NormalLoaderBuilder::new(
+                NormalSpecificConfig {
+                    topology: Topology::from_option_path(topology)?,
+                    organization: Default::default(),
+                    write_uqff,
+                    from_uqff: from_uqff.map(|x| {
+                        x.split(UQFF_MULTI_FILE_DELIMITER)
+                            .map(PathBuf::from_str)
+                            .map(|x| x.unwrap())
+                            .collect::<Vec<_>>()
+                    }),
+                    imatrix: None,
+                    calibration_file: None,
+                    hf_cache_path,
+                    matformer_config_path: None,
+                    matformer_slice_name: None,
+                },
+                args.chat_template,
+                tokenizer_json,
+                model_id.clone(),
+                args.no_kv_cache,
+                args.jinja_explicit,
+            );
+            let adapter_path = std::path::Path::new(&adapter_model_id);
+            if !adapter_model_id.contains(MULTI_LORA_DELIMITER)
+                && crate::models::zen7_adapters::is_switch_linear_adapter_path(adapter_path)
+            {
+                let mut layers = args.switch_linear_adapter_layers;
+                let sku = model_id.as_deref().unwrap_or(&adapter_model_id).to_string();
+                let spec = crate::models::zen7_adapters::SwitchLinearAdapterSpec::from_path(
+                    sku,
+                    adapter_path,
+                )?;
+                layers.push(spec.layers);
+                builder = builder
+                    .with_switch_linear_adapter(adapter_model_id)
+                    .with_switch_linear_adapter_layers(layers);
+            } else {
+                builder = builder.with_lora(
+                    adapter_model_id
+                        .split(MULTI_LORA_DELIMITER)
+                        .map(ToString::to_string)
+                        .collect(),
+                );
+            }
+            builder.build(arch)?
+        }
         ModelSelected::GGUF {
             tok_model_id,
             quantized_model_id,
@@ -591,29 +623,39 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
             order,
             topology,
             ..
-        } => GGUFLoaderBuilder::new(
-            args.chat_template,
-            tok_model_id,
-            quantized_model_id,
-            quantized_filename
-                .split(GGUF_MULTI_FILE_DELIMITER)
-                .map(ToOwned::to_owned)
-                .collect::<Vec<_>>(),
-            GGUFSpecificConfig {
-                topology: Topology::from_option_path(topology)?,
-                rope_yarn_factor: None,
-            },
-            args.no_kv_cache,
-            args.jinja_explicit,
-        )
-        .with_lora(
-            adapters_model_id,
-            serde_json::from_reader(
-                File::open(order.clone())
-                    .unwrap_or_else(|_| panic!("Could not load ordering file at {order}")),
-            )?,
-        )
-        .build(),
+        } => {
+            let builder = GGUFLoaderBuilder::new(
+                args.chat_template,
+                tok_model_id,
+                quantized_model_id,
+                quantized_filename
+                    .split(GGUF_MULTI_FILE_DELIMITER)
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>(),
+                GGUFSpecificConfig {
+                    topology: Topology::from_option_path(topology)?,
+                    rope_yarn_factor: None,
+                },
+                args.no_kv_cache,
+                args.jinja_explicit,
+            );
+            if order.trim().is_empty() {
+                // Per-expert BF16 SwitchLinear MoE LoRA (`adapters.safetensors`): no legacy
+                // `xlora_order` JSON required; routes through `SwitchLinearAdapterRegistry`.
+                builder
+                    .with_switch_linear_adapter(adapters_model_id)
+                    .build()
+            } else {
+                builder
+                    .with_lora(
+                        adapters_model_id,
+                        serde_json::from_reader(File::open(order.clone()).unwrap_or_else(|_| {
+                            panic!("Could not load ordering file at {order}")
+                        }))?,
+                    )
+                    .build()
+            }
+        }
         ModelSelected::GGML {
             tok_model_id,
             tokenizer_json,
@@ -731,4 +773,51 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
         }
     };
     Ok(loader)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lora_gguf_empty_order_routes_to_switch_linear_without_xlora_order() {
+        let model = ModelSelected::LoraGGUF {
+            tok_model_id: Some("/models/zen7".to_string()),
+            quantized_model_id: "/models/zen7".to_string(),
+            quantized_filename: "zen7-35b-a3b-Q4_K_M.gguf".to_string(),
+            adapters_model_id: "/models/zen7-coder-adapter".to_string(),
+            order: String::new(),
+            topology: None,
+            max_seq_len: 131072,
+            max_batch_size: 16,
+            dtype: crate::ModelDType::Auto,
+        };
+        let loader = LoaderBuilder::new(model).build().expect(
+            "LoraGGUF with empty order must route to SwitchLinear without opening xlora_order",
+        );
+        assert!(matches!(
+            loader.get_kind(),
+            crate::ModelKind::GgufQuantized { .. }
+        ));
+    }
+
+    #[test]
+    fn lora_gguf_non_empty_order_preserves_legacy_xlora_order_path() {
+        let model = ModelSelected::LoraGGUF {
+            tok_model_id: Some("/models/base".to_string()),
+            quantized_model_id: "/models/base".to_string(),
+            quantized_filename: "base.gguf".to_string(),
+            adapters_model_id: "/models/lora".to_string(),
+            order: "/nonexistent/legacy-xlora-order.json".to_string(),
+            topology: None,
+            max_seq_len: 4096,
+            max_batch_size: 4,
+            dtype: crate::ModelDType::Auto,
+        };
+        let panicked = std::panic::catch_unwind(|| LoaderBuilder::new(model).build());
+        assert!(
+            panicked.is_err(),
+            "non-empty `order` must still attempt to open the legacy xlora_order JSON file"
+        );
+    }
 }

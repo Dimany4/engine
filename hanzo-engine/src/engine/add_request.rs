@@ -764,23 +764,38 @@ impl Engine {
             };
             seq.set_memory_scope(memory_scope);
 
-            let pinned_memory_snapshot = {
+            let (pinned_memory_snapshot, active_adapter_sku) = {
                 let pipeline = get_mut_arcmutex!(self.pipeline);
-                pipeline.memory_overlay_snapshot().ok().flatten()
+                let snap = pipeline.memory_overlay_snapshot().ok().flatten();
+                let sku = request
+                    .model_id
+                    .as_deref()
+                    .filter(|id| pipeline.has_switch_linear_adapter(id))
+                    .map(str::to_string);
+                (snap, sku)
             };
             let memory_salt_tag = pinned_memory_snapshot
                 .as_ref()
                 .and_then(|snap| snap.cache_salt_tag(seq.memory_scope()));
             seq.set_memory_snapshot(pinned_memory_snapshot);
             seq.set_passes(passes);
-            // A prefix block holds the KV of the passes that wrote it, so only equal pass counts share.
+            seq.set_adapter_sku(active_adapter_sku.clone());
+            // A prefix block holds the KV of the passes and SwitchLinear adapter that wrote it,
+            // so only equal pass counts and equal adapter SKUs share prefix/KV/recurrent cache.
             let salt =
                 crate::memory::combine_cache_salt(request.cache_salt.clone(), memory_salt_tag);
-            seq.set_cache_salt(if passes > 1 {
+            let salt = if passes > 1 {
                 crate::memory::combine_cache_salt(salt, Some(format!("passes:{passes}")))
             } else {
                 salt
-            });
+            };
+            let salt = if let Some(ref sku) = active_adapter_sku {
+                let norm = crate::models::zen7_adapters::normalize_adapter_sku(sku);
+                crate::memory::combine_cache_salt(salt, Some(format!("switch_adapter:{norm}")))
+            } else {
+                salt
+            };
+            seq.set_cache_salt(salt);
             if let Some(params) = animation_params {
                 seq.set_animation_params(params);
             }

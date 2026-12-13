@@ -995,9 +995,21 @@ impl ServerBuilder {
             anyhow::bail!("No models configured for multi-model mode");
         }
 
+        // Order unadapted base models before SwitchLinear adapter entries referencing the same
+        // base weights, so `zen7-coder` / `zen7-cyber` always attach onto the shared `zen7`
+        // backbone with 0 duplicate base weights, PLE, or KV cache.
+        self.models = order_models_bases_first(self.models);
+        let adapter_layers_by_base = collect_switch_linear_adapter_layers(&self.models);
+
         // Use the first model as the base configuration
         let first_model = &self.models[0];
         let model = first_model.model.clone();
+        let first_base_key = base_model_key(&model);
+        let first_adapter_layers = first_base_key
+            .as_ref()
+            .and_then(|k| adapter_layers_by_base.get(k))
+            .cloned()
+            .unwrap_or_default();
 
         let tgt_non_granular_index = get_tgt_non_granular_index(&model);
         let dtype = get_model_dtype(&model)?;
@@ -1014,7 +1026,7 @@ impl ServerBuilder {
         };
 
         // Create the first model's pipeline
-        let loader: Box<dyn Loader> = LoaderBuilder::new(model)
+        let loader: Box<dyn Loader> = LoaderBuilder::new(model.clone())
             .with_no_kv_cache(self.no_kv_cache)
             .with_chat_template(
                 first_model
@@ -1029,6 +1041,7 @@ impl ServerBuilder {
                     .or(self.jinja_explicit.clone()),
             )
             .with_lsa_optional(self.lsa.clone())
+            .with_switch_linear_adapter_layers(first_adapter_layers)
             .build()?;
 
         hanzo_instance_info(&*loader);
@@ -1180,18 +1193,73 @@ impl ServerBuilder {
             }
         }
 
+        let mut loaded_bases: HashMap<BaseModelKey, String> = HashMap::new();
+        if switch_linear_adapter_path(&model).is_none() {
+            if let Some(key) = first_base_key {
+                loaded_bases.insert(key, first_primary_id.clone());
+            }
+        }
+
         // Load additional models
         for model_config in self.models.iter().skip(1) {
+            let model = model_config.model.clone();
+            let base_key = base_model_key(&model);
+            if let (Some(ref key), Some(adapter_path)) =
+                (&base_key, switch_linear_adapter_path(&model))
+            {
+                if let Some(base_primary_id) = loaded_bases.get(key) {
+                    let primary_id = model_config
+                        .alias
+                        .clone()
+                        .unwrap_or_else(|| model_config.model_id.clone());
+                    if !registered_ids.insert(primary_id.clone()) {
+                        anyhow::bail!(
+                            "Model ID conflict: '{}' is already registered (config key: {}).",
+                            primary_id,
+                            model_config.model_id
+                        );
+                    }
+                    let spec = hanzo_engine::zen7::SwitchLinearAdapterSpec::from_path(
+                        primary_id.clone(),
+                        adapter_path,
+                    )?;
+                    let adapter_bytes = std::fs::metadata(&spec.safetensors_path)
+                        .map(|m| m.len() as usize)
+                        .unwrap_or(0);
+                    let _adapter_guard = hanzo_engine::memory_admission::admit_adapter_bytes(
+                        &device,
+                        &primary_id,
+                        adapter_bytes,
+                    )?;
+                    hanzo
+                        .register_adapter_model(primary_id.clone(), base_primary_id, spec)
+                        .await
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    info!(
+                        "SwitchLinear adapter `{}` attached onto shared base `{}` ({:.2} MiB; 0 duplicate base/PLE/KV bytes)",
+                        primary_id,
+                        base_primary_id,
+                        adapter_bytes as f64 / (1024.0 * 1024.0),
+                    );
+                    loaded_model_ids.push(primary_id);
+                    continue;
+                }
+            }
+
             info!(
                 "Loading additional model from config key: {}",
                 model_config.model_id
             );
 
-            let model = model_config.model.clone();
             let dtype = get_model_dtype(&model)?;
             let auto_device_map_params = get_auto_device_map_params(&model)?;
+            let adapter_layers = base_key
+                .as_ref()
+                .and_then(|k| adapter_layers_by_base.get(k))
+                .cloned()
+                .unwrap_or_default();
 
-            let loader: Box<dyn Loader> = LoaderBuilder::new(model)
+            let loader: Box<dyn Loader> = LoaderBuilder::new(model.clone())
                 .with_no_kv_cache(self.no_kv_cache)
                 .with_chat_template(
                     model_config
@@ -1206,6 +1274,7 @@ impl ServerBuilder {
                         .or(self.jinja_explicit.clone()),
                 )
                 .with_lsa_optional(self.lsa.clone())
+                .with_switch_linear_adapter_layers(adapter_layers)
                 .build()?;
 
             let mapper = init_mapper(
@@ -1297,6 +1366,11 @@ impl ServerBuilder {
                     "Model `{}` registered successfully (pipeline: `{}`; config key: {})",
                     primary_id, pipeline_name, model_config.model_id
                 );
+            }
+            if switch_linear_adapter_path(&model).is_none() {
+                if let Some(key) = base_key {
+                    loaded_bases.insert(key, primary_id.clone());
+                }
             }
             loaded_model_ids.push(primary_id);
         }
@@ -1744,5 +1818,221 @@ pub fn get_search_embedding_model(
         Some(search_embedding_model.unwrap_or_default())
     } else {
         None
+    }
+}
+
+/// Canonical identity of a base checkpoint shared by SwitchLinear MoE LoRA adapters in
+/// multi-model serving (`zen7` + `zen7-coder` + `zen7-cyber`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum BaseModelKey {
+    Gguf {
+        quantized_model_id: String,
+        quantized_filename: String,
+    },
+    Normal {
+        model_id: String,
+    },
+}
+
+fn base_model_key(model: &ModelSelected) -> Option<BaseModelKey> {
+    match model {
+        ModelSelected::GGUF {
+            quantized_model_id,
+            quantized_filename,
+            ..
+        } => Some(BaseModelKey::Gguf {
+            quantized_model_id: quantized_model_id.clone(),
+            quantized_filename: quantized_filename.clone(),
+        }),
+        ModelSelected::LoraGGUF {
+            quantized_model_id,
+            quantized_filename,
+            order,
+            ..
+        } if order.trim().is_empty() => Some(BaseModelKey::Gguf {
+            quantized_model_id: quantized_model_id.clone(),
+            quantized_filename: quantized_filename.clone(),
+        }),
+        ModelSelected::Plain { model_id, .. } | ModelSelected::Run { model_id, .. } => {
+            Some(BaseModelKey::Normal {
+                model_id: model_id.clone(),
+            })
+        }
+        ModelSelected::Lora {
+            model_id: Some(model_id),
+            adapter_model_id,
+            ..
+        } if hanzo_engine::zen7::is_switch_linear_adapter_path(std::path::Path::new(
+            adapter_model_id,
+        )) =>
+        {
+            Some(BaseModelKey::Normal {
+                model_id: model_id.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn switch_linear_adapter_path(model: &ModelSelected) -> Option<&str> {
+    match model {
+        ModelSelected::LoraGGUF {
+            adapters_model_id,
+            order,
+            ..
+        } if order.trim().is_empty() && !adapters_model_id.trim().is_empty() => {
+            Some(adapters_model_id.as_str())
+        }
+        ModelSelected::Lora {
+            adapter_model_id, ..
+        } if hanzo_engine::zen7::is_switch_linear_adapter_path(std::path::Path::new(
+            adapter_model_id,
+        )) =>
+        {
+            Some(adapter_model_id.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Ensures unadapted base models load before any SwitchLinear adapter entry targeting the exact
+/// same [`BaseModelKey`], while preserving the relative order of base models.
+fn order_models_bases_first(models: Vec<ModelConfig>) -> Vec<ModelConfig> {
+    let base_keys: HashSet<BaseModelKey> = models
+        .iter()
+        .filter(|m| switch_linear_adapter_path(&m.model).is_none())
+        .filter_map(|m| base_model_key(&m.model))
+        .collect();
+    let mut bases = Vec::with_capacity(models.len());
+    let mut dependent_adapters = Vec::new();
+    for m in models {
+        let is_dependent_adapter = switch_linear_adapter_path(&m.model).is_some()
+            && base_model_key(&m.model).is_some_and(|k| base_keys.contains(&k));
+        if is_dependent_adapter {
+            dependent_adapters.push(m);
+        } else {
+            bases.push(m);
+        }
+    }
+    bases.extend(dependent_adapters);
+    bases
+}
+
+fn collect_switch_linear_adapter_layers(
+    models: &[ModelConfig],
+) -> HashMap<BaseModelKey, Vec<std::ops::RangeInclusive<usize>>> {
+    let mut map: HashMap<BaseModelKey, Vec<std::ops::RangeInclusive<usize>>> = HashMap::new();
+    for m in models {
+        let (Some(key), Some(path)) = (
+            base_model_key(&m.model),
+            switch_linear_adapter_path(&m.model),
+        ) else {
+            continue;
+        };
+        let sku = m.alias.as_deref().unwrap_or(&m.model_id);
+        if let Ok(spec) = hanzo_engine::zen7::SwitchLinearAdapterSpec::from_path(sku, path) {
+            map.entry(key).or_default().push(spec.layers);
+        }
+    }
+    map
+}
+
+#[cfg(test)]
+mod switch_linear_multi_model_tests {
+    use super::*;
+    use hanzo_engine::ModelDType;
+
+    fn gguf_base(alias: &str, dir: &str, files: &str) -> ModelConfig {
+        ModelConfig::new(
+            alias.to_string(),
+            ModelSelected::GGUF {
+                tok_model_id: Some(dir.to_string()),
+                quantized_model_id: dir.to_string(),
+                quantized_filename: files.to_string(),
+                dtype: ModelDType::Auto,
+                topology: None,
+                rope_yarn_factor: None,
+                max_seq_len: 4096,
+                max_batch_size: 16,
+            },
+        )
+        .with_alias(alias.to_string())
+    }
+
+    fn gguf_adapter(alias: &str, dir: &str, files: &str, adapter_path: &str) -> ModelConfig {
+        ModelConfig::new(
+            alias.to_string(),
+            ModelSelected::LoraGGUF {
+                tok_model_id: Some(dir.to_string()),
+                quantized_model_id: dir.to_string(),
+                quantized_filename: files.to_string(),
+                adapters_model_id: adapter_path.to_string(),
+                order: String::new(),
+                dtype: ModelDType::Auto,
+                topology: None,
+                max_seq_len: 4096,
+                max_batch_size: 16,
+            },
+        )
+        .with_alias(alias.to_string())
+    }
+
+    #[test]
+    fn four_model_gguf_groups_adapters_onto_shared_base_even_when_listed_first() {
+        let dir = "/data/models/zen7-gguf";
+        let files = "Zen7-35B-A3B-Q4_K_M.gguf;Zen7-35B-A3B-PLE-Q8_0.gguf";
+        let mini_files = "Zen7-Mini-35B-A3B-PQ2_0.gguf;Zen7-35B-A3B-PLE-Q8_0.gguf";
+
+        // Intentionally put coder before zen7 base to verify base-first ordering.
+        let ordered = order_models_bases_first(vec![
+            gguf_adapter("zen7-coder", dir, files, "/data/adapters/coder"),
+            gguf_base("zen7", dir, files),
+            gguf_adapter("zen7-cyber", dir, files, "/data/adapters/cyber"),
+            gguf_base("zen7-mini", "/data/models/zen7-mini-gguf", mini_files),
+        ]);
+        let aliases: Vec<&str> = ordered
+            .iter()
+            .map(|m| m.alias.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            aliases,
+            vec!["zen7", "zen7-mini", "zen7-coder", "zen7-cyber"]
+        );
+
+        // zen7, zen7-coder, and zen7-cyber share the exact same BaseModelKey; zen7-mini differs.
+        let k_base = base_model_key(&ordered[0].model).unwrap();
+        let k_mini = base_model_key(&ordered[1].model).unwrap();
+        let k_coder = base_model_key(&ordered[2].model).unwrap();
+        let k_cyber = base_model_key(&ordered[3].model).unwrap();
+        assert_eq!(k_base, k_coder);
+        assert_eq!(k_base, k_cyber);
+        assert_ne!(k_base, k_mini);
+
+        assert_eq!(
+            switch_linear_adapter_path(&ordered[2].model),
+            Some("/data/adapters/coder")
+        );
+        assert_eq!(
+            switch_linear_adapter_path(&ordered[3].model),
+            Some("/data/adapters/cyber")
+        );
+        assert!(switch_linear_adapter_path(&ordered[0].model).is_none());
+    }
+
+    #[test]
+    fn legacy_lora_gguf_with_xlora_order_is_not_rerouted_to_switch_linear() {
+        let legacy = ModelSelected::LoraGGUF {
+            tok_model_id: None,
+            quantized_model_id: "repo".to_string(),
+            quantized_filename: "m.gguf".to_string(),
+            adapters_model_id: "adapter".to_string(),
+            order: "/tmp/order.json".to_string(),
+            dtype: ModelDType::Auto,
+            topology: None,
+            max_seq_len: 4096,
+            max_batch_size: 16,
+        };
+        assert!(base_model_key(&legacy).is_none());
+        assert!(switch_linear_adapter_path(&legacy).is_none());
     }
 }

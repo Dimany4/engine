@@ -603,6 +603,7 @@ macro_rules! normal_model_loader {
         $is_moqe:expr,
         $multi_progress:expr,
         $matformer_config:expr,
+        $switch_linear_adapter_layers:expr,
     ) => {{
         let regexes = if $loading_isq && $loading_uqff {
             // Dummy weights for the layers which will be overwritten...
@@ -639,6 +640,7 @@ macro_rules! normal_model_loader {
                 real_device: $real_device,
                 multi_progress: $multi_progress,
                 matformer_slicing_config: $matformer_config,
+                switch_linear_adapter_layers: $switch_linear_adapter_layers,
             },
             $attention_mechanism,
         )?
@@ -658,6 +660,7 @@ macro_rules! normal_model_loader_sharded {
         $attention_mechanism:expr,
         $multi_progress:expr,
         $matformer_config:expr,
+        $switch_linear_adapter_layers:expr,
     ) => {{
         $loader.load(
             &$config,
@@ -669,6 +672,7 @@ macro_rules! normal_model_loader_sharded {
                 real_device: $real_device,
                 multi_progress: $multi_progress,
                 matformer_slicing_config: $matformer_config,
+                switch_linear_adapter_layers: $switch_linear_adapter_layers,
             },
             $attention_mechanism,
         )?
@@ -730,6 +734,7 @@ macro_rules! multimodal_normal_model_loader {
                 real_device: $real_device,
                 multi_progress: $multi_progress,
                 matformer_slicing_config: $matformer_config,
+                switch_linear_adapter_layers: Vec::new(),
             },
             $attention_mechanism,
         )?
@@ -760,6 +765,7 @@ macro_rules! multimodal_normal_model_loader_sharded {
                 real_device: $real_device,
                 multi_progress: $multi_progress,
                 matformer_slicing_config: $matformer_config,
+                switch_linear_adapter_layers: Vec::new(),
             },
             $attention_mechanism,
         )?
@@ -815,6 +821,7 @@ macro_rules! embedding_normal_model_loader {
                 real_device: $real_device,
                 multi_progress: $multi_progress,
                 matformer_slicing_config: None,
+                switch_linear_adapter_layers: Vec::new(),
             },
             $attention_mechanism,
         )?
@@ -844,6 +851,7 @@ macro_rules! embedding_normal_model_loader_sharded {
                 real_device: $real_device,
                 multi_progress: $multi_progress,
                 matformer_slicing_config: None,
+                switch_linear_adapter_layers: Vec::new(),
             },
             $attention_mechanism,
         )?
@@ -918,6 +926,7 @@ macro_rules! xlora_model_loader {
                 real_device: $real_device,
                 multi_progress: $multi_progress,
                 matformer_slicing_config: $matformer_config,
+                switch_linear_adapter_layers: Vec::new(),
             },
             &None,
         )?
@@ -1007,6 +1016,7 @@ macro_rules! lora_model_loader {
                 real_device: $real_device,
                 multi_progress: $multi_progress,
                 matformer_slicing_config: $matformer_config,
+                switch_linear_adapter_layers: Vec::new(),
             },
             $attention_mechanism,
         )?

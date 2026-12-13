@@ -19,7 +19,7 @@ use std::fs::File;
 use std::io::Read;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use hanzo_ml::{DType, Device, Result, Tensor};
 use sha2::{Digest, Sha256};
@@ -246,6 +246,180 @@ impl SwitchLinearAdapterSpec {
         self.parent_base_sha256 = read_adapter_parent_base_sha256(adapter_dir)?;
         Ok(self)
     }
+
+    /// Discovers a [`SwitchLinearAdapterSpec`] directly from an adapter directory (containing
+    /// `adapters.safetensors` + optional `adapter_config.json` / `zen_adapter_manifest.json`) or a
+    /// direct `.safetensors` file by inspecting only the safetensors JSON header (zero tensor reads).
+    pub fn from_path(sku: impl Into<String>, path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let sku = sku.into();
+        let path = path.as_ref();
+        let safetensors_path = resolve_switch_linear_safetensors_file(path).ok_or_else(|| {
+            anyhow::anyhow!(
+                "SwitchLinear adapter path '{}' does not contain adapters.safetensors or a .safetensors file",
+                path.display()
+            )
+        })?;
+        let adapter_dir = safetensors_path.parent().unwrap_or_else(|| Path::new("."));
+
+        // Read optional adapter_config.json (MLX `lora_parameters` or PEFT `r`/`lora_alpha`).
+        let mut cfg_rank: Option<usize> = None;
+        let mut cfg_scale: Option<f32> = None;
+        let mut cfg_name: Option<String> = None;
+        let cfg_path = adapter_dir.join(ADAPTER_CONFIG_FILENAME);
+        if cfg_path.is_file() {
+            let raw = std::fs::read_to_string(&cfg_path)?;
+            let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+                anyhow::anyhow!("invalid adapter_config.json at {}: {e}", cfg_path.display())
+            })?;
+            if let Some(lp) = val.get("lora_parameters") {
+                cfg_rank = lp.get("rank").and_then(|v| v.as_u64()).map(|v| v as usize);
+                cfg_scale = lp.get("scale").and_then(|v| v.as_f64()).map(|v| v as f32);
+            }
+            if cfg_rank.is_none() {
+                cfg_rank = val.get("r").and_then(|v| v.as_u64()).map(|v| v as usize);
+            }
+            if cfg_scale.is_none() {
+                if let Some(alpha) = val.get("lora_alpha").and_then(|v| v.as_f64()) {
+                    let r = cfg_rank.unwrap_or(1).max(1) as f64;
+                    cfg_scale = Some((alpha / r) as f32);
+                } else if let Some(s) = val.get("scale").and_then(|v| v.as_f64()) {
+                    cfg_scale = Some(s as f32);
+                }
+            }
+            cfg_name = val
+                .get("adapter_name")
+                .or_else(|| val.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+        }
+
+        let parent_base_sha256 = read_adapter_parent_base_sha256(adapter_dir)?;
+
+        let shapes = read_safetensors_tensor_shapes(&safetensors_path)?;
+        let mut min_layer: Option<usize> = None;
+        let mut max_layer: Option<usize> = None;
+        let mut discovered_experts: Option<usize> = None;
+        let mut discovered_rank: Option<usize> = None;
+
+        for (key, shape) in &shapes {
+            if let Some(layer_idx) = parse_switch_linear_lora_a_layer(key) {
+                min_layer = Some(min_layer.map_or(layer_idx, |m| m.min(layer_idx)));
+                max_layer = Some(max_layer.map_or(layer_idx, |m| m.max(layer_idx)));
+                if shape.len() == 3 {
+                    discovered_experts.get_or_insert(shape[0]);
+                    discovered_rank.get_or_insert(shape[1].min(shape[2]));
+                }
+            }
+        }
+
+        let (Some(lo), Some(hi)) = (min_layer, max_layer) else {
+            anyhow::bail!(
+                "No SwitchLinear routed-expert LoRA tensors (*.mlp.(switch_mlp|experts).*.lora_a) found in {}",
+                safetensors_path.display()
+            );
+        };
+        let rank = cfg_rank.or(discovered_rank).unwrap_or(16);
+        let scale = cfg_scale.unwrap_or(2.0);
+        let num_experts = discovered_experts.unwrap_or(256);
+        let name = cfg_name.unwrap_or_else(|| {
+            adapter_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&sku)
+                .to_string()
+        });
+
+        Ok(Self {
+            name,
+            sku,
+            safetensors_path,
+            rank,
+            scale,
+            layers: lo..=hi,
+            num_experts,
+            parent_base_sha256,
+        })
+    }
+}
+
+/// Resolves a directory or file path to its SwitchLinear `.safetensors` weights file.
+pub fn resolve_switch_linear_safetensors_file(path: &Path) -> Option<PathBuf> {
+    if path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+    {
+        return Some(path.to_path_buf());
+    }
+    if path.is_dir() {
+        let candidate = path.join("adapters.safetensors");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Fast header-only check returning `true` when `path` is a SwitchLinear MoE LoRA adapter
+/// (`adapters.safetensors` or `.safetensors` containing `switch_mlp.*.lora_a` or `experts.*.lora_a`).
+pub fn is_switch_linear_adapter_path(path: &Path) -> bool {
+    let Some(file) = resolve_switch_linear_safetensors_file(path) else {
+        return false;
+    };
+    let Ok(shapes) = read_safetensors_tensor_shapes(&file) else {
+        return false;
+    };
+    shapes
+        .keys()
+        .any(|k| parse_switch_linear_lora_a_layer(k).is_some())
+}
+
+fn parse_switch_linear_lora_a_layer(key: &str) -> Option<usize> {
+    if !key.ends_with(".lora_a") {
+        return None;
+    }
+    let has_moe = key.contains(".mlp.switch_mlp.") || key.contains(".mlp.experts.");
+    if !has_moe {
+        return None;
+    }
+    let after_layers = key
+        .strip_prefix("layers.")
+        .or_else(|| key.split_once(".layers.").map(|(_, tail)| tail))?;
+    let (layer_str, _) = after_layers.split_once('.')?;
+    layer_str.parse::<usize>().ok()
+}
+
+fn read_safetensors_tensor_shapes(path: &Path) -> std::io::Result<HashMap<String, Vec<usize>>> {
+    let mut file = File::open(path)?;
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)?;
+    let header_len = u64::from_le_bytes(len_buf) as usize;
+    if header_len == 0 || header_len > 64 * 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid safetensors header length {header_len}"),
+        ));
+    }
+    let mut header = vec![0u8; header_len];
+    file.read_exact(&mut header)?;
+    let root: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&header)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut out = HashMap::with_capacity(root.len());
+    for (k, v) in root {
+        if k == "__metadata__" {
+            continue;
+        }
+        if let Some(arr) = v.get("shape").and_then(|s| s.as_array()) {
+            let dims: Option<Vec<usize>> =
+                arr.iter().map(|d| d.as_u64().map(|n| n as usize)).collect();
+            if let Some(dims) = dims {
+                out.insert(k, dims);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Low-rank routed-expert delta for one `(layer_idx, projection)` SwitchLinear module.
@@ -261,16 +435,46 @@ pub struct SwitchLinearExpertDelta {
 }
 
 impl SwitchLinearExpertDelta {
+    /// Constructs a routed-expert delta, normalizing both canonical (`lora_a: [E, rank, in_dim]`,
+    /// `lora_b: [E, out_dim, rank]`) and MLX SwitchLinear (`lora_a: [E, in_dim, rank]`,
+    /// `lora_b: [E, rank, out_dim]`) layouts into canonical `[E, rank, in_dim]` / `[E, out_dim, rank]`.
     pub fn new(lora_a: Tensor, lora_b: Tensor, scale: f32) -> Result<Self> {
         let a_dims = lora_a.dims3()?;
         let b_dims = lora_b.dims3()?;
-        if a_dims.0 != b_dims.0 || a_dims.1 != b_dims.2 {
+        if a_dims.0 != b_dims.0 {
             hanzo_ml::bail!(
-                "SwitchLinearExpertDelta shape mismatch: lora_a={:?} vs lora_b={:?}",
+                "SwitchLinearExpertDelta expert count mismatch: lora_a={:?} vs lora_b={:?}",
                 a_dims,
                 b_dims
             );
         }
+        let (lora_a, lora_b) =
+            if a_dims.1 == b_dims.2 && a_dims.1 <= a_dims.2 && b_dims.2 <= b_dims.1 {
+                (lora_a.contiguous()?, lora_b.contiguous()?)
+            } else if a_dims.2 == b_dims.1 && a_dims.2 <= a_dims.1 && b_dims.1 <= b_dims.2 {
+                // MLX LoRASwitchLinear stores lora_a as [E, in_dim, rank] and lora_b as [E, rank, out_dim].
+                (
+                    lora_a.transpose(1, 2)?.contiguous()?,
+                    lora_b.transpose(1, 2)?.contiguous()?,
+                )
+            } else if a_dims.1 == b_dims.2 {
+                (lora_a.contiguous()?, lora_b.contiguous()?)
+            } else if a_dims.2 == b_dims.1 {
+                (
+                    lora_a.transpose(1, 2)?.contiguous()?,
+                    lora_b.transpose(1, 2)?.contiguous()?,
+                )
+            } else if a_dims.1 == b_dims.1 && a_dims.1 <= a_dims.2 && b_dims.1 <= b_dims.2 {
+                (lora_a.contiguous()?, lora_b.transpose(1, 2)?.contiguous()?)
+            } else if a_dims.2 == b_dims.2 && a_dims.2 <= a_dims.1 && b_dims.2 <= b_dims.1 {
+                (lora_a.transpose(1, 2)?.contiguous()?, lora_b.contiguous()?)
+            } else {
+                hanzo_ml::bail!(
+                    "SwitchLinearExpertDelta shape mismatch: lora_a={:?} vs lora_b={:?}",
+                    a_dims,
+                    b_dims
+                );
+            };
         Ok(Self {
             lora_a,
             lora_b,
@@ -302,6 +506,75 @@ impl SwitchLinearExpertDelta {
             scaled.to_dtype(x.dtype())
         } else {
             Ok(scaled)
+        }
+    }
+
+    /// Vectorized routed-expert residual across `(num_tokens, topk)` with zero host sync:
+    /// - `x`: `[num_tokens, in_dim]`, `[num_tokens, 1, in_dim]` (broadcast across `topk`), or
+    ///   `[num_tokens, topk, in_dim]`
+    /// - `ids`: `[num_tokens, topk]` (`U32` or `I32`)
+    /// Returns `[num_tokens, topk, out_dim]` in `x.dtype()` on `x.device()`.
+    pub fn apply_routed(&self, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
+        let (num_tokens, topk) = ids.dims2()?;
+        let x3 = if x.rank() == 2 {
+            x.unsqueeze(1)?
+        } else {
+            x.clone()
+        };
+        let (x_t, x_k, in_dim) = x3.dims3()?;
+        if x_t != num_tokens || (x_k != 1 && x_k != topk) {
+            hanzo_ml::bail!(
+                "SwitchLinearExpertDelta::apply_routed shape mismatch: x={:?}, ids={:?}",
+                x.shape(),
+                ids.shape()
+            );
+        }
+        let m = num_tokens * topk;
+        let out_dim = self.lora_b.dim(1)?;
+        let out_dtype = x.dtype();
+        let x_dev = x.device();
+        let w_dev = self.lora_a.device();
+        let w_dtype = self.lora_a.dtype();
+
+        let flat_ids = ids.to_dtype(DType::U32)?.flatten_all()?;
+        let flat_ids = if flat_ids.device().same_device(w_dev) {
+            flat_ids
+        } else {
+            flat_ids.to_device(w_dev)?
+        };
+        let a_sel = self.lora_a.index_select(&flat_ids, 0)?; // [m, rank, in_dim]
+        let b_sel = self.lora_b.index_select(&flat_ids, 0)?; // [m, out_dim, rank]
+
+        let x_expanded = if x_k == 1 {
+            x3.broadcast_as((num_tokens, topk, in_dim))?
+                .contiguous()?
+                .reshape((m, 1, in_dim))?
+        } else {
+            x3.contiguous()?.reshape((m, 1, in_dim))?
+        };
+        let x_m = if x_expanded.device().same_device(w_dev) {
+            x_expanded
+        } else {
+            x_expanded.to_device(w_dev)?
+        };
+        let x_m = if x_m.dtype() == w_dtype {
+            x_m
+        } else {
+            x_m.to_dtype(w_dtype)?
+        };
+
+        let hidden = x_m.matmul(&a_sel.transpose(1, 2)?.contiguous()?)?; // [m, 1, rank]
+        let delta = hidden.matmul(&b_sel.transpose(1, 2)?.contiguous()?)?; // [m, 1, out_dim]
+        let scaled = (delta * f64::from(self.scale))?.reshape((num_tokens, topk, out_dim))?;
+        let scaled = if scaled.device().same_device(x_dev) {
+            scaled
+        } else {
+            scaled.to_device(x_dev)?
+        };
+        if scaled.dtype() == out_dtype {
+            Ok(scaled)
+        } else {
+            scaled.to_dtype(out_dtype)
         }
     }
 }
@@ -354,12 +627,24 @@ impl LoadedSwitchLinearAdapter {
                         format!("layers.{layer}.mlp.switch_mlp.{sfx}.lora_b"),
                     ),
                     (
+                        format!("model.layers.{layer}.mlp.switch_mlp.{sfx}.lora_a"),
+                        format!("model.layers.{layer}.mlp.switch_mlp.{sfx}.lora_b"),
+                    ),
+                    (
                         format!("model.language_model.layers.{layer}.mlp.switch_mlp.{sfx}.lora_a"),
                         format!("model.language_model.layers.{layer}.mlp.switch_mlp.{sfx}.lora_b"),
                     ),
                     (
+                        format!("language_model.model.layers.{layer}.mlp.switch_mlp.{sfx}.lora_a"),
+                        format!("language_model.model.layers.{layer}.mlp.switch_mlp.{sfx}.lora_b"),
+                    ),
+                    (
                         format!("model.language_model.layers.{layer}.mlp.experts.{sfx}.lora_a"),
                         format!("model.language_model.layers.{layer}.mlp.experts.{sfx}.lora_b"),
+                    ),
+                    (
+                        format!("model.layers.{layer}.mlp.experts.{sfx}.lora_a"),
+                        format!("model.layers.{layer}.mlp.experts.{sfx}.lora_b"),
                     ),
                 ];
                 if let Some((a, b)) = candidates
@@ -384,6 +669,17 @@ impl LoadedSwitchLinearAdapter {
         proj: SwitchLinearProjection,
     ) -> Option<&SwitchLinearExpertDelta> {
         self.deltas.get(&(layer_idx, proj))
+    }
+
+    pub fn has_layer(&self, layer_idx: usize) -> bool {
+        self.deltas
+            .contains_key(&(layer_idx, SwitchLinearProjection::Gate))
+            || self
+                .deltas
+                .contains_key(&(layer_idx, SwitchLinearProjection::Up))
+            || self
+                .deltas
+                .contains_key(&(layer_idx, SwitchLinearProjection::Down))
     }
 
     pub fn resident_bytes(&self) -> usize {
@@ -527,12 +823,17 @@ impl SwitchLinearAdapterRegistry {
     }
 }
 
-fn normalize_sku(sku: &str) -> String {
+/// Canonical lowercase adapter SKU key (strips any leading `org/` prefix).
+pub fn normalize_adapter_sku(sku: &str) -> String {
     let lower = sku.trim().to_ascii_lowercase();
     lower
         .rsplit_once('/')
         .map_or(lower.as_str(), |(_, tail)| tail)
         .to_string()
+}
+
+fn normalize_sku(sku: &str) -> String {
+    normalize_adapter_sku(sku)
 }
 
 struct ResidentEntry {
@@ -558,6 +859,10 @@ impl AdapterPin {
     pub fn adapter(&self) -> &LoadedSwitchLinearAdapter {
         &self.adapter
     }
+
+    pub fn adapter_arc(&self) -> Arc<LoadedSwitchLinearAdapter> {
+        Arc::clone(&self.adapter)
+    }
 }
 
 impl Drop for AdapterPin {
@@ -571,7 +876,7 @@ impl Drop for AdapterPin {
 
 /// Byte-budgeted lazy LRU pool for SwitchLinear MoE LoRA adapters over a single resident base.
 pub struct LazyAdapterPool {
-    registry: SwitchLinearAdapterRegistry,
+    registry: RwLock<SwitchLinearAdapterRegistry>,
     max_resident_bytes: usize,
     state: Arc<Mutex<PoolState>>,
 }
@@ -579,7 +884,7 @@ pub struct LazyAdapterPool {
 impl LazyAdapterPool {
     pub fn new(registry: SwitchLinearAdapterRegistry, max_resident_bytes: usize) -> Self {
         Self {
-            registry,
+            registry: RwLock::new(registry),
             max_resident_bytes,
             state: Arc::new(Mutex::new(PoolState {
                 resident: HashMap::new(),
@@ -590,14 +895,42 @@ impl LazyAdapterPool {
         }
     }
 
+    /// Registers an additional verified adapter spec onto a live pool (e.g. when attaching
+    /// `zen7-coder` and `zen7-cyber` onto an already-loaded `zen7` base pipeline).
+    pub fn register_verified(
+        &self,
+        spec: SwitchLinearAdapterSpec,
+    ) -> std::result::Result<(), AdapterLineageError> {
+        let mut reg = self.registry.write().unwrap_or_else(|e| e.into_inner());
+        reg.register_verified(spec)
+    }
+
+    /// Registers an adapter spec onto a live pool without re-checking lineage (used only when
+    /// the registry is configured with `allow_unverified` for unstamped local dev adapters).
+    pub fn register(&self, spec: SwitchLinearAdapterSpec) {
+        let mut reg = self.registry.write().unwrap_or_else(|e| e.into_inner());
+        reg.register(spec);
+    }
+
+    pub fn has_adapter(&self, sku: &str) -> bool {
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        reg.resolve(sku).is_some()
+    }
+
+    pub fn list_skus(&self) -> Vec<String> {
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        reg.list_skus()
+    }
+
     /// Verifies that the adapter registered for `sku` matches the pool's `canonical_base_sha256`.
     /// Returns `Ok(())` for base SKUs (e.g. `zen7`) with no registered adapter.
     pub fn verify_adapter(&self, sku: &str) -> std::result::Result<(), AdapterLineageError> {
         let key = normalize_sku(sku);
-        let Some(spec) = self.registry.resolve(&key) else {
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let Some(spec) = reg.resolve(&key) else {
             return Ok(());
         };
-        self.registry.verify_spec(spec)
+        reg.verify_spec(spec)
     }
 
     /// Acquires and pins the adapter for `sku`, enforcing fail-closed `parent_base_sha256`
@@ -609,12 +942,15 @@ impl LazyAdapterPool {
         F: FnOnce(&SwitchLinearAdapterSpec) -> Result<LoadedSwitchLinearAdapter>,
     {
         let key = normalize_sku(sku);
-        let Some(spec) = self.registry.resolve(&key) else {
-            return Ok(None);
+        let spec = {
+            let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+            let Some(spec) = reg.resolve(&key).cloned() else {
+                return Ok(None);
+            };
+            reg.verify_spec(&spec)
+                .map_err(|e| hanzo_ml::Error::Msg(e.to_string()))?;
+            spec
         };
-        self.registry
-            .verify_spec(spec)
-            .map_err(|e| hanzo_ml::Error::Msg(e.to_string()))?;
 
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -630,7 +966,7 @@ impl LazyAdapterPool {
             }
         }
 
-        let loaded = Arc::new(loader(spec)?);
+        let loaded = Arc::new(loader(&spec)?);
         let need_bytes = loaded.resident_bytes();
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -712,8 +1048,8 @@ impl LazyAdapterPool {
     }
 
     pub fn has_spec_file(&self, sku: &str) -> bool {
-        self.registry
-            .resolve(sku)
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        reg.resolve(sku)
             .is_some_and(|s| Path::new(&s.safetensors_path).is_file())
     }
 }
@@ -974,5 +1310,160 @@ mod tests {
             conflict,
             AdapterLineageError::InvalidManifest { .. }
         ));
+    }
+
+    #[test]
+    fn switch_linear_spec_from_path_discovers_mlx_layout_and_apply_routed_parity() -> Result<()> {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let adapter_dir = tmp.path().join("zen7-coder");
+        std::fs::create_dir_all(&adapter_dir).unwrap();
+        std::fs::write(
+            adapter_dir.join("adapter_config.json"),
+            serde_json::json!({
+                "num_layers": 16,
+                "lora_parameters": {"rank": 4, "scale": 2.0}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let dev = Device::Cpu;
+        let num_experts = 4usize;
+        let hidden = 6usize;
+        let inter = 8usize;
+        let rank = 4usize;
+        let mut tensors: HashMap<String, Tensor> = HashMap::new();
+        for layer in 24..=25usize {
+            for (proj, in_dim, out_dim) in [
+                ("gate_proj", hidden, inter),
+                ("up_proj", hidden, inter),
+                ("down_proj", inter, hidden),
+            ] {
+                // MLX SwitchLinear layout: lora_a [E, in_dim, rank], lora_b [E, rank, out_dim]
+                let a_vals: Vec<f32> = (0..(num_experts * in_dim * rank))
+                    .map(|i| (((i * 7 + layer) % 13) as f32 - 6.0) * 0.05)
+                    .collect();
+                let b_vals: Vec<f32> = (0..(num_experts * rank * out_dim))
+                    .map(|i| (((i * 11 + layer) % 17) as f32 - 8.0) * 0.04)
+                    .collect();
+                let a = Tensor::from_vec(a_vals, (num_experts, in_dim, rank), &dev)?
+                    .to_dtype(DType::BF16)?;
+                let b = Tensor::from_vec(b_vals, (num_experts, rank, out_dim), &dev)?
+                    .to_dtype(DType::BF16)?;
+                tensors.insert(
+                    format!("language_model.model.layers.{layer}.mlp.switch_mlp.{proj}.lora_a"),
+                    a,
+                );
+                tensors.insert(
+                    format!("language_model.model.layers.{layer}.mlp.switch_mlp.{proj}.lora_b"),
+                    b,
+                );
+            }
+        }
+        let st_path = adapter_dir.join("adapters.safetensors");
+        hanzo_ml::safetensors::save(&tensors, &st_path)?;
+
+        assert!(is_switch_linear_adapter_path(&adapter_dir));
+        assert!(is_switch_linear_adapter_path(&st_path));
+
+        let spec = SwitchLinearAdapterSpec::from_path("zen7-coder", &adapter_dir)
+            .map_err(hanzo_ml::Error::msg)?;
+        assert_eq!(spec.sku, "zen7-coder");
+        assert_eq!(spec.layers, 24..=25);
+        assert_eq!(spec.num_experts, num_experts);
+        assert_eq!(spec.rank, rank);
+        assert!((spec.scale - 2.0).abs() < 1e-6);
+
+        let loaded = LoadedSwitchLinearAdapter::load_safetensors(spec, &dev, DType::F32)?;
+        assert!(loaded.has_layer(24));
+        assert!(loaded.has_layer(25));
+        assert!(!loaded.has_layer(23));
+        assert_eq!(loaded.module_count(), 6);
+
+        // Verify vectorized apply_routed matches scalar apply_expert_delta across multiple tokens & topk.
+        let delta = loaded
+            .get(24, SwitchLinearProjection::Gate)
+            .expect("layer 24 gate delta");
+        let x = Tensor::from_vec(
+            (0..(3 * hidden))
+                .map(|i| (i as f32 - 8.0) * 0.15)
+                .collect::<Vec<_>>(),
+            (3, hidden),
+            &dev,
+        )?;
+        let ids = Tensor::from_vec(vec![0u32, 2, 1, 3, 2, 0], (3, 2), &dev)?;
+        let routed = delta.apply_routed(&x, &ids)?.to_vec3::<f32>()?;
+        for (tok, row) in routed.iter().enumerate() {
+            let x_tok = x.narrow(0, tok, 1)?;
+            for (k, got) in row.iter().enumerate() {
+                let eid = [0usize, 2, 1, 3, 2, 0][tok * 2 + k];
+                let want = delta.apply_expert_delta(&x_tok, eid)?.to_vec2::<f32>()?;
+                let max_err = got
+                    .iter()
+                    .zip(want[0].iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err < 1e-5,
+                    "apply_routed mismatch at tok={tok} k={k} eid={eid}: max_err={max_err}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn switch_linear_apply_routed_matches_cpu_on_metal() -> Result<()> {
+        let Ok(metal) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let cpu = Device::Cpu;
+        let (e, rank, in_dim, out_dim) = (8usize, 4usize, 16usize, 12usize);
+        let a_data: Vec<f32> = (0..(e * rank * in_dim))
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.05)
+            .collect();
+        let b_data: Vec<f32> = (0..(e * out_dim * rank))
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.04)
+            .collect();
+        let x_data: Vec<f32> = (0..(4 * in_dim))
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+            .collect();
+        let id_data = vec![0u32, 3, 7, 1, 2, 5, 4, 6];
+
+        let d_cpu = SwitchLinearExpertDelta::new(
+            Tensor::from_vec(a_data.clone(), (e, rank, in_dim), &cpu)?,
+            Tensor::from_vec(b_data.clone(), (e, out_dim, rank), &cpu)?,
+            2.0,
+        )?;
+        let d_gpu = SwitchLinearExpertDelta::new(
+            Tensor::from_vec(a_data, (e, rank, in_dim), &metal)?,
+            Tensor::from_vec(b_data, (e, out_dim, rank), &metal)?,
+            2.0,
+        )?;
+
+        let want = d_cpu
+            .apply_routed(
+                &Tensor::from_vec(x_data.clone(), (4, in_dim), &cpu)?,
+                &Tensor::from_vec(id_data.clone(), (4, 2), &cpu)?,
+            )?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let got = d_gpu
+            .apply_routed(
+                &Tensor::from_vec(x_data, (4, in_dim), &metal)?,
+                &Tensor::from_vec(id_data, (4, 2), &metal)?,
+            )?
+            .to_device(&cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+        let max_err = got
+            .iter()
+            .zip(want.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "Metal apply_routed parity error: {max_err}");
+        Ok(())
     }
 }

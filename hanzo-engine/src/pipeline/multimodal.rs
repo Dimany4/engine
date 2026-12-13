@@ -343,12 +343,10 @@ impl Loader for MultimodalLoader {
         } else {
             device.clone()
         };
-        let admission_weights_bytes =
-            crate::utils::memory_admission::sum_weight_file_bytes(paths.get_weight_filenames());
-        let admission_lease = crate::utils::memory_admission::ScopedLoadLease::acquire(
+        let admission_lease = crate::utils::memory_admission::ScopedLoadLease::acquire_for_files(
             &device,
             &self.model_id,
-            admission_weights_bytes,
+            paths.get_weight_filenames(),
             0,
         )?;
 

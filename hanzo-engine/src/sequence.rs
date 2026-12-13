@@ -572,6 +572,8 @@ pub struct Sequence {
     memory_scope: crate::memory::RequestMemoryScope,
     /// Passes of a looped model's span this request runs.
     passes: usize,
+    /// Active SwitchLinear MoE LoRA adapter SKU for this request (e.g. `"zen7-coder"`), if any.
+    adapter_sku: Option<String>,
     /// Optional block-aligned prefix length where a hybrid model's paged prefill should
     /// split and capture a recurrent prefix snapshot (set when a KV prefix cache hit
     /// misses or partially hits the recurrent snapshot cache so subsequent requests reuse it).
@@ -712,6 +714,7 @@ impl Sequence {
             memory_snapshot: None,
             memory_scope: crate::memory::RequestMemoryScope::none(),
             passes: 1,
+            adapter_sku: None,
             recurrent_snapshot_target: None,
             suffix,
             prefix,
@@ -945,6 +948,14 @@ impl Sequence {
 
     pub fn passes(&self) -> usize {
         self.passes
+    }
+
+    pub fn set_adapter_sku(&mut self, sku: Option<String>) {
+        self.adapter_sku = sku;
+    }
+
+    pub fn adapter_sku(&self) -> Option<&str> {
+        self.adapter_sku.as_deref()
     }
 
     pub fn memory_scope(&self) -> &crate::memory::RequestMemoryScope {

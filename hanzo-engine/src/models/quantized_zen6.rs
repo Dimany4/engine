@@ -78,6 +78,8 @@ struct Step<'a> {
     overlay_selection: Option<&'a crate::memory::OverlaySelection>,
     /// The loop's bias on the router logits of the layer being run.
     router_bias: Option<Tensor>,
+    /// Per-batch-row pinned SwitchLinear MoE LoRA adapters (empty when no adapter is active).
+    adapters: &'a [Option<Arc<crate::models::zen7_adapters::LoadedSwitchLinearAdapter>>],
 }
 
 /// A QSA forward: its sequences, the eager index caches from `eager` on in the hybrid cache, and
@@ -101,6 +103,7 @@ impl Layer {
         rotary: Arc<Qwen3VLRotaryEmbedding>,
         attention_mechanism: AttentionImplementation,
         dtype: DType,
+        allow_fused_nvfp4: bool,
     ) -> Result<Self> {
         use crate::models::ngram::{AfqTable, Fp8Table, Table};
         let text = cfg.text();
@@ -201,7 +204,13 @@ impl Layer {
                 &quant,
                 folded,
             )?,
-            moe: FusedMoe::new(&lvb.pp("mlp"), &props, &quant, dtype)?,
+            moe: FusedMoe::new_with_fused_nvfp4(
+                &lvb.pp("mlp"),
+                &props,
+                &quant,
+                dtype,
+                allow_fused_nvfp4,
+            )?,
             ngram,
         })
     }
@@ -314,9 +323,12 @@ impl Layer {
         };
         let t_ffn = zen7_prof::begin(prof, x.device())?;
         let bias = step.router_bias.clone();
+        let adapters = step.adapters;
         let out = self.ffn.apply(&x, |v| {
             let t_moe = zen7_prof::begin(prof, v.device())?;
-            let r = self.moe.forward_biased(v, bias.as_ref())?;
+            let r = self
+                .moe
+                .forward_biased_with_adapters(v, bias.as_ref(), i, adapters)?;
             zen7_prof::end(t_moe, r.device(), &zen7_prof::MOE_NS)?;
             Ok(r)
         })?;
@@ -359,6 +371,13 @@ pub struct ModelWeights {
     /// GGUF layer/cache metadata retained so [`Self::attach_loop_from_dir`] can expand `cache` and
     /// `meta` for a sibling `zen7_loop_weights.safetensors` sidecar after [`FromGGUF::from_gguf`].
     gguf_props: Option<PropsGGUF>,
+    /// Lazy LRU pool of per-expert SwitchLinear MoE LoRA adapters (`zen7-coder`, `zen7-cyber`, ...).
+    switch_adapters: Option<Arc<crate::models::zen7_adapters::LazyAdapterPool>>,
+    /// Base checkpoint directory used for fail-closed `parent_base_sha256` verification.
+    base_dir: Option<std::path::PathBuf>,
+    /// Default SwitchLinear adapter SKU activated when a request specifies no explicit adapter SKU
+    /// (used for standalone `--lora` / `LoraGGUF` single-model serving).
+    default_adapter_sku: Option<String>,
 }
 
 /// The loop of a loaded model: its weights, the cache layout of its passes, and the pass counts a
@@ -468,6 +487,30 @@ impl ModelWeights {
         )
     }
 
+    /// [`Self::new`] keeping 3-bank `Banks::Quant` on any layer covered by `adapter_layers` (so
+    /// SwitchLinear MoE LoRA deltas apply cleanly on NVFP4) while keeping `Banks::Nvfp4Fused` on
+    /// all unadapted layers.
+    pub fn new_with_adapter_layers(
+        cfg: &crate::models::zen6::Config,
+        vb: ShardedVarBuilder,
+        weights: &[std::path::PathBuf],
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+        adapter_layers: &[std::ops::RangeInclusive<usize>],
+    ) -> Result<Self> {
+        Self::with_limits_and_adapter_layers(
+            cfg,
+            vb,
+            weights,
+            mapper,
+            attention_mechanism,
+            dtype,
+            pass_limits()?,
+            adapter_layers,
+        )
+    }
+
     /// [`Self::new`] holding cache for `limits.max` passes of the checkpoint's loop.
     pub fn with_limits(
         cfg: &crate::models::zen6::Config,
@@ -477,6 +520,29 @@ impl ModelWeights {
         attention_mechanism: AttentionImplementation,
         dtype: DType,
         limits: Limits,
+    ) -> Result<Self> {
+        Self::with_limits_and_adapter_layers(
+            cfg,
+            vb,
+            weights,
+            mapper,
+            attention_mechanism,
+            dtype,
+            limits,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_limits_and_adapter_layers(
+        cfg: &crate::models::zen6::Config,
+        vb: ShardedVarBuilder,
+        weights: &[std::path::PathBuf],
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+        limits: Limits,
+        adapter_layers: &[std::ops::RangeInclusive<usize>],
     ) -> Result<Self> {
         let text = cfg.text();
         let props = cfg.props()?;
@@ -552,6 +618,7 @@ impl ModelWeights {
                     yarn,
                 )?)
             };
+            let allow_fused_nvfp4 = !adapter_layers.iter().any(|r| r.contains(&i));
             layers.push(Layer::new(
                 i,
                 &lvb,
@@ -562,6 +629,7 @@ impl ModelWeights {
                 rotary,
                 attention_mechanism,
                 dtype,
+                allow_fused_nvfp4,
             )?);
         }
         let Some(ngram) = layers[ngram_layer].ngram.as_ref() else {
@@ -666,6 +734,12 @@ impl ModelWeights {
                 },
             )),
             gguf_props: None,
+            switch_adapters: None,
+            base_dir: weights
+                .first()
+                .and_then(|p| p.parent())
+                .map(std::path::Path::to_path_buf),
+            default_adapter_sku: None,
         })
     }
 }
@@ -843,6 +917,9 @@ impl ModelConfig::FromGGUF for ModelWeights {
             cache_layers: props.block_count,
             meta: None,
             gguf_props: Some(props),
+            switch_adapters: None,
+            base_dir: None,
+            default_adapter_sku: None,
         })
     }
 }
@@ -1006,6 +1083,71 @@ impl ModelWeights {
     #[allow(dead_code)]
     pub fn qsa_budget(&self) -> usize {
         self.indexer_budget
+    }
+
+    pub fn set_base_dir(&mut self, dir: std::path::PathBuf) {
+        self.base_dir = Some(dir);
+    }
+
+    /// Registers a per-expert SwitchLinear MoE LoRA adapter (e.g. `zen7-coder`, `zen7-cyber`) in
+    /// the model's canonical [`crate::models::zen7_adapters::LazyAdapterPool`].
+    ///
+    /// Enforces fail-closed `parent_base_sha256` verification whenever the adapter carries
+    /// `parent_base_sha256` or the base checkpoint carries `zen_release_manifest.json`.
+    pub fn register_switch_linear_adapter(
+        &mut self,
+        spec: crate::models::zen7_adapters::SwitchLinearAdapterSpec,
+    ) -> anyhow::Result<()> {
+        use crate::models::zen7_adapters::{LazyAdapterPool, SwitchLinearAdapterRegistry};
+
+        let enforce_lineage = spec.parent_base_sha256.is_some()
+            || self
+                .base_dir
+                .as_ref()
+                .is_some_and(|d| d.join("zen_release_manifest.json").is_file());
+
+        if self.switch_adapters.is_none() {
+            let max_bytes = std::env::var("HANZO_ADAPTER_POOL_MIB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|mib| mib.saturating_mul(1024 * 1024))
+                .unwrap_or(8 * 1024 * 1024 * 1024);
+            let registry = if enforce_lineage {
+                let dir = self.base_dir.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "SwitchLinear adapter '{}' requires lineage verification but base_dir is unset",
+                        spec.sku
+                    )
+                })?;
+                SwitchLinearAdapterRegistry::from_base_dir(dir)?
+            } else {
+                tracing::warn!(
+                    sku = %spec.sku,
+                    path = %spec.safetensors_path.display(),
+                    "Registering unstamped SwitchLinear adapter without zen_release_manifest.json / parent_base_sha256"
+                );
+                SwitchLinearAdapterRegistry::new().with_allow_unverified(true)
+            };
+            self.switch_adapters = Some(Arc::new(LazyAdapterPool::new(registry, max_bytes)));
+        }
+
+        let pool = self.switch_adapters.as_ref().expect("initialized above");
+        pool.register_verified(spec)?;
+        Ok(())
+    }
+
+    pub fn set_default_switch_linear_adapter(&mut self, sku: String) {
+        self.default_adapter_sku = Some(sku);
+    }
+
+    pub fn has_switch_linear_adapter(&self, sku: &str) -> bool {
+        self.switch_adapters
+            .as_ref()
+            .is_some_and(|pool| pool.has_adapter(sku))
+    }
+
+    pub fn has_default_switch_linear_adapter(&self) -> bool {
+        self.default_adapter_sku.is_some()
     }
 
     /// Pass-count limits of the attached loop, or `None` when running single-pass.
@@ -1421,6 +1563,7 @@ impl ModelWeights {
             capture_attn_in: None,
             overlay_selection: None,
             router_bias: None,
+            adapters: &[],
         };
         for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
             if let Some(ref mapper) = self.mapper {
@@ -1477,6 +1620,7 @@ impl ModelWeights {
             &[],
             &[],
             &[],
+            &[],
         )
     }
 
@@ -1500,6 +1644,7 @@ impl ModelWeights {
             metadata,
             false,
             &all,
+            &[],
             &[],
             &[],
         )
@@ -1531,6 +1676,7 @@ impl ModelWeights {
             &scopes,
             &snaps,
             &[],
+            &[],
         )
     }
 
@@ -1548,6 +1694,34 @@ impl ModelWeights {
         pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
         passes: &[usize],
     ) -> Result<Tensor> {
+        self.forward_with_batch_memory_and_adapters(
+            input_ids,
+            prior,
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            scopes,
+            pinned_snapshots,
+            passes,
+            &[],
+        )
+    }
+
+    /// Same as [`Self::forward_with_batch_memory`], additionally activating per-sequence
+    /// SwitchLinear MoE LoRA adapters (`zen7-coder`, `zen7-cyber`) from the shared base pool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_batch_memory_and_adapters(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        scopes: &[crate::memory::RequestMemoryScope],
+        pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+    ) -> Result<Tensor> {
         self.forward_inner(
             input_ids,
             prior,
@@ -1559,6 +1733,7 @@ impl ModelWeights {
             scopes,
             pinned_snapshots,
             passes,
+            adapter_skus,
         )
     }
 
@@ -1584,6 +1759,7 @@ impl ModelWeights {
             metadata,
             false,
             &all,
+            &[],
             &[],
             &[],
         )
@@ -1686,8 +1862,34 @@ impl ModelWeights {
         scopes: &[crate::memory::RequestMemoryScope],
         pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
         passes: &[usize],
+        adapter_skus: &[Option<String>],
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
+        // Pin any SwitchLinear MoE LoRA adapters for the full forward pass (RAII AdapterPin
+        // protects resident adapters from LRU eviction while in-flight).
+        let mut _adapter_pins: Vec<crate::models::zen7_adapters::AdapterPin> = Vec::new();
+        let mut row_adapters: Vec<
+            Option<Arc<crate::models::zen7_adapters::LoadedSwitchLinearAdapter>>,
+        > = Vec::new();
+        if let Some(pool) = self.switch_adapters.as_ref() {
+            row_adapters.reserve(b_sz);
+            for b in 0..b_sz {
+                let sku = adapter_skus
+                    .get(b)
+                    .and_then(|s| s.as_deref())
+                    .or(self.default_adapter_sku.as_deref());
+                match sku {
+                    Some(s) => match pool.acquire(s, &self.device, self.dtype)? {
+                        Some(pin) => {
+                            row_adapters.push(Some(pin.adapter_arc()));
+                            _adapter_pins.push(pin);
+                        }
+                        None => row_adapters.push(None),
+                    },
+                    None => row_adapters.push(None),
+                }
+            }
+        }
         let rows = self.row_passes(passes, b_sz)?;
         let looping = self.looped.as_ref().filter(|_| rows.iter().any(|&p| p > 1));
         let qprof = zen7_prof::enabled() && seq_len == 1;
@@ -1830,6 +2032,7 @@ impl ModelWeights {
             capture_attn_in: None,
             overlay_selection: overlay_selection.as_ref(),
             router_bias: None,
+            adapters: &row_adapters,
         };
         let capture_layers = self.spec_capture.layers_for(b_sz);
         let mut captured: Vec<Option<Tensor>> = vec![None; capture_layers.len()];
@@ -2016,7 +2219,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         let metadata = ctx.paged_metadata();
-        self.forward_with_batch_memory(
+        self.forward_with_batch_memory_and_adapters(
             input_ids,
             ctx.prior(),
             ctx.seqlen_offsets(),
@@ -2025,7 +2228,23 @@ impl crate::pipeline::NormalModel for ModelWeights {
             ctx.memory_scopes(),
             ctx.memory_snapshots(),
             ctx.passes(),
+            ctx.adapter_skus(),
         )
+    }
+    fn register_switch_linear_adapter(
+        &mut self,
+        spec: crate::models::zen7_adapters::SwitchLinearAdapterSpec,
+    ) -> anyhow::Result<()> {
+        ModelWeights::register_switch_linear_adapter(self, spec)
+    }
+    fn set_default_switch_linear_adapter(&mut self, sku: String) {
+        ModelWeights::set_default_switch_linear_adapter(self, sku);
+    }
+    fn has_switch_linear_adapter(&self, sku: &str) -> bool {
+        ModelWeights::has_switch_linear_adapter(self, sku)
+    }
+    fn has_default_switch_linear_adapter(&self) -> bool {
+        ModelWeights::has_default_switch_linear_adapter(self)
     }
     fn memory_overlay_snapshot(
         &self,
@@ -2986,6 +3205,7 @@ pub(crate) mod tests {
             real_device: dev.clone(),
             multi_progress: Arc::new(indicatif::MultiProgress::new()),
             matformer_slicing_config: None,
+            switch_linear_adapter_layers: Vec::new(),
         };
         let model = crate::pipeline::Zen6Loader
             .load(&tiny_json(), vb, meta, AttentionImplementation::Eager)
@@ -3352,6 +3572,7 @@ pub(crate) mod tests {
                 real_device: dev.clone(),
                 multi_progress: Arc::new(indicatif::MultiProgress::new()),
                 matformer_slicing_config: None,
+                switch_linear_adapter_layers: Vec::new(),
             };
             let model = crate::pipeline::Zen6Loader
                 .load(&cfg_json, vb, meta, AttentionImplementation::Eager)
@@ -3664,6 +3885,7 @@ pub(crate) mod tests {
                 rotary.clone(),
                 AttentionImplementation::Eager,
                 DType::BF16,
+                true,
             )?;
             let mut outs = vec![];
             let mut at = 0;
@@ -3702,6 +3924,7 @@ pub(crate) mod tests {
                     capture_attn_in: None,
                     overlay_selection: None,
                     router_bias: None,
+                    adapters: &[],
                 };
                 outs.push(layer.forward(i, xi, &mut step)?);
                 at += len;
@@ -5334,6 +5557,176 @@ pub(crate) mod tests {
             max_diff(&b2_l1, &ref_p1_beta) < 1e-4,
             "Seq 1 active in mixed-rev batch diverged from isolated tenant/beta: {}",
             max_diff(&b2_l1, &ref_p1_beta)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn switch_linear_adapters_route_per_request_over_shared_base_and_mixed_batches() -> Result<()> {
+        use crate::models::zen7_adapters::SwitchLinearAdapterSpec;
+        use crate::pipeline::{
+            text_models_inputs_processor::FlashParams, ModelForwardContext, NormalModel,
+        };
+
+        let bytes = gguf(73)?;
+        let mut m = model(&bytes)?;
+        let tmp = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+
+        let write_adapter = |sku: &str,
+                             rank: usize,
+                             scale: f32,
+                             seed: usize|
+         -> Result<std::path::PathBuf> {
+            let dir = tmp.path().join(sku);
+            std::fs::create_dir_all(&dir).map_err(hanzo_ml::Error::msg)?;
+            std::fs::write(
+                dir.join("adapter_config.json"),
+                serde_json::json!({
+                    "num_layers": 2,
+                    "lora_parameters": {"rank": rank, "scale": scale}
+                })
+                .to_string(),
+            )
+            .map_err(hanzo_ml::Error::msg)?;
+            let mut tensors: HashMap<String, Tensor> = HashMap::new();
+            for layer in 2..=3usize {
+                for (proj, in_dim, out_dim) in [
+                    ("gate_proj", HIDDEN, FFN),
+                    ("up_proj", HIDDEN, FFN),
+                    ("down_proj", FFN, HIDDEN),
+                ] {
+                    // MLX SwitchLinear layout: lora_a [E, in_dim, rank], lora_b [E, rank, out_dim]
+                    let a_vals: Vec<f32> = (0..(EXPERTS * in_dim * rank))
+                        .map(|i| (((i * 7 + layer * 13 + seed) % 19) as f32 - 9.0) * 0.08)
+                        .collect();
+                    let b_vals: Vec<f32> = (0..(EXPERTS * rank * out_dim))
+                        .map(|i| (((i * 11 + layer * 17 + seed) % 23) as f32 - 11.0) * 0.08)
+                        .collect();
+                    let a = Tensor::from_vec(a_vals, (EXPERTS, in_dim, rank), &Device::Cpu)?
+                        .to_dtype(DType::BF16)?;
+                    let b = Tensor::from_vec(b_vals, (EXPERTS, rank, out_dim), &Device::Cpu)?
+                        .to_dtype(DType::BF16)?;
+                    tensors.insert(
+                        format!("language_model.model.layers.{layer}.mlp.switch_mlp.{proj}.lora_a"),
+                        a,
+                    );
+                    tensors.insert(
+                        format!("language_model.model.layers.{layer}.mlp.switch_mlp.{proj}.lora_b"),
+                        b,
+                    );
+                }
+            }
+            let st_path = dir.join("adapters.safetensors");
+            hanzo_ml::safetensors::save(&tensors, &st_path)?;
+            Ok(dir)
+        };
+
+        let p0 = [2u32, 9, 4, 11];
+        let p1 = [5u32, 1, 13, 6];
+
+        let run_single =
+            |m: &ModelWeights, prompt: &[u32], sku: Option<&str>| -> Result<Vec<f32>> {
+                m.cache.hybrid().reset();
+                let ids = Tensor::from_vec(prompt.to_vec(), (1, prompt.len()), &Device::Cpu)?;
+                let offsets = [0usize];
+                let ctx_lens = [(prompt.len() - 1, 1)];
+                let pos_ids = [prompt.len()];
+                let flash = FlashParams::empty(false);
+                let prior = vec![Vec::new()];
+                let adapters = [sku.map(str::to_string)];
+                let mut ctx = ModelForwardContext::new(&offsets, &ctx_lens, &pos_ids, None, &flash)
+                    .with_prior(&prior)
+                    .with_adapter_skus(&adapters);
+                let logits = NormalModel::forward(m, &ids, &mut ctx)?;
+                logits.to_dtype(DType::F32)?.flatten_all()?.to_vec1()
+            };
+
+        // Baseline BEFORE attaching any adapters.
+        let baseline_p0 = run_single(&m, &p0, None)?;
+        let baseline_p1 = run_single(&m, &p1, None)?;
+
+        // Register both coder (rank=4) and cyber (rank=2) onto the SAME shared base ModelWeights.
+        let coder_dir = write_adapter("zen7-coder", 4, 2.0, 1)?;
+        let cyber_dir = write_adapter("zen7-cyber", 2, 2.0, 97)?;
+        let coder_spec = SwitchLinearAdapterSpec::from_path("zen7-coder", &coder_dir)
+            .map_err(hanzo_ml::Error::msg)?;
+        let cyber_spec = SwitchLinearAdapterSpec::from_path("zen7-cyber", &cyber_dir)
+            .map_err(hanzo_ml::Error::msg)?;
+        m.register_switch_linear_adapter(coder_spec)
+            .map_err(hanzo_ml::Error::msg)?;
+        m.register_switch_linear_adapter(cyber_spec)
+            .map_err(hanzo_ml::Error::msg)?;
+        assert!(m.has_switch_linear_adapter("zen7-coder"));
+        assert!(m.has_switch_linear_adapter("zenlm/zen7-coder"));
+        assert!(m.has_switch_linear_adapter("zen7-cyber"));
+        assert!(!m.has_switch_linear_adapter("zen7"));
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+
+        // Base requests (`None` and `"zen7"`) remain bit-exact with pre-adapter baseline.
+        assert_eq!(run_single(&m, &p0, None)?, baseline_p0);
+        assert_eq!(run_single(&m, &p0, Some("zen7"))?, baseline_p0);
+
+        // Adapted requests diverge from base AND from each other.
+        let coder_p0 = run_single(&m, &p0, Some("zen7-coder"))?;
+        let coder_p1 = run_single(&m, &p1, Some("zen7-coder"))?;
+        let cyber_p0 = run_single(&m, &p0, Some("zen7-cyber"))?;
+        assert!(
+            max_diff(&coder_p0, &baseline_p0) > 1e-3,
+            "zen7-coder must alter MoE outputs over base"
+        );
+        assert!(
+            max_diff(&cyber_p0, &baseline_p0) > 1e-3,
+            "zen7-cyber must alter MoE outputs over base"
+        );
+        assert!(
+            max_diff(&coder_p0, &cyber_p0) > 1e-3,
+            "zen7-coder and zen7-cyber must route distinct adapter weights"
+        );
+
+        // Mixed batch [None (base zen7), Some("zen7-coder")] on the SAME forward pass!
+        {
+            let mut cache = m.cache.hybrid();
+            cache.reset();
+            let s0 = cache.allocate_seq().expect("slot 0") as u32;
+            let s1 = cache.allocate_seq().expect("slot 1") as u32;
+            cache.set_state_indices(Some(Tensor::new(&[s0, s1], &Device::Cpu)?));
+            cache.set_state_indices_host(Some(vec![s0, s1]));
+        }
+        let mut flat = Vec::with_capacity(p0.len() + p1.len());
+        flat.extend_from_slice(&p0);
+        flat.extend_from_slice(&p1);
+        let ids = Tensor::from_vec(flat, (2, p0.len()), &Device::Cpu)?;
+        let offsets = [0usize, 0];
+        let ctx_lens = [(p0.len() - 1, 1), (p1.len() - 1, 1)];
+        let pos_ids = [p0.len(), p1.len()];
+        let flash = FlashParams::empty(false);
+        let prior = vec![Vec::new(), Vec::new()];
+        let adapters = [None, Some("zen7-coder".to_string())];
+        let mut ctx = ModelForwardContext::new(&offsets, &ctx_lens, &pos_ids, None, &flash)
+            .with_prior(&prior)
+            .with_adapter_skus(&adapters);
+        let batch_logits = NormalModel::forward(&m, &ids, &mut ctx)?.to_dtype(DType::F32)?;
+        let row0: Vec<f32> = batch_logits.narrow(0, 0, 1)?.flatten_all()?.to_vec1()?;
+        let row1: Vec<f32> = batch_logits.narrow(0, 1, 1)?.flatten_all()?.to_vec1()?;
+        assert!(
+            max_diff(&row0, &baseline_p0) < 1e-4,
+            "mixed batch row 0 (base) diverged from baseline: {}",
+            max_diff(&row0, &baseline_p0)
+        );
+        assert!(
+            max_diff(&row1, &coder_p1) < 1e-4,
+            "mixed batch row 1 (zen7-coder) diverged from isolated coder: {}",
+            max_diff(&row1, &coder_p1)
+        );
+        assert!(
+            max_diff(&row1, &baseline_p1) > 1e-3,
+            "mixed batch row 1 must not collapse to base logits"
         );
         Ok(())
     }

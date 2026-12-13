@@ -765,6 +765,19 @@ impl FusedMoe {
         quant: &Option<hanzo_quant::QuantizedConfig>,
         dtype: DType,
     ) -> Result<Self> {
+        Self::new_with_fused_nvfp4(vb, props, quant, dtype, true)
+    }
+
+    /// Variant of [`Self::new`] allowing adapted layers (e.g. `L24..=39` carrying SwitchLinear
+    /// MoE LoRA adapters) to use 3-bank NVFP4 `Banks::Quant` while unadapted layers (`L0..23`)
+    /// stay on `Banks::Nvfp4Fused`.
+    pub(crate) fn new_with_fused_nvfp4(
+        vb: &hanzo_quant::ShardedVarBuilder,
+        props: &PropsGGUF,
+        quant: &Option<hanzo_quant::QuantizedConfig>,
+        dtype: DType,
+        allow_fused_nvfp4: bool,
+    ) -> Result<Self> {
         let h = props.embedding_length;
         let e = props.num_experts.unwrap_or(0);
         let ff = props.moe_intermediate_size;
@@ -772,11 +785,13 @@ impl FusedMoe {
             hanzo_quant::linear_no_bias(i, o, q, vb.pp(name))
         };
         let load_nvfp4_banks = |experts: &hanzo_quant::ShardedVarBuilder| -> Result<Banks> {
-            if let Some((fused, saved_bytes)) =
-                hanzo_quant::Nvfp4FusedExperts::try_load_shared(experts, e, h, ff, dtype)?
-            {
-                let _ = saved_bytes;
-                return Ok(Banks::Nvfp4Fused(fused));
+            if allow_fused_nvfp4 {
+                if let Some((fused, saved_bytes)) =
+                    hanzo_quant::Nvfp4FusedExperts::try_load_shared(experts, e, h, ff, dtype)?
+                {
+                    let _ = saved_bytes;
+                    return Ok(Banks::Nvfp4Fused(fused));
+                }
             }
             let bank =
                 |proj: &str, share: &[&str], n: usize, k: usize| -> Result<Arc<dyn QuantMethod>> {
@@ -939,7 +954,7 @@ impl FusedMoe {
             Some(had) => Some(had.forward(xs)?),
             None => None,
         };
-        self.experts_with_rot(xs, xs_rot.as_ref(), ids, weights, None)
+        self.experts_with_rot(xs, xs_rot.as_ref(), ids, weights, None, None)
     }
 
     fn experts_with_rot(
@@ -949,7 +964,23 @@ impl FusedMoe {
         ids: &Tensor,
         weights: &Tensor,
         shared: Option<&Tensor>,
+        adapter: Option<(
+            usize,
+            &crate::models::zen7_adapters::LoadedSwitchLinearAdapter,
+        )>,
     ) -> Result<Tensor> {
+        use crate::models::zen7_adapters::SwitchLinearProjection;
+
+        let (gate_delta, up_delta, down_delta) = match adapter {
+            Some((layer_idx, ad)) if ad.has_layer(layer_idx) => (
+                ad.get(layer_idx, SwitchLinearProjection::Gate),
+                ad.get(layer_idx, SwitchLinearProjection::Up),
+                ad.get(layer_idx, SwitchLinearProjection::Down),
+            ),
+            _ => (None, None, None),
+        };
+        let has_adapter_delta = gate_delta.is_some() || up_delta.is_some() || down_delta.is_some();
+
         let (num_tokens, hidden_dim) = xs.dims2()?;
         let xs_e = xs.reshape((num_tokens, 1, hidden_dim))?;
         let xs_rot_e = match xs_rot {
@@ -968,6 +999,13 @@ impl FusedMoe {
         };
         let routed = match &self.banks {
             Banks::Nvfp4Fused(fused) => {
+                if has_adapter_delta {
+                    let layer_idx = adapter.map_or(self.layer, |(l, _)| l);
+                    hanzo_ml::bail!(
+                        "SwitchLinear MoE LoRA delta on layer {layer_idx} cannot execute on fused NVFP4 bank; \
+                         load base with switch_linear_adapter_layers covering layer {layer_idx}"
+                    );
+                }
                 let out = fused.forward(xs, ids, weights, shared)?;
                 return if out.dtype() == xs.dtype() {
                     Ok(out)
@@ -997,8 +1035,14 @@ impl FusedMoe {
                         rt.record_gguf_moe_dispatch();
                     }
                 }
-                let g = gate.indexed_moe_forward(gate_in, ids)?;
-                let u = up.indexed_moe_forward(up_in, ids)?;
+                let mut g = gate.indexed_moe_forward(gate_in, ids)?;
+                if let Some(d) = gate_delta {
+                    g = (g + d.apply_routed(gate_in, ids)?)?;
+                }
+                let mut u = up.indexed_moe_forward(up_in, ids)?;
+                if let Some(d) = up_delta {
+                    u = (u + d.apply_routed(up_in, ids)?)?;
+                }
                 let act = crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?;
                 if hanzo_quant::modelopt::tap::active() {
                     let amax = |t: &Tensor| -> Result<f32> {
@@ -1010,12 +1054,17 @@ impl FusedMoe {
                     Some(had) => had.forward(&act)?,
                     None => act,
                 };
-                down.indexed_moe_forward(&act, ids)?
+                let mut out = down.indexed_moe_forward(&act, ids)?;
+                if let Some(d) = down_delta {
+                    out = (out + d.apply_routed(&act, ids)?)?;
+                }
+                out
             }
             Banks::Quant([gate, up, down]) => {
                 let ids = ids.to_dtype(DType::U32)?;
                 #[cfg(feature = "metal")]
-                if xs.device().is_metal()
+                if !has_adapter_delta
+                    && xs.device().is_metal()
                     && num_tokens > 1
                     && num_tokens * self.num_experts_per_tok <= 4096
                     && self.gate_exps_had.is_none()
@@ -1123,7 +1172,8 @@ impl FusedMoe {
                         hanzo_quant::AfqGroupSize::High => 128,
                     }
                 };
-                if !xs.device().is_cpu()
+                if !has_adapter_delta
+                    && !xs.device().is_cpu()
                     && self.gate_exps_had.is_some() == self.up_exps_had.is_some()
                 {
                     if let (Some(gi), Some(ui), Some(di)) =
@@ -1283,23 +1333,44 @@ impl FusedMoe {
                     // `ids: [num_tokens, topk]` and returns `[num_tokens, topk, 1, dim]`.
                     let g_in = gate_in.unsqueeze(2)?;
                     let u_in = up_in.unsqueeze(2)?;
-                    let g = gate.gather_forward(&g_in, &ids)?;
-                    let u = up.gather_forward(&u_in, &ids)?;
+                    let mut g = gate.gather_forward(&g_in, &ids)?;
+                    if let Some(d) = gate_delta {
+                        g = (g + d.apply_routed(gate_in, &ids)?.unsqueeze(2)?)?;
+                    }
+                    let mut u = up.gather_forward(&u_in, &ids)?;
+                    if let Some(d) = up_delta {
+                        u = (u + d.apply_routed(up_in, &ids)?.unsqueeze(2)?)?;
+                    }
                     let act = crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?;
                     let act = match &self.down_exps_had {
                         Some(had) => had.forward(&act)?,
                         None => act,
                     };
-                    down.gather_forward(&act, &ids)?.squeeze(D::Minus2)?
+                    let mut out = down.gather_forward(&act, &ids)?.squeeze(D::Minus2)?;
+                    if let Some(d) = down_delta {
+                        let act_3d = act.squeeze(D::Minus2)?;
+                        out = (out + d.apply_routed(&act_3d, &ids)?)?;
+                    }
+                    out
                 } else {
-                    let g = gate.gather_forward(gate_in, &ids)?;
-                    let u = up.gather_forward(up_in, &ids)?;
+                    let mut g = gate.gather_forward(gate_in, &ids)?;
+                    if let Some(d) = gate_delta {
+                        g = (g + d.apply_routed(gate_in, &ids)?)?;
+                    }
+                    let mut u = up.gather_forward(up_in, &ids)?;
+                    if let Some(d) = up_delta {
+                        u = (u + d.apply_routed(up_in, &ids)?)?;
+                    }
                     let act = swiglu_rounded(&g, &u, xs.dtype())?;
                     let act = match &self.down_exps_had {
                         Some(had) => had.forward(&act)?,
                         None => act,
                     };
-                    down.gather_forward(&act, &ids)?
+                    let mut out = down.gather_forward(&act, &ids)?;
+                    if let Some(d) = down_delta {
+                        out = (out + d.apply_routed(&act, &ids)?)?;
+                    }
+                    out
                 }
             }
         };
@@ -1390,6 +1461,61 @@ impl FusedMoe {
 
     /// [`Self::forward`] with `bias` `[experts]` f32 added to the router logits before the top k.
     pub(crate) fn forward_biased(&self, xs: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
+        self.forward_biased_with_single_adapter(xs, bias, None)
+    }
+
+    /// [`Self::forward_biased`] with optional per-batch-row SwitchLinear MoE LoRA adapters
+    /// (zero overhead when `adapters` is empty or has no deltas on `layer_idx`).
+    pub(crate) fn forward_biased_with_adapters(
+        &self,
+        xs: &Tensor,
+        bias: Option<&Tensor>,
+        layer_idx: usize,
+        adapters: &[Option<Arc<crate::models::zen7_adapters::LoadedSwitchLinearAdapter>>],
+    ) -> Result<Tensor> {
+        let any_active = adapters
+            .iter()
+            .any(|a| a.as_ref().is_some_and(|ad| ad.has_layer(layer_idx)));
+        if !any_active {
+            return self.forward_biased(xs, bias);
+        }
+        let batch = xs.dim(0)?;
+        if adapters.len() == 1
+            || adapters.windows(2).all(|w| match (&w[0], &w[1]) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            })
+        {
+            let single = adapters[0].as_deref().map(|ad| (layer_idx, ad));
+            return self.forward_biased_with_single_adapter(xs, bias, single);
+        }
+        if adapters.len() != batch {
+            hanzo_ml::bail!(
+                "SwitchLinear adapter batch mismatch: {} adapters for batch size {batch}",
+                adapters.len()
+            );
+        }
+        let mut rows = Vec::with_capacity(batch);
+        for (b, ad) in adapters.iter().enumerate() {
+            let x_row = xs.narrow(0, b, 1)?;
+            let single = ad.as_deref().map(|a| (layer_idx, a));
+            rows.push(self.forward_biased_with_single_adapter(&x_row, bias, single)?);
+        }
+        Tensor::cat(&rows, 0)
+    }
+
+    fn forward_biased_with_single_adapter(
+        &self,
+        xs: &Tensor,
+        bias: Option<&Tensor>,
+        adapter: Option<(
+            usize,
+            &crate::models::zen7_adapters::LoadedSwitchLinearAdapter,
+        )>,
+    ) -> Result<Tensor> {
+        #[cfg(feature = "metal")]
+        let has_adapter = adapter.is_some_and(|(l, ad)| ad.has_layer(l));
         let (batch, seq_len, hidden_dim) = xs.dims3()?;
         let xs = xs.reshape(((), hidden_dim))?;
         let original_dtype = xs.dtype();
@@ -1409,12 +1535,13 @@ impl FusedMoe {
             Some(b) => self.route(&logits.to_dtype(DType::F32)?.broadcast_add(b)?)?,
         };
 
-        // Metal fused AFQ MoE decode fast path (M <= 8, no Hadamard):
+        // Metal fused AFQ MoE decode fast path (M <= 8, no Hadamard, no active SwitchLinear LoRA):
         // 1) moe_qmv_fast_gate_up_silu (routed: reads xs once for gate+up+SiLU)
         // 2) moe_qmv_fast_gate_up_silu (shared: reads xs once for gate+up+SiLU)
         // 3) moe_qmv_fast_down_weighted (routed down + weighted reduce + shared down + gate in 1 launch!)
         #[cfg(feature = "metal")]
-        if xs.device().is_metal()
+        if !has_adapter
+            && xs.device().is_metal()
             && xs.dim(0)? <= 8
             && xs_rot.is_none()
             && self.down_exps_had.is_none()
@@ -1536,7 +1663,8 @@ impl FusedMoe {
         }
 
         let shared = self.shared_with_rot(&xs, xs_rot.as_ref())?;
-        let out = self.experts_with_rot(&xs, xs_rot.as_ref(), &ids, &weights, Some(&shared))?;
+        let out =
+            self.experts_with_rot(&xs, xs_rot.as_ref(), &ids, &weights, Some(&shared), adapter)?;
         out.reshape((batch, seq_len, hidden_dim))?
             .to_dtype(original_dtype)
     }
@@ -5665,7 +5793,7 @@ mod tests {
                 let ids_cpu = Tensor::from_vec(id_vals.clone(), (num_tokens, topk), &Device::Cpu)?;
                 let w_cpu = Tensor::from_vec(w_vals.clone(), (num_tokens, topk), &Device::Cpu)?;
                 let want = moe_cpu
-                    .experts_with_rot(&x_cpu, None, &ids_cpu, &w_cpu, Some(&sh_cpu))?
+                    .experts_with_rot(&x_cpu, None, &ids_cpu, &w_cpu, Some(&sh_cpu), None)?
                     .to_dtype(DType::F32)?
                     .flatten_all()?
                     .to_vec1::<f32>()?;
@@ -5675,7 +5803,7 @@ mod tests {
                 let ids_gpu = Tensor::from_vec(id_vals, (num_tokens, topk), &dev)?;
                 let w_gpu = Tensor::from_vec(w_vals, (num_tokens, topk), &dev)?;
                 let got = moe_gpu
-                    .experts_with_rot(&x_gpu, None, &ids_gpu, &w_gpu, Some(&sh_gpu))?
+                    .experts_with_rot(&x_gpu, None, &ids_gpu, &w_gpu, Some(&sh_gpu), None)?
                     .to_dtype(DType::F32)?
                     .flatten_all()?
                     .to_vec1::<f32>()?;
@@ -5794,12 +5922,12 @@ mod tests {
             let ids = Tensor::from_vec(id_vals, (num_tokens, topk), &dev)?;
             let w = Tensor::from_vec(w_vals, (num_tokens, topk), &dev)?;
             for _ in 0..5 {
-                let _ = moe.experts_with_rot(&x, None, &ids, &w, Some(&sh))?;
+                let _ = moe.experts_with_rot(&x, None, &ids, &w, Some(&sh), None)?;
             }
             dev.synchronize()?;
             let t0 = std::time::Instant::now();
             for _ in 0..iters {
-                let _ = moe.experts_with_rot(&x, None, &ids, &w, Some(&sh))?;
+                let _ = moe.experts_with_rot(&x, None, &ids, &w, Some(&sh), None)?;
             }
             dev.synchronize()?;
             let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;

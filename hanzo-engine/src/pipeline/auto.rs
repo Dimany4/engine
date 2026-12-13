@@ -46,6 +46,7 @@ pub struct AutoLoaderBuilder {
     tgt_non_granular_index: Option<usize>,
     lora_adapter_ids: Option<Vec<String>>,
     hf_cache_path: Option<PathBuf>,
+    switch_linear_adapter_layers: Vec<std::ops::RangeInclusive<usize>>,
 }
 
 impl AutoLoaderBuilder {
@@ -74,6 +75,7 @@ impl AutoLoaderBuilder {
             tgt_non_granular_index: None,
             lora_adapter_ids: None,
             hf_cache_path: None,
+            switch_linear_adapter_layers: Vec::new(),
         }
     }
 
@@ -101,6 +103,14 @@ impl AutoLoaderBuilder {
         self
     }
 
+    pub fn with_switch_linear_adapter_layers(
+        mut self,
+        layers: Vec<std::ops::RangeInclusive<usize>>,
+    ) -> Self {
+        self.switch_linear_adapter_layers = layers;
+        self
+    }
+
     pub fn build(self) -> Box<dyn Loader> {
         let Self {
             normal_cfg,
@@ -116,6 +126,7 @@ impl AutoLoaderBuilder {
             tgt_non_granular_index,
             lora_adapter_ids,
             hf_cache_path,
+            switch_linear_adapter_layers,
         } = self;
 
         let mut normal_builder = NormalLoaderBuilder::new(
@@ -125,7 +136,8 @@ impl AutoLoaderBuilder {
             Some(model_id.clone()),
             no_kv_cache,
             jinja_explicit.clone(),
-        );
+        )
+        .with_switch_linear_adapter_layers(switch_linear_adapter_layers);
         if let (Some(id), Some(ord)) = (xlora_model_id.clone(), xlora_order.clone()) {
             normal_builder =
                 normal_builder.with_xlora(id, ord, no_kv_cache, tgt_non_granular_index);

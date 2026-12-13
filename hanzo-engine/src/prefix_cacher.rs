@@ -1853,4 +1853,53 @@ mod tests {
             .is_none());
         Ok(())
     }
+
+    #[test]
+    fn switch_linear_adapter_salt_isolates_prefix_and_paged_caches() {
+        use super::Tokens;
+        use crate::memory::combine_cache_salt;
+        use crate::models::zen7_adapters::normalize_adapter_sku;
+        use crate::paged_attention::block_hash::{compute_block_hashes, salt_keys};
+
+        let prompt: Vec<u32> = (1..=64).collect();
+        let make_salt = |user_salt: Option<&str>, adapter: Option<&str>| -> Option<String> {
+            let base = user_salt.map(str::to_string);
+            match adapter {
+                Some(sku) => {
+                    let norm = normalize_adapter_sku(sku);
+                    combine_cache_salt(base, Some(format!("switch_adapter:{norm}")))
+                }
+                None => base,
+            }
+        };
+
+        let base_salt = make_salt(None, None);
+        let coder_salt = make_salt(None, Some("zen7-coder"));
+        let coder_org_salt = make_salt(None, Some("zenlm/ZEN7-CODER"));
+        let cyber_salt = make_salt(None, Some("zen7-cyber"));
+
+        // Equivalent normalized SKU aliases share cache salt; base / coder / cyber are isolated.
+        assert_eq!(coder_salt, coder_org_salt);
+        assert_ne!(base_salt, coder_salt);
+        assert_ne!(base_salt, cyber_salt);
+        assert_ne!(coder_salt, cyber_salt);
+
+        let tok_base = Tokens::new(base_salt.as_deref(), &prompt);
+        let tok_coder = Tokens::new(coder_salt.as_deref(), &prompt);
+        let tok_coder_org = Tokens::new(coder_org_salt.as_deref(), &prompt);
+        let tok_cyber = Tokens::new(cyber_salt.as_deref(), &prompt);
+
+        assert_eq!(tok_base.shared_prefix_len(&tok_coder), 0);
+        assert_eq!(tok_base.shared_prefix_len(&tok_cyber), 0);
+        assert_eq!(tok_coder.shared_prefix_len(&tok_cyber), 0);
+        assert_eq!(tok_coder.shared_prefix_len(&tok_coder_org), prompt.len());
+
+        // Paged attention block hashes must also diverge across base, coder, and cyber.
+        let h_base = compute_block_hashes(&prompt, 16, &[], &salt_keys(base_salt.as_deref()));
+        let h_coder = compute_block_hashes(&prompt, 16, &[], &salt_keys(coder_salt.as_deref()));
+        let h_cyber = compute_block_hashes(&prompt, 16, &[], &salt_keys(cyber_salt.as_deref()));
+        assert_ne!(h_base, h_coder);
+        assert_ne!(h_base, h_cyber);
+        assert_ne!(h_coder, h_cyber);
+    }
 }

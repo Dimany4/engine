@@ -624,6 +624,9 @@ pub struct GGUFLoader {
     config: GGUFSpecificConfig,
     jinja_explicit: Option<String>,
     lora_adapter_ids: Option<Vec<String>>,
+    /// Optional SwitchLinear MoE LoRA adapter path (`adapters.safetensors` or directory) attached
+    /// as the default adapter when loading standalone `ModelSelected::LoraGGUF` without `xlora_order`.
+    switch_linear_adapter: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -649,6 +652,7 @@ pub struct GGUFLoaderBuilder {
     tgt_non_granular_index: Option<usize>,
     config: GGUFSpecificConfig,
     jinja_explicit: Option<String>,
+    switch_linear_adapter: Option<String>,
 }
 
 impl GGUFLoaderBuilder {
@@ -727,6 +731,13 @@ impl GGUFLoaderBuilder {
         self.with_adapter(lora_model_id, lora_order, false, None)
     }
 
+    /// Attaches a per-expert BF16 SwitchLinear MoE LoRA adapter (`adapters.safetensors` or
+    /// adapter directory) without requiring a legacy `xlora_order` JSON file.
+    pub fn with_switch_linear_adapter(mut self, adapter_path: String) -> Self {
+        self.switch_linear_adapter = Some(adapter_path);
+        self
+    }
+
     pub fn build(self) -> Box<dyn Loader> {
         Box::new(GGUFLoader {
             model_id: self.model_id,
@@ -741,6 +752,7 @@ impl GGUFLoaderBuilder {
             config: self.config,
             jinja_explicit: self.jinja_explicit,
             lora_adapter_ids: None,
+            switch_linear_adapter: self.switch_linear_adapter,
         })
     }
 }
@@ -784,6 +796,7 @@ impl GGUFLoader {
             config,
             jinja_explicit,
             lora_adapter_ids: None,
+            switch_linear_adapter: None,
         }
     }
 }
@@ -1094,7 +1107,18 @@ impl Loader for GGUFLoader {
                 GGUFArchitecture::Zen6 => {
                     let mut m = QZen6::try_from(model_config)?;
                     if let Some(dir) = weight_filenames.first().and_then(|p| p.parent()) {
+                        m.set_base_dir(dir.to_path_buf());
                         m.attach_loop_from_dir(dir)?;
+                    }
+                    if let Some(ref adapter_path) = self.switch_linear_adapter {
+                        let spec =
+                            crate::models::zen7_adapters::SwitchLinearAdapterSpec::from_path(
+                                &model_name_for_admission,
+                                adapter_path,
+                            )?;
+                        let sku = spec.sku.clone();
+                        m.register_switch_linear_adapter(spec)?;
+                        m.set_default_switch_linear_adapter(sku);
                     }
                     Model::Zen6(m)
                 }
@@ -2776,7 +2800,19 @@ impl Pipeline for GGUFPipeline {
             memory_snapshots,
             memory_scopes,
             passes,
+            adapter_skus,
         } = *inputs.downcast().expect("Downcast failed.");
+        #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
+        let adapter_active = match &self.model {
+            Model::Zen6(m) => {
+                m.has_default_switch_linear_adapter()
+                    || adapter_skus.iter().any(|s| {
+                        s.as_deref()
+                            .is_some_and(|sku| m.has_switch_linear_adapter(sku))
+                    })
+            }
+            _ => false,
+        };
         #[cfg(any(feature = "cuda", feature = "rocm"))]
         let graph_pinned_snapshot = if memory_snapshots.len() == 1 {
             memory_snapshots[0].as_ref()
@@ -2810,7 +2846,7 @@ impl Pipeline for GGUFPipeline {
         // forward (or captures it on the first decode step) instead of re-recording ~1.7k dispatches
         // each token. Gated to single-token decode internally; fail-closed to eager on any error.
         #[cfg(feature = "vulkan")]
-        {
+        if !adapter_active {
             match self.try_vulkan_decode_graph_forward(&input_ids, &seqlen_offsets, &context_lens) {
                 Ok(Some(logits)) => {
                     return if return_raw_logits {
@@ -2830,7 +2866,7 @@ impl Pipeline for GGUFPipeline {
         // stale-state replay can never silently corrupt tokens. Other devices and
         // non-decode steps skip straight to the eager dispatch below.
         #[cfg(feature = "rocm")]
-        {
+        if !adapter_active {
             if let Some((ref kv_cache, meta)) = paged_attn_meta {
                 match self.try_rocm_decode_graph_forward(
                     &input_ids,
@@ -2860,7 +2896,7 @@ impl Pipeline for GGUFPipeline {
         // On any capture/replay error, disable the path and fall through to eager so
         // a stale-state replay can never silently corrupt tokens.
         #[cfg(feature = "cuda")]
-        {
+        if !adapter_active {
             if let Some((ref kv_cache, meta)) = paged_attn_meta {
                 match self.try_cuda_decode_graph_forward(
                     &input_ids,
@@ -2889,7 +2925,7 @@ impl Pipeline for GGUFPipeline {
         // eager kernels whose per-op CPU cost starves the GPU. Same fail-closed contract as decode:
         // on any capture/replay error, disable and fall through to eager.
         #[cfg(feature = "cuda")]
-        {
+        if !adapter_active {
             if let Some((ref kv_cache, meta)) = paged_attn_meta {
                 match self.try_cuda_prefill_graph_forward(
                     &input_ids,
@@ -2975,7 +3011,7 @@ impl Pipeline for GGUFPipeline {
             Model::Qwen35(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
             }
-            Model::Zen6(ref model) => model.forward_with_batch_memory(
+            Model::Zen6(ref model) => model.forward_with_batch_memory_and_adapters(
                 &input_ids,
                 &prior,
                 &seqlen_offsets,
@@ -2984,6 +3020,7 @@ impl Pipeline for GGUFPipeline {
                 &memory_scopes,
                 &memory_snapshots,
                 &passes,
+                &adapter_skus,
             )?,
             Model::Qwen3Next(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
@@ -3013,6 +3050,24 @@ impl Pipeline for GGUFPipeline {
         match self.model {
             Model::Zen6(ref model) => model.memory_overlay_snapshot(),
             _ => Ok(None),
+        }
+    }
+    fn register_switch_linear_adapter(
+        &mut self,
+        spec: crate::models::zen7_adapters::SwitchLinearAdapterSpec,
+    ) -> anyhow::Result<()> {
+        match self.model {
+            Model::Zen6(ref mut model) => model.register_switch_linear_adapter(spec),
+            _ => anyhow::bail!(
+                "GGUF model `{}` does not support SwitchLinear MoE LoRA adapters",
+                self.name()
+            ),
+        }
+    }
+    fn has_switch_linear_adapter(&self, sku: &str) -> bool {
+        match self.model {
+            Model::Zen6(ref model) => model.has_switch_linear_adapter(sku),
+            _ => false,
         }
     }
     fn has_active_speculative_proposer(&self) -> bool {
@@ -3405,6 +3460,7 @@ impl crate::speculative::driver::SpeculativePipelineExt for GGUFPipeline {
             memory_snapshots: vec![snap],
             memory_scopes: vec![crate::memory::RequestMemoryScope::none()],
             passes: Vec::new(),
+            adapter_skus: Vec::new(),
         }))
     }
 }

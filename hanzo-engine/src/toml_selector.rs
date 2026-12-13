@@ -258,7 +258,8 @@ pub enum TomlModelSelected {
         /// Model ID to load LoRA from. This may be a HF hub repo or a local path.
         adapters_model_id: String,
 
-        /// Ordering JSON file
+        /// Ordering JSON file (optional; omit for BF16 SwitchLinear MoE LoRA adapters)
+        #[serde(default)]
         order: String,
 
         /// Model data type. Defaults to `auto`.
@@ -818,29 +819,37 @@ fn loader_from_selected(
             order,
             topology,
             ..
-        } => GGUFLoaderBuilder::new(
-            args.chat_template,
-            tok_model_id,
-            quantized_model_id,
-            quantized_filename
-                .split(GGUF_MULTI_FILE_DELIMITER)
-                .map(ToOwned::to_owned)
-                .collect::<Vec<_>>(),
-            GGUFSpecificConfig {
-                topology: Topology::from_option_path(topology)?,
-                rope_yarn_factor: None,
-            },
-            args.no_kv_cache,
-            args.jinja_explicit,
-        )
-        .with_lora(
-            adapters_model_id,
-            serde_json::from_reader(
-                File::open(order.clone())
-                    .unwrap_or_else(|_| panic!("Could not load ordering file at {order}")),
-            )?,
-        )
-        .build(),
+        } => {
+            let builder = GGUFLoaderBuilder::new(
+                args.chat_template,
+                tok_model_id,
+                quantized_model_id,
+                quantized_filename
+                    .split(GGUF_MULTI_FILE_DELIMITER)
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>(),
+                GGUFSpecificConfig {
+                    topology: Topology::from_option_path(topology)?,
+                    rope_yarn_factor: None,
+                },
+                args.no_kv_cache,
+                args.jinja_explicit,
+            );
+            if order.trim().is_empty() {
+                builder
+                    .with_switch_linear_adapter(adapters_model_id)
+                    .build()
+            } else {
+                builder
+                    .with_lora(
+                        adapters_model_id,
+                        serde_json::from_reader(File::open(order.clone()).unwrap_or_else(|_| {
+                            panic!("Could not load ordering file at {order}")
+                        }))?,
+                    )
+                    .build()
+            }
+        }
         TomlModelSelected::GGML {
             tok_model_id,
             quantized_model_id,

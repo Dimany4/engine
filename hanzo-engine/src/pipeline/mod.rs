@@ -366,6 +366,8 @@ pub(crate) struct ModelForwardContext<'a> {
     memory_scopes: &'a [crate::memory::RequestMemoryScope],
     /// Per-sequence pass counts of a looped model; empty means the model's default.
     passes: &'a [usize],
+    /// Per-sequence active SwitchLinear MoE LoRA adapter SKUs; empty means base / default.
+    adapter_skus: &'a [Option<String>],
 }
 
 #[allow(dead_code)]
@@ -388,6 +390,7 @@ impl<'a> ModelForwardContext<'a> {
             memory_snapshots: &[],
             memory_scopes: &[],
             passes: &[],
+            adapter_skus: &[],
         }
     }
 
@@ -409,6 +412,7 @@ impl<'a> ModelForwardContext<'a> {
             memory_snapshots: &[],
             memory_scopes: &[],
             passes: &[],
+            adapter_skus: &[],
         }
     }
 
@@ -435,8 +439,20 @@ impl<'a> ModelForwardContext<'a> {
         Self { passes, ..self }
     }
 
+    /// The same context carrying each sequence's active SwitchLinear MoE LoRA adapter SKU.
+    pub(crate) fn with_adapter_skus(self, adapter_skus: &'a [Option<String>]) -> Self {
+        Self {
+            adapter_skus,
+            ..self
+        }
+    }
+
     pub(crate) fn passes(&self) -> &[usize] {
         self.passes
+    }
+
+    pub(crate) fn adapter_skus(&self) -> &[Option<String>] {
+        self.adapter_skus
     }
 
     pub(crate) fn prior(&self) -> &[Vec<u32>] {
@@ -1181,6 +1197,21 @@ pub trait Pipeline:
         &self,
     ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
         Ok(None)
+    }
+
+    /// Registers a per-expert SwitchLinear MoE LoRA adapter (`zen7-coder`, `zen7-cyber`, ...) on
+    /// this pipeline so requests targeting `spec.sku` share the resident base weights and PLE.
+    fn register_switch_linear_adapter(
+        &mut self,
+        _spec: crate::models::zen7_adapters::SwitchLinearAdapterSpec,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("This pipeline does not support SwitchLinear MoE LoRA adapters")
+    }
+
+    /// Returns `true` when `sku` resolves to a registered SwitchLinear MoE LoRA adapter on this
+    /// pipeline.
+    fn has_switch_linear_adapter(&self, _sku: &str) -> bool {
+        false
     }
 
     #[allow(clippy::too_many_arguments)]

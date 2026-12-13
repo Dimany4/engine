@@ -2170,6 +2170,8 @@ pub mod text_models_inputs_processor {
         pub memory_scopes: Vec<crate::memory::RequestMemoryScope>,
         /// Per-sequence pass counts of a looped model.
         pub passes: Vec<usize>,
+        /// Per-sequence active SwitchLinear MoE LoRA adapter SKUs.
+        pub adapter_skus: Vec<Option<String>>,
     }
 
     pub struct TextInputsProcessor;
@@ -2265,6 +2267,10 @@ pub mod text_models_inputs_processor {
                     memory_snapshots,
                     memory_scopes,
                     passes: input_seqs.iter().map(|seq| seq.passes()).collect(),
+                    adapter_skus: input_seqs
+                        .iter()
+                        .map(|seq| seq.adapter_sku().map(str::to_string))
+                        .collect(),
                 });
                 Ok(InputProcessorOutput {
                     inputs,
@@ -2318,6 +2324,10 @@ pub mod text_models_inputs_processor {
                     memory_snapshots,
                     memory_scopes,
                     passes: input_seqs.iter().map(|seq| seq.passes()).collect(),
+                    adapter_skus: input_seqs
+                        .iter()
+                        .map(|seq| seq.adapter_sku().map(str::to_string))
+                        .collect(),
                 });
                 Ok(InputProcessorOutput {
                     inputs,
@@ -2371,6 +2381,10 @@ pub mod text_models_inputs_processor {
                     memory_snapshots,
                     memory_scopes,
                     passes: input_seqs.iter().map(|seq| seq.passes()).collect(),
+                    adapter_skus: input_seqs
+                        .iter()
+                        .map(|seq| seq.adapter_sku().map(str::to_string))
+                        .collect(),
                 });
                 Ok(InputProcessorOutput {
                     inputs,
@@ -2425,6 +2439,10 @@ pub mod text_models_inputs_processor {
                     memory_snapshots,
                     memory_scopes,
                     passes: input_seqs.iter().map(|seq| seq.passes()).collect(),
+                    adapter_skus: input_seqs
+                        .iter()
+                        .map(|seq| seq.adapter_sku().map(str::to_string))
+                        .collect(),
                 });
                 Ok(InputProcessorOutput {
                     inputs,

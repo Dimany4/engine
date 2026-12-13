@@ -221,6 +221,7 @@ impl Loader for DiffusionLoader {
                         real_device: device.clone(),
                         multi_progress: Arc::new(new_multi_progress()),
                         matformer_slicing_config: None,
+                        switch_linear_adapter_layers: Vec::new(),
                     },
                     attention_mechanism,
                     silent,

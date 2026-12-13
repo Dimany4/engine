@@ -164,6 +164,8 @@ pub struct NormalLoader {
     from_uqff: RwLock<Option<Vec<PathBuf>>>,
     jinja_explicit: Option<String>,
     hf_cache_path: Option<PathBuf>,
+    switch_linear_adapter: Option<String>,
+    switch_linear_adapter_layers: Vec<std::ops::RangeInclusive<usize>>,
 }
 
 #[derive(Default)]
@@ -181,6 +183,8 @@ pub struct NormalLoaderBuilder {
     tgt_non_granular_index: Option<usize>,
     jinja_explicit: Option<String>,
     hf_cache_path: Option<PathBuf>,
+    switch_linear_adapter: Option<String>,
+    switch_linear_adapter_layers: Vec<std::ops::RangeInclusive<usize>>,
 }
 
 #[derive(Clone, Default)]
@@ -272,6 +276,19 @@ impl NormalLoaderBuilder {
         self
     }
 
+    pub fn with_switch_linear_adapter(mut self, adapter_path: String) -> Self {
+        self.switch_linear_adapter = Some(adapter_path);
+        self
+    }
+
+    pub fn with_switch_linear_adapter_layers(
+        mut self,
+        layers: Vec<std::ops::RangeInclusive<usize>>,
+    ) -> Self {
+        self.switch_linear_adapter_layers = layers;
+        self
+    }
+
     /// If the loader type is not specified, loader type is automatically determined from the
     /// `architectures` array in the config.
     pub fn build(self, loader_tp: Option<NormalLoaderType>) -> anyhow::Result<Box<dyn Loader>> {
@@ -329,6 +346,8 @@ impl NormalLoaderBuilder {
             revision: RwLock::new(None),
             from_uqff: RwLock::new(None),
             hf_cache_path: self.hf_cache_path,
+            switch_linear_adapter: self.switch_linear_adapter,
+            switch_linear_adapter_layers: self.switch_linear_adapter_layers,
         }))
     }
 }
@@ -430,12 +449,10 @@ impl Loader for NormalLoader {
         } else {
             device.clone()
         };
-        let admission_weights_bytes =
-            crate::utils::memory_admission::sum_weight_file_bytes(paths.get_weight_filenames());
-        let admission_lease = crate::utils::memory_admission::ScopedLoadLease::acquire(
+        let admission_lease = crate::utils::memory_admission::ScopedLoadLease::acquire_for_files(
             &device,
             &self.model_id,
-            admission_weights_bytes,
+            paths.get_weight_filenames(),
             0,
         )?;
 
@@ -758,6 +775,7 @@ impl Loader for NormalLoader {
                     attention_mechanism,
                     multi_progress.clone(),
                     matformer_slicing_config.clone(),
+                    self.switch_linear_adapter_layers.clone(),
                 ),
                 ModelKind::Adapter {
                     adapter: AdapterKind::XLora,
@@ -814,6 +832,7 @@ impl Loader for NormalLoader {
                     matches!(self.config.organization, IsqOrganization::MoeExpertsOnly),
                     multi_progress.clone(),
                     matformer_slicing_config.clone(),
+                    self.switch_linear_adapter_layers.clone(),
                 ),
                 ModelKind::Adapter {
                     adapter: AdapterKind::XLora,
@@ -853,6 +872,15 @@ impl Loader for NormalLoader {
                 _ => unreachable!(),
             }
         };
+        if let Some(ref adapter_path) = self.switch_linear_adapter {
+            let spec = crate::models::zen7_adapters::SwitchLinearAdapterSpec::from_path(
+                &self.model_id,
+                adapter_path,
+            )?;
+            let sku = spec.sku.clone();
+            model.register_switch_linear_adapter(spec)?;
+            model.set_default_switch_linear_adapter(sku);
+        }
 
         let tokenizer = get_tokenizer(paths.get_tokenizer_filename(), None)?;
         let gen_conf: Option<GenerationConfig> = paths.get_gen_conf_filename().and_then(|f| {
@@ -1354,6 +1382,7 @@ impl crate::speculative::driver::SpeculativePipelineExt for NormalPipeline {
             memory_snapshots: Vec::new(),
             memory_scopes: Vec::new(),
             passes: Vec::new(),
+            adapter_skus: Vec::new(),
         }))
     }
 }
@@ -1679,6 +1708,17 @@ impl Pipeline for NormalPipeline {
         self.model.memory_overlay_snapshot()
     }
 
+    fn register_switch_linear_adapter(
+        &mut self,
+        spec: crate::models::zen7_adapters::SwitchLinearAdapterSpec,
+    ) -> anyhow::Result<()> {
+        self.model.register_switch_linear_adapter(spec)
+    }
+
+    fn has_switch_linear_adapter(&self, sku: &str) -> bool {
+        self.model.has_switch_linear_adapter(sku)
+    }
+
     fn has_active_speculative_proposer(&self) -> bool {
         // Gates the step-start staged-token clear (pipeline/mod.rs): without this
         // override the default `false` wipes every staged DSpark/draft proposal
@@ -1706,11 +1746,19 @@ impl Pipeline for NormalPipeline {
             memory_snapshots,
             memory_scopes,
             passes,
+            adapter_skus,
         } = *inputs.downcast().expect("Downcast failed.");
         #[cfg(any(feature = "cuda", feature = "metal"))]
-        let overlay_active = memory_snapshots
-            .iter()
-            .any(|s| s.as_ref().is_some_and(|snap| snap.is_active()))
+        let adapter_active = self.model.has_default_switch_linear_adapter()
+            || adapter_skus.iter().any(|s| {
+                s.as_deref()
+                    .is_some_and(|sku| self.model.has_switch_linear_adapter(sku))
+            });
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        let overlay_active = adapter_active
+            || memory_snapshots
+                .iter()
+                .any(|s| s.as_ref().is_some_and(|snap| snap.is_active()))
             || self
                 .model
                 .memory_overlay_snapshot()
@@ -1789,7 +1837,8 @@ impl Pipeline for NormalPipeline {
                 )
                 .with_prior(&prior)
                 .with_memory(&memory_snapshots, &memory_scopes)
-                .with_passes(&passes);
+                .with_passes(&passes)
+                .with_adapter_skus(&adapter_skus);
                 self.model.forward(&input_ids, &mut ctx)?
             }
             true => self.model.xlora_forward(

@@ -40,6 +40,11 @@ pub const LARGE_MODEL_THRESHOLD_BYTES: usize = 8 * GIB;
 /// Default runtime/activation overhead added to each admitted model's weight + KV reservation.
 pub const DEFAULT_RUNTIME_OVERHEAD_BYTES: usize = 2 * GIB;
 
+/// Conservative resident working-set estimate for demand-paged SSD-mmapped PLE tables
+/// (`*-ple-*.gguf`, `ple-*.safetensors`). Host `MAP_SHARED` PLE tables are never wired wholesale
+/// into GPU RAM; active touched pages are ~0.2 GiB rather than the full ~20 GiB on-disk file.
+pub const PLE_MMAP_RESIDENT_ESTIMATE_BYTES: usize = 256 * MIB;
+
 /// Minimum infrastructure reserve enforced on >=16 GiB unified-memory hosts so an environment
 /// override cannot silently zero out OS/database headroom.
 const MIN_INFRA_RESERVE_BYTES: usize = 2 * GIB;
@@ -871,16 +876,30 @@ impl AdmissionController {
             .saturating_add(kv_bytes)
             .saturating_add(overhead_bytes);
 
-        // Invariant 0: By default, at most `max_concurrent_large_models` (1) large (>= 8 GiB)
-        // inference instances may coexist on a constrained unified-memory node. Small sidecars
-        // (e.g., 2 GiB classifiers) still coexist cleanly within the physical RAM budget.
+        // Invariant 0: By default, at most `max_concurrent_large_models` (1) distinct peer
+        // processes may hold large (>= 8 GiB) inference footprints concurrently on a
+        // unified-memory node. Additional models loaded inside the SAME process (e.g.
+        // `hanzo-engine from-config` multi-model serving sharing base weights / PLE) are governed
+        // by Invariants 1 & 2 (aggregate incremental physical budget and live MemAvailable).
         if weights_bytes >= LARGE_MODEL_THRESHOLD_BYTES {
-            let active_large: Vec<&MemoryLeaseRecord> = other_leases
-                .iter()
-                .copied()
-                .filter(|l| l.weights_bytes >= LARGE_MODEL_THRESHOLD_BYTES)
+            let mut peer_large_weights: HashMap<u32, usize> = HashMap::new();
+            for l in &other_leases {
+                if l.pid != pid {
+                    let entry = peer_large_weights.entry(l.pid).or_insert(0);
+                    *entry = entry.saturating_add(l.weights_bytes);
+                }
+            }
+            let active_peer_pids: std::collections::HashSet<u32> = peer_large_weights
+                .into_iter()
+                .filter(|&(_, w)| w >= LARGE_MODEL_THRESHOLD_BYTES)
+                .map(|(p, _)| p)
                 .collect();
-            if active_large.len() >= policy.max_concurrent_large_models {
+            if active_peer_pids.len() >= policy.max_concurrent_large_models {
+                let active_large: Vec<&MemoryLeaseRecord> = other_leases
+                    .iter()
+                    .copied()
+                    .filter(|l| active_peer_pids.contains(&l.pid))
+                    .collect();
                 let holders = format_holders(&active_large);
                 anyhow::bail!(
                     "ERR_UNIFIED_MEMORY_ADMISSION_DENIED: model '{}' ({:.2} GiB weights) rejected — \
@@ -888,7 +907,7 @@ impl AdmissionController {
                      Stop/unload the existing model before loading another.",
                     model_id,
                     to_gib(weights_bytes),
-                    active_large.len(),
+                    active_peer_pids.len(),
                     holders,
                     policy.max_concurrent_large_models,
                 );
@@ -929,10 +948,16 @@ impl AdmissionController {
 
         // Invariant 2: Live physical RAM headroom MUST cover incremental unmaterialized bytes plus
         // the strict infrastructure reserve floor (swap is NEVER treated as capacity).
-        // For other leases still mid-load, deduct any reserved bytes not yet reflected in their RSS.
-        let other_unmaterialized: usize = other_leases
-            .iter()
-            .map(|l| l.total_bytes.saturating_sub(rss_fn(l.pid)))
+        // Aggregate reservations per PID before subtracting live RSS so multiple same-PID leases
+        // never double-subtract the process's RSS.
+        let mut reserved_by_pid: HashMap<u32, usize> = HashMap::new();
+        for l in &other_leases {
+            let entry = reserved_by_pid.entry(l.pid).or_insert(0);
+            *entry = entry.saturating_add(l.total_bytes);
+        }
+        let other_unmaterialized: usize = reserved_by_pid
+            .into_iter()
+            .map(|(p, total)| total.saturating_sub(rss_fn(p)))
             .fold(0usize, usize::saturating_add);
 
         let incremental_need = match &prior_self {
@@ -1114,18 +1139,34 @@ pub fn sum_weight_file_bytes(paths: &[PathBuf]) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
-/// Returns `true` for host-resident `MAP_SHARED`-mmapped PLE GGUF shards whose OS page-cache
-/// pages are shared across co-resident processes opening the same inode.
-fn is_shared_ple_gguf(path: &Path) -> bool {
+/// Returns `true` for host-resident `MAP_SHARED`-mmapped PLE shards (`*-ple-*.gguf`,
+/// `*_ple_*.gguf`, `ple-*.safetensors`, `ple_*.safetensors`, `*_ple.safetensors`) whose pages are
+/// demand-paged from SSD and deduplicated by `(dev, ino)` across co-resident models/processes.
+pub(crate) fn is_shared_ple_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".gguf") && (lower.contains("-ple-") || lower.contains("_ple_"))
+    if lower.ends_with(".gguf") {
+        lower.contains("-ple-") || lower.contains("_ple_") || lower.starts_with("ple-")
+    } else if lower.ends_with(".safetensors") {
+        lower.starts_with("ple-")
+            || lower.starts_with("ple_")
+            || lower.contains("-ple-")
+            || lower.contains("_ple_")
+            || lower.ends_with("_ple.safetensors")
+            || lower.ends_with("-ple.safetensors")
+    } else {
+        false
+    }
 }
 
-/// Splits model weight files into private wired bytes vs. `MAP_SHARED` page-cache-deduplicated
-/// inodes (such as shared `Zen7-35B-A3B-PLE-Q8_0.gguf` tables).
+/// Splits model weight files into private wired bytes vs. inode-deduplicated shared weight files:
+/// - Host-mmapped PLE files (`*-ple-*.gguf`, `ple-*.safetensors`, etc.) are demand-paged from SSD
+///   and capped at [`PLE_MMAP_RESIDENT_ESTIMATE_BYTES`] on first open (0 on duplicate inodes).
+/// - Regular `.safetensors` / `.gguf` shards record their `(dev, ino, bytes)` in `shared_inodes`
+///   so hardlinked or identical checkpoint shards shared via `ResidentRegistry` / `hanzo_ml::resident`
+///   are charged once on first load and 0 on subsequent co-resident models.
 pub fn classify_weight_files(paths: &[PathBuf]) -> WeightFootprint {
     let mut footprint = WeightFootprint::default();
     let mut seen_shared: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
@@ -1133,25 +1174,37 @@ pub fn classify_weight_files(paths: &[PathBuf]) -> WeightFootprint {
         let Ok(meta) = fs::metadata(p) else {
             continue;
         };
-        let bytes = meta.len() as usize;
+        let raw_bytes = meta.len() as usize;
+        let is_ple = is_shared_ple_file(p);
+        let charge_bytes = if is_ple {
+            raw_bytes.min(PLE_MMAP_RESIDENT_ESTIMATE_BYTES)
+        } else {
+            raw_bytes
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if is_shared_ple_gguf(p) {
-                let key = (meta.dev(), meta.ino());
-                if seen_shared.insert(key) {
-                    footprint.shared_inodes.push(SharedWeightInode {
-                        dev: key.0,
-                        ino: key.1,
-                        bytes,
-                    });
-                }
-                continue;
+            let key = (meta.dev(), meta.ino());
+            if seen_shared.insert(key) {
+                footprint.shared_inodes.push(SharedWeightInode {
+                    dev: key.0,
+                    ino: key.1,
+                    bytes: charge_bytes,
+                });
             }
+            continue;
         }
-        footprint.private_bytes = footprint.private_bytes.saturating_add(bytes);
+        #[cfg(not(unix))]
+        {
+            footprint.private_bytes = footprint.private_bytes.saturating_add(charge_bytes);
+        }
     }
     footprint
+}
+
+fn next_lease_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Acquires an atomic unified-memory admission lease BEFORE GPU weight allocation starts.
@@ -1190,7 +1243,7 @@ pub fn admit_model_load_with_shared(
         "pid-{}-{}-{}",
         std::process::id(),
         now_unix(),
-        private_weights_bytes ^ initial_kv_bytes
+        next_lease_seq()
     );
     let rec = controller.acquire_with_shared_inodes(
         lease_id.clone(),
@@ -1217,6 +1270,42 @@ pub fn admit_model_load_with_shared(
     });
     let mut state = process_leases().lock().unwrap_or_else(|e| e.into_inner());
     state.current_loading = Some(lease_id.clone());
+    state.leases.insert(lease_id, (rec, guard.clone()));
+    Ok(Some(guard))
+}
+
+/// Admits a lightweight per-expert SwitchLinear adapter (e.g. `1.9 GiB` coder or `241 MiB` cyber)
+/// sharing an already-loaded base model's weights, PLE, and KV cache (0 extra KV or runtime
+/// overhead).
+pub fn admit_adapter_bytes(
+    device: &Device,
+    sku: &str,
+    adapter_bytes: usize,
+) -> anyhow::Result<Option<Arc<AdmissionGuard>>> {
+    if !is_unified_memory_device(device) || adapter_bytes == 0 {
+        return Ok(None);
+    }
+    let controller = AdmissionController::default_host();
+    let lease_id = format!(
+        "pid-{}-adapter-{}-{}",
+        std::process::id(),
+        now_unix(),
+        next_lease_seq()
+    );
+    let rec = controller.acquire(lease_id.clone(), sku.to_string(), adapter_bytes, 0, 0)?;
+    info!(
+        "Unified-memory adapter admission granted: sku='{}' adapter={:.2} GiB (lease={}, ledger={})",
+        rec.model_id,
+        to_gib(rec.weights_bytes),
+        rec.lease_id,
+        controller.ledger_path().display(),
+    );
+    let guard = Arc::new(AdmissionGuard {
+        controller,
+        lease_id: lease_id.clone(),
+        released: Mutex::new(false),
+    });
+    let mut state = process_leases().lock().unwrap_or_else(|e| e.into_inner());
     state.leases.insert(lease_id, (rec, guard.clone()));
     Ok(Some(guard))
 }
@@ -1743,5 +1832,263 @@ drm-memory-gtt:\t29410208 KiB
         let live = "193327 (hanzo-engine) S 193233 193327 193233 0 -1 4227084 0 0 0 0 0 0 0 0 20 0 1 0 12267103 0 0";
         assert!(is_linux_proc_stat_alive(live, Some(12267103)));
         assert!(!is_linux_proc_stat_alive(live, Some(99999999)));
+    }
+
+    #[test]
+    fn same_pid_four_model_zen7_admits_under_dgx_budget_while_blocking_rival_pid() {
+        // Reproduces DGX GB10 (97.35 GiB budget, max_concurrent_large_models=1) serving all 4
+        // Zen 7 models inside ONE `from-config` PID:
+        //   1) zen7 base (23.4 GiB NVFP4 + 256 MiB demand-paged PLE + 4 GiB KV + 2 GiB overhead)
+        //   2) zen7-coder SwitchLinear adapter (1.9 GiB, 0 KV, 0 overhead)
+        //   3) zen7-cyber SwitchLinear adapter (241 MiB, 0 KV, 0 overhead)
+        //   4) zen7-mini (12.3 GiB weights + SAME PLE inode deduplicated to 0 + 2 GiB KV + 2 GiB overhead)
+        let path = temp_ledger("same-pid-4model-zen7");
+        let ctrl = AdmissionController::with_path(path.clone());
+        let policy = AdmissionPolicy {
+            infra_reserve_bytes: 24 * GIB,
+            host_budget_bytes: (97.35 * GIB as f64) as usize,
+            max_concurrent_large_models: 1,
+        };
+        let pid = 5500u32;
+        let ple_inode = SharedWeightInode {
+            dev: 103,
+            ino: 77001,
+            bytes: PLE_MMAP_RESIDENT_ESTIMATE_BYTES,
+        };
+
+        let zen7 = ctrl
+            .acquire_with_probes_and_shared(
+                "pid-5500-zen7".into(),
+                pid,
+                Some(100),
+                "zen7".into(),
+                24 * GIB,
+                vec![ple_inode.clone()],
+                4 * GIB,
+                DEFAULT_RUNTIME_OVERHEAD_BYTES,
+                dgx_gb10_phys(92, 0),
+                policy,
+                |_, _| true,
+                |_| 0,
+                |_| Vec::new(),
+            )
+            .expect("zen7 base must admit");
+
+        let coder = ctrl
+            .acquire_with_probes_and_shared(
+                "pid-5500-coder".into(),
+                pid,
+                Some(100),
+                "zen7-coder".into(),
+                1950 * MIB,
+                Vec::new(),
+                0,
+                0,
+                dgx_gb10_phys(62, 0),
+                policy,
+                |_, _| true,
+                |p| if p == pid { zen7.total_bytes } else { 0 },
+                |_| Vec::new(),
+            )
+            .expect("zen7-coder SwitchLinear adapter must admit in same PID");
+
+        let cyber = ctrl
+            .acquire_with_probes_and_shared(
+                "pid-5500-cyber".into(),
+                pid,
+                Some(100),
+                "zen7-cyber".into(),
+                241 * MIB,
+                Vec::new(),
+                0,
+                0,
+                dgx_gb10_phys(60, 0),
+                policy,
+                |_, _| true,
+                |p| {
+                    if p == pid {
+                        zen7.total_bytes + coder.total_bytes
+                    } else {
+                        0
+                    }
+                },
+                |_| Vec::new(),
+            )
+            .expect("zen7-cyber SwitchLinear adapter must admit in same PID");
+
+        let mini = ctrl
+            .acquire_with_probes_and_shared(
+                "pid-5500-mini".into(),
+                pid,
+                Some(100),
+                "zen7-mini".into(),
+                13 * GIB,
+                vec![ple_inode],
+                2 * GIB,
+                DEFAULT_RUNTIME_OVERHEAD_BYTES,
+                dgx_gb10_phys(59, 0),
+                policy,
+                |_, _| true,
+                |p| {
+                    if p == pid {
+                        zen7.total_bytes + coder.total_bytes + cyber.total_bytes
+                    } else {
+                        0
+                    }
+                },
+                |_| Vec::new(),
+            )
+            .expect("zen7-mini must admit in same PID with shared PLE dedup");
+        assert_eq!(mini.weights_bytes, 13 * GIB);
+
+        let aggregate = zen7.total_bytes + coder.total_bytes + cyber.total_bytes + mini.total_bytes;
+        assert!(
+            aggregate < 55 * GIB,
+            "4-model aggregate ({:.2} GiB) must stay well under 97.35 GiB budget",
+            to_gib(aggregate)
+        );
+
+        // Same-PID over-budget load MUST still be denied by host_budget_bytes.
+        let over_err = ctrl
+            .acquire_with_probes(
+                "pid-5500-huge".into(),
+                pid,
+                Some(100),
+                "oversized-model".into(),
+                60 * GIB,
+                4 * GIB,
+                DEFAULT_RUNTIME_OVERHEAD_BYTES,
+                dgx_gb10_phys(95, 0),
+                policy,
+                |_, _| true,
+                |p| if p == pid { aggregate } else { 0 },
+            )
+            .expect_err("same-PID over-budget load must still be denied")
+            .to_string();
+        assert!(
+            over_err.contains("exceeds host physical inference budget"),
+            "{over_err}"
+        );
+
+        // A rival PID trying to start a second large process MUST still be blocked by
+        // max_concurrent_large_models=1.
+        let rival_err = ctrl
+            .acquire_with_probes(
+                "pid-9999-rival".into(),
+                9999,
+                Some(200),
+                "rival-large".into(),
+                12 * GIB,
+                2 * GIB,
+                DEFAULT_RUNTIME_OVERHEAD_BYTES,
+                dgx_gb10_phys(60, 0),
+                policy,
+                |_, _| true,
+                |p| if p == pid { aggregate } else { 0 },
+            )
+            .expect_err("rival PID large model must still be blocked")
+            .to_string();
+        assert!(
+            rival_err.contains("max_concurrent_large_models=1"),
+            "{rival_err}"
+        );
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_weight_files_caps_mmap_ple_and_dedups_hardlinked_shards() {
+        let dir =
+            std::env::temp_dir().join(format!("hanzo-classify-weights-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let dir_a = dir.join("base");
+        let dir_b = dir.join("variant");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let shared_shard = dir_a.join("model-00001-of-00002.safetensors");
+        let ple_shard = dir_a.join("ple-00000-of-00001.safetensors");
+        let unique_shard = dir_b.join("model-00002-of-00002.safetensors");
+        let linked_shard = dir_b.join("model-00001-of-00002.safetensors");
+
+        // Sparse files avoid actual disk space while giving exact metadata lengths.
+        File::create(&shared_shard)
+            .unwrap()
+            .set_len((10 * GIB) as u64)
+            .unwrap();
+        File::create(&ple_shard)
+            .unwrap()
+            .set_len((20 * GIB) as u64)
+            .unwrap();
+        File::create(&unique_shard)
+            .unwrap()
+            .set_len((2 * GIB) as u64)
+            .unwrap();
+        fs::hard_link(&shared_shard, &linked_shard).unwrap();
+
+        let fp_a = classify_weight_files(&[shared_shard.clone(), ple_shard.clone()]);
+        assert_eq!(fp_a.private_bytes, 0);
+        // 10 GiB wired shard + 256 MiB capped demand-paged PLE (NOT 20 GiB!).
+        assert_eq!(
+            fp_a.total_bytes(),
+            10 * GIB + PLE_MMAP_RESIDENT_ESTIMATE_BYTES
+        );
+
+        let path = dir.join("ledger.json");
+        let ctrl = AdmissionController::with_path(path);
+        let policy = AdmissionPolicy {
+            infra_reserve_bytes: 16 * GIB,
+            host_budget_bytes: 96 * GIB,
+            max_concurrent_large_models: 1,
+        };
+        let rec_a = ctrl
+            .acquire_with_probes_and_shared(
+                "base".into(),
+                7001,
+                Some(1),
+                "zen7".into(),
+                fp_a.private_bytes,
+                fp_a.shared_inodes,
+                0,
+                DEFAULT_RUNTIME_OVERHEAD_BYTES,
+                dgx_gb10_phys(90, 0),
+                policy,
+                |_, _| true,
+                |_| 0,
+                |_| Vec::new(),
+            )
+            .expect("base model must admit");
+        assert_eq!(
+            rec_a.weights_bytes,
+            10 * GIB + PLE_MMAP_RESIDENT_ESTIMATE_BYTES
+        );
+
+        // Variant model shares hardlinked 10 GiB shard + 20 GiB PLE inode, adding only 2 GiB unique.
+        let fp_b = classify_weight_files(&[linked_shard, ple_shard, unique_shard]);
+        let rec_b = ctrl
+            .acquire_with_probes_and_shared(
+                "variant".into(),
+                7001,
+                Some(1),
+                "zen7-variant".into(),
+                fp_b.private_bytes,
+                fp_b.shared_inodes,
+                0,
+                DEFAULT_RUNTIME_OVERHEAD_BYTES,
+                dgx_gb10_phys(78, 0),
+                policy,
+                |_, _| true,
+                |_| rec_a.total_bytes,
+                |_| Vec::new(),
+            )
+            .expect("variant model deduplicating hardlinked shard + PLE must admit");
+        assert_eq!(
+            rec_b.weights_bytes,
+            2 * GIB,
+            "hardlinked 10 GiB shard and shared PLE must charge 0 duplicate bytes"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

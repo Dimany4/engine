@@ -548,6 +548,7 @@ mod tests {
             real_device: device.clone(),
             multi_progress: Arc::new(MultiProgress::new()),
             matformer_slicing_config: None,
+            switch_linear_adapter_layers: Vec::new(),
         })
     }
 
