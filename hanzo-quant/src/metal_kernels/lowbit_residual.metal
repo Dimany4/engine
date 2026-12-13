@@ -3,7 +3,6 @@
 //
 // Accumulates in FP32 without materializing the dense [N, K] residual matrix S.
 
-#include "bf16.metal"
 #include "utils.metal"
 #include <metal_stdlib>
 using namespace metal;

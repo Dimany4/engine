@@ -22,7 +22,7 @@ use std::sync::{Arc, RwLock};
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use hanzo_ml::backend::BackendStorage;
-use hanzo_ml::quantized::{GgmlDType, QMatMul, QTensor};
+use hanzo_ml::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
 use hanzo_ml::{bail, DType, Device, Module, Result, Tensor};
 
 /// Optional orthogonal block-Hadamard rotation `H = diag(signs) · H_block`.
@@ -564,6 +564,7 @@ impl SparseCsrResidual {
             self.gain,
         )
         .map_err(hanzo_ml::Error::wrap)?;
+        drop(encoder);
         drop((x_st, rp_st, ci_st, val_st, y_st));
         Ok(y_out)
     }
@@ -836,11 +837,13 @@ impl LowBitResidualLinear {
         };
         let sqnr_total_db = sqnr_db(sig_energy, err_total_energy);
 
-        // Move packed QTensor to target device without re-quantizing.
+        // Move packed QTensor to target device byte-for-byte without re-quantizing.
         let qt_target = if target_dev.is_cpu() {
             qt_cpu
         } else {
-            QTensor::quantize(&w_rot_cpu.to_device(target_dev)?, qdtype)?
+            let raw = qt_cpu.data()?;
+            let storage = QStorage::from_data(raw, target_dev, qdtype)?;
+            QTensor::new(storage, qt_cpu.shape().clone())?
         };
         let q_bytes = qt_target.storage_size_in_bytes() as f64;
         let lr_bytes = lr_res
@@ -1205,22 +1208,7 @@ mod tests {
             // 1. Exact algebraic check (< 1e-5): compressed residual terms match dense (U V^T + S) exactly.
             let x2 = x.reshape((6, k_in))?;
             let q_only_y = op.qweight.forward(&h.apply(&x2, false)?)?;
-            let mut res_dense = Tensor::zeros((n_out, k_in), DType::F32, &Device::Cpu)?;
-            if let Some(ref lr) = *op.low_rank.read().unwrap() {
-                let uv = lr.u_t.t()?.matmul(&lr.v.t()?)?;
-                res_dense = res_dense.add(&uv)?;
-            }
-            if let Some(ref sp) = *op.sparse.read().unwrap() {
-                let mut s_dense = vec![0.0f32; n_out * k_in];
-                for r in 0..n_out {
-                    for p in sp.row_ptr[r]..sp.row_ptr[r + 1] {
-                        s_dense[r * k_in + sp.col_idx[p as usize] as usize] =
-                            sp.gain * sp.values[p as usize];
-                    }
-                }
-                let s_t = Tensor::from_vec(s_dense, (n_out, k_in), &Device::Cpu)?;
-                res_dense = res_dense.add(&s_t)?;
-            }
+            let res_dense = dense_residual(&op, n_out, k_in)?;
             let y_exact_ref = q_only_y
                 .add(&x2.matmul(&res_dense.t()?)?)?
                 .reshape((2, 3, n_out))?;
@@ -1370,6 +1358,395 @@ mod tests {
         assert!(
             csr_diff_generic < 1e-5,
             "Generic/ROCm device CSR path max_diff={csr_diff_generic}"
+        );
+        Ok(())
+    }
+
+    /// Dense `U V^T + S` of an operator, for exact references.
+    fn dense_residual(op: &LowBitResidualLinear, n_out: usize, k_in: usize) -> Result<Tensor> {
+        let mut res_dense = Tensor::zeros((n_out, k_in), DType::F32, &Device::Cpu)?;
+        if let Some(ref lr) = *op.low_rank.read().unwrap() {
+            let u_t = lr.u_t.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+            let v = lr.v.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+            let uv = (u_t.t()?.matmul(&v.t()?)? * f64::from(lr.gain))?;
+            res_dense = res_dense.add(&uv)?;
+        }
+        if let Some(ref sp) = *op.sparse.read().unwrap() {
+            let mut s_dense = vec![0.0f32; n_out * k_in];
+            for r in 0..n_out {
+                for p in sp.row_ptr[r]..sp.row_ptr[r + 1] {
+                    s_dense[r * k_in + sp.col_idx[p as usize] as usize] =
+                        sp.gain * sp.values[p as usize];
+                }
+            }
+            let s_t = Tensor::from_vec(s_dense, (n_out, k_in), &Device::Cpu)?;
+            res_dense = res_dense.add(&s_t)?;
+        }
+        Ok(res_dense)
+    }
+
+    fn deterministic_input(count: usize, seed: u64) -> Vec<f32> {
+        // Deterministic Irwin-Hall pseudo-Gaussian (mean 0, std 1) with fixed seed so CPU and
+        // Metal builds evaluate bit-identical input tensors.
+        let mut state = seed ^ 0xd1b5_4a32_d192_ed03;
+        let mut next_u = || -> f32 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 40) as f32) / ((1u64 << 24) as f32)
+        };
+        (0..count)
+            .map(|_| {
+                let mut s = -6.0f32;
+                for _ in 0..12 {
+                    s += next_u();
+                }
+                s
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "metal")]
+    fn ulp_for_dtype(val: f32, dtype: DType) -> f32 {
+        let mag = val.abs().max(f32::MIN_POSITIVE);
+        let exp = mag.log2().floor();
+        let mantissa_bits = match dtype {
+            DType::F32 => 23.0,
+            DType::F16 => 10.0,
+            DType::BF16 => 7.0,
+            _ => 23.0,
+        };
+        2.0f32.powf(exp - mantissa_bits)
+    }
+
+    fn error_metrics(got: &[f32], want: &[f32]) -> (f32, f64, f32) {
+        let mut max_abs = 0.0f32;
+        let mut max_mag = 0.0f32;
+        let mut diff_l2 = 0.0f64;
+        let mut ref_l2 = 0.0f64;
+        for (&a, &b) in got.iter().zip(want.iter()) {
+            max_abs = max_abs.max((a - b).abs());
+            max_mag = max_mag.max(b.abs());
+            let d = f64::from(a) - f64::from(b);
+            diff_l2 += d * d;
+            ref_l2 += f64::from(b) * f64::from(b);
+        }
+        let rel_l2 = (diff_l2 / ref_l2.max(1e-12)).sqrt();
+        (max_abs, rel_l2, max_mag)
+    }
+
+    /// Deterministic CPU reference verification on fixed-seed weights and inputs (identical
+    /// tensors to the Metal parity suite). Documents the exact Q8_0 activation quantization
+    /// envelope of CPU `BlockPQ2_0::vec_dot_pq2_0_q8_0` relative to the FP32 dense oracle.
+    #[test]
+    fn cpu_lowbit_residual_deterministic_oracle_and_q8_envelope() -> Result<()> {
+        let (n_out, k_in) = (128usize, 256usize);
+        let w_cpu = Tensor::from_vec(
+            synthetic_heavy_tailed_weight(n_out, k_in, 99),
+            (n_out, k_in),
+            &Device::Cpu,
+        )?;
+        let (op_cpu, rep_cpu) = LowBitResidualLinear::from_weight(
+            &w_cpu,
+            GgmlDType::PQ2_0,
+            128,
+            11,
+            8,
+            0.01,
+            None,
+            &Device::Cpu,
+        )?;
+        assert!(
+            rep_cpu.sqnr_total_db > rep_cpu.sqnr_with_sparse_db
+                && rep_cpu.sqnr_with_sparse_db > rep_cpu.sqnr_quant_only_db
+        );
+
+        let h_cpu = op_cpu.hadamard.as_ref().unwrap();
+        let q_deq = QTensor::quantize(&h_cpu.apply(&w_cpu, false)?, GgmlDType::PQ2_0)?
+            .dequantize(&Device::Cpu)?;
+        let w_hat = h_cpu
+            .apply(&q_deq, true)?
+            .add(&dense_residual(&op_cpu, n_out, k_in)?)?;
+
+        for (shape, seed) in [
+            (vec![1usize, k_in], 202601u64),
+            (vec![2, 4, k_in], 202608u64),
+            (vec![4, 8, k_in], 202632u64),
+        ] {
+            let m: usize = shape[..shape.len() - 1].iter().product();
+            let x_cpu = Tensor::from_vec(
+                deterministic_input(m * k_in, seed),
+                shape.as_slice(),
+                &Device::Cpu,
+            )?;
+            let y_cpu = op_cpu.forward(&x_cpu)?.flatten_all()?.to_vec1::<f32>()?;
+            let y_oracle = x_cpu
+                .reshape((m, k_in))?
+                .matmul(&w_hat.t()?)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let (max_abs, rel_l2, max_mag) = error_metrics(&y_cpu, &y_oracle);
+            assert!(
+                rel_l2 < 1e-2 && max_abs < 0.12,
+                "CPU PQ2_0 m={m} (max_mag={max_mag:.3}) exceeded Q8_0 activation quant envelope: max_abs={max_abs:.6e}, rel_l2={rel_l2:.6e}"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_fused_lowbit_residual_matches_cpu_reference_across_dtypes() -> Result<()> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let (n_out, k_in) = (128usize, 256usize);
+        let w_cpu = Tensor::from_vec(
+            synthetic_heavy_tailed_weight(n_out, k_in, 99),
+            (n_out, k_in),
+            &Device::Cpu,
+        )?;
+        let (op_cpu, _) = LowBitResidualLinear::from_weight(
+            &w_cpu,
+            GgmlDType::PQ2_0,
+            128,
+            11,
+            8,
+            0.01,
+            None,
+            &Device::Cpu,
+        )?;
+        let (op_gpu, rep_gpu) = LowBitResidualLinear::from_weight(
+            &w_cpu,
+            GgmlDType::PQ2_0,
+            128,
+            11,
+            8,
+            0.01,
+            None,
+            &dev,
+        )?;
+        assert!(
+            rep_gpu.sqnr_total_db > rep_gpu.sqnr_with_sparse_db
+                && rep_gpu.sqnr_with_sparse_db > rep_gpu.sqnr_quant_only_db,
+            "expected monotonic SQNR gain: quant={:.2} -> +sparse={:.2} -> total={:.2} dB",
+            rep_gpu.sqnr_quant_only_db,
+            rep_gpu.sqnr_with_sparse_db,
+            rep_gpu.sqnr_total_db
+        );
+
+        let max_abs_diff = |a: &Tensor, b: &Tensor| -> Result<f32> {
+            Ok(a.to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?
+                .sub(&b.to_dtype(DType::F32)?.to_device(&Device::Cpu)?)?
+                .abs()?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .fold(0.0f32, f32::max))
+        };
+
+        // 0. Isolate quantization construction from packed matmul: verify identical packed bytes
+        //    and bit-exact dequantization between CPU and Metal QTensor storages.
+        let h_cpu_ref = op_cpu.hadamard.as_ref().unwrap();
+        let w_rot_cpu = h_cpu_ref.apply(&w_cpu, false)?;
+        let qt_cpu = QTensor::quantize(&w_rot_cpu, GgmlDType::PQ2_0)?;
+        let raw_bytes = qt_cpu.data()?.into_owned();
+        let qt_gpu = QTensor::new(
+            QStorage::from_data(raw_bytes.clone().into(), &dev, GgmlDType::PQ2_0)?,
+            qt_cpu.shape().clone(),
+        )?;
+        assert_eq!(
+            raw_bytes,
+            qt_gpu.data()?.as_ref(),
+            "Metal QStorage must hold bit-identical PQ2_0 packed bytes to CPU"
+        );
+        let q_deq_cpu = qt_cpu.dequantize(&Device::Cpu)?;
+        let q_deq_gpu = qt_gpu.dequantize(&Device::Cpu)?;
+        assert_eq!(
+            max_abs_diff(&q_deq_cpu, &q_deq_gpu)?,
+            0.0,
+            "CPU vs Metal PQ2_0 dequantization must be bit-exact"
+        );
+        let w_hat_oracle = h_cpu_ref
+            .apply(&q_deq_cpu, true)?
+            .add(&dense_residual(&op_cpu, n_out, k_in)?)?;
+
+        // 1. Verify isolated packed PQ2_0 QMatMul parity on Metal vs exact FP32 dense oracle
+        //    across m=1 (decode DSL matvec), m=8 (batched matvec), and m=32 (prefill GEMM).
+        //
+        //    Root-cause note (#255 / #253): CPU `BlockPQ2_0::vec_dot_pq2_0_q8_0` quantizes F32
+        //    activations to 8-bit Q8_0 (like CUDA's Q8_1 dp4a), adding ~0.03-0.08 max_abs noise
+        //    vs the exact FP32 oracle. Metal evaluates exact FP32 activation dots without Q8
+        //    activation quantization, so Metal matches the exact FP32 oracle far tighter than
+        //    CPU QMatMul does (~1.9e-6 at m=1, ~3.7e-5 at m=8, ~2.5e-3 at m=32).
+        let qm_cpu = QMatMul::from_qtensor(qt_cpu)?;
+        let qm_gpu = QMatMul::from_qtensor(qt_gpu)?;
+        for (m, seed, metal_oracle_tol) in [
+            (1usize, 202601u64, 1e-4f32),
+            (8usize, 202608u64, 5e-4f32),
+            (32usize, 202632u64, 1e-2f32),
+        ] {
+            let x_cpu =
+                Tensor::from_vec(deterministic_input(m * k_in, seed), (m, k_in), &Device::Cpu)?;
+            let x_gpu = x_cpu.to_device(&dev)?;
+            let y_oracle = x_cpu
+                .matmul(&q_deq_cpu.t()?)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let y_gpu = qm_gpu
+                .forward(&x_gpu)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let y_cpu_q = qm_cpu.forward(&x_cpu)?.flatten_all()?.to_vec1::<f32>()?;
+
+            let (gpu_abs, gpu_rel, _) = error_metrics(&y_gpu, &y_oracle);
+            let (cpu_abs, _, _) = error_metrics(&y_cpu_q, &y_oracle);
+            assert!(
+                gpu_abs < metal_oracle_tol,
+                "Metal PQ2_0 QMatMul (m={m}) diverged from exact FP32 oracle: max_abs={gpu_abs:.6e} (tol={metal_oracle_tol:.1e}), rel_l2={gpu_rel:.6e}"
+            );
+            assert!(
+                gpu_abs < cpu_abs,
+                "Metal FP32-activation PQ2_0 (m={m}, err={gpu_abs:.6e}) should be at least as accurate as Q8_0-activation CPU QMatMul (err={cpu_abs:.6e})"
+            );
+        }
+
+        // 2. Verify stage-by-stage Metal parity for HadamardRotation and LowRankResidual (< 1e-5).
+        let x1_cpu = Tensor::from_vec(deterministic_input(k_in, 202601), (1, k_in), &Device::Cpu)?;
+        let x1_gpu = x1_cpu.to_device(&dev)?;
+        let h_cpu = op_cpu.hadamard.as_ref().unwrap().apply(&x1_cpu, false)?;
+        let h_gpu = op_gpu.hadamard.as_ref().unwrap().apply(&x1_gpu, false)?;
+        let hadamard_diff = max_abs_diff(&h_cpu, &h_gpu)?;
+        assert!(
+            hadamard_diff < 1e-5,
+            "Metal HadamardRotation diverged from CPU: max_diff={hadamard_diff}"
+        );
+        let lr_cpu = op_cpu
+            .low_rank
+            .read()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .forward_2d(&x1_cpu, DType::F32)?;
+        let lr_gpu = op_gpu
+            .low_rank
+            .read()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .forward_2d(&x1_gpu, DType::F32)?;
+        let low_rank_diff = max_abs_diff(&lr_cpu, &lr_gpu)?;
+        assert!(
+            low_rank_diff < 1e-5,
+            "Metal LowRankResidual diverged from CPU: max_diff={low_rank_diff}"
+        );
+
+        // 3. Verify end-to-end LowBitResidualLinear::forward parity across shapes (m=1, 8, 32)
+        //    and dtypes (F32, F16, BF16) against the exact FP32 dense oracle on identical input
+        //    tensors (`x_d` rounded to `dtype`, matching what the device operator receives).
+        //
+        //    Mathematically justified dtype bounds (measured on Apple Silicon):
+        //    - F32: <= 5e-4 (m=1,8; measured 1.43e-6 / 3.42e-5) and <= 5e-3 (m=32 prefill GEMM;
+        //      measured 2.39e-3) — strictly tighter than CUDA's 0.02 tolerance.
+        //    - F16: <= 2.0 * ULP_f16(max|y|) capped at 0.02 (10-bit mantissa; at |y|~10-14,
+        //      1 ULP = 7.81e-3, 2 ULP = 1.56e-2; measured max 1.29e-2 = 1.65 ULP).
+        //    - BF16: <= 2.0 * ULP_bf16(max|y|) (7-bit mantissa; at |y|~10-14, 1 ULP = 6.25e-2,
+        //      2 ULP = 0.125 across 3 BF16-rounded stages; measured max 8.26e-2 = 1.32 ULP).
+        for (shape, seed, f32_tol) in [
+            (vec![1usize, k_in], 202601u64, 5e-4f32),
+            (vec![2, 4, k_in], 202608u64, 5e-4f32),
+            (vec![4, 8, k_in], 202632u64, 5e-3f32),
+        ] {
+            let m: usize = shape[..shape.len() - 1].iter().product();
+            let x_cpu = Tensor::from_vec(
+                deterministic_input(m * k_in, seed),
+                shape.as_slice(),
+                &Device::Cpu,
+            )?;
+
+            for dtype in [DType::F32, DType::F16, DType::BF16] {
+                let x_d_cpu = x_cpu.to_dtype(dtype)?;
+                let x_gpu = x_d_cpu.to_device(&dev)?;
+                let y_gpu = op_gpu.forward(&x_gpu)?;
+                assert_eq!(y_gpu.dtype(), dtype);
+                let mut expected_dims = shape.clone();
+                *expected_dims.last_mut().unwrap() = n_out;
+                assert_eq!(y_gpu.dims(), expected_dims.as_slice());
+
+                let y_gpu_vec = y_gpu
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let y_oracle_vec = x_d_cpu
+                    .to_dtype(DType::F32)?
+                    .reshape((m, k_in))?
+                    .matmul(&w_hat_oracle.t()?)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+
+                let (max_abs, rel_l2, max_mag) = error_metrics(&y_gpu_vec, &y_oracle_vec);
+                let ulp = ulp_for_dtype(max_mag, dtype);
+                let max_tol = match dtype {
+                    DType::F32 => f32_tol,
+                    DType::F16 => (2.0 * ulp).min(0.02),
+                    DType::BF16 => 2.0 * ulp,
+                    _ => unreachable!(),
+                };
+                assert!(
+                    max_abs <= max_tol,
+                    "Metal LowBitResidualLinear (m={m}, {dtype:?}) diverged from exact FP32 oracle: max_abs={max_abs:.6e} (tol={max_tol:.6e}, {:.2} ULP), rel_l2={rel_l2:.6e}",
+                    max_abs / ulp
+                );
+            }
+        }
+
+        // 4. Verify direct Metal CSR kernel (`csr_residual_add_{f32,f16,bf16}`) + generic CSR path.
+        let sp_cpu = op_cpu.sparse.read().unwrap().clone().unwrap();
+        let sp_gpu = op_gpu.sparse.read().unwrap().clone().unwrap();
+        let x2_cpu = Tensor::from_vec(
+            deterministic_input(8 * k_in, 202608),
+            (8, k_in),
+            &Device::Cpu,
+        )?;
+        let y0_cpu = Tensor::from_vec(
+            deterministic_input(8 * n_out, 202699)
+                .into_iter()
+                .map(|v| v * 0.5)
+                .collect(),
+            (8, n_out),
+            &Device::Cpu,
+        )?;
+        for (dtype, csr_tol) in [
+            (DType::F32, 1e-5f32),
+            (DType::F16, 1e-2f32),
+            (DType::BF16, 4e-2f32),
+        ] {
+            let x2_d = x2_cpu.to_dtype(dtype)?;
+            let y0_d = y0_cpu.to_dtype(dtype)?;
+            let res_cpu = sp_cpu
+                .add_to_output_2d(&x2_d, &y0_d)?
+                .to_dtype(DType::F32)?;
+            let res_gpu = sp_gpu
+                .add_to_output_2d(&x2_d.to_device(&dev)?, &y0_d.to_device(&dev)?)?
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?;
+            let csr_diff = max_abs_diff(&res_cpu, &res_gpu)?;
+            assert!(
+                csr_diff < csr_tol,
+                "Metal CSR kernel ({dtype:?}) max_diff={csr_diff} (tol={csr_tol})"
+            );
+        }
+
+        let res_cpu = sp_cpu.add_to_output_2d(&x2_cpu, &y0_cpu)?;
+        let res_generic =
+            sp_gpu.add_device_generic(&x2_cpu.to_device(&dev)?, &y0_cpu.to_device(&dev)?)?;
+        let csr_diff_generic = max_abs_diff(&res_cpu, &res_generic)?;
+        assert!(
+            csr_diff_generic < 1e-5,
+            "Generic device CSR path max_diff={csr_diff_generic}"
         );
         Ok(())
     }

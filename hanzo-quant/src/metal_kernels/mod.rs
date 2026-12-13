@@ -279,6 +279,7 @@ impl Kernels {
             "flash_attn.metal", // Flash attention DK=512 variants
             "rmsnorm_residual.metal", // Fused RMSNorm + residual
             "topk_logits.metal", // Two-stage top-k + softmax stats
+            "lowbit_residual.metal", // Fused sparse CSR residual accumulation
         ];
 
         for file in main_files {

@@ -328,7 +328,7 @@ fn main() -> Result<(), String> {
         use std::process::Command;
         use std::{env, str};
 
-        const METAL_SOURCES: [&str; 21] = [
+        const METAL_SOURCES: &[&str] = &[
             "bitwise",
             "blockwise_fp8",
             "bnb_dequantize",
