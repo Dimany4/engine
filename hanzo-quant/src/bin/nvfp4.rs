@@ -92,7 +92,7 @@ fn main() -> Result<()> {
                 .and_then(|v| v.as_u64())
                 .context("ple_layer_ids")? as usize;
             // The checkpoint keeps the table in the layer before the one that mixes it in.
-            let (q, hf) = quant_configs(&layer_types, ple - 1, env!("CARGO_PKG_VERSION"));
+            let (q, hf) = quant_configs(&layer_types, ple.checked_sub(1).context("ple_layer_ids starts at layer 0")?, env!("CARGO_PKG_VERSION"));
             cfg["quantization_config"] = q;
             std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&cfg)?)?;
             std::fs::write(dir.join("hf_quant_config.json"), serde_json::to_vec_pretty(&hf)?)?;

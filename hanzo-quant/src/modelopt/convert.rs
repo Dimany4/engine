@@ -131,7 +131,10 @@ fn amax(bytes: &[u8]) -> f32 {
         .par_chunks(1 << 20)
         .map(|c| {
             c.chunks_exact(2)
-                .fold(0f32, |a, b| a.max(bf16::from_le_bytes([b[0], b[1]]).to_f32().abs()))
+                .fold(0f32, |a, b| {
+                    let v = bf16::from_le_bytes([b[0], b[1]]).to_f32().abs();
+                    if v.is_finite() { a.max(v) } else { f32::INFINITY }
+                })
         })
         .reduce(|| 0.0, f32::max)
 }
@@ -145,6 +148,9 @@ pub fn table_amax(src: &Path) -> Result<f32, Error> {
         if matches!(kind(&name), Kind::Ngram { .. }) {
             m = m.max(amax(bf16_view(&t, &name, 2)?));
         }
+    }
+    if !m.is_finite() {
+        return recipe(format!("{}: the n-gram table holds a non-finite value", src.display()));
     }
     Ok(m)
 }
@@ -231,8 +237,11 @@ pub fn convert_shard(src: &Path, dst: &Path, table_scale: Option<f32>) -> Result
                 for g in (0..e).step_by(EXPERT_GROUP) {
                     let group: Vec<Vec<u8>> = (g..(g + EXPERT_GROUP).min(e))
                         .into_par_iter()
-                        .map(|x| {
+                        .map(|x| -> Result<Vec<u8>, Error> {
                             let v = to_f32(&t.data()[x * per..(x + 1) * per]);
+                            if !v.iter().all(|y| y.is_finite()) {
+                                return recipe(format!("{name}: expert {x} holds a non-finite weight"));
+                            }
                             let global = global_scale(v.iter().fold(0f32, |a, y| a.max(y.abs())));
                             let mut bytes = Vec::with_capacity(per / 3);
                             for part in v.chunks_exact(half * cols) {
@@ -242,9 +251,9 @@ pub fn convert_shard(src: &Path, dst: &Path, table_scale: Option<f32>) -> Result
                                 bytes.extend_from_slice(&sc);
                                 bytes.extend_from_slice(&global.to_le_bytes());
                             }
-                            bytes
+                            Ok(bytes)
                         })
-                        .collect();
+                        .collect::<Result<_, _>>()?;
                     for b in group {
                         w.write_all(&b)?;
                     }
@@ -296,8 +305,13 @@ pub fn write_index(dir: &Path) -> Result<usize, Error> {
     for f in files {
         let file = File::open(&f)?;
         let m = unsafe { memmap2::Mmap::map(&file)? };
-        let n = u64::from_le_bytes(m[..8].try_into().unwrap()) as usize;
-        let h: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&m[8..8 + n])?;
+        let Some(n) = m.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize) else {
+            return recipe(format!("{}: shorter than a safetensors header", f.display()));
+        };
+        let Some(head) = m.get(8..8usize.saturating_add(n)) else {
+            return recipe(format!("{}: header runs past the end of the file", f.display()));
+        };
+        let h: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(head)?;
         let base = f.file_name().unwrap().to_string_lossy().into_owned();
         for (k, v) in h {
             if k == "__metadata__" {

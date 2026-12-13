@@ -4,14 +4,15 @@
 //! E4M3 scale per 16 values `[rows, cols/16]`, and one F32 `weight_scale_2` per tensor:
 //!
 //! ```text
-//! weight_scale_2 = amax(W) / (6 * 448)
+//! weight_scale_2 = amax(W) * (1 / (6 * 448))
 //! block_scale    = argmin over the 126 positive finite E4M3 values s of
 //!                  sum (w - deq(w; s))^2,   deq(w; s) = e2m1_rne(w / (s * ws2)) * s * ws2
 //! ```
 //!
-//! This is ModelOpt's weight-MSE scale sweep (`NVFP4MSECalibrator`): the block scale is the
-//! E4M3 value whose round trip is closest to the block, not the one that maps the block's largest
-//! magnitude to 6. Ties keep the smaller scale. Dequantization is
+//! The block scale is the E4M3 value whose round trip is closest to the block, not the one that
+//! maps the block's largest magnitude to 6. Ties keep the smaller scale. It is data-free; a
+//! ModelOpt checkpoint agrees on about half the block scales, and the rest of the difference is
+//! not explained (activation weighting is a hypothesis, not a finding). Dequantization is
 //! `e2m1(code) * f32(block_scale) * weight_scale_2`. Division is IEEE; unlike the
 //! activation quantizer there is no served fast-math formula to reproduce.
 
@@ -23,8 +24,9 @@ const E2M1_MAX: f32 = 6.0;
 pub(crate) const E4M3_MAX: f32 = 448.0;
 
 /// The `weight_scale_2` of a tensor whose largest magnitude is `amax`.
+/// ModelOpt multiplies by the reciprocal; dividing differs in the last bit for about 1 in 5.
 pub fn global_scale(amax: f32) -> f32 {
-    amax / (E2M1_MAX * E4M3_MAX)
+    amax * (1.0 / (E2M1_MAX * E4M3_MAX))
 }
 
 /// The E4M3 bytes of the 126 positive finite values, ascending.
@@ -58,6 +60,11 @@ pub fn quantize_nvfp4(w: &[f32], global: f32, codes: &mut Vec<u8>, scales: &mut 
         let s = block_scale(b, global);
         scales.push(s);
         let d = F8E4M3::from_bits(s).to_f32() * global;
+        if d == 0.0 {
+            // An all-zero tensor: every value is zero, and 0/0 has no code.
+            codes.extend(std::iter::repeat(0).take(NVFP4_BLOCK / 2));
+            continue;
+        }
         for p in b.chunks_exact(2) {
             codes.push(e2m1_encode(p[0] / d) | (e2m1_encode(p[1] / d) << 4));
         }
@@ -160,5 +167,27 @@ mod tests {
             let y = F8E4M3::from_bits(b).to_f32() * scale;
             assert!((x - y).abs() <= x.abs() / 16.0 + scale * 2f32.powi(-9), "{x} {y}");
         }
+    }
+
+    #[test]
+    fn the_table_holds_126_values_and_ties_keep_the_smaller() {
+        let c = candidates();
+        assert_eq!(c.len(), 126);
+        assert!(c.windows(2).all(|w| w[0].1 < w[1].1));
+        // A zero block ties every candidate: the smallest wins.
+        assert_eq!(block_scale(&[0.0; 16], 1.0 / 2688.0), 1);
+    }
+
+    #[test]
+    fn global_scale_is_the_reciprocal_product() {
+        let amax = 0.0123456f32;
+        assert_eq!(global_scale(amax), amax * (1.0 / 2688.0));
+    }
+
+    #[test]
+    fn zero_tensor_has_zero_codes() {
+        let (c, s) = quantize(&[0.0; 32], global_scale(0.0));
+        assert!(c.iter().all(|b| *b == 0));
+        assert_eq!(s.len(), 2);
     }
 }
