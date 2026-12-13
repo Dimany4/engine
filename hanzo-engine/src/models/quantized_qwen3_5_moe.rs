@@ -662,6 +662,8 @@ pub(crate) struct FusedMoe {
     pub(crate) shared_down_proj: Arc<dyn QuantMethod>,
     norm_topk_prob: bool,
     num_experts_per_tok: usize,
+    /// The decoder layer this block belongs to, for the calibration tap.
+    layer: usize,
     /// The dtype router logits are rounded to before the f32 softmax: F32 for GGUF, the
     /// activation dtype (bf16) for the served bf16 router GEMM.
     router_dtype: DType,
@@ -719,6 +721,11 @@ impl FusedMoe {
             shared_down_proj,
             norm_topk_prob: true,
             num_experts_per_tok,
+            layer: prefix
+                .rsplit('.')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0),
             router_dtype: DType::F32,
             gate_exps_had: None,
             up_exps_had: None,
@@ -887,6 +894,7 @@ impl FusedMoe {
             shared_down_proj: shared(sff, h, "shared_expert.down_proj")?,
             norm_topk_prob: true,
             num_experts_per_tok: props.num_experts_per_tok,
+            layer: 0,
             router_dtype: dtype,
             gate_exps_had: None,
             up_exps_had: None,
@@ -992,6 +1000,12 @@ impl FusedMoe {
                 let g = gate.indexed_moe_forward(gate_in, ids)?;
                 let u = up.indexed_moe_forward(up_in, ids)?;
                 let act = crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?;
+                if hanzo_quant::modelopt::tap::active() {
+                    let amax = |t: &Tensor| -> Result<f32> {
+                        t.to_dtype(DType::F32)?.abs()?.max_all()?.to_scalar::<f32>()
+                    };
+                    hanzo_quant::modelopt::tap::record(self.layer, amax(&xs_e)?, amax(&act)?);
+                }
                 let act = match &self.down_exps_had {
                     Some(had) => had.forward(&act)?,
                     None => act,
@@ -5613,6 +5627,7 @@ mod tests {
                 shared_down_proj: dummy,
                 norm_topk_prob: true,
                 num_experts_per_tok: topk,
+                layer: 0,
                 router_dtype: dt,
                 gate_exps_had: None,
                 up_exps_had: None,
@@ -5755,6 +5770,7 @@ mod tests {
             shared_down_proj: dummy,
             norm_topk_prob: true,
             num_experts_per_tok: topk,
+            layer: 0,
             router_dtype: dt,
             gate_exps_had: None,
             up_exps_had: None,

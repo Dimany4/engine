@@ -19,9 +19,10 @@ use tracing_subscriber::{prelude::*, EnvFilter};
 
 use args::{resolve_model_type, resolve_quantize_model_type, CacheCommand, Cli, Command};
 use commands::{
-    run_bench, run_board, run_cache_delete, run_cache_list, run_distill_cmd, run_doctor, run_eval,
+    run_bench, run_board, run_cache_delete, run_calibrate, run_cache_list, run_distill_cmd, run_doctor,
+    run_eval,
     run_from_config, run_interactive, run_login, run_quantize, run_server, run_train, run_tune,
-    run_zen, BenchArgs, DistillRunConfig, TrainRunConfig,
+    run_zen, BenchArgs, CalibrateArgs, DistillRunConfig, TrainRunConfig,
 };
 
 const LOG_TARGETS: &[&str] = &[
@@ -105,6 +106,24 @@ async fn main() -> Result<()> {
         } => {
             let model_type = resolve_quantize_model_type(model_type, default_quantize)?;
             run_quantize(model_type, cli.global).await?;
+        }
+
+        Command::Calibrate {
+            gguf,
+            tokenizer,
+            corpus,
+            out,
+            samples,
+            length,
+        } => {
+            run_calibrate(CalibrateArgs {
+                gguf,
+                tokenizer,
+                corpus,
+                out,
+                samples,
+                length,
+            })?;
         }
 
         Command::FromConfig { file } => {

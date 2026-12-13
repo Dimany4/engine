@@ -3678,7 +3678,9 @@ dependencies = [
 name = "hanzo-quant"
 version = "1.7.110"
 dependencies = [
+ "anyhow",
  "byteorder",
+ "clap",
  "cuda-async",
  "cuda-bindings",
  "cuda-core",

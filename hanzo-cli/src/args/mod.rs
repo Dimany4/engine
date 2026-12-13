@@ -122,6 +122,28 @@ pub enum Command {
         default_quantize: QuantizeDefaultOptions,
     },
 
+    /// Activation scales of a model's routed experts over a text corpus (for `hanzo-nvfp4 finish`)
+    Calibrate {
+        /// The model's GGUF file(s): main, then PLE.
+        #[arg(long, required = true, num_args = 1..)]
+        gguf: Vec<PathBuf>,
+        /// The model's tokenizer.json.
+        #[arg(long)]
+        tokenizer: PathBuf,
+        /// Plain-text corpus.
+        #[arg(long)]
+        corpus: PathBuf,
+        /// Where to write the scales (JSON).
+        #[arg(long)]
+        out: PathBuf,
+        /// Windows of the corpus to run.
+        #[arg(long, default_value_t = 32)]
+        samples: usize,
+        /// Tokens per window.
+        #[arg(long, default_value_t = 512)]
+        length: usize,
+    },
+
     /// Run system diagnostics and environment checks
     Doctor {
         /// Output JSON instead of human-readable text

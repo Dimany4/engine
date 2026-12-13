@@ -1328,6 +1328,11 @@ impl ModelWeights {
         self.streams
     }
 
+    /// The number of decoder layers.
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
     /// Reset the hybrid recurrent + KV cache and bind single-sequence slot `0` (for standalone
     /// evaluation and Stage-1 semantic memory compilation).
     pub fn reset_single_slot_cache(&self) -> Result<()> {
