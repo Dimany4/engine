@@ -1687,18 +1687,15 @@ impl crate::pipeline::NormalModel for ModelWeights {
         self.active_recurrent_slot()
     }
     #[cfg(feature = "cuda")]
-    fn memory_overlay_snapshot(&self) -> Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
-        self.memory_overlay_snapshot()
-    }
-    #[cfg(feature = "cuda")]
     fn compute_decode_ngram_embed(
         &self,
         prior: &[Vec<u32>],
         input_ids: &Tensor,
         snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
+        scope: &crate::memory::RequestMemoryScope,
     ) -> Result<Option<Tensor>> {
         Ok(Some(self.compute_decode_ngram_embed_pinned(
-            prior, input_ids, snapshot,
+            prior, input_ids, snapshot, scope,
         )?))
     }
     #[cfg(feature = "cuda")]
