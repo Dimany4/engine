@@ -16,7 +16,8 @@
 //!   runtime without touching the immutable compressed foundation `Q_b(W H)`.
 //! - **Cross-backend parity:** Shared FP32-accumulated mathematical semantics across CPU reference,
 //!   native CUDA CSR kernel (`hanzo_csr_residual_add_{f32,f16,bf16}`), native Metal CSR kernel
-//!   (`csr_residual_add_{f32,f16,bf16}`), and device-native ROCm gather-mul-`index_add`.
+//!   (`csr_residual_add_{f32,f16,bf16}`), and native ROCm HIP CSR kernel
+//!   (`hanzo_rocm_csr_residual_add_{f32,f16,bf16}`).
 
 use std::sync::{Arc, RwLock};
 
@@ -186,8 +187,11 @@ pub struct SparseCsrResidual {
     pub row_ptr: Vec<u32>,
     pub col_idx: Vec<u32>,
     pub values: Vec<f32>,
-    /// Device-resident CSR buffers (`U32`, `U32`, `F32`) + expanded `row_idx [nnz]` for ROCm/generic.
-    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    /// Device-resident CSR buffers (`U32`, `U32`, `F32`) + expanded `row_idx [nnz]` for generic fallback.
+    #[cfg_attr(
+        not(any(feature = "cuda", feature = "metal", feature = "rocm")),
+        allow(dead_code)
+    )]
     row_ptr_dev: Tensor,
     col_idx_dev: Tensor,
     values_dev: Tensor,
@@ -304,7 +308,9 @@ impl SparseCsrResidual {
             Device::Cuda(_) => self.add_cuda(x_2d, y_2d),
             #[cfg(feature = "metal")]
             Device::Metal(_) => self.add_metal(x_2d, y_2d),
-            // ROCm (and any other GPU backend): pure device-native gather-mul-index_add!
+            #[cfg(feature = "rocm")]
+            Device::Rocm(_) => self.add_rocm(x_2d, y_2d),
+            // Any other GPU backend: pure device-native gather-mul-index_add!
             _ => self.add_device_generic(x_2d, y_2d),
         }
     }
@@ -566,6 +572,163 @@ impl SparseCsrResidual {
         .map_err(hanzo_ml::Error::wrap)?;
         drop((x_st, rp_st, ci_st, val_st, y_st));
         Ok(y_out)
+    }
+
+    /// Native fused ROCm HIP CSR SpMM + in-place add (`F32` / `F16` / `BF16`).
+    #[cfg(feature = "rocm")]
+    fn add_rocm(&self, x_2d: &Tensor, y_2d: &Tensor) -> Result<Tensor> {
+        use hanzo_ml::rocm_backend::RocmStorageSlice;
+        use hanzo_ml::Storage;
+        use std::ffi::c_void;
+
+        let dtype = y_2d.dtype();
+        if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
+            return self.add_device_generic(x_2d, y_2d);
+        }
+        let x_c = if x_2d.dtype() == dtype {
+            x_2d.contiguous()?
+        } else {
+            x_2d.to_dtype(dtype)?.contiguous()?
+        };
+        // Clone output buffer so callers holding another alias to y_2d stay pure.
+        let y_out = y_2d.contiguous()?.copy()?;
+        let (m_rows, k_in) = x_c.dims2()?;
+        let n_out = self.n_out;
+
+        let (x_st, x_l) = x_c.storage_and_layout();
+        let (rp_st, rp_l) = self.row_ptr_dev.storage_and_layout();
+        let (ci_st, ci_l) = self.col_idx_dev.storage_and_layout();
+        let (val_st, val_l) = self.values_dev.storage_and_layout();
+        let (y_st, y_l) = y_out.storage_and_layout();
+
+        let (
+            Storage::Rocm(x_rs),
+            Storage::Rocm(rp_rs),
+            Storage::Rocm(ci_rs),
+            Storage::Rocm(val_rs),
+            Storage::Rocm(y_rs),
+        ) = (&*x_st, &*rp_st, &*ci_st, &*val_st, &*y_st)
+        else {
+            bail!("SparseCsrResidual::add_rocm expected ROCm storages");
+        };
+        let stream = x_rs.device.stream().as_raw() as *mut c_void;
+
+        let RocmStorageSlice::U32(rp_mem) = &rp_rs.slice else {
+            bail!("SparseCsrResidual::add_rocm expected U32 row_ptr");
+        };
+        let RocmStorageSlice::U32(ci_mem) = &ci_rs.slice else {
+            bail!("SparseCsrResidual::add_rocm expected U32 col_idx");
+        };
+        let RocmStorageSlice::F32(val_mem) = &val_rs.slice else {
+            bail!("SparseCsrResidual::add_rocm expected F32 values");
+        };
+        let rp_ptr = unsafe { rp_mem.offset_ptr(rp_l.start_offset()) } as *const u32;
+        let ci_ptr = unsafe { ci_mem.offset_ptr(ci_l.start_offset()) } as *const u32;
+        let val_ptr = unsafe { val_mem.offset_ptr(val_l.start_offset()) } as *const f32;
+
+        match (&x_rs.slice, &y_rs.slice, dtype) {
+            (RocmStorageSlice::F32(xm), RocmStorageSlice::F32(ym), DType::F32) => {
+                let x_ptr = unsafe { xm.offset_ptr(x_l.start_offset()) } as *const f32;
+                let y_ptr = unsafe { ym.offset_ptr(y_l.start_offset()) } as *mut f32;
+                unsafe {
+                    rocm_ffi::hanzo_rocm_csr_residual_add_f32(
+                        x_ptr,
+                        rp_ptr,
+                        ci_ptr,
+                        val_ptr,
+                        y_ptr,
+                        m_rows as i32,
+                        n_out as i32,
+                        k_in as i32,
+                        self.gain,
+                        stream,
+                    );
+                }
+            }
+            (RocmStorageSlice::F16(xm), RocmStorageSlice::F16(ym), DType::F16) => {
+                let x_ptr = unsafe { xm.offset_ptr(x_l.start_offset()) } as *const c_void;
+                let y_ptr = unsafe { ym.offset_ptr(y_l.start_offset()) } as *mut c_void;
+                unsafe {
+                    rocm_ffi::hanzo_rocm_csr_residual_add_f16(
+                        x_ptr,
+                        rp_ptr,
+                        ci_ptr,
+                        val_ptr,
+                        y_ptr,
+                        m_rows as i32,
+                        n_out as i32,
+                        k_in as i32,
+                        self.gain,
+                        stream,
+                    );
+                }
+            }
+            (RocmStorageSlice::BF16(xm), RocmStorageSlice::BF16(ym), DType::BF16) => {
+                let x_ptr = unsafe { xm.offset_ptr(x_l.start_offset()) } as *const c_void;
+                let y_ptr = unsafe { ym.offset_ptr(y_l.start_offset()) } as *mut c_void;
+                unsafe {
+                    rocm_ffi::hanzo_rocm_csr_residual_add_bf16(
+                        x_ptr,
+                        rp_ptr,
+                        ci_ptr,
+                        val_ptr,
+                        y_ptr,
+                        m_rows as i32,
+                        n_out as i32,
+                        k_in as i32,
+                        self.gain,
+                        stream,
+                    );
+                }
+            }
+            _ => bail!("SparseCsrResidual::add_rocm dtype mismatch for {dtype:?}"),
+        }
+        drop((x_st, rp_st, ci_st, val_st, y_st));
+        Ok(y_out)
+    }
+}
+
+#[cfg(feature = "rocm")]
+mod rocm_ffi {
+    use std::ffi::c_void;
+
+    extern "C" {
+        pub fn hanzo_rocm_csr_residual_add_f32(
+            x: *const f32,
+            row_ptr: *const u32,
+            col_idx: *const u32,
+            values: *const f32,
+            y: *mut f32,
+            m_rows: i32,
+            n_out: i32,
+            k_in: i32,
+            gain: f32,
+            stream: *mut c_void,
+        );
+        pub fn hanzo_rocm_csr_residual_add_f16(
+            x: *const c_void,
+            row_ptr: *const u32,
+            col_idx: *const u32,
+            values: *const f32,
+            y: *mut c_void,
+            m_rows: i32,
+            n_out: i32,
+            k_in: i32,
+            gain: f32,
+            stream: *mut c_void,
+        );
+        pub fn hanzo_rocm_csr_residual_add_bf16(
+            x: *const c_void,
+            row_ptr: *const u32,
+            col_idx: *const u32,
+            values: *const f32,
+            y: *mut c_void,
+            m_rows: i32,
+            n_out: i32,
+            k_in: i32,
+            gain: f32,
+            stream: *mut c_void,
+        );
     }
 }
 
@@ -840,7 +1003,13 @@ impl LowBitResidualLinear {
         let qt_target = if target_dev.is_cpu() {
             qt_cpu
         } else {
-            QTensor::quantize(&w_rot_cpu.to_device(target_dev)?, qdtype)?
+            let bytes = qt_cpu.data()?;
+            let storage = hanzo_ml::quantized::QStorage::from_data(
+                std::borrow::Cow::Borrowed(bytes.as_ref()),
+                target_dev,
+                qdtype,
+            )?;
+            QTensor::new(storage, qt_cpu.shape().clone())?
         };
         let q_bytes = qt_target.storage_size_in_bytes() as f64;
         let lr_bytes = lr_res
@@ -1461,6 +1630,122 @@ mod tests {
         assert_eq!(
             y_restored.flatten_all()?.to_vec1::<f32>()?,
             y_base.flatten_all()?.to_vec1::<f32>()?
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "rocm")]
+    #[test]
+    fn rocm_fused_lowbit_residual_matches_cpu_reference_across_dtypes() -> Result<()> {
+        let Ok(dev) = Device::new_rocm(0) else {
+            return Ok(());
+        };
+        let (n_out, k_in) = (128usize, 256usize);
+        let w_vec = synthetic_heavy_tailed_weight(n_out, k_in, 99);
+        let w_cpu = Tensor::from_vec(w_vec, (n_out, k_in), &Device::Cpu)?;
+        let (op_cpu, _) = LowBitResidualLinear::from_weight(
+            &w_cpu,
+            GgmlDType::PQ2_0,
+            128,
+            11,
+            8,
+            0.01,
+            None,
+            &Device::Cpu,
+        )?;
+        let (op_gpu, rep_gpu) = LowBitResidualLinear::from_weight(
+            &w_cpu,
+            GgmlDType::PQ2_0,
+            128,
+            11,
+            8,
+            0.01,
+            None,
+            &dev,
+        )?;
+        assert!(
+            rep_gpu.sqnr_total_db > rep_gpu.sqnr_with_sparse_db
+                && rep_gpu.sqnr_with_sparse_db > rep_gpu.sqnr_quant_only_db,
+            "expected monotonic SQNR gain: quant={:.2} -> +sparse={:.2} -> total={:.2} dB",
+            rep_gpu.sqnr_quant_only_db,
+            rep_gpu.sqnr_with_sparse_db,
+            rep_gpu.sqnr_total_db
+        );
+
+        let x_cpu = Tensor::randn(0.0f32, 1.0f32, (2, 4, k_in), &Device::Cpu)?;
+        let y_cpu = op_cpu.forward(&x_cpu)?;
+        let y_cpu_vec = y_cpu.flatten_all()?.to_vec1::<f32>()?;
+
+        // Note: on ROCm, multi-row QMatMul::RocmQuant for PQ2_0 prefill executes via F16
+        // dequantize+rocBLAS (unless ML_PQ2_IMPL=dsl), so F32 inputs carry ~F16 QMatMul tol
+        // while the fused HIP CSR kernel itself is verified to < 1e-5 in F32 below.
+        for (dtype, tol) in [
+            (DType::F32, 5e-2f32),
+            (DType::BF16, 1.5e-1f32),
+            (DType::F16, 5e-2f32),
+        ] {
+            let x_gpu = x_cpu.to_device(&dev)?.to_dtype(dtype)?;
+            let y_gpu = op_gpu.forward(&x_gpu)?;
+            assert_eq!(y_gpu.dtype(), dtype);
+            assert_eq!(y_gpu.dims(), &[2, 4, n_out]);
+            let y_gpu_vec = y_gpu
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let max_diff = y_cpu_vec
+                .iter()
+                .zip(&y_gpu_vec)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < tol,
+                "ROCm LowBitResidualLinear ({dtype:?}) diverged from CPU reference: max_diff={max_diff} (tol={tol})"
+            );
+        }
+
+        // Verify direct ROCm HIP CSR kernel parity against CPU CSR reference across F32/F16/BF16!
+        let sp_cpu = op_cpu.sparse.read().unwrap().clone().unwrap();
+        let sp_gpu = op_gpu.sparse.read().unwrap().clone().unwrap();
+        let x2_cpu = x_cpu.reshape((8, k_in))?;
+        let y0_cpu = Tensor::randn(0.0f32, 0.5f32, (8, n_out), &Device::Cpu)?;
+        for (dtype, csr_tol) in [
+            (DType::F32, 1e-5f32),
+            (DType::F16, 5e-3f32),
+            (DType::BF16, 2e-2f32),
+        ] {
+            let res_cpu =
+                sp_cpu.add_to_output_2d(&x2_cpu.to_dtype(dtype)?, &y0_cpu.to_dtype(dtype)?)?;
+            let res_gpu = sp_gpu.add_to_output_2d(
+                &x2_cpu.to_device(&dev)?.to_dtype(dtype)?,
+                &y0_cpu.to_device(&dev)?.to_dtype(dtype)?,
+            )?;
+            let csr_diff_rocm: f32 = res_cpu
+                .to_dtype(DType::F32)?
+                .sub(&res_gpu.to_dtype(DType::F32)?.to_device(&Device::Cpu)?)?
+                .abs()?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .into_iter()
+                .fold(0.0f32, f32::max);
+            assert!(
+                csr_diff_rocm < csr_tol,
+                "ROCm HIP CSR kernel ({dtype:?}) max_diff={csr_diff_rocm} (tol={csr_tol})"
+            );
+        }
+        let res_cpu_f32 = sp_cpu.add_to_output_2d(&x2_cpu, &y0_cpu)?;
+        let res_generic =
+            sp_gpu.add_device_generic(&x2_cpu.to_device(&dev)?, &y0_cpu.to_device(&dev)?)?;
+        let csr_diff_generic: f32 = res_cpu_f32
+            .sub(&res_generic.to_device(&Device::Cpu)?)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .fold(0.0f32, f32::max);
+        assert!(
+            csr_diff_generic < 1e-5,
+            "Generic device CSR path max_diff={csr_diff_generic}"
         );
         Ok(())
     }

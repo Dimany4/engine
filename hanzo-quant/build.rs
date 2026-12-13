@@ -318,8 +318,6 @@ fn main() -> Result<(), String> {
                  optimized kernels."
             );
         }
-
-        Ok(())
     }
 
     #[cfg(feature = "metal")]
@@ -499,11 +497,98 @@ fn main() -> Result<(), String> {
         compile(Platform::MacOS)?;
         compile(Platform::Ios)?;
         compile(Platform::TvOS)?;
-
-        Ok(())
     }
 
-    #[cfg(not(any(feature = "metal", feature = "cuda")))]
+    #[cfg(feature = "rocm")]
+    {
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        println!("cargo:rerun-if-changed=build.rs");
+        println!("cargo:rerun-if-changed=kernels/lowbit_residual/csr_residual.hip");
+        println!("cargo:rerun-if-env-changed=ROCM_PATH");
+        println!("cargo:rerun-if-env-changed=ROCM_GFX_ARCH");
+
+        let build_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+        let rocm_path = std::env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".to_string());
+        let hipcc = {
+            let bin = PathBuf::from(&rocm_path).join("bin");
+            ["hipcc.exe", "hipcc.bat", "hipcc"]
+                .iter()
+                .map(|n| bin.join(n))
+                .find(|p| p.exists())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "hipcc".to_string())
+        };
+        let gfx = std::env::var("ROCM_GFX_ARCH").unwrap_or_else(|_| "gfx1151".to_string());
+        let is_windows = std::env::var("CARGO_CFG_TARGET_OS")
+            .map(|s| s == "windows")
+            .unwrap_or(cfg!(windows));
+
+        let obj = build_dir.join("csr_residual.hip.o");
+        let mut cmd = Command::new(&hipcc);
+        cmd.args(["-x", "hip", "-c", "-std=c++17", "-O3"]);
+        if !is_windows {
+            cmd.arg("-fPIC");
+        }
+        let status = cmd
+            .arg(format!("--offload-arch={gfx}"))
+            .arg("kernels/lowbit_residual/csr_residual.hip")
+            .arg("-o")
+            .arg(&obj)
+            .status()
+            .expect("failed to invoke hipcc for kernels/lowbit_residual/csr_residual.hip");
+        assert!(
+            status.success(),
+            "hipcc failed to compile kernels/lowbit_residual/csr_residual.hip"
+        );
+
+        let lib = build_dir.join(if is_windows {
+            "hanzoquant_rocm.lib"
+        } else {
+            "libhanzoquant_rocm.a"
+        });
+        let _ = std::fs::remove_file(&lib);
+        let ar = {
+            let bin = PathBuf::from(&rocm_path).join("bin");
+            let cands: &[&str] = if is_windows {
+                &["llvm-ar.exe", "llvm-ar"]
+            } else {
+                &["ar"]
+            };
+            cands
+                .iter()
+                .map(|n| bin.join(n))
+                .find(|p| p.exists())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| {
+                    if is_windows {
+                        "llvm-ar".into()
+                    } else {
+                        "ar".into()
+                    }
+                })
+        };
+        let status = Command::new(&ar)
+            .arg("rcs")
+            .arg(&lib)
+            .arg(&obj)
+            .status()
+            .expect("failed to invoke ar/llvm-ar to archive csr_residual.hip.o");
+        assert!(
+            status.success(),
+            "ar/llvm-ar failed to archive csr_residual.hip.o"
+        );
+
+        println!("cargo:rustc-link-search=native={}", build_dir.display());
+        println!("cargo:rustc-link-lib=static=hanzoquant_rocm");
+        println!("cargo:rustc-link-search=native={rocm_path}/lib");
+        println!("cargo:rustc-link-lib=dylib=amdhip64");
+        if !is_windows {
+            println!("cargo:rustc-link-lib=dylib=stdc++");
+        }
+    }
+
     Ok(())
 }
 
