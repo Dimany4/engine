@@ -242,6 +242,8 @@ struct SafeTensors_<'a>(SafeTensors<'a>);
 pub struct MmapedSafetensors {
     safetensors: Vec<yoke::Yoke<SafeTensors_<'static>, memmap2::Mmap>>,
     routing: Option<HashMap<String, usize>>,
+    /// Verified `(dev, ino, size, mtime_ns)` of each mapped file; `None` where no inode exists.
+    identity: Vec<Option<hanzo_ml::resident::FileId>>,
 }
 
 impl MmapedSafetensors {
@@ -253,6 +255,7 @@ impl MmapedSafetensors {
     pub unsafe fn new<P: AsRef<Path>>(p: P) -> Result<Self> {
         let p = p.as_ref();
         let file = std::fs::File::open(p).map_err(|e| Error::from(e).with_path(p))?;
+        let id = hanzo_ml::resident::file_id(&file);
         let file = memmap2::MmapOptions::new()
             .map(&file)
             .map_err(|e| Error::from(e).with_path(p))?;
@@ -267,6 +270,7 @@ impl MmapedSafetensors {
         Ok(Self {
             safetensors: vec![safetensors],
             routing: None,
+            identity: vec![id],
         })
     }
 
@@ -280,9 +284,11 @@ impl MmapedSafetensors {
     pub unsafe fn multi<P: AsRef<Path>>(paths: &[P]) -> Result<Self> {
         let mut routing = HashMap::new();
         let mut safetensors = vec![];
+        let mut identity = vec![];
         for (index, p) in paths.iter().enumerate() {
             let p = p.as_ref();
             let file = std::fs::File::open(p).map_err(|e| Error::from(e).with_path(p))?;
+            identity.push(hanzo_ml::resident::file_id(&file));
             let file = memmap2::MmapOptions::new()
                 .map(&file)
                 .map_err(|e| Error::from(e).with_path(p))?;
@@ -302,11 +308,36 @@ impl MmapedSafetensors {
         Ok(Self {
             safetensors,
             routing: Some(routing),
+            identity,
         })
     }
 
+    /// Load `name` onto `dev`. Non-CPU weights already resident for another co-loaded model (same
+    /// verified `FileId` + tensor name, or identical blake3 payload bytes) are shared weakly and
+    /// single-flight through `hanzo_ml::resident::dense()`. CPU loads bypass the registry so
+    /// transient host staging tensors are never retained.
     pub fn load(&self, name: &str, dev: &Device, dtype: Option<DType>) -> Result<Tensor> {
-        self.get(name)?.load(dev, dtype)
+        use hanzo_ml::resident::{content, dense, Identity, Meta};
+        let view = self.get(name)?;
+        let Some(dtype) = dtype else {
+            return view.load(dev, None);
+        };
+        let file = match &self.routing {
+            None => self.identity[0],
+            Some(r) => r.get(name).and_then(|i| self.identity[*i]),
+        };
+        let fast = file.map(|file| Identity::Named {
+            file,
+            name: name.to_string(),
+        });
+        let meta = Meta::new(dtype, view.shape(), dev);
+        dense().share_gpu(
+            dev,
+            fast,
+            meta,
+            || Ok(Some(content(view.data()))),
+            || view.load(dev, Some(dtype)),
+        )
     }
 
     pub fn tensors(&self) -> Vec<(String, st::TensorView<'_>)> {
@@ -797,5 +828,175 @@ impl Backend for ShardedSafeTensors {
                 b.as_ref().contains_tensor(name)
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod resident_tests {
+    use super::*;
+    use hanzo_ml::resident::{content, dense, file_id, Identity, Meta, Registry};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "hanzo-safetensors-resident-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_tensor(path: &Path, t: &Tensor) -> Result<()> {
+        let tensors: HashMap<String, Tensor> = [("w".to_string(), t.clone())].into();
+        hanzo_ml::safetensors::save(&tensors, path)
+    }
+
+    #[test]
+    fn cpu_staging_does_not_enter_dense_registry() -> Result<()> {
+        let dir = TestDir::new("cpu-staging");
+        let a = dir.path().join("a.safetensors");
+        let b = dir.path().join("b.safetensors");
+        let dev = Device::Cpu;
+        write_tensor(
+            &a,
+            &Tensor::new(&[1f32, 2., 3., 4.], &dev)?.reshape((2, 2))?,
+        )?;
+        std::fs::hard_link(&a, &b)?;
+
+        let before = dense().len();
+        let (ma, mb) = unsafe { (MmapedSafetensors::new(&a)?, MmapedSafetensors::new(&b)?) };
+        let ta = ma.load("w", &dev, Some(DType::F32))?;
+        let tb = mb.load("w", &dev, Some(DType::F32))?;
+        // GPU-only `share_gpu` must bypass the dense registry on CPU staging loads.
+        assert!(!ta.shares_storage(&tb));
+        assert_eq!(dense().len(), before);
+        assert_eq!(ta.to_vec2::<f32>()?, tb.to_vec2::<f32>()?);
+        Ok(())
+    }
+
+    #[test]
+    fn resident_sharing_100_cycles_replace_and_single_flight() -> Result<()> {
+        let dir = TestDir::new("resident");
+        let a = dir.path().join("a.safetensors");
+        let link = dir.path().join("a-link.safetensors");
+        let copy = dir.path().join("c.safetensors");
+        let dev = Device::Cpu;
+        write_tensor(
+            &a,
+            &Tensor::new(&[1f32, 2., 3., 4.], &dev)?.reshape((2, 2))?,
+        )?;
+        std::fs::hard_link(&a, &link)?;
+        std::fs::copy(&a, &copy)?;
+
+        let reg: Registry<Tensor> = Registry::default();
+        let load_from = |p: &Path| -> Result<Tensor> {
+            let mm = unsafe { MmapedSafetensors::new(p)? };
+            let view = mm.get("w")?;
+            let fid = file_id(&std::fs::File::open(p)?);
+            let fast = fid.map(|file| Identity::Named {
+                file,
+                name: "w".into(),
+            });
+            let meta = Meta::new(DType::F32, view.shape(), &dev);
+            reg.share(
+                fast,
+                meta,
+                || Ok(Some(content(view.data()))),
+                || view.load(&dev, Some(DType::F32)),
+            )
+        };
+
+        // Hardlink shares via FileId fast path; distinct copy shares via blake3 content fallback.
+        let ta = load_from(&a)?;
+        let tl = load_from(&link)?;
+        let tc = load_from(&copy)?;
+        assert!(ta.shares_storage(&tl));
+        assert!(ta.shares_storage(&tc));
+        drop((ta, tl, tc));
+        assert_eq!(reg.prune(), 0);
+
+        // 100 load/unload cycles leak zero live or dead entries.
+        for _ in 0..100 {
+            let t1 = load_from(&a)?;
+            let t2 = load_from(&link)?;
+            assert!(t1.shares_storage(&t2));
+            drop((t1, t2));
+            assert_eq!(reg.len(), 0);
+        }
+        assert_eq!(reg.prune(), 0);
+
+        // Checkpoint replacement invalidates cached FileId and content key even while v1 is alive.
+        let v1 = load_from(&a)?;
+        write_tensor(
+            &a,
+            &Tensor::new(&[9f32, 8., 7., 6., 5., 4.], &dev)?.reshape((2, 3))?,
+        )?;
+        let v2 = load_from(&a)?;
+        assert!(!v1.shares_storage(&v2));
+        assert_eq!(
+            v2.to_vec2::<f32>()?,
+            vec![vec![9., 8., 7.], vec![6., 5., 4.]]
+        );
+        drop((v1, v2));
+        assert_eq!(reg.prune(), 0);
+
+        // Concurrent single-flight with leader failure recovery.
+        let sf = Arc::new(Registry::<Tensor>::default());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let key = Identity::Content([0xAB; 32]);
+        let meta = Meta::new(DType::F32, &[2, 2], &dev);
+        let (r1, r2) = std::thread::scope(|sc| {
+            let spawn = || {
+                let sf = Arc::clone(&sf);
+                let key = key.clone();
+                let meta = meta.clone();
+                let attempts = Arc::clone(&attempts);
+                let barrier = Arc::clone(&barrier);
+                sc.spawn(move || {
+                    barrier.wait();
+                    sf.share(
+                        Some(key),
+                        meta,
+                        || Ok(None),
+                        || {
+                            let n = attempts.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            if n == 0 {
+                                Err(Error::Msg("transient safetensors error".into()))
+                            } else {
+                                Tensor::ones((2, 2), DType::F32, &Device::Cpu)
+                            }
+                        },
+                    )
+                })
+            };
+            let h1 = spawn();
+            let h2 = spawn();
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert!(r1.is_ok() ^ r2.is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        drop((r1, r2));
+        assert_eq!(sf.prune(), 0);
+        Ok(())
     }
 }

@@ -90,10 +90,11 @@ pub struct Content<'a, R: std::io::Seek + std::io::Read> {
     // from the mmap and uploaded to the device directly, instead of into an owned host Vec. Keeps
     // host RSS bounded when loading multi-GB quantized tensors (e.g. GLM-5.2 IQ1 experts).
     mmaps: Vec<std::sync::Arc<memmap2::Mmap>>,
-    // When non-empty (paired one-per-shard with `contents`) and streaming is enabled, stacked MoE
-    // expert banks (rank-3 tensors) are kept on disk and preaded per-expert through the LRU cache
-    // instead of loaded resident -- the low-memory mode for huge MoEs (e.g. GLM-5.2).
-    stream_paths: Vec<std::path::PathBuf>,
+    // Paired one-per-shard with `contents`: shard file path plus a lazily opened blake3 digest
+    // sidecar (`<file>.blake3.json`). Serves disk-streaming of stacked MoE expert banks
+    // (`QStorage::Stream`), non-CPU content-hash dedup (`Sidecar` + `read_mmap_shared`), and
+    // CPU-only `FileId` mmap sharing (`Content::tensor_shared`) through `hanzo_ml::resident`.
+    shards: Vec<(std::path::PathBuf, Option<hanzo_ml::quantized::Sidecar>)>,
     arch: GGUFArchitecture,
     all_metadata: HashMap<String, Value>,
 }
@@ -232,7 +233,7 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
             contents,
             readers,
             mmaps,
-            stream_paths: Vec::new(),
+            shards: Vec::new(),
             arch,
             all_metadata,
         })
@@ -244,11 +245,14 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
         self.mmaps = mmaps;
     }
 
-    /// Enable disk-streaming of stacked expert banks. `paths` must be paired one-per-shard with the
-    /// readers; a rank-3 tensor is then opened as a `QStorage::Stream` over its shard file.
+    /// Record per-shard file paths paired one-per-shard with the readers and mmaps. Enables:
+    /// - disk-streaming of stacked MoE expert banks when `STREAM_EXPERTS` is enabled,
+    /// - non-CPU blake3 content-hash deduplication with `<file>.blake3.json` sidecars, and
+    /// - CPU-only `FileId` mmap sharing in [`Self::tensor_shared`] via `hanzo_ml::resident`.
+    /// CPU loads through [`Self::tensor`] stay lazy, unhashed, and never enter the registry.
     pub fn set_stream_paths(&mut self, paths: Vec<std::path::PathBuf>) {
         debug_assert_eq!(paths.len(), self.contents.len());
-        self.stream_paths = paths;
+        self.shards = paths.into_iter().map(|p| (p, None)).collect();
     }
 
     pub fn arch(&self) -> GGUFArchitecture {
@@ -309,12 +313,37 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
                     .len(),
             );
             if is_expert_bank && hanzo_ml::quantized::expert_stream::enabled() {
-                if let Some(path) = self.stream_paths.get(i).cloned() {
+                if let Some((path, _)) = self.shards.get(i) {
+                    let path = path.clone();
                     return self.contents[i].tensor_stream(&path, name);
                 }
             }
             let mmap = self.mmaps.get(i).cloned();
             let tensor_info = self.contents[i].tensor_infos.get(name).unwrap();
+            if let (Some(mmap), Some((path, sidecar))) = (&mmap, self.shards.get_mut(i)) {
+                if !device.is_cpu() {
+                    if sidecar.is_none() {
+                        *sidecar = Some(hanzo_ml::quantized::Sidecar::open(path)?);
+                    }
+                    let sc = sidecar.as_mut().expect("opened above");
+                    let digest = match sc.get(name) {
+                        Some(d) => d,
+                        None => {
+                            let d = tensor_info.digest(mmap, offset)?;
+                            sc.put(name, d);
+                            d
+                        }
+                    };
+                    let file_id = hanzo_ml::resident::path_id(path);
+                    return tensor_info.read_mmap_shared(
+                        mmap,
+                        offset,
+                        device,
+                        file_id,
+                        Some(digest),
+                    );
+                }
+            }
             return match mmap {
                 Some(mmap) => tensor_info.read_mmap(&mmap, offset, device),
                 None => tensor_info.read(&mut *self.readers[i], offset, device),
@@ -323,53 +352,37 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
         hanzo_ml::bail!("Cannot find tensor info for {name}")
     }
 
-    /// Load a tensor by name, sharing an `Arc<QTensor>` across multiple models loaded in the same
-    /// process whenever the underlying GGUF shard file `(dev, ino)` (or canonical path), absolute
-    /// byte offset, shape, dtype, and target device match (e.g. the 20 GiB `per_layer_token_embd`
-    /// PLE n-gram table shared by `zen7`, `zen7-mini`, `zen7-coder`, and `zen7-cyber`).
+    /// Load a tensor by name, sharing backing storage across co-loaded models through
+    /// `hanzo_ml::resident::quantized()`:
+    /// - On CPU, uses only the O(1) verified `FileId` `(dev, ino, size, mtime)` fast path (never
+    ///   hashes bytes or opens `.blake3.json` sidecars), ideal for large shared PLE n-gram tables.
+    /// - On non-CPU devices, delegates directly to [`Self::tensor`], which uses `FileId` +
+    ///   blake3 content-hash fallback via the same single registry.
     pub fn tensor_shared(
         &mut self,
         name: &str,
         device: &Device,
     ) -> Result<std::sync::Arc<QTensor>> {
-        use crate::resident_registry::{gguf_tensors, SharedGgufKey};
         use std::sync::Arc;
 
-        let key = self.contents.iter().enumerate().find_map(|(i, c)| {
-            let info = c.tensor_infos.get(name)?;
-            let path = self.stream_paths.get(i)?;
-            let meta = std::fs::metadata(path).ok()?;
-            #[cfg(unix)]
-            let (file_id, fallback_path) = {
-                use std::os::unix::fs::MetadataExt;
-                ((meta.dev(), meta.ino()), None)
-            };
-            #[cfg(not(unix))]
-            let (file_id, fallback_path) = (
-                (0u64, meta.len()),
-                Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.clone())),
-            );
-            Some(SharedGgufKey {
-                file_id,
-                fallback_path,
-                abs_offset: c.tensor_data_offset.saturating_add(info.offset),
-                dtype: info.ggml_dtype as u32,
-                dims: info.shape.dims().to_vec(),
-                device_key: format!("{:?}", device.location()),
-            })
-        });
+        if !device.is_cpu() {
+            return Ok(Arc::new(self.tensor(name, device)?));
+        }
 
-        if let Some(key) = key {
-            let (loaded, hit) =
-                gguf_tensors().get_or_try_init(key, || self.tensor(name, device))?;
-            if hit {
-                info!(
-                    tensor = name,
-                    device = ?device.location(),
-                    "GGUF shared tensor dedup hit: reusing already-loaded tensor across models"
-                );
+        for i in 0..self.contents.len() {
+            if !self.contents[i].tensor_infos.contains_key(name) {
+                continue;
             }
-            return Ok(loaded);
+            let offset = self.contents[i].tensor_data_offset;
+            if let (Some(mmap), Some((path, _))) = (self.mmaps.get(i), self.shards.get(i)) {
+                if let Some(file_id) = hanzo_ml::resident::path_id(path) {
+                    let tensor_info = self.contents[i].tensor_infos.get(name).unwrap();
+                    let shared =
+                        tensor_info.read_mmap_shared(mmap, offset, device, Some(file_id), None)?;
+                    return Ok(Arc::new(shared));
+                }
+            }
+            break;
         }
 
         Ok(Arc::new(self.tensor(name, device)?))
@@ -571,5 +584,441 @@ mod tests {
         let bad = Value::String("not-a-number".to_string());
         parse(&[("general.architecture", &arch), ("split.count", &bad)])
             .expect("a non-integer split.count must be ignored, not `.unwrap()`-panicked");
+    }
+
+    static REGISTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "hanzo-gguf-content-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_gguf_file(path: &std::path::Path, tensors: &[(&str, &QTensor)]) {
+        let arch = Value::String("llama".to_string());
+        let mut f = std::fs::File::create(path).unwrap();
+        gguf_file::write(&mut f, &[("general.architecture", &arch)], tensors).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    fn open_mmap(path: &std::path::Path) -> (std::fs::File, std::sync::Arc<memmap2::Mmap>) {
+        let f = std::fs::File::open(path).unwrap();
+        let mm = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&f).unwrap() });
+        (f, mm)
+    }
+
+    #[test]
+    fn dedup_identity_content_hash_shape_dtype_device() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestDir::new("identity");
+        let dev = Device::Cpu;
+
+        let base = hanzo_ml::Tensor::arange(0f32, 128., &dev)
+            .unwrap()
+            .reshape((2, 64))
+            .unwrap();
+        let alt_vals = (&base + 1.0).unwrap();
+        let alt_shape = base.reshape((4, 32)).unwrap();
+
+        let q_base = QTensor::quantize(&base, GgmlDType::Q8_0).unwrap();
+        let q_alt_vals = QTensor::quantize(&alt_vals, GgmlDType::Q8_0).unwrap();
+        let q_alt_shape = QTensor::quantize(&alt_shape, GgmlDType::Q8_0).unwrap();
+        let q_alt_dtype = QTensor::quantize(&base, GgmlDType::F32).unwrap();
+
+        let pa = dir.path().join("a.gguf");
+        let pb = dir.path().join("b.gguf");
+        write_gguf_file(&pa, &[("w", &q_base), ("diff_vals", &q_alt_vals)]);
+        write_gguf_file(
+            &pb,
+            &[
+                ("w", &q_base),
+                ("diff_shape", &q_alt_shape),
+                ("diff_dtype", &q_alt_dtype),
+            ],
+        );
+
+        let (ca, ma) = gguf_file::Content::read_mmap(&pa).unwrap();
+        let (cb, mb) = gguf_file::Content::read_mmap(&pb).unwrap();
+        let da = ca.tensor_infos["w"]
+            .digest(&ma, ca.tensor_data_offset)
+            .unwrap();
+        let db = cb.tensor_infos["w"]
+            .digest(&mb, cb.tensor_data_offset)
+            .unwrap();
+        let d_vals = ca.tensor_infos["diff_vals"]
+            .digest(&ma, ca.tensor_data_offset)
+            .unwrap();
+        assert_eq!(da, db);
+        assert_ne!(da, d_vals);
+
+        let reg = hanzo_ml::resident::Registry::<hanzo_ml::Tensor>::default();
+        let id_same = hanzo_ml::resident::Identity::Content(da);
+        let id_diff = hanzo_ml::resident::Identity::Content(d_vals);
+        let t_a = reg
+            .share(
+                None,
+                hanzo_ml::resident::Meta::new(GgmlDType::Q8_0, &[2, 64], &dev),
+                || Ok(Some(id_same.clone())),
+                || Ok(base.clone()),
+            )
+            .unwrap();
+        let t_b = reg
+            .share(
+                None,
+                hanzo_ml::resident::Meta::new(GgmlDType::Q8_0, &[2, 64], &dev),
+                || Ok(Some(id_same.clone())),
+                || Err(hanzo_ml::Error::Msg("must reuse".into())),
+            )
+            .unwrap();
+        assert_eq!(t_a.id(), t_b.id());
+
+        let t_diff_vals = reg
+            .share(
+                None,
+                hanzo_ml::resident::Meta::new(GgmlDType::Q8_0, &[2, 64], &dev),
+                || Ok(Some(id_diff)),
+                || Ok(alt_vals.clone()),
+            )
+            .unwrap();
+        let t_diff_shape = reg
+            .share(
+                None,
+                hanzo_ml::resident::Meta::new(GgmlDType::Q8_0, &[4, 32], &dev),
+                || Ok(Some(id_same.clone())),
+                || Ok(alt_shape.clone()),
+            )
+            .unwrap();
+        let t_diff_dtype = reg
+            .share(
+                None,
+                hanzo_ml::resident::Meta::new(GgmlDType::F32, &[2, 64], &dev),
+                || Ok(Some(id_same)),
+                || base.copy(),
+            )
+            .unwrap();
+        assert_ne!(t_a.id(), t_diff_vals.id());
+        assert_ne!(t_a.id(), t_diff_shape.id());
+        assert_ne!(t_a.id(), t_diff_dtype.id());
+        drop((
+            t_a,
+            t_b,
+            t_diff_vals,
+            t_diff_shape,
+            t_diff_dtype,
+            base,
+            alt_vals,
+            alt_shape,
+        ));
+        assert_eq!(reg.prune(), 0);
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("a-link.gguf");
+            std::fs::hard_link(&pa, &link).unwrap();
+            let before = hanzo_ml::resident::quantized().len();
+
+            let (mut fa, mma) = open_mmap(&pa);
+            let mut ra = [&mut fa];
+            let mut cta = Content::from_readers_with_mmaps(&mut ra, vec![mma]).unwrap();
+            cta.set_stream_paths(vec![pa.clone()]);
+
+            let (mut fl, mml) = open_mmap(&link);
+            let mut rl = [&mut fl];
+            let mut ctl = Content::from_readers_with_mmaps(&mut rl, vec![mml]).unwrap();
+            ctl.set_stream_paths(vec![link.clone()]);
+
+            let (mut fb, mmb) = open_mmap(&pb);
+            let mut rb = [&mut fb];
+            let mut ctb = Content::from_readers_with_mmaps(&mut rb, vec![mmb]).unwrap();
+            ctb.set_stream_paths(vec![pb.clone()]);
+
+            let s1 = cta.tensor_shared("w", &dev).unwrap();
+            let s2 = ctl.tensor_shared("w", &dev).unwrap();
+            let s3 = ctb.tensor_shared("w", &dev).unwrap();
+            assert!(s1.shares_storage(&s2));
+            assert!(!s1.shares_storage(&s3));
+            assert_eq!(hanzo_ml::resident::quantized().len(), before + 2);
+
+            drop((s1, s2, s3));
+            assert_eq!(hanzo_ml::resident::quantized().len(), before);
+        }
+    }
+
+    #[test]
+    fn unload_releases_weak_refs_over_100_cycles() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestDir::new("100cycles");
+        let dev = Device::Cpu;
+        let t = hanzo_ml::Tensor::arange(0f32, 64., &dev)
+            .unwrap()
+            .reshape((2, 32))
+            .unwrap();
+        let qt = QTensor::quantize(&t, GgmlDType::Q8_0).unwrap();
+        let path = dir.path().join("model.gguf");
+        write_gguf_file(&path, &[("w", &qt)]);
+
+        let before = hanzo_ml::resident::quantized().len();
+
+        for _ in 0..100 {
+            let (mut f1, mm1) = open_mmap(&path);
+            let mut r1 = [&mut f1];
+            let mut ct1 = Content::from_readers_with_mmaps(&mut r1, vec![mm1]).unwrap();
+            ct1.set_stream_paths(vec![path.clone()]);
+
+            let (mut f2, mm2) = open_mmap(&path);
+            let mut r2 = [&mut f2];
+            let mut ct2 = Content::from_readers_with_mmaps(&mut r2, vec![mm2]).unwrap();
+            ct2.set_stream_paths(vec![path.clone()]);
+
+            let a = ct1.tensor_shared("w", &dev).unwrap();
+            let b = ct2.tensor_shared("w", &dev).unwrap();
+            assert!(a.shares_storage(&b));
+            assert_eq!(hanzo_ml::resident::quantized().len(), before + 1);
+            drop((a, b, ct1, ct2));
+            assert_eq!(hanzo_ml::resident::quantized().len(), before);
+        }
+
+        assert_eq!(hanzo_ml::resident::quantized().prune(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_single_flight_loads_share_single_storage() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestDir::new("single-flight");
+        let dev = Device::Cpu;
+        let t = hanzo_ml::Tensor::arange(0f32, 64., &dev)
+            .unwrap()
+            .reshape((2, 32))
+            .unwrap();
+        let qt = QTensor::quantize(&t, GgmlDType::Q8_0).unwrap();
+        let path = dir.path().join("shared.gguf");
+        write_gguf_file(&path, &[("w", &qt)]);
+
+        let before = hanzo_ml::resident::quantized().len();
+        let n_threads = 8usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(n_threads));
+
+        let loaded: Vec<std::sync::Arc<QTensor>> = std::thread::scope(|sc| {
+            let handles: Vec<_> = (0..n_threads)
+                .map(|_| {
+                    let path = path.clone();
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    sc.spawn(move || {
+                        let (mut f, mm) = open_mmap(&path);
+                        let mut r = [&mut f];
+                        let mut ct = Content::from_readers_with_mmaps(&mut r, vec![mm]).unwrap();
+                        ct.set_stream_paths(vec![path]);
+                        barrier.wait();
+                        ct.tensor_shared("w", &Device::Cpu).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        for other in &loaded[1..] {
+            assert!(loaded[0].shares_storage(other));
+        }
+        assert_eq!(hanzo_ml::resident::quantized().len(), before + 1);
+        drop(loaded);
+        assert_eq!(hanzo_ml::resident::quantized().prune(), before);
+    }
+
+    #[test]
+    fn single_flight_failed_load_recovers_without_poisoning() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let reg = Arc::new(hanzo_ml::resident::Registry::<hanzo_ml::Tensor>::default());
+        let dev = Device::Cpu;
+        let id = hanzo_ml::resident::content(b"gguf-single-flight-fail-recover");
+        let meta = hanzo_ml::resident::Meta::new(GgmlDType::Q8_0, &[2, 32], &dev);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let (r1, r2) = std::thread::scope(|sc| {
+            let spawn = || {
+                let reg = Arc::clone(&reg);
+                let id = id.clone();
+                let meta = meta.clone();
+                let attempts = Arc::clone(&attempts);
+                let barrier = Arc::clone(&barrier);
+                sc.spawn(move || {
+                    barrier.wait();
+                    reg.share(
+                        Some(id),
+                        meta,
+                        || Ok(None),
+                        || {
+                            let n = attempts.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            if n == 0 {
+                                Err(hanzo_ml::Error::Msg("simulated load failure".into()))
+                            } else {
+                                hanzo_ml::Tensor::ones((2, 32), hanzo_ml::DType::F32, &Device::Cpu)
+                            }
+                        },
+                    )
+                })
+            };
+            let h1 = spawn();
+            let h2 = spawn();
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+
+        assert!(r1.is_ok() ^ r2.is_ok());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let live = r1.or(r2).unwrap();
+
+        let reused = reg
+            .share(
+                Some(id),
+                meta,
+                || Ok(None),
+                || Err(hanzo_ml::Error::Msg("must reuse recovered entry".into())),
+            )
+            .unwrap();
+        assert_eq!(live.id(), reused.id());
+        assert_eq!(reg.len(), 1);
+
+        drop((live, reused));
+        assert_eq!(reg.prune(), 0);
+    }
+
+    #[test]
+    fn checkpoint_replacement_invalidates_sidecar_and_cache() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestDir::new("replace");
+        let dev = Device::Cpu;
+        let path = dir.path().join("ckpt.gguf");
+
+        let v1 = hanzo_ml::Tensor::ones((2, 32), hanzo_ml::DType::F32, &dev).unwrap();
+        let q_v1 = QTensor::quantize(&v1, GgmlDType::Q8_0).unwrap();
+        write_gguf_file(&path, &[("w", &q_v1)]);
+
+        let mut sc1 = hanzo_ml::quantized::Sidecar::open(&path).unwrap();
+        let (ct_raw1, mm_raw1) = gguf_file::Content::read_mmap(&path).unwrap();
+        let d1 = ct_raw1.tensor_infos["w"]
+            .digest(&mm_raw1, ct_raw1.tensor_data_offset)
+            .unwrap();
+        sc1.put("w", d1);
+        sc1.save().unwrap();
+        assert_eq!(
+            hanzo_ml::quantized::Sidecar::open(&path).unwrap().get("w"),
+            Some(d1)
+        );
+
+        let (mut f1, mm1) = open_mmap(&path);
+        let mut r1 = [&mut f1];
+        let mut ct1 = Content::from_readers_with_mmaps(&mut r1, vec![mm1]).unwrap();
+        ct1.set_stream_paths(vec![path.clone()]);
+        let cpu1 = ct1.tensor_shared("w", &dev).unwrap();
+
+        let v2 = (&v1 * 5.0).unwrap();
+        let q_v2 = QTensor::quantize(&v2, GgmlDType::Q8_0).unwrap();
+        write_gguf_file(&path, &[("w", &q_v2), ("extra", &q_v2)]);
+
+        let mut sc2 = hanzo_ml::quantized::Sidecar::open(&path).unwrap();
+        assert!(
+            sc2.get("w").is_none(),
+            "sidecar must invalidate cached digest when checkpoint file changes"
+        );
+        let (ct_raw2, mm_raw2) = gguf_file::Content::read_mmap(&path).unwrap();
+        let d2 = ct_raw2.tensor_infos["w"]
+            .digest(&mm_raw2, ct_raw2.tensor_data_offset)
+            .unwrap();
+        assert_ne!(d1, d2);
+        sc2.put("w", d2);
+        sc2.save().unwrap();
+
+        let (mut f2, mm2) = open_mmap(&path);
+        let mut r2 = [&mut f2];
+        let mut ct2 = Content::from_readers_with_mmaps(&mut r2, vec![mm2]).unwrap();
+        ct2.set_stream_paths(vec![path.clone()]);
+        let cpu2 = ct2.tensor_shared("w", &dev).unwrap();
+        assert!(!cpu1.shares_storage(&cpu2));
+        let vals_cpu2 = cpu2
+            .dequantize(&dev)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert!(
+            (vals_cpu2[0] - 5.0).abs() < 0.2,
+            "expected ~5.0, got {}",
+            vals_cpu2[0]
+        );
+    }
+
+    #[test]
+    fn cpu_staging_does_not_pollute_resident_cache() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TestDir::new("cpu-staging");
+        let dev = Device::Cpu;
+        let t = hanzo_ml::Tensor::arange(0f32, 64., &dev)
+            .unwrap()
+            .reshape((2, 32))
+            .unwrap();
+        let qt = QTensor::quantize(&t, GgmlDType::Q8_0).unwrap();
+        let path = dir.path().join("stage.gguf");
+        write_gguf_file(&path, &[("w", &qt)]);
+
+        let before = hanzo_ml::resident::quantized().len();
+        {
+            let (mut f, mm) = open_mmap(&path);
+            let mut readers = [&mut f];
+            let mut ct = Content::from_readers_with_mmaps(&mut readers, vec![mm]).unwrap();
+            ct.set_stream_paths(vec![path.clone()]);
+
+            let _staged = ct.tensor("w", &dev).unwrap();
+            assert_eq!(
+                hanzo_ml::resident::quantized().len(),
+                before,
+                "CPU staging via Content::tensor must not populate the resident cache"
+            );
+        }
+
+        let mut sidecar_path = path.as_os_str().to_owned();
+        sidecar_path.push(".blake3.json");
+        assert!(
+            !std::path::Path::new(&sidecar_path).exists(),
+            "CPU-only load must stay lazy and unhashed (no sidecar written)"
+        );
+        assert_eq!(hanzo_ml::resident::quantized().len(), before);
+    }
+}
+
+impl<R: std::io::Seek + std::io::Read> Drop for Content<'_, R> {
+    fn drop(&mut self) {
+        for (_, sidecar) in self.shards.iter_mut() {
+            if let Some(sc) = sidecar {
+                if let Err(e) = sc.save() {
+                    tracing::warn!("could not write tensor digest sidecar: {e}");
+                }
+            }
+        }
     }
 }
