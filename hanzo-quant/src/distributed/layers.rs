@@ -2344,13 +2344,20 @@ mod tests {
             Tensor::rand(0.001f32, 0.01f32, (N / 128, K / 128), &Device::Cpu)?.to_dtype(dtype)
         }
 
-        /// A ModelOpt `weight_scale_inv` layer is block FP8 through every loader, and computes
-        /// the dequantized weight's matmul. Before the fix it loaded as the raw FP8 codes.
+        /// A ModelOpt `weight_scale_inv` layer is block FP8 through every loader, dequantizing
+        /// with 128x128 block scales and executing the W8A8 forward matmul. Before the fix it
+        /// loaded as the raw FP8 codes.
         #[test]
         fn modelopt_block_fp8_routes_to_blockwise() -> Result<()> {
             let comm = Arc::new(Comm::from_device(Id::new(), &Device::Cpu, 0, 1)?);
             let cfg = Some(config());
             let x = Tensor::randn(0f32, 1f32, (3, K), &Device::Cpu)?;
+            let (qa, sa) = crate::quantize::fp8(&x, crate::quantize::Fp8Mode::Linear)?;
+            let x_w8 = qa
+                .to_dtype(DType::F32)?
+                .reshape((3, K / 128, 128))?
+                .broadcast_mul(&sa.unsqueeze(2)?)?
+                .reshape((3, K))?;
             for (tag, dtype) in [("f32", DType::F32), ("bf16", DType::BF16)] {
                 let s = scale(dtype)?;
                 let (vb, w) = file(tag, &[("weight_scale_inv", s.clone())])?;
@@ -2361,11 +2368,18 @@ mod tests {
                 ];
                 let s = s.to_dtype(DType::F32)?.repeat_interleave_dims(128)?;
                 let dq = (w.to_dtype(DType::F32)? * s)?;
-                let want = x.matmul(&dq.t()?)?;
+                let dq_scale = dq.abs()?.max_all()?.to_scalar::<f32>()?;
+                let want = x_w8.matmul(&dq.t()?)?;
+                let scale = want.abs()?.max_all()?.to_scalar::<f32>()?;
                 for layer in layers {
+                    let got_w = layer.dequantize_w()?;
+                    let w_err = (got_w - &dq)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                    assert!(
+                        w_err <= 1e-5 * dq_scale,
+                        "{tag} dequant: {w_err} off {dq_scale}"
+                    );
                     let got = layer.forward(&x)?;
                     let err = (got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
-                    let scale = want.abs()?.max_all()?.to_scalar::<f32>()?;
                     assert!(err <= 1e-5 * scale, "{tag}: {err} off {scale}");
                 }
             }
