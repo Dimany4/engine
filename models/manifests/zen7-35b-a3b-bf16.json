@@ -1,0 +1,601 @@
+{
+ "adapters": [
+  {
+   "baked": true,
+   "modules": 76,
+   "rank": 32,
+   "scale": 2.0
+  }
+ ],
+ "base": {
+  "id": "Qwen/Qwen4-35B-A3B",
+  "license": "apache-2.0",
+  "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "role": "base model"
+ },
+ "digests": {
+  "chat_template": {
+   "path": "chat_template.jinja",
+   "sha256": "257bba3ac2b6699492e8f6bc756b985473903da8aace0e813151d44241f0c6cc"
+  },
+  "config": {
+   "path": "config.json",
+   "sha256": "9f244d5e9e4ef85df37d4c6726ee5191b17f771ccd0782c800bd23bb699f112e"
+  },
+  "generation_config": {
+   "path": "generation_config.json",
+   "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+  },
+  "license": {
+   "path": "LICENSE",
+   "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+  },
+  "tiktoken": {
+   "path": "tiktoken.model",
+   "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+  },
+  "tokenizer_config": {
+   "path": "tokenizer_config.json",
+   "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+  },
+  "tokenizer_json": {
+   "path": "tokenizer.json",
+   "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+  }
+ },
+ "engine": {
+  "commit": null,
+  "commit_note": "No receipt or binary records the engine commit. Observed on 2026-12-12: a build named for hanzoai/engine#248 reports 1.7.109, sha256 28bdd30a3f67ee5f0bdc61e4d2e9d3440d653f4860f46c507ea3cbc200e00397; #248 is merged (head d1e86949); the link from build to PR is inferred from the build's name.",
+  "serving_engine": "hanzo-engine"
+ },
+ "files": [
+  {
+   "path": ".gitattributes",
+   "sha256": "62e22efacdda428e438b8cf903fe83567709cb3bde6608cc8e3886dc2b0c3eaa",
+   "size": 2467
+  },
+  {
+   "path": "LICENSE",
+   "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a",
+   "size": 11544
+  },
+  {
+   "path": "README-tokenizer.md",
+   "sha256": "2470b1f6cfb53ba6315270c97cf290e8cd5458a491cc5cd5a47c64709428df75",
+   "size": 7431
+  },
+  {
+   "path": "README.md",
+   "sha256": "e56a778cd786871e68825252315954db1c407e2665a02d53b8598f09a35e2bc8",
+   "size": 2988
+  },
+  {
+   "path": "chat_template.jinja",
+   "sha256": "257bba3ac2b6699492e8f6bc756b985473903da8aace0e813151d44241f0c6cc",
+   "size": 12013
+  },
+  {
+   "path": "config.json",
+   "sha256": "9f244d5e9e4ef85df37d4c6726ee5191b17f771ccd0782c800bd23bb699f112e",
+   "size": 4742
+  },
+  {
+   "path": "configuration.json",
+   "sha256": "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa",
+   "size": 29
+  },
+  {
+   "path": "encoding_qwen4.py",
+   "sha256": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+   "size": 32745
+  },
+  {
+   "path": "generation_config.json",
+   "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+   "size": 201
+  },
+  {
+   "path": "model-00001-of-00033.safetensors",
+   "sha256": "8c92922add67a7155277f19a690a2c55714d8076cacfee9d773be4a81c1d8980",
+   "size": 3840087952
+  },
+  {
+   "path": "model-00002-of-00033.safetensors",
+   "sha256": "d2a8ff40a2b7c3b35748dea244a2ccd6e39a8cb7a9fffa27d5bf7e1afd40fefb",
+   "size": 3840087968
+  },
+  {
+   "path": "model-00003-of-00033.safetensors",
+   "sha256": "cfd22a6460b68b546f030d45ec2b3aadb8533ec7bf892ec7465f5fb17eaebe71",
+   "size": 3840087968
+  },
+  {
+   "path": "model-00004-of-00033.safetensors",
+   "sha256": "04315039a4bf4e8db8015ea58252997982064e70ff1c05de0f8b012d99e3b1be",
+   "size": 3840087968
+  },
+  {
+   "path": "model-00005-of-00033.safetensors",
+   "sha256": "41d12065433d708ff932f6afab0023fdf7a11cb739ed48cafd683614f583a044",
+   "size": 3840087968
+  },
+  {
+   "path": "model-00006-of-00033.safetensors",
+   "sha256": "d1ed925b6c04a25805199b398ddc6b36c13a65fe533a1d5760b98c3e6918fdce",
+   "size": 3840087968
+  },
+  {
+   "path": "model-00007-of-00033.safetensors",
+   "sha256": "0bd48269eebf069e28e7ae44f1b63313e10a69c2bcfa1319d2240d3a2d892751",
+   "size": 3840087968
+  },
+  {
+   "path": "model-00008-of-00033.safetensors",
+   "sha256": "c1db7c60efe11de5d13915f2fb76cbaff5377fc10ec1888aaf800c36cb893779",
+   "size": 3840087968
+  },
+  {
+   "path": "model-00009-of-00033.safetensors",
+   "sha256": "e46d2f21ee3bacce976e531a09bc08b37609e9ed4c4929cf9b973592b9efe640",
+   "size": 3840087976
+  },
+  {
+   "path": "model-00010-of-00033.safetensors",
+   "sha256": "5351b09ce9de1f430a3c50b90a1b6b6c17eef3b3299d8468ffc378b0908a5017",
+   "size": 3840087976
+  },
+  {
+   "path": "model-00011-of-00033.safetensors",
+   "sha256": "fffcdb3f48d07ba205a2c268e33de09fdbe8e6f84134a84f61c2f24bba984e81",
+   "size": 3657863056
+  },
+  {
+   "path": "model-00012-of-00033.safetensors",
+   "sha256": "40d540e2978e05d088f83514012da5d0af293fc93bfb6805922915eddc41bbfd",
+   "size": 3758097088
+  },
+  {
+   "path": "model-00013-of-00033.safetensors",
+   "sha256": "9f0e53b093e383e5094d78776288912ddd6f22cb455ae11911167e207d6f6561",
+   "size": 3221226048
+  },
+  {
+   "path": "model-00014-of-00033.safetensors",
+   "sha256": "b90ae5dfa42b65d406537bf7325bf66e2458e535271c8988b259ee7705d56cb0",
+   "size": 3221226048
+  },
+  {
+   "path": "model-00015-of-00033.safetensors",
+   "sha256": "c7981bd332476b6f129b9b06a082b5200792eaa23c78a8f66c45c78b601c93e0",
+   "size": 3221226048
+  },
+  {
+   "path": "model-00016-of-00033.safetensors",
+   "sha256": "d16bc0f0645b20b3e69b62c9b0ad70464cf4507158da52af3d4a41dbcea16eb6",
+   "size": 3221226048
+  },
+  {
+   "path": "model-00017-of-00033.safetensors",
+   "sha256": "29ff0d4b9865f8f3eb8f9b880838d694784f2d30e073ce9778db59d221be74bb",
+   "size": 3221291720
+  },
+  {
+   "path": "model-00018-of-00033.safetensors",
+   "sha256": "a09b09057cdb1621da2715158b94b9f90ba69aec5ca7e2e854fdd0ef7e3bab2a",
+   "size": 3221226048
+  },
+  {
+   "path": "model-00019-of-00033.safetensors",
+   "sha256": "3aef173e0c7d7d9d57cad34ca7fd8ddf25cd388d954b66584351a1cbe1477ee8",
+   "size": 3238003400
+  },
+  {
+   "path": "model-00020-of-00033.safetensors",
+   "sha256": "5fe2bf09c2b79565ba1e7ca0b9073696b2c7f640c4fbae14ea764b7e1cfaee29",
+   "size": 3223389032
+  },
+  {
+   "path": "model-00021-of-00033.safetensors",
+   "sha256": "3ce355340220964cec43e80402abdead97509ced363795275813aa17111f0607",
+   "size": 3225420512
+  },
+  {
+   "path": "model-00022-of-00033.safetensors",
+   "sha256": "f3c4b078e4cbe7922797294fbabe4a2c9d53c86dce2f1248a7efbbe6e1120e84",
+   "size": 3221226048
+  },
+  {
+   "path": "model-00023-of-00033.safetensors",
+   "sha256": "87a0ffac7540780cd412f98ffffd4036b1f944699bd59c8fea445e3f24eac4a4",
+   "size": 3221242576
+  },
+  {
+   "path": "model-00024-of-00033.safetensors",
+   "sha256": "47f2123ba0debbacf836e9eba9c14b41455f1ffb9a290e55938900f8436a4285",
+   "size": 3221226048
+  },
+  {
+   "path": "model-00025-of-00033.safetensors",
+   "sha256": "6431fbd1cc52602fb46e742c2a216522212ed3ba4cebc157a107b0251bcb86be",
+   "size": 3222274752
+  },
+  {
+   "path": "model-00026-of-00033.safetensors",
+   "sha256": "8c23f517390f25e7c0055f106d3e62617f36a8e8155c4b11564d1ff1713baba8",
+   "size": 3221226048
+  },
+  {
+   "path": "model-00027-of-00033.safetensors",
+   "sha256": "eaa49b3fea36f5f95493041e681e93bb87b593a5e96d64a852cc7200bb0c2f3a",
+   "size": 3292529656
+  },
+  {
+   "path": "model-00028-of-00033.safetensors",
+   "sha256": "0da8809a7bc247092b0ed7bd73610c66097e7930df223151b0d3b521696b42cb",
+   "size": 3223323329
+  },
+  {
+   "path": "model-00029-of-00033.safetensors",
+   "sha256": "52b574aedde474bc0628d10f5ba200cc7940ae6827ca9925ec438ef0fc058e4c",
+   "size": 3221291736
+  },
+  {
+   "path": "model-00030-of-00033.safetensors",
+   "sha256": "e740b7b0c20952d7b1469da82fe041473f8e5527b93f71781b4c894050ffc865",
+   "size": 3221242576
+  },
+  {
+   "path": "model-00031-of-00033.safetensors",
+   "sha256": "64e0460f7decbfdd39eb32dab7c515665ddbd057f3768610e24af8eeeee056b8",
+   "size": 3990681262
+  },
+  {
+   "path": "model-00032-of-00033.safetensors",
+   "sha256": "db3518efb4e04b06097086852c7af58b1ff0ad023dc0db038fc9f81001fadd5a",
+   "size": 3983571366
+  },
+  {
+   "path": "model-00033-of-00033.safetensors",
+   "sha256": "99053f511bd1533db0d899a7841dae4cfadf3612aae40dd4790adfabea58d34c",
+   "size": 1775811989
+  },
+  {
+   "path": "model.safetensors.index.json",
+   "sha256": "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947",
+   "size": 150088
+  },
+  {
+   "path": "preprocessor_config.json",
+   "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b",
+   "size": 476
+  },
+  {
+   "path": "processing_qwen4.py",
+   "sha256": "8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8",
+   "size": 31336
+  },
+  {
+   "path": "processor_config.json",
+   "sha256": "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af",
+   "size": 132
+  },
+  {
+   "path": "qwen4_detector.py",
+   "sha256": "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05",
+   "size": 7781
+  },
+  {
+   "path": "tiktoken.model",
+   "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+   "size": 4827458
+  },
+  {
+   "path": "tokenization_qwen4.py",
+   "sha256": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+   "size": 14766
+  },
+  {
+   "path": "tokenizer-compat/chat_template.jinja",
+   "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
+   "size": 11897
+  },
+  {
+   "path": "tokenizer-compat/merges.txt",
+   "sha256": "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd",
+   "size": 3600846
+  },
+  {
+   "path": "tokenizer-compat/tokenizer.json",
+   "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+   "size": 13305274
+  },
+  {
+   "path": "tokenizer-compat/tokenizer_config.json",
+   "sha256": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9",
+   "size": 8645
+  },
+  {
+   "path": "tokenizer-compat/vocab.json",
+   "sha256": "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42",
+   "size": 6970804
+  },
+  {
+   "path": "tokenizer.json",
+   "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+   "size": 13305274
+  },
+  {
+   "path": "tokenizer_config.json",
+   "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+   "size": 7334
+  },
+  {
+   "path": "video_preprocessor_config.json",
+   "sha256": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a",
+   "size": 471
+  },
+  {
+   "path": "zen7_bake_manifest.json",
+   "sha256": "f2d561ec2072ba1d22576a5bf39cca3fa82184b7d330b3c8bbafc2865d9ff7f1",
+   "size": 220
+  },
+  {
+   "path": "zen7_loop_weights.safetensors",
+   "sha256": "6b0c781f14e2d46658061a84cedcd3a2ef895e33b41470a882a92eff08a6011d",
+   "size": 24549787
+  }
+ ],
+ "id": "zen7-35b-a3b-bf16",
+ "lineage": [
+  {
+   "of": "Qwen/Qwen4-35B-A3B",
+   "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+   "step": "base"
+  },
+  {
+   "adapter": {
+    "epochs": 1,
+    "formula": "W_new = W_bf16 + (scale * lora_b.T) @ lora_a.T",
+    "modules": 76,
+    "rank": 32,
+    "scale": 2.0,
+    "sha256": null,
+    "sha256_note": "the adapter file was not found on the machines audited, so it is not hashed",
+    "train_samples": 614,
+    "trainable_params": 9043968,
+    "trained_against": "a 3-bit text-only quantization of the base (QLoRA-style), then fused into BF16",
+    "val_samples": 36
+   },
+   "step": "identity LoRA baked into BF16",
+   "tensors": "76: shared_expert gate/up/down L24-39 (48), linear_attn.out_proj (12), self_attn q/k/v/o L27,31,35,39 (16)"
+  },
+  {
+   "file": "zen7_loop_weights.safetensors",
+   "sha256": "6b0c781f14e2d46658061a84cedcd3a2ef895e33b41470a882a92eff08a6011d",
+   "step": "loop weights bundled",
+   "tensors": 55
+  },
+  {
+   "evidence": "29 of 33 weight shards have the same LFS sha256 as the base; the other 4 are repacked and compared per tensor below",
+   "step": "no other transform"
+  }
+ ],
+ "loop": {
+  "file": "zen7_loop_weights.safetensors",
+  "sha256": "6b0c781f14e2d46658061a84cedcd3a2ef895e33b41470a882a92eff08a6011d",
+  "status": "weights only: hanzo-engine reads no zen7_loop key and does not execute the loop",
+  "tensors": 55
+ },
+ "manifest_sha256": "93235b2b6a636460cfc49a431e577d43d4d93268bf008ae6f7820f66d20b3cca",
+ "ple": "no change: every ple tensor sits in a shard that is byte-identical to the base or compared identical per tensor",
+ "quant": null,
+ "role": "Zen 7 BF16 release",
+ "schema": "zen7-model-manifest/1",
+ "source": {
+  "hf": {
+   "repo": "zenlm/zen7-35b-a3b",
+   "revision": "559c0f2e3eee955f94af85ef81b134dd8cc2f8b0"
+  }
+ },
+ "visibility": "public",
+ "vs_base": {
+  "classes": {
+   "embed_head": {
+    "different": 0,
+    "identical": 2,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "hyper_connection": {
+    "different": 0,
+    "identical": 315,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "linear_attn": {
+    "different": 12,
+    "identical": 254,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "mtp": {
+    "different": 0,
+    "identical": 31,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "ple": {
+    "different": 0,
+    "identical": 9,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "routed_experts": {
+    "different": 0,
+    "identical": 6,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "router": {
+    "different": 0,
+    "identical": 39,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "self_attn": {
+    "different": 16,
+    "identical": 74,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "shared_expert": {
+    "different": 48,
+    "identical": 111,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "visual": {
+    "different": 0,
+    "identical": 326,
+    "only_a": 0,
+    "only_b": 0
+   }
+  },
+  "different_by_pattern": {
+   "model.language_model.layers.*.linear_attn.out_proj.weight": {
+    "layers": [
+     24,
+     25,
+     26,
+     28,
+     29,
+     30,
+     32,
+     33,
+     34,
+     36,
+     37,
+     38
+    ],
+    "tensors": 12
+   },
+   "model.language_model.layers.*.mlp.shared_expert.down_proj.weight": {
+    "layers": [
+     24,
+     25,
+     26,
+     27,
+     28,
+     29,
+     30,
+     31,
+     32,
+     33,
+     34,
+     35,
+     36,
+     37,
+     38,
+     39
+    ],
+    "tensors": 16
+   },
+   "model.language_model.layers.*.mlp.shared_expert.gate_proj.weight": {
+    "layers": [
+     24,
+     25,
+     26,
+     27,
+     28,
+     29,
+     30,
+     31,
+     32,
+     33,
+     34,
+     35,
+     36,
+     37,
+     38,
+     39
+    ],
+    "tensors": 16
+   },
+   "model.language_model.layers.*.mlp.shared_expert.up_proj.weight": {
+    "layers": [
+     24,
+     25,
+     26,
+     27,
+     28,
+     29,
+     30,
+     31,
+     32,
+     33,
+     34,
+     35,
+     36,
+     37,
+     38,
+     39
+    ],
+    "tensors": 16
+   },
+   "model.language_model.layers.*.self_attn.k_proj.weight": {
+    "layers": [
+     27,
+     31,
+     35,
+     39
+    ],
+    "tensors": 4
+   },
+   "model.language_model.layers.*.self_attn.o_proj.weight": {
+    "layers": [
+     27,
+     31,
+     35,
+     39
+    ],
+    "tensors": 4
+   },
+   "model.language_model.layers.*.self_attn.q_proj.weight": {
+    "layers": [
+     27,
+     31,
+     35,
+     39
+    ],
+    "tensors": 4
+   },
+   "model.language_model.layers.*.self_attn.v_proj.weight": {
+    "layers": [
+     27,
+     31,
+     35,
+     39
+    ],
+    "tensors": 4
+   }
+  },
+  "note": "the 4 shards are repacked (every tensor offset moved); 1243 tensors compared by sha256 of their bytes, streamed from the repositories",
+  "reference": "qwen4-35b-a3b-bf16",
+  "shard_numbers_different": [
+   28,
+   31,
+   32,
+   33
+  ],
+  "shards_different": 4,
+  "shards_identical_by_sha256": 29,
+  "tensor_diff_of_the_4_shards": {
+   "different": 76,
+   "identical": 1167,
+   "only_a": 0,
+   "only_b": 0,
+   "tensors_a": 1243,
+   "tensors_b": 1243
+  }
+ }
+}

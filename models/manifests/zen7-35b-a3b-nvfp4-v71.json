@@ -1,0 +1,937 @@
+{
+ "adapters": [
+  {
+   "fused": true,
+   "kind": "v7.1 neutrality",
+   "modules": 76,
+   "rank": 32
+  }
+ ],
+ "base": {
+  "id": "Qwen/Qwen4-35B-A3B",
+  "license": "apache-2.0",
+  "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "role": "base model"
+ },
+ "digests": {
+  "chat_template": {
+   "path": "chat_template.jinja",
+   "sha256": "257bba3ac2b6699492e8f6bc756b985473903da8aace0e813151d44241f0c6cc"
+  },
+  "config": {
+   "path": "config.json",
+   "sha256": "d81bd468730602c73f136a907eaf2ca5c8fa21b7e18f9a57025def89d64e33af"
+  },
+  "generation_config": {
+   "path": "generation_config.json",
+   "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+  },
+  "hf_quant_config": {
+   "path": "hf_quant_config.json",
+   "sha256": "dacf3dea8f63a9bc102a4b87368266b19af6a5d1a15284921ce8e1f2902fe228"
+  },
+  "license": {
+   "path": "LICENSE",
+   "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+  },
+  "tiktoken": {
+   "path": "tiktoken.model",
+   "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+  },
+  "tokenizer_config": {
+   "path": "tokenizer_config.json",
+   "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+  },
+  "tokenizer_json": {
+   "path": "tokenizer.json",
+   "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+  }
+ },
+ "engine": {
+  "commit": null,
+  "commit_note": "No receipt or binary records the engine commit. Observed on 2026-12-12: a build named for hanzoai/engine#248 reports 1.7.109, sha256 28bdd30a3f67ee5f0bdc61e4d2e9d3440d653f4860f46c507ea3cbc200e00397; #248 is merged (head d1e86949); the link from build to PR is inferred from the build's name.",
+  "serving_engine": "hanzo-engine"
+ },
+ "files": [
+  {
+   "path": ".cache/huggingface/.gitignore",
+   "sha256": "684888c0ebb17f374298b65ee2807526c066094c701bcc7ebbe1c1095f494fc1",
+   "size": 1
+  },
+  {
+   "path": ".cache/huggingface/CACHEDIR.TAG",
+   "sha256": "f6572428f6d5e1575e73a1502895a8731f10757dfbb634909c6e154b849af91d",
+   "size": 191
+  },
+  {
+   "path": ".cache/huggingface/upload/.gitattributes.metadata",
+   "sha256": "860494b424adf2c79ab9521551e2baf165088e6e7462d9eb39edb0c7d9bbf961",
+   "size": 144
+  },
+  {
+   "path": ".cache/huggingface/upload/LICENSE.metadata",
+   "sha256": "157a4a93f0959bb64651911564fb4eb6b8b04a5935f2d3c6e177aa6d3b07d94d",
+   "size": 105
+  },
+  {
+   "path": ".cache/huggingface/upload/README-tokenizer.md.metadata",
+   "sha256": "5419065922844534e66f1b0c7748706406899d0ede33059996bc80fcf509c9e5",
+   "size": 104
+  },
+  {
+   "path": ".cache/huggingface/upload/README.md.metadata",
+   "sha256": "da8948e8c17a53744e78c0074da3860b0b887d5c186ce1ec69b37509716452b5",
+   "size": 104
+  },
+  {
+   "path": ".cache/huggingface/upload/chat_template.jinja.metadata",
+   "sha256": "b07d6ca2f06cad8f34d389ea57916c0d391fbf38fa1155e780309ed45722e3ab",
+   "size": 105
+  },
+  {
+   "path": ".cache/huggingface/upload/config.json.metadata",
+   "sha256": "953d6d2166a18fa8d21f79bdb45c0d5da6c1060875222695b207a202f3417a11",
+   "size": 105
+  },
+  {
+   "path": ".cache/huggingface/upload/configuration.json.metadata",
+   "sha256": "510ed798ed6a76340ae19062f1c777942f967d18c099ce2541816a9c0a09157c",
+   "size": 102
+  },
+  {
+   "path": ".cache/huggingface/upload/encoding_qwen4.py.metadata",
+   "sha256": "bf6622225865b34bb9b1fed4acfc6c7813f98c6242878550140a2326eee497f1",
+   "size": 105
+  },
+  {
+   "path": ".cache/huggingface/upload/generation_config.json.metadata",
+   "sha256": "16bd4db1708eedfdec46fa1a0dfc1f859593b73988facfb5e94ac9cd41d67072",
+   "size": 103
+  },
+  {
+   "path": ".cache/huggingface/upload/hf_quant_config.json.metadata",
+   "sha256": "aa3a64a295bf173bca68559c838c15375d8c6f6c2fe77da5fb6c3e566bffc834",
+   "size": 104
+  },
+  {
+   "path": ".cache/huggingface/upload/model-00001-of-00011.safetensors.metadata",
+   "sha256": "9efb836dc05a491b7d710b639082d87ae0938ba31631e473a98328eff16bedec",
+   "size": 105
+  },
+  {
+   "path": ".cache/huggingface/upload/model-00002-of-00011.safetensors.metadata",
+   "sha256": "b904b60cb1a1655b77b8d2b31478a218dcb23e13e4ed92778b9ed08e50317cba",
+   "size": 105
+  },
+  {
+   "path": ".cache/huggingface/upload/model-00003-of-00011.safetensors.metadata",
+   "sha256": "602d8f0c1a7224e34d8607800aaa4b01d7a0a672b7484f886d5fdbdc229fb73a",
+   "size": 106
+  },
+  {
+   "path": ".cache/huggingface/upload/model-00004-of-00011.safetensors.metadata",
+   "sha256": "d7af880405dd330272f109ecbf8cc6fca7c713520f9a4ed6a5d13d5ad4011014",
+   "size": 106
+  },
+  {
+   "path": ".cache/huggingface/upload/model-00005-of-00011.safetensors.metadata",
+   "sha256": "dfb5b905ced05167c069d2bd08a6c2f172e78a41cdb35d473822f23f5b2d23c5",
+   "size": 106
+  },
+  {
+   "path": ".cache/huggingface/upload/model-00006-of-00011.safetensors.metadata",
+   "sha256": "dd0f0e136cc9367eaf15e4aee928c676a0c6986cc7e6008e1ec6dada11207b23",
+   "size": 106
+  },
+  {
+   "path": ".cache/huggingface/upload/model-00007-of-00011.safetensors.metadata",
+   "sha256": "d5c3d82c0ee7e89eb709baac877b132b513c7a1801d7a64278b5292b8afd6e52",
+   "size": 106
+  },
+  {
+   "path": ".cache/huggingface/upload/model-00008-of-00011.safetensors.metadata",
+   "sha256": "0c843e2b0c67ab2b1a5c3cfd9d383dfe1f6c07996325c31a41fb8111d9b7a10c",
+   "size": 106
+  },
+  {
+   "path": ".cache/huggingface/upload/model-00009-of-00011.safetensors.metadata",
+   "sha256": "97833f3e1e5ef4e566674c09401eb3fa38cf5a4aa666e4b227f74af5ddc29d8d",
+   "size": 105
+  },
+  {
+   "path": ".cache/huggingface/upload/model-00010-of-00011.safetensors.metadata",
+   "sha256": "76274b864fa681c1d7512b6734f1bc72f83b67e77f84c02817272cc4704e2cf3",
+   "size": 106
+  },
+  {
+   "path": ".cache/huggingface/upload/model-00011-of-00011.safetensors.metadata",
+   "sha256": "d7bc7a213962f87697b64dbb7242b02ad7626e15d4a3476948ac790e0fd5b473",
+   "size": 106
+  },
+  {
+   "path": ".cache/huggingface/upload/model.safetensors.index.json.metadata",
+   "sha256": "3de2706aeb69c30840333beea967391b962ea7319afd55d85991a9a2c28a48a3",
+   "size": 103
+  },
+  {
+   "path": ".cache/huggingface/upload/preprocessor_config.json.metadata",
+   "sha256": "a78966e00b30275ffdd5c5e280fce581c05325cafd71c93ffa884a6646fbd675",
+   "size": 103
+  },
+  {
+   "path": ".cache/huggingface/upload/processing_qwen4.py.metadata",
+   "sha256": "e95af50ee7223c27b9b2a9137049f086552f164d21e6873bc099cae6f2cff0c6",
+   "size": 105
+  },
+  {
+   "path": ".cache/huggingface/upload/processor_config.json.metadata",
+   "sha256": "d0bd700e168f8f92831bfad26b1445987ac1fee0cc05d0993f97f7b0843c8c90",
+   "size": 103
+  },
+  {
+   "path": ".cache/huggingface/upload/qwen4_detector.py.metadata",
+   "sha256": "14c0a4ae85c77b6eb47dad6cfd41de70b0eadd4769b837f10f72af2b5dc70caa",
+   "size": 104
+  },
+  {
+   "path": ".cache/huggingface/upload/test_compat_tool_order.py.metadata",
+   "sha256": "882df37c506d30fbe07c29c56aef5f80b0d54bc589bca88bb2bb2c30c17d1727",
+   "size": 104
+  },
+  {
+   "path": ".cache/huggingface/upload/test_tokenization_qwen4.py.metadata",
+   "sha256": "73267ef3aafd2ac7fae58e02ac435b373b0efe5862c624274ca55fbb2426b6fa",
+   "size": 104
+  },
+  {
+   "path": ".cache/huggingface/upload/tiktoken.model.metadata",
+   "sha256": "8ea282a8a35ed4cacff60d29477d501e360fcbedbedda181560504455f985f7f",
+   "size": 103
+  },
+  {
+   "path": ".cache/huggingface/upload/tokenization_qwen4.py.metadata",
+   "sha256": "1054ed50a85d61db980ea7759abfb690986aa13103944b9e69cb28695e0118ce",
+   "size": 104
+  },
+  {
+   "path": ".cache/huggingface/upload/tokenizer.json.metadata",
+   "sha256": "894a3b96805ab96ccbba6544a112204b85b6dc9bdc168ca0e00be061d5321b0f",
+   "size": 104
+  },
+  {
+   "path": ".cache/huggingface/upload/tokenizer_config.json.metadata",
+   "sha256": "f0af775b129d36ab54591c7f2075281d4fe9fed2c343e6e1c3318c6d133d51fa",
+   "size": 104
+  },
+  {
+   "path": ".cache/huggingface/upload/video_preprocessor_config.json.metadata",
+   "sha256": "de63ad9eec1a1e88ff1aa92c00affdd81354da7cd21e45a8a4ad849cd92fddd5",
+   "size": 103
+  },
+  {
+   "path": ".cache/huggingface/upload/zen7_bake_manifest.json.metadata",
+   "sha256": "22094b44ea6806bdca15090d1902f699972ece9a6af01415cfcd350e590cce15",
+   "size": 103
+  },
+  {
+   "path": ".cache/huggingface/upload/zen7_loop_weights.safetensors.metadata",
+   "sha256": "a4adef9792ac3ce7cbd79741a5c6dec8e35ae8011aec4d709254cad79fd1fb40",
+   "size": 104
+  },
+  {
+   "path": ".cache/huggingface/upload/zen7_nvfp4_manifest.json.metadata",
+   "sha256": "0bd3388b01fe62536355402d27409465e9d987dad5f71f63e04c23eb697efacd",
+   "size": 104
+  },
+  {
+   "path": ".gitattributes",
+   "sha256": "dfc94114fc56ea4ef0908cb478a76c44f17085aa10d480dc54bb3b5657e2fdf9",
+   "size": 1652
+  },
+  {
+   "path": "LICENSE",
+   "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a",
+   "size": 11544
+  },
+  {
+   "path": "README-tokenizer.md",
+   "sha256": "2470b1f6cfb53ba6315270c97cf290e8cd5458a491cc5cd5a47c64709428df75",
+   "size": 7431
+  },
+  {
+   "path": "README.md",
+   "sha256": "8b3625c92417201390f7905e320942dfd6efd23bed19799c5140957a9ec98528",
+   "size": 4741
+  },
+  {
+   "path": "chat_template.jinja",
+   "sha256": "257bba3ac2b6699492e8f6bc756b985473903da8aace0e813151d44241f0c6cc",
+   "size": 12013
+  },
+  {
+   "path": "config.json",
+   "sha256": "d81bd468730602c73f136a907eaf2ca5c8fa21b7e18f9a57025def89d64e33af",
+   "size": 27325
+  },
+  {
+   "path": "configuration.json",
+   "sha256": "8fa209ef18ac53dea0c47cf8d6f4e92c907565a4971bee413c1772e314a251fa",
+   "size": 29
+  },
+  {
+   "path": "encoding_qwen4.py",
+   "sha256": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+   "size": 32745
+  },
+  {
+   "path": "generation_config.json",
+   "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+   "size": 201
+  },
+  {
+   "path": "hf_quant_config.json",
+   "sha256": "dacf3dea8f63a9bc102a4b87368266b19af6a5d1a15284921ce8e1f2902fe228",
+   "size": 19278
+  },
+  {
+   "inode": "107513405",
+   "path": "model-00001-of-00011.safetensors",
+   "sha256": "1caef85e41594bba7c442ac54f412d52f984d5cc9a81f0a74f43c1094f5477b8",
+   "size": 20480479892,
+   "tensors": 129
+  },
+  {
+   "inode": "111318467",
+   "path": "model-00006-of-00011.safetensors",
+   "sha256": "ffb28872f4e6b7ded5d607543b3efe7a2e4227997cd6688b8d3a22da18c4899f",
+   "size": 5001858732,
+   "tensors": 17624
+  },
+  {
+   "inode": "111318476",
+   "path": "model-00007-of-00011.safetensors",
+   "sha256": "a9c6ee89bdf9226257a667c6dde66d8a9ae981f1ae8282a8c8937439642b5bd3",
+   "size": 5003655704,
+   "tensors": 28646
+  },
+  {
+   "path": "model-00008-of-00011.safetensors",
+   "sha256": "f7793009fdf62d011866794992d9515aa14f1d410334ec6b2a772fc176af9bf7",
+   "size": 4985053736,
+   "tensors": 28335
+  },
+  {
+   "path": "model-00009-of-00011.safetensors",
+   "sha256": "8d2bbe8bee0ec037511c634aa5583b9435de2849cfc3dfd109ba9514bb70719b",
+   "size": 5003360472,
+   "tensors": 28299
+  },
+  {
+   "path": "model-00010-of-00011.safetensors",
+   "sha256": "2099b75c972798c6c1231716371e11c0e7b6dd8021a0119c2f0cde826b402adb",
+   "size": 4783456968,
+   "tensors": 21230
+  },
+  {
+   "inode": "111321237",
+   "path": "model-00011-of-00011.safetensors",
+   "sha256": "367f88bb517355a26207ba4414cec3eca215340f5c0816bf7f2e21a9f29dade5",
+   "size": 1620050576,
+   "tensors": 5
+  },
+  {
+   "path": "model.safetensors.index.json",
+   "sha256": "ad2f04f577fdaa3ce96df55ea6fef3a41e58783ac04e82ce132a477e52cc632a",
+   "size": 13211738
+  },
+  {
+   "path": "preprocessor_config.json",
+   "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b",
+   "size": 476
+  },
+  {
+   "path": "processing_qwen4.py",
+   "sha256": "8dc71255f89c3011b1b5ff58fc273b924c758a7cc08b80655a319d41b582bef8",
+   "size": 31336
+  },
+  {
+   "path": "processor_config.json",
+   "sha256": "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af",
+   "size": 132
+  },
+  {
+   "path": "qwen4_detector.py",
+   "sha256": "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05",
+   "size": 7781
+  },
+  {
+   "path": "test_compat_tool_order.py",
+   "sha256": "6c02c514b97a609ed7274b633ec3bd6cf05460b8c5cad89e68c29768af879426",
+   "size": 10286
+  },
+  {
+   "path": "test_tokenization_qwen4.py",
+   "sha256": "c9d7e9943b01edd2540d3bf4fe5e0bab5a19913845ee8bee9ead916b2a9adb44",
+   "size": 4003
+  },
+  {
+   "path": "tiktoken.model",
+   "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+   "size": 4827458
+  },
+  {
+   "path": "tokenization_qwen4.py",
+   "sha256": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+   "size": 14766
+  },
+  {
+   "path": "tokenizer.json",
+   "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+   "size": 13305274
+  },
+  {
+   "path": "tokenizer_config.json",
+   "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+   "size": 7334
+  },
+  {
+   "path": "video_preprocessor_config.json",
+   "sha256": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a",
+   "size": 471
+  },
+  {
+   "path": "zen7_bake_manifest.json",
+   "sha256": "f2d561ec2072ba1d22576a5bf39cca3fa82184b7d330b3c8bbafc2865d9ff7f1",
+   "size": 220
+  },
+  {
+   "inode": "111321298",
+   "path": "zen7_loop_weights.safetensors",
+   "sha256": "6b0c781f14e2d46658061a84cedcd3a2ef895e33b41470a882a92eff08a6011d",
+   "size": 24549787,
+   "tensors": 55
+  },
+  {
+   "path": "zen7_nvfp4_manifest.json",
+   "sha256": "1439ceb8bc0a2e239f2e30c3aaca97583ecdffe498b4912c6ad8939245f30c89",
+   "size": 6804
+  }
+ ],
+ "id": "zen7-35b-a3b-nvfp4-v71",
+ "lineage": [
+  {
+   "id": "RadixArk/Qwen4-35B-A3B-NVFP4",
+   "license": "apache-2.0",
+   "revision": "b5e5f103d0413640b83981af5b9cb932fd0e6d53",
+   "role": "third-party NVFP4 quantization of the base (ModelOpt 0.48.0 MIXED_PRECISION)",
+   "step": "base NVFP4"
+  },
+  {
+   "evidence": "zen7-35b-a3b-nvfp4 vs qwen4-35b-a3b-nvfp4: 76 different",
+   "from": "zenlm/zen7-35b-a3b",
+   "revision": "559c0f2e3eee955f94af85ef81b134dd8cc2f8b0",
+   "step": "Zen 7 dense tensors",
+   "tensors": 76
+  },
+  {
+   "adapter_file": "not retained (was /tmp/zen7_neutrality_l24_39)",
+   "adapter_sha256": "ea172eeacc41fa3c0c14b8f3886d255e8883cfb9189edfc3c6d1deedd2c0b603",
+   "best_epoch": "cpo_2",
+   "patch_file_sha256": "d40bb8d5aaa25f3b33a0bf1f14e279a0dac20083a47586ff4a8fc8be822cac51",
+   "rank": 32,
+   "scale": 2.0,
+   "step": "v7.1 neutrality LoRA fused into the same 76 dense BF16 tensors",
+   "trainable_params": 9043968
+  },
+  {
+   "changed_rows": 479223,
+   "changed_rows_per_tensor_min_max": [
+    5,
+    8719
+   ],
+   "evidence": "zprov rowdiff of shard 1 against the unpatched Zen 7 NVFP4; the row count matches an overlay file of per-head indices and BF16 row deltas (sha256 d658b4b77c0e6002ebfa0770e8505d4d7aae2bdecf983d07389c9316cb9bcd37, 32 tensors); the repository commit message says 'no private PLE'",
+   "rows_in_those_tensors": 81251820,
+   "step": "sparse row overlay on layer 1 PLE n-gram tables",
+   "tensors": 65
+  }
+ ],
+ "local_verification": "a local copy matches this repository on 32 of 32 files by sha256",
+ "loop": {
+  "file": "zen7_loop_weights.safetensors",
+  "sha256": "6b0c781f14e2d46658061a84cedcd3a2ef895e33b41470a882a92eff08a6011d",
+  "status": "weights only: hanzo-engine reads no zen7_loop key and does not execute the loop",
+  "tensors": 55
+ },
+ "manifest_sha256": "60cab7b873028bc6e229c2b1390a33c5497b58dcca134edcfcabb25aad588daf",
+ "ple": {
+  "layer": 1,
+  "modified": true,
+  "of": "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_*.weight",
+  "tensors_changed": 65
+ },
+ "quant": {
+  "experts_requantized_by_us": false,
+  "producer": "modelopt 0.48.0 (inherited from the NVFP4 base)"
+ },
+ "role": "what zenlm/zen7-35b-a3b-nvfp4 serves today (commit ab01af35, 'Upload Zen 7 v7.1 NVFP4 weights')",
+ "schema": "zen7-model-manifest/1",
+ "source": {
+  "hf": {
+   "repo": "zenlm/zen7-35b-a3b-nvfp4",
+   "revision": "ab01af3565a7407c1ae0cb217b3bd97802993498"
+  }
+ },
+ "tensors_effective": {
+  "classes": {
+   "embed_head": {
+    "sha256": "980fc189323d5c989d2970c75b03537405f1c83df5be600f4b0be4cfae6ae880",
+    "tensors": 2
+   },
+   "hyper_connection": {
+    "sha256": "778027678160f4e76326ec78be9fcec13e2283d87c87c023299c805d846dc772",
+    "tensors": 323
+   },
+   "linear_attn": {
+    "sha256": "eb772b7ace277a42c037e9a6e8b011c21340d669f02e855054a7016aa7de8218",
+    "tensors": 270
+   },
+   "mtp": {
+    "sha256": "8a94cfc2edcea4dbc59babd19b3e6089d9ebb2b25d1df13686d6014fd5e4b426",
+    "tensors": 31
+   },
+   "ple": {
+    "sha256": "bebbe81612e0d4a243e58c01e73c406a7eb8870f1b84fa0f5e4ac4a40f58ea4e",
+    "tensors": 138
+   },
+   "routed_experts": {
+    "sha256": "3a44b37848b7ab584b00db45866a8ad279219221b90423e2c11a135860f9adf2",
+    "tensors": 122880
+   },
+   "router": {
+    "sha256": "a7f9c25c56bf37561faa44b808f7010ab2d72202ee3d80b6a621320dea40c841",
+    "tensors": 40
+   },
+   "self_attn": {
+    "sha256": "6d5f8493d6483889c8c53de856c82f88dfe50afee34d6934aadfe4a24bb96790",
+    "tensors": 90
+   },
+   "shared_expert": {
+    "sha256": "10e3b70ca6bb1f335805a8851352fa7a1278aa58ce039f9e6b419420ba4654ec",
+    "tensors": 160
+   },
+   "visual": {
+    "sha256": "72ebfb2668ede60681bcc8d7fb6003857f9e2d2bd631fe81b64ac683cc01aad3",
+    "tensors": 333
+   }
+  },
+  "effective_tensors": 124267,
+  "shadowed_copies": 1
+ },
+ "visibility": "public",
+ "vs_base": {
+  "classes": {
+   "embed_head": {
+    "different": 0,
+    "identical": 2,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "hyper_connection": {
+    "different": 0,
+    "identical": 323,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "linear_attn": {
+    "different": 12,
+    "identical": 258,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "mtp": {
+    "different": 0,
+    "identical": 31,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "ple": {
+    "different": 65,
+    "identical": 73,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "routed_experts": {
+    "different": 0,
+    "identical": 122880,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "router": {
+    "different": 0,
+    "identical": 40,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "self_attn": {
+    "different": 16,
+    "identical": 74,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "shared_expert": {
+    "different": 48,
+    "identical": 112,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "visual": {
+    "different": 0,
+    "identical": 333,
+    "only_a": 0,
+    "only_b": 0
+   }
+  },
+  "different": 141,
+  "different_by_pattern": {
+   "model.language_model.layers.*.linear_attn.out_proj.weight": {
+    "layers": [
+     24,
+     25,
+     26,
+     28,
+     29,
+     30,
+     32,
+     33,
+     34,
+     36,
+     37,
+     38
+    ],
+    "tensors": 12
+   },
+   "model.language_model.layers.*.mlp.shared_expert.down_proj.weight": {
+    "layers": [
+     24,
+     25,
+     26,
+     27,
+     28,
+     29,
+     30,
+     31,
+     32,
+     33,
+     34,
+     35,
+     36,
+     37,
+     38,
+     39
+    ],
+    "tensors": 16
+   },
+   "model.language_model.layers.*.mlp.shared_expert.gate_proj.weight": {
+    "layers": [
+     24,
+     25,
+     26,
+     27,
+     28,
+     29,
+     30,
+     31,
+     32,
+     33,
+     34,
+     35,
+     36,
+     37,
+     38,
+     39
+    ],
+    "tensors": 16
+   },
+   "model.language_model.layers.*.mlp.shared_expert.up_proj.weight": {
+    "layers": [
+     24,
+     25,
+     26,
+     27,
+     28,
+     29,
+     30,
+     31,
+     32,
+     33,
+     34,
+     35,
+     36,
+     37,
+     38,
+     39
+    ],
+    "tensors": 16
+   },
+   "model.language_model.layers.*.ple.ple_embedding.ngram_embedding.shard_*.weight": {
+    "layers": [
+     1
+    ],
+    "tensors": 65
+   },
+   "model.language_model.layers.*.self_attn.k_proj.weight": {
+    "layers": [
+     27,
+     31,
+     35,
+     39
+    ],
+    "tensors": 4
+   },
+   "model.language_model.layers.*.self_attn.o_proj.weight": {
+    "layers": [
+     27,
+     31,
+     35,
+     39
+    ],
+    "tensors": 4
+   },
+   "model.language_model.layers.*.self_attn.q_proj.weight": {
+    "layers": [
+     27,
+     31,
+     35,
+     39
+    ],
+    "tensors": 4
+   },
+   "model.language_model.layers.*.self_attn.v_proj.weight": {
+    "layers": [
+     27,
+     31,
+     35,
+     39
+    ],
+    "tensors": 4
+   }
+  },
+  "different_in_shards": {
+   "model-00001-of-00011.safetensors": 65,
+   "model-00008-of-00011.safetensors": 1,
+   "model-00009-of-00011.safetensors": 42,
+   "model-00010-of-00011.safetensors": 33
+  },
+  "identical": 124126,
+  "only_a": 0,
+  "only_a_by_pattern": {},
+  "only_b": 0,
+  "only_b_by_pattern": {},
+  "reference": "qwen4-35b-a3b-nvfp4",
+  "tensors_a": 124267,
+  "tensors_b": 124267
+ },
+ "vs_zen7_nvfp4_unpatched": {
+  "classes": {
+   "embed_head": {
+    "different": 0,
+    "identical": 2,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "hyper_connection": {
+    "different": 0,
+    "identical": 323,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "linear_attn": {
+    "different": 12,
+    "identical": 258,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "mtp": {
+    "different": 0,
+    "identical": 31,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "ple": {
+    "different": 65,
+    "identical": 73,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "routed_experts": {
+    "different": 0,
+    "identical": 122880,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "router": {
+    "different": 0,
+    "identical": 40,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "self_attn": {
+    "different": 16,
+    "identical": 74,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "shared_expert": {
+    "different": 48,
+    "identical": 112,
+    "only_a": 0,
+    "only_b": 0
+   },
+   "visual": {
+    "different": 0,
+    "identical": 333,
+    "only_a": 0,
+    "only_b": 0
+   }
+  },
+  "different": 141,
+  "different_by_pattern": {
+   "model.language_model.layers.*.linear_attn.out_proj.weight": {
+    "layers": [
+     24,
+     25,
+     26,
+     28,
+     29,
+     30,
+     32,
+     33,
+     34,
+     36,
+     37,
+     38
+    ],
+    "tensors": 12
+   },
+   "model.language_model.layers.*.mlp.shared_expert.down_proj.weight": {
+    "layers": [
+     24,
+     25,
+     26,
+     27,
+     28,
+     29,
+     30,
+     31,
+     32,
+     33,
+     34,
+     35,
+     36,
+     37,
+     38,
+     39
+    ],
+    "tensors": 16
+   },
+   "model.language_model.layers.*.mlp.shared_expert.gate_proj.weight": {
+    "layers": [
+     24,
+     25,
+     26,
+     27,
+     28,
+     29,
+     30,
+     31,
+     32,
+     33,
+     34,
+     35,
+     36,
+     37,
+     38,
+     39
+    ],
+    "tensors": 16
+   },
+   "model.language_model.layers.*.mlp.shared_expert.up_proj.weight": {
+    "layers": [
+     24,
+     25,
+     26,
+     27,
+     28,
+     29,
+     30,
+     31,
+     32,
+     33,
+     34,
+     35,
+     36,
+     37,
+     38,
+     39
+    ],
+    "tensors": 16
+   },
+   "model.language_model.layers.*.ple.ple_embedding.ngram_embedding.shard_*.weight": {
+    "layers": [
+     1
+    ],
+    "tensors": 65
+   },
+   "model.language_model.layers.*.self_attn.k_proj.weight": {
+    "layers": [
+     27,
+     31,
+     35,
+     39
+    ],
+    "tensors": 4
+   },
+   "model.language_model.layers.*.self_attn.o_proj.weight": {
+    "layers": [
+     27,
+     31,
+     35,
+     39
+    ],
+    "tensors": 4
+   },
+   "model.language_model.layers.*.self_attn.q_proj.weight": {
+    "layers": [
+     27,
+     31,
+     35,
+     39
+    ],
+    "tensors": 4
+   },
+   "model.language_model.layers.*.self_attn.v_proj.weight": {
+    "layers": [
+     27,
+     31,
+     35,
+     39
+    ],
+    "tensors": 4
+   }
+  },
+  "different_in_shards": {
+   "model-00001-of-00011.safetensors": 65,
+   "model-00008-of-00011.safetensors": 1,
+   "model-00009-of-00011.safetensors": 42,
+   "model-00010-of-00011.safetensors": 33
+  },
+  "identical": 124126,
+  "only_a": 0,
+  "only_a_by_pattern": {},
+  "only_b": 0,
+  "only_b_by_pattern": {},
+  "reference": "zen7-35b-a3b-nvfp4",
+  "tensors_a": 124267,
+  "tensors_b": 124267
+ }
+}
