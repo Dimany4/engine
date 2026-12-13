@@ -64,7 +64,7 @@ jobs:
             resident_registry \
             ple_mmap \
             memory_admission \
-            qwen4_moe_nvfp4 \
+            zen7_nvfp4_modelopt \
             hf_quant_config \
             --nocapture
       - name: Validate dispatched ZenLM checkpoint config (optional)

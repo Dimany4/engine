@@ -380,7 +380,7 @@ fn is_gemma4_tool_template(template: &str) -> bool {
 }
 
 /// Check if a chat template expects `tool_calls[].function.arguments` as a mapping/dict
-/// rather than a raw JSON string (e.g. Qwen3.5/Qwen4 `arguments | items` / `arguments is mapping`,
+/// rather than a raw JSON string (e.g. Qwen3.5/Zen 7 `arguments | items` / `arguments is mapping`,
 /// Gemma 4 `<|"|>`).
 fn expects_dict_tool_arguments(template: &str) -> bool {
     is_gemma4_tool_template(template)
@@ -395,7 +395,7 @@ fn expects_dict_tool_arguments(template: &str) -> bool {
 /// Parse tool_call `arguments` fields from JSON strings into objects.
 ///
 /// The OpenAI API returns `tool_calls[i].function.arguments` as a JSON string,
-/// but Qwen4 (`arguments is mapping` / `arguments | items` / `arguments.items()`, raising on non-dict)
+/// but Zen 7 (`arguments is mapping` / `arguments | items` / `arguments.items()`, raising on non-dict)
 /// and Gemma 4 (`format_argument`) expect a mapping (object).
 fn parse_tool_call_arguments(messages: &mut [IndexMap<String, MessageContent>], strict_dict: bool) {
     let parse_arg_value = |val: &mut serde_json::Value| match val {
@@ -611,11 +611,11 @@ fn preprocess_gemma4_tool_messages(messages: &mut Vec<IndexMap<String, MessageCo
 /// elsewhere it stays `medium`.
 fn template_effort(effort: Option<ReasoningEffort>, template: &str) -> Option<&'static str> {
     let xhigh = template.contains("xhigh");
-    // Qwen4 accepts ('xhigh', 'high', 'low', 'off') and raises on 'medium'.
-    let qwen4_no_medium = xhigh && !template.contains("'medium'") && template.contains("'high'");
+    // Zen 7 accepts ('xhigh', 'high', 'low', 'off') and raises on 'medium'.
+    let zen7_no_medium = xhigh && !template.contains("'medium'") && template.contains("'high'");
     match effort {
         Some(ReasoningEffort::Low) => Some("low"),
-        Some(ReasoningEffort::Medium) if qwen4_no_medium => Some("high"),
+        Some(ReasoningEffort::Medium) if zen7_no_medium => Some("high"),
         Some(ReasoningEffort::Medium) => Some("medium"),
         Some(ReasoningEffort::High) if xhigh => Some("xhigh"),
         Some(ReasoningEffort::High) => Some("high"),
@@ -842,7 +842,7 @@ pub fn apply_chat_template_to(
     normalize_developer_and_system_messages(&mut messages, &resolved_template);
 
     // Pre-process tool_call arguments from JSON strings into objects for templates
-    // that iterate `arguments | items` / `arguments is mapping` (Qwen3.5/Qwen4 XML tools)
+    // that iterate `arguments | items` / `arguments is mapping` (Qwen3.5/Zen 7 XML tools)
     // or Gemma 4 `<|"|>`.
     if expects_dict_tool_arguments(&resolved_template) {
         let strict_dict = !is_gemma4_tool_template(&resolved_template)
@@ -1411,12 +1411,12 @@ mod tests {
         assert_eq!(first, second);
     }
 
-    /// Regression test for Engine #192: Qwen4's chat_template.jinja uses `arguments | items`
+    /// Regression test for Engine #192: Zen 7's chat_template.jinja uses `arguments | items`
     /// (with spaces) and raises `Unexpected argument types. Expected dict.` when `arguments` is
     /// still a JSON string, and accepts `('xhigh', 'high', 'low', 'off')` (no `'medium'`).
     #[test]
-    fn qwen4_multiturn_tool_calls_and_results_render_cleanly() {
-        let qwen4_tpl = ChatTemplateValue(Either::Left(
+    fn zen7_multiturn_tool_calls_and_results_render_cleanly() {
+        let zen7_tpl = ChatTemplateValue(Either::Left(
             r#"{%- macro render_tool_calls(tool_calls) -%}
 {%- for tool_call in tool_calls -%}
 {%- if tool_call.function is mapping -%}
@@ -1514,13 +1514,13 @@ mod tests {
             None,
             Some(ReasoningEffort::Medium),
             None,
-            &qwen4_tpl,
+            &zen7_tpl,
             None,
             None,
             None,
             Vec::new(),
         )
-        .expect("Qwen4 multi-turn tool call template must render without HTTP 500");
+        .expect("Zen 7 multi-turn tool call template must render without HTTP 500");
 
         assert!(rendered.contains("<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>"));
         assert!(rendered.contains("<function=ping>\n</function>"));
@@ -1530,10 +1530,10 @@ mod tests {
         assert!(rendered.contains("<|im_start|>tool\n{\"temp\":22}<|im_end|>"));
     }
 
-    /// Regression test for Engine #192: Qwen4 / OrcaRouter templates using `arguments.items()`,
+    /// Regression test for Engine #192: Zen 7 / OrcaRouter templates using `arguments.items()`,
     /// `| fromjson`, two+ full tool turns, null/non-object arguments, and `<tool_response>` wrapping.
     #[test]
-    fn qwen4_two_turn_python_items_and_fromjson_templates_render_cleanly() {
+    fn zen7_two_turn_python_items_and_fromjson_templates_render_cleanly() {
         let py_items_tpl = ChatTemplateValue(Either::Left(
             r#"{%- for message in messages -%}
 {%- if message.role == 'assistant' -%}
@@ -1676,7 +1676,7 @@ mod tests {
             None,
             Vec::new(),
         )
-        .expect("Qwen4 arguments.items() 2-turn tool template must render cleanly");
+        .expect("Zen 7 arguments.items() 2-turn tool template must render cleanly");
 
         assert!(rendered_py
             .contains("<function=read_file><parameter=path>\nCargo.toml\n</parameter></function>"));
@@ -1701,7 +1701,7 @@ mod tests {
                         Either::Right(vec![make_tc_val(
                             "c1",
                             "search",
-                            Value::String(r#"{"q":"qwen4"}"#.to_string()),
+                            Value::String(r#"{"q":"zen7"}"#.to_string()),
                         )]),
                     ),
                 ]),
@@ -1721,15 +1721,15 @@ mod tests {
             Vec::new(),
         )
         .expect("fromjson filter must work for both raw JSON strings and pre-parsed dicts");
-        assert_eq!(rendered_fromjson, "<call:search:q=qwen4;><res:found>");
+        assert_eq!(rendered_fromjson, "<call:search:q=zen7;><res:found>");
     }
 
     /// Full #192 agent execution lifecycle test: 3+ assistant/tool turns, parallel tool calls
     /// with distinct IDs, streamed argument replay, mid-stream cancellation (empty assistant turn),
     /// context reuse across turns, malformed tool JSON/responses, and orphan tool results.
     #[test]
-    fn qwen4_full_agent_lifecycle_3plus_turns_cancellation_reuse_and_malformed() {
-        let qwen4_tpl = ChatTemplateValue(Either::Left(
+    fn zen7_full_agent_lifecycle_3plus_turns_cancellation_reuse_and_malformed() {
+        let zen7_tpl = ChatTemplateValue(Either::Left(
             r#"{%- for message in messages -%}
 {%- if message.role == 'assistant' -%}
 <|im_start|>assistant
@@ -1884,7 +1884,7 @@ mod tests {
             None,
             None,
             None,
-            &qwen4_tpl,
+            &zen7_tpl,
             None,
             None,
             None,

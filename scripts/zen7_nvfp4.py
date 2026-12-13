@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Build a Zen7 NVFP4 checkpoint from a Qwen4 NVFP4 base and a BF16 Zen7 (or any dense-only fine-tune).
+"""Build a Zen7 NVFP4 checkpoint from a base NVFP4 checkpoint and a BF16 Zen7 (or any dense-only fine-tune).
 
 The base keeps every dense layer in BF16, so a fine-tune that never touched the routed experts needs no
 quantization: the dense tensors that differ are copied over byte for byte, the calibrated NVFP4 experts and
 the FP8 n-gram table stay as they are. Shards with no change are hardlinked to the base.
 
-    python3 scripts/zen7_nvfp4.py --base ~/models/qwen4-35b-a3b-nvfp4 \
+    python3 scripts/zen7_nvfp4.py --base ~/models/base-35b-a3b-nvfp4 \
         --source zenlm/zen7-35b-a3b --out ~/models/zen7-35b-a3b-nvfp4
 """
 
@@ -110,7 +110,7 @@ def tensors(ckpt, names):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--base", required=True, help="Qwen4 NVFP4 checkpoint directory (ModelOpt layout)")
+    ap.add_argument("--base", required=True, help="base NVFP4 checkpoint directory (ModelOpt layout)")
     ap.add_argument("--source", required=True, help="BF16 fine-tune: directory or Hugging Face repo id")
     ap.add_argument("--out", required=True, help="output directory, on the same filesystem as --base")
     ap.add_argument("--jobs", type=int, default=8)

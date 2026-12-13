@@ -208,10 +208,10 @@ impl Layer {
 
     /// This layer over the streams `x` `[b, s, n, h]`.
     fn forward(&self, i: usize, x: Tensor, step: &mut Step<'_>) -> Result<Tensor> {
-        let prof = qwen4_prof::enabled() && x.dim(1)? == 1;
+        let prof = zen7_prof::enabled() && x.dim(1)? == 1;
         let mut x = x;
         if let Some(ngram) = &self.ngram {
-            let t0 = qwen4_prof::begin(prof, x.device())?;
+            let t0 = zen7_prof::begin(prof, x.device())?;
             let Some(HybridLayerCache::Recurrent(pool)) = step.cache.get_mut(step.side) else {
                 hanzo_ml::bail!("hybrid cache has no n-gram pool at {}", step.side);
             };
@@ -224,7 +224,7 @@ impl Layer {
             })?;
             // The served graph adds the f32 delta inside one kernel and rounds only the sum.
             x = (x.to_dtype(DType::F32)? + delta)?.to_dtype(x.dtype())?;
-            qwen4_prof::end(t0, x.device(), &qwen4_prof::NGRAM_NS)?;
+            zen7_prof::end(t0, x.device(), &zen7_prof::NGRAM_NS)?;
         }
         x = match &self.mix {
             LayerImpl::FullAttention(attn) => match (&self.index, &step.index) {
@@ -257,18 +257,18 @@ impl Layer {
                         index: rows,
                         paged,
                     };
-                    let t_hc = qwen4_prof::begin(prof, x.device())?;
+                    let t_hc = zen7_prof::begin(prof, x.device())?;
                     let capture_slot = step.capture_attn_in.as_mut();
                     let out = self.attn.apply(&x, |u| {
                         if let Some(slot) = capture_slot {
                             *slot = Some(u.clone());
                         }
-                        let t_att = qwen4_prof::begin(prof, u.device())?;
+                        let t_att = zen7_prof::begin(prof, u.device())?;
                         let r = qsa::forward(attn, indexer, u, &mask, cos_sin, batch, store)?;
-                        qwen4_prof::end(t_att, r.device(), &qwen4_prof::ATTN_NS)?;
+                        zen7_prof::end(t_att, r.device(), &zen7_prof::ATTN_NS)?;
                         Ok(r)
                     })?;
-                    qwen4_prof::end(t_hc, out.device(), &qwen4_prof::ATTN_BRANCH_NS)?;
+                    zen7_prof::end(t_hc, out.device(), &zen7_prof::ATTN_BRANCH_NS)?;
                     out
                 }
                 (None, _) => {
@@ -297,30 +297,30 @@ impl Layer {
                 };
                 let slots = (step.slots)()?;
                 let trail = step.trail;
-                let t_hc = qwen4_prof::begin(prof, x.device())?;
+                let t_hc = zen7_prof::begin(prof, x.device())?;
                 let capture_slot = step.capture_attn_in.as_mut();
                 let out = self.attn.apply(&x, |u| {
                     if let Some(slot) = capture_slot {
                         *slot = Some(u.clone());
                     }
-                    let t_gdn = qwen4_prof::begin(prof, u.device())?;
+                    let t_gdn = zen7_prof::begin(prof, u.device())?;
                     let r = forward_pooled(pool, slots, i, trail, |cache| gdn.forward(u, cache))?;
-                    qwen4_prof::end(t_gdn, r.device(), &qwen4_prof::GDN_NS)?;
+                    zen7_prof::end(t_gdn, r.device(), &zen7_prof::GDN_NS)?;
                     Ok(r)
                 })?;
-                qwen4_prof::end(t_hc, out.device(), &qwen4_prof::GDN_BRANCH_NS)?;
+                zen7_prof::end(t_hc, out.device(), &zen7_prof::GDN_BRANCH_NS)?;
                 out
             }
         };
-        let t_ffn = qwen4_prof::begin(prof, x.device())?;
+        let t_ffn = zen7_prof::begin(prof, x.device())?;
         let bias = step.router_bias.clone();
         let out = self.ffn.apply(&x, |v| {
-            let t_moe = qwen4_prof::begin(prof, v.device())?;
+            let t_moe = zen7_prof::begin(prof, v.device())?;
             let r = self.moe.forward_biased(v, bias.as_ref())?;
-            qwen4_prof::end(t_moe, r.device(), &qwen4_prof::MOE_NS)?;
+            zen7_prof::end(t_moe, r.device(), &zen7_prof::MOE_NS)?;
             Ok(r)
         })?;
-        qwen4_prof::end(t_ffn, out.device(), &qwen4_prof::FFN_BRANCH_NS)?;
+        zen7_prof::end(t_ffn, out.device(), &zen7_prof::FFN_BRANCH_NS)?;
         Ok(out)
     }
 }
@@ -928,7 +928,7 @@ fn trace(stage: &str, layer: usize, t: &Tensor) -> Result<()> {
     Ok(())
 }
 
-mod qwen4_prof {
+mod zen7_prof {
     use hanzo_ml::{Device, Result};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::sync::OnceLock;
@@ -949,7 +949,7 @@ mod qwen4_prof {
     pub(super) fn enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            std::env::var("HANZO_QWEN4_PROF")
+            std::env::var("HANZO_ZEN7_PROF")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false)
         })
@@ -991,7 +991,7 @@ mod qwen4_prof {
         let hc = (gdn_b - gdn).max(0.0) + (attn_b - attn).max(0.0) + (ffn_b - moe).max(0.0);
         let other = (total - ngram - gdn - attn - moe - hc - head).max(0.0);
         eprintln!(
-            "[QWEN4_PROF step={s} avg/tok] total={total:.2}ms ({:.1} t/s) | moe={moe:.2}ms gdn={gdn:.2}ms attn={attn:.2}ms hc={hc:.2}ms head={head:.2}ms ngram={ngram:.2}ms other={other:.2}ms",
+            "[ZEN7_PROF step={s} avg/tok] total={total:.2}ms ({:.1} t/s) | moe={moe:.2}ms gdn={gdn:.2}ms attn={attn:.2}ms hc={hc:.2}ms head={head:.2}ms ngram={ngram:.2}ms other={other:.2}ms",
             if total > 0.0 { 1000.0 / total } else { 0.0 }
         );
     }
@@ -1323,7 +1323,7 @@ impl ModelWeights {
         Ok(ngram.num_heads())
     }
 
-    /// Number of Hyper-Connection residual streams (4 on Zen7/Qwen4).
+    /// Number of Hyper-Connection residual streams (4 on Zen 7).
     pub fn num_streams(&self) -> usize {
         self.streams
     }
@@ -1690,8 +1690,8 @@ impl ModelWeights {
         let (b_sz, seq_len) = input_ids.dims2()?;
         let rows = self.row_passes(passes, b_sz)?;
         let looping = self.looped.as_ref().filter(|_| rows.iter().any(|&p| p > 1));
-        let qprof = qwen4_prof::enabled() && seq_len == 1;
-        let t_total = qwen4_prof::begin(qprof, &self.device)?;
+        let qprof = zen7_prof::enabled() && seq_len == 1;
+        let t_total = zen7_prof::begin(qprof, &self.device)?;
         let e = self.tok_embeddings.forward(input_ids)?;
 
         // Resolve per-sequence `(pinned_snapshot, scope)` pairs into ONE shared OverlaySelection
@@ -1866,7 +1866,7 @@ impl ModelWeights {
             if let Some(ref mapper) = self.mapper {
                 x = mapper.map(x, i)?;
             }
-            // Qwen4 DFlash 2 taps the pre-attention Hyper-Connection block input of layer `l + 1`
+            // DFlash 2 taps the pre-attention Hyper-Connection block input of layer `l + 1`
             // (`target_layer_ids = [19, 23, 27, 31, 35]` -> layers 20, 24, 28, 32, 36).
             let want_u = !capture_layers.is_empty() && i > 0 && capture_layers.contains(&(i - 1));
             step.capture_attn_in = if want_u { Some(None) } else { None };
@@ -1915,7 +1915,7 @@ impl ModelWeights {
         } else {
             None
         };
-        let t_qprof_head = qwen4_prof::begin(qprof, &self.device)?;
+        let t_qprof_head = zen7_prof::begin(qprof, &self.device)?;
         let h = self.head.mix(&self.head.norm(&x)?)?;
         if !capture_layers.is_empty() {
             let last_layer = self.layers.len().saturating_sub(1);
@@ -1942,10 +1942,10 @@ impl ModelWeights {
         trace("head", 0, &h)?;
         let h = extract_logits(&h, context_lens)?;
         let logits = self.output.forward(&h.contiguous()?)?;
-        qwen4_prof::end(t_qprof_head, &self.device, &qwen4_prof::HEAD_NS)?;
-        qwen4_prof::end(t_total, &self.device, &qwen4_prof::TOTAL_NS)?;
+        zen7_prof::end(t_qprof_head, &self.device, &zen7_prof::HEAD_NS)?;
+        zen7_prof::end(t_total, &self.device, &zen7_prof::TOTAL_NS)?;
         if qprof {
-            qwen4_prof::maybe_dump();
+            zen7_prof::maybe_dump();
         }
         if let (Some(ta), Some(th)) = (t_all, t_head0) {
             let _ = self.device.synchronize();
@@ -2935,9 +2935,15 @@ pub(crate) mod tests {
     #[test]
     fn from_causal_lm_name_maps_zen6() {
         use crate::pipeline::NormalLoaderType;
-        let t = NormalLoaderType::from_causal_lm_name("Qwen4ExpForConditionalGeneration").unwrap();
+        for legacy in crate::legacy::spellings::ARCHITECTURES {
+            assert_eq!(
+                NormalLoaderType::from_causal_lm_name(legacy).unwrap(),
+                NormalLoaderType::Zen6
+            );
+        }
+        let t = NormalLoaderType::from_causal_lm_name("Zen7ForCausalLM").unwrap();
         assert_eq!(t, NormalLoaderType::Zen6);
-        assert_eq!(t.to_string(), "zen6");
+        assert_eq!(t.to_string(), "zen7");
         assert_eq!(
             "zen6".parse::<NormalLoaderType>().unwrap(),
             NormalLoaderType::Zen6
@@ -3032,13 +3038,14 @@ pub(crate) mod tests {
         std::fs::write(path, &file).map_err(hanzo_ml::Error::wrap)
     }
 
-    /// Build a miniature Qwen4-35B-A3B-NVFP4 checkpoint with BF16 dense layers (`self_attn`,
+    /// Build a miniature Zen 7 NVFP4 checkpoint with BF16 dense layers (`self_attn`,
     /// `linear_attn`, `shared_expert`), multi-file sharded FP8 PLE table (shards split across two
     /// files, `weight_scale` in either BF16 or F32 and optionally in a third file), and routed
     /// NVFP4 experts in either ModelOpt (`weight`/`weight_scale_2`/`input_scale`) or
     /// `compressed-tensors` (`weight_packed`/`weight_global_scale`/`input_global_scale`,
     /// reciprocal `[1]` scales) layout.
-    fn tiny_qwen4_nvfp4_checkpoint(
+    fn tiny_zen7_nvfp4_checkpoint(
+        arch: &str,
         dir: &std::path::Path,
         compressed_tensors: bool,
     ) -> Result<(Vec<std::path::PathBuf>, String)> {
@@ -3051,7 +3058,7 @@ pub(crate) mod tests {
         }
 
         // Convert block-FP8 dense layers (self_attn, linear_attn, shared_expert) into BF16 dense
-        // weights without `weight_scale_inv`, matching RadixArk and primitive-ai Qwen4-35B-A3B-NVFP4.
+        // weights without `weight_scale_inv`, matching third-party NVFP4 builds of the base.
         let scale_inv_keys: Vec<String> = tensors
             .keys()
             .filter(|k| k.ends_with(".weight_scale_inv"))
@@ -3274,36 +3281,41 @@ pub(crate) mod tests {
         };
 
         let mut cfg = tiny_config();
-        cfg.architectures = vec!["Qwen4MoeForConditionalGeneration".into()];
+        cfg.architectures = vec![arch.into()];
         cfg.quantization_config = Some(quant_json);
         let cfg_str = serde_json::to_string(&cfg).expect("config serializes");
         Ok((files, cfg_str))
     }
 
-    /// End-to-end Qwen4MoeForConditionalGeneration (`Zen6Loader`) parity test across BOTH
-    /// `modelopt` (RadixArk) and `compressed-tensors` (primitive-ai) layouts:
+    /// End-to-end Zen 7 (`Zen6Loader`) parity test across BOTH
+    /// `modelopt` and `compressed-tensors` layouts:
     /// - BF16 dense layers (`self_attn`, `linear_attn`, `shared_expert`, `mlp.gate`, `lm_head`)
     /// - Multi-file sharded FP8 PLE table (BF16 scale in shard 0 vs F32 scale in separate shard)
     /// - Routed NVFP4 experts (`weight`/`weight_scale_2`/`input_scale` vs
     ///   `weight_packed`/`weight_global_scale`/`input_global_scale` reciprocal scales)
     /// Both checkpoints must load cleanly and produce matching logits!
     #[test]
-    fn qwen4_moe_nvfp4_modelopt_and_compressed_tensors_parity() -> Result<()> {
+    fn zen7_nvfp4_modelopt_and_compressed_tensors_parity() -> Result<()> {
         use crate::pipeline::text_models_inputs_processor::FlashParams;
         use crate::pipeline::QuantizationConfigShim;
         use crate::pipeline::{
             ModelForwardContext, NormalLoaderType, NormalLoadingMetadata, NormalModel,
             NormalModelLoader,
         };
-        assert_eq!(
-            NormalLoaderType::from_causal_lm_name("Qwen4MoeForConditionalGeneration").unwrap(),
-            NormalLoaderType::Zen6
-        );
+        for arch in
+            std::iter::once("Zen7ForCausalLM").chain(crate::legacy::spellings::ARCHITECTURES)
+        {
+            assert_eq!(
+                NormalLoaderType::from_causal_lm_name(arch).unwrap(),
+                NormalLoaderType::Zen6
+            );
+        }
 
         let dev = Device::Cpu;
-        let run_variant = |compressed_tensors: bool| -> Result<Vec<f32>> {
+        let run_variant = |arch: &str, compressed_tensors: bool| -> Result<Vec<f32>> {
             let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
-            let (files, cfg_json) = tiny_qwen4_nvfp4_checkpoint(dir.path(), compressed_tensors)?;
+            let (files, cfg_json) =
+                tiny_zen7_nvfp4_checkpoint(arch, dir.path(), compressed_tensors)?;
 
             // Verify pack_factor and ISQ guard on both NVFP4 config formats.
             assert_eq!(
@@ -3360,8 +3372,14 @@ pub(crate) mod tests {
             out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()
         };
 
-        let modelopt_logits = run_variant(false)?;
-        let ct_logits = run_variant(true)?;
+        let modelopt_logits = run_variant("Zen7ForCausalLM", false)?;
+        let ct_logits = run_variant("Zen7ForCausalLM", true)?;
+        // A checkpoint published under the legacy class name loads through the same path and
+        // yields the same logits.
+        for legacy in crate::legacy::spellings::ARCHITECTURES {
+            let legacy_logits = run_variant(legacy, false)?;
+            assert_eq!(modelopt_logits, legacy_logits, "{legacy} must load identically");
+        }
         assert!(modelopt_logits.iter().all(|v| v.is_finite()));
         assert!(ct_logits.iter().all(|v| v.is_finite()));
         assert_eq!(modelopt_logits.len(), ct_logits.len());
@@ -3372,7 +3390,7 @@ pub(crate) mod tests {
             .fold(0f32, f32::max);
         assert!(
             max_diff <= 1e-4,
-            "ModelOpt and compressed-tensors Qwen4Moe logits diverged by {max_diff:e}"
+            "ModelOpt and compressed-tensors Zen 7 logits diverged by {max_diff:e}"
         );
         Ok(())
     }
@@ -3749,7 +3767,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// End-to-end CUDA decode graph qualification for `ModelWeights` (Zen6 / Qwen4):
+    /// End-to-end CUDA decode graph qualification for `ModelWeights` (Zen 7):
     /// captures and replays single-token decode steps (refreshing `input_ids`, `ngram_embed`,
     /// `slot_mappings`, `context_lens`, `block_tables`, and `rope_positions` in place), falls
     /// back eagerly on QSA group-closing boundaries (`ratio = 4`) and past `width`, and verifies

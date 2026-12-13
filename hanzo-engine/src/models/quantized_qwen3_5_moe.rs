@@ -979,7 +979,7 @@ impl FusedMoe {
                 if !xs.device().is_cpu() && crate::models::compiled_graph::compiled_graph_enabled()
                 {
                     let rt = crate::models::compiled_graph::global_compiled_graph_runtime();
-                    let spec = crate::models::compiled_graph::Qwen4MoeLayerSpec {
+                    let spec = crate::models::compiled_graph::Zen7MoeLayerSpec {
                         num_tokens,
                         hidden_dim,
                         inter_dim: hidden_dim,
@@ -993,7 +993,7 @@ impl FusedMoe {
                         speculative: false,
                         checkpointed: false,
                     };
-                    if rt.fast_compile_qwen4_moe_layer(xs.device(), &spec).is_ok() {
+                    if rt.fast_compile_zen7_moe_layer(xs.device(), &spec).is_ok() {
                         rt.record_gguf_moe_dispatch();
                     }
                 }
@@ -1149,7 +1149,7 @@ impl FusedMoe {
                                     if crate::models::compiled_graph::compiled_graph_enabled() {
                                         let rt = crate::models::compiled_graph::global_compiled_graph_runtime();
                                         let spec =
-                                            crate::models::compiled_graph::Qwen4MoeLayerSpec {
+                                            crate::models::compiled_graph::Zen7MoeLayerSpec {
                                                 num_tokens,
                                                 hidden_dim,
                                                 inter_dim,
@@ -1167,7 +1167,7 @@ impl FusedMoe {
                                                 speculative: false,
                                                 checkpointed: false,
                                             };
-                                        match rt.fast_compile_qwen4_moe_layer(xs.device(), &spec) {
+                                        match rt.fast_compile_zen7_moe_layer(xs.device(), &spec) {
                                             Ok((plan, _)) => {
                                                 let _scratch_view = rt.record_moe_execution(
                                                     xs.device(),
@@ -5728,7 +5728,7 @@ mod tests {
         let Some(dev) = gpu else {
             return Ok(());
         };
-        // Representative Qwen4-35B-A3B AFQ-4bit gs=64 BF16 MoE layer
+        // Representative Zen 7 35B-A3B AFQ-4bit gs=64 BF16 MoE layer
         let num_experts = 128usize;
         let topk = 8usize;
         let hidden = 2048usize;

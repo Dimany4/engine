@@ -19,10 +19,20 @@ fn roundtrip(dtype: GgmlDType, cols: usize) {
     assert_eq!(content.tensor_infos["w"].ggml_dtype, dtype);
     let back = content.tensor(&mut buf, "w", &dev).unwrap();
     assert_eq!(back.dtype(), dtype);
-    let out = back.dequantize(&dev).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    let out = back
+        .dequantize(&dev)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1::<f32>()
+        .unwrap();
     assert_eq!(out.len(), n);
     assert!(out.iter().all(|v| v.is_finite()));
-    let err = out.iter().zip(&data).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    let err = out
+        .iter()
+        .zip(&data)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
     assert!(err <= 1.0, "{dtype:?} max abs error {err}");
 }
 

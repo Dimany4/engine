@@ -3,7 +3,7 @@
 //! Programmable sparse N-gram memory overlays, EngramEdit, and MoDE (Mixture of Diverse Experts)
 //! runtime for Zen7.
 //!
-//! Preserves the immutable pretrained Qwen4/Zen7 PLE table `E_0` and composes independently
+//! Preserves the immutable pretrained Zen 7 PLE table `E_0` and composes independently
 //! mountable, versioned, MVCC-isolated memory banks:
 //!
 //! ```text
@@ -1472,7 +1472,7 @@ impl OverlayInner {
     }
 }
 
-/// Thread-safe MVCC `SparseMemoryOverlay` mounted alongside an immutable Qwen4/Zen7 PLE table.
+/// Thread-safe MVCC `SparseMemoryOverlay` mounted alongside an immutable Zen 7 PLE table.
 ///
 /// When `active_count == 0`, the hot inference path performs only a single relaxed atomic load
 /// (`is_active() == false`) and takes zero locks or allocations.
@@ -1514,7 +1514,7 @@ impl SparseMemoryOverlay {
         self.active_count.load(Ordering::Relaxed) > 0
     }
 
-    /// Current monotone MVCC revision (`0` = pure immutable Qwen4 foundation).
+    /// Current monotone MVCC revision (`0` = pure immutable base).
     #[inline]
     pub fn rev(&self) -> u32 {
         self.rev.load(Ordering::Acquire)

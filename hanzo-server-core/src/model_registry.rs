@@ -115,7 +115,7 @@ impl ZenSku {
 /// Canonical Zen SKU table spanning all seven generations (Zen 1 through Zen 7).
 fn zen_sku_table() -> &'static [ZenSku] {
     &[
-        // ---- Zen 7 ladder (Programmable Qwen4 + EngramEdit + MoDE) ---------
+        // ---- Zen 7 ladder (Programmable Zen 7 + EngramEdit + MoDE) ---------
         // Canonical model IDs separate capability identity from execution format;
         // explicit format-suffixed aliases enable deterministic selection while
         // keeping unqualified candidates and safety-restricted Cyber models out
@@ -323,7 +323,7 @@ fn zen_sku_table() -> &'static [ZenSku] {
             quant: Some("Q4_K_M"),
             modality: Modality::Text,
         },
-        // ---- Zen 6 ladder (LSA / Qwen4 PLE + Qwen3.5 Bonsai-2) -------------
+        // ---- Zen 6 ladder (LSA / PLE + Qwen3.5 Bonsai-2) -------------
         ZenSku {
             sku: "zen6",
             canonical_model: "zen6",

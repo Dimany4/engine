@@ -1489,7 +1489,7 @@ impl Ngram {
 /// Native MoDE (Mixture of Diverse Experts) serving session binding `ModeBankRegistry`
 /// to `CacheProvenance.overlay_rev` so every bank composition, live update, rollback,
 /// or private-namespace mount atomically isolates hybrid KV + GDN + Conv1D prefix caches
-/// over a single immutable Qwen4 / Zen 7 resident backbone.
+/// over a single immutable Zen 7 resident backbone.
 #[derive(Clone, Debug)]
 pub struct ModeServingSession {
     registry: hanzo_ml::ple_ngram::ModeBankRegistry,
@@ -2365,7 +2365,8 @@ mod tests {
     #[test]
     fn mode_serving_session_routes_isolates_overrides_and_unmounts_exact() -> Result<()> {
         use crate::kv_cache::CacheProvenance;
-        use hanzo_ml::ple_ngram::{ModeMemoryBank, ModeNamespace, QWEN4_THREE_GRAM_ROW_START};
+        use crate::legacy::THREE_GRAM_ROW_START;
+        use hanzo_ml::ple_ngram::{ModeMemoryBank, ModeNamespace};
 
         let (ngram, _) = fixture(23)?;
         let prior = vec![vec![5, 1]];
@@ -2381,8 +2382,7 @@ mod tests {
         let mut strict_bank =
             ModeMemoryBank::new("strict_3gram", ModeNamespace::Public, 16, DType::F32, true)?;
         assert!(strict_bank.write(&[(42, vec![1.0; 16])]).is_err());
-        let r_int4 =
-            strict_bank.write_int4(&[(QWEN4_THREE_GRAM_ROW_START + 7, vec![2.5; 16])], 8)?;
+        let r_int4 = strict_bank.write_int4(&[(THREE_GRAM_ROW_START + 7, vec![2.5; 16])], 8)?;
         assert_eq!(r_int4, 1);
         assert!(strict_bank.memory_bytes() < 16 * 2);
 

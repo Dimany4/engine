@@ -53,16 +53,10 @@ pub enum GGUFArchitecture {
     Qwen3Next,
     Qwen35,
     Qwen35MoE,
-    /// zen6 / zen7 (Qwen3.8-Flash-Next / Qwen4): Qwen3.5 blocks behind hyper-connections, plus a
-    /// hashed n-gram memory. Upstream's converter writes `general.architecture = qwen4exp` or
-    /// `qwen4moe`; those spellings and `zen7` read as this variant, `Content` moves the file's
-    /// keys under `zen6`, and nothing writes it back.
-    #[strum(
-        to_string = "zen6",
-        serialize = "qwen4exp",
-        serialize = "qwen4moe",
-        serialize = "zen7"
-    )]
+    /// zen7: Qwen3.5 blocks behind hyper-connections, plus a hashed n-gram memory. Files that
+    /// spell the architecture `zen6` or the pre-standard way (`crate::legacy`) read as this
+    /// variant, `Content` moves the file's keys under `zen6`, and nothing writes it back.
+    #[strum(to_string = "zen6", serialize = "zen7")]
     Zen6,
     Mistral3,
     #[strum(serialize = "gpt-oss")]
@@ -88,7 +82,13 @@ pub enum GGUFArchitecture {
 // - Customized error until potential upstream support: https://github.com/Peternator7/strum/issues/332
 impl GGUFArchitecture {
     pub fn from_value<T: AsRef<str> + std::fmt::Display>(value: T) -> Result<Self> {
-        Self::from_str(&value.as_ref().to_ascii_lowercase())
+        let lower = value.as_ref().to_ascii_lowercase();
+        let lower = if crate::legacy::is_gguf_architecture(&lower) {
+            "zen7".to_string()
+        } else {
+            lower
+        };
+        Self::from_str(&lower)
             .with_context(|| format!("Unknown GGUF architecture `{value}`"))
             .map_err(anyhow::Error::msg)
     }

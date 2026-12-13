@@ -19,7 +19,7 @@ pub fn build_llg_factory(tokenizer: Tokenizer, eos_tok: Option<u32>) -> Result<A
     let mut info = bt.tokrx_info();
     let mut token_bytes = bt.token_bytes();
     // Align LLGuidance's EOS token with the pipeline's chat/generation EOS token (e.g.
-    // `<|im_end|>` on Qwen4/Zen7 rather than `<|endoftext|>`), so grammar termination emits
+    // `<|im_end|>` on Zen 7 rather than `<|endoftext|>`), so grammar termination emits
     // a token in `eos_tok` instead of looping an unrecognized EOS until `max_tokens`.
     if let Some(eos) = eos_tok {
         if (eos as usize) < token_bytes.len() {

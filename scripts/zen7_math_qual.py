@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zen7 Workstream A + B Real-Weight Mathematical Qualification Suite.
 
-Reads REAL weight tensors directly from the immutable Qwen4-35B-A3B / Zen7-35B-A3B
+Reads REAL weight tensors directly from the immutable base 35B-A3B / Zen7-35B-A3B
 GGUF checkpoints on disk (CPU-only; does not disturb live GPU serving) and produces
 directly measured qualification numbers for:
 
@@ -15,7 +15,7 @@ directly measured qualification numbers for:
 
   Workstream B — Mixed-Precision Quantization + QuaRot + Low-Rank + Sparse Residuals
     W ≈ Q_b(W) + U V^T + S across 1.58-bit ternary, 2-bit, 3-bit, 4-bit on 6 real
-    Qwen4/Zen7 tensor classes (routed MoE expert, shared expert, attention, PLE key,
+    Zen 7 tensor classes (routed MoE expert, shared expert, attention, PLE key,
     PLE value, PLE embedding table).
 """
 from __future__ import annotations
@@ -30,7 +30,7 @@ import gguf
 import numpy as np
 
 
-QWEN4_SHARD1 = Path("/data/models/qwen4-35b-a3b/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
+BASE_SHARD1 = Path("/data/models/zen7-35b-a3b-base/UD-Q4_K_XL-00001-of-00002.gguf")
 ZEN7_PLE = Path("/data/models/zen7-35b-a3b/Zen7-35B-A3B-PLE-Q8_0.gguf")
 
 
@@ -98,7 +98,7 @@ def eval_ple_gate_real(
     eps: float = 1e-6,
     stream_idx: int = 0,
 ) -> tuple[float, np.ndarray]:
-    """Exact Qwen4/Zen7 per-stream PLE nonlinear gate (matches `ngram.rs:932-947`)."""
+    """Exact Zen 7 per-stream PLE nonlinear gate (matches `ngram.rs:932-947`)."""
     h_dim = w_value.shape[0]
     streams = w_key.shape[0] // h_dim
     k_raw = w_key @ e
@@ -606,14 +606,14 @@ def run_workstream_b(qwen_reader: gguf.GGUFReader, ple_reader: gguf.GGUFReader) 
 def main() -> None:
     t0 = time.perf_counter()
     parity = verify_math_reference_parity()
-    qwen_reader = gguf.GGUFReader(str(QWEN4_SHARD1))
+    qwen_reader = gguf.GGUFReader(str(BASE_SHARD1))
     ple_reader = gguf.GGUFReader(str(ZEN7_PLE))
 
     wa = run_workstream_a(qwen_reader, ple_reader)
     wb = run_workstream_b(qwen_reader, ple_reader)
     out = {
         "checkpoints": {
-            "backbone": str(QWEN4_SHARD1),
+            "backbone": str(BASE_SHARD1),
             "ple_table": str(ZEN7_PLE),
         },
         "reference_parity_checks": parity,

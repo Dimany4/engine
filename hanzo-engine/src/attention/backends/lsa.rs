@@ -380,15 +380,15 @@ impl LsaConfig {
         Self::zen_27b()
     }
 
-    /// Preset for Qwen4-35B-A3B / Hanzo Zen 7 (`head_dim = 256`, `partial_rotary_factor = 0.25`
+    /// Preset for Zen 7 35B-A3B (`head_dim = 256`, `partial_rotary_factor = 0.25`
     /// -> 64-dim prefix RoPE layout).
-    pub fn qwen4_35b() -> Self {
+    pub fn zen7_35b() -> Self {
         Self::zen_27b()
     }
 
-    /// Alias for `qwen4_35b()` (Hanzo Zen 7).
+    /// Alias for `zen7_35b()`.
     pub fn zen7() -> Self {
-        Self::qwen4_35b()
+        Self::zen7_35b()
     }
 
     /// Effective minimum KV length above which LSA activates for a sequence.

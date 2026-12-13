@@ -1,5 +1,5 @@
 //! The multi-token-prediction head of Qwen3.8-Flash-Next, from the GGUF published beside the model
-//! (`mtp-Qwen3.8-Flash-Next-*.gguf`: arch `qwen4exp`, one block at `blk.{depth}`).
+//! (`mtp-Qwen3.8-Flash-Next-*.gguf`: a Zen 7 MTP head, one block at `blk.{depth}`).
 //!
 //! From the target's hyper-connection streams `h_t` (the last block's output, before the output
 //! mixer) and the token `x_{t+1}`, it predicts `x_{t+2}`:

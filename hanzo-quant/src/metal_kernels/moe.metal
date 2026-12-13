@@ -238,7 +238,7 @@ instantiate_moe_weighted_reduce_add_shared(bfloat)
 instantiate_moe_weighted_reduce_add_shared(half)
 
 // ============================================================================
-// Fused Hyper-Connection (Qwen4 Gated Residual) Metal Kernels
+// Fused Hyper-Connection (Gated Residual) Metal Kernels
 // Replaces ~26 tiny Metal launches/branch (2,080/tok) with 4 launches/branch.
 // ============================================================================
 

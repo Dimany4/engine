@@ -1,6 +1,6 @@
 //! BF16 checkpoint shard to ModelOpt checkpoint shard, one tensor at a time.
 //!
-//! The recipe is the one RadixArk's ModelOpt 0.48.0 PTQ of the Qwen4 MoE applies:
+//! The recipe is the one ModelOpt 0.48.0 PTQ of the base MoE applies:
 //!
 //! - routed experts `mlp.experts.{gate_up_proj [E,2I,H], down_proj [E,H,I]}` become per-expert
 //!   `{gate,up,down}_proj.{weight, weight_scale, weight_scale_2, input_scale}` in NVFP4. Gate and up

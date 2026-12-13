@@ -2374,7 +2374,7 @@ mod tests {
 
         // Different model name
         let s_model =
-            super::recurrent_prefix_scope_from_parts("qwen4-27b", &base_meta, Some("tenant-1"));
+            super::recurrent_prefix_scope_from_parts("zen7-27b", &base_meta, Some("tenant-1"));
         assert_ne!(s_base, s_model);
 
         // Different tenant salt

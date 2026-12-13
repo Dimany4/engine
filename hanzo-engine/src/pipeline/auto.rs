@@ -190,7 +190,8 @@ fn from_model_type(model_type: &str) -> Option<Detected> {
         "qwen3_5_moe" | "qwen3_5moe" => {
             Some(Detected::Multimodal(MultimodalLoaderType::Qwen3_5Moe))
         }
-        "qwen4_moe" | "zen6" | "zen7" => Some(Detected::Normal(NormalLoaderType::Zen6)),
+        "zen6" | "zen7" => Some(Detected::Normal(NormalLoaderType::Zen6)),
+        m if crate::legacy::is_model_type(m) => Some(Detected::Normal(NormalLoaderType::Zen6)),
         _ => None,
     }
 }
@@ -591,5 +592,14 @@ mod tests {
             Some(Detected::Normal(NormalLoaderType::Zen6))
         ));
         assert!(from_model_type("unknown").is_none());
+    }
+
+    #[test]
+    fn legacy_model_type_loads_through_the_same_loader() {
+        let detected = from_model_type(crate::legacy::spellings::MODEL_TYPE);
+        assert!(matches!(
+            detected,
+            Some(Detected::Normal(NormalLoaderType::Zen6))
+        ));
     }
 }

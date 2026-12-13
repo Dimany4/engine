@@ -8,7 +8,7 @@ representation:
   - L2: architectural relations (Cargo/go.mod/package.json deps, HIPs/LPs/ZIPs)
   - L3: lossless content-addressed source pointers (`repo@sha:relpath#Lline`)
 
-Hashes L0-L2 cues with Qwen4/Zen7's EXACT GGUF `ple.*` multi-hash constants and tokenizer,
+Hashes L0-L2 cues with Zen 7's EXACT GGUF `ple.*` multi-hash constants and tokenizer,
 measures collision rates at 100 / 1,000 / 10,000 / 100,000 entries, and emits versioned `.hmem`
 files natively mountable by `hanzo-engine`'s `SparseMemoryOverlay` / `MoDE` runtime.
 """
@@ -62,7 +62,7 @@ SKIP_DIRS = {
 
 
 def read_gguf_ple_hash(gguf_path: Path) -> dict[str, Any]:
-    """Read Qwen4/Zen7 exact `ple.*` hash metadata and `per_layer_token_embd.weight` shape."""
+    """Read Zen 7 exact `ple.*` hash metadata and `per_layer_token_embd.weight` shape."""
     def rstr(f) -> str:
         n = struct.unpack("<Q", f.read(8))[0]
         return f.read(n).decode("utf-8", errors="replace")
@@ -167,7 +167,7 @@ def ple_hash_fingerprint(ple: dict[str, Any]) -> str:
 
 
 def load_tokenizer(tokenizer_json: Path, allow_fixture_fallback: bool = False):
-    """Load exact Qwen4 BPE tokenizer via `tokenizers`.
+    """Load exact Zen 7 BPE tokenizer via `tokenizers`.
 
     Fails closed when `tokenizers` cannot load `tokenizer_json` unless
     `allow_fixture_fallback=True` (explicit fixture-only mode).
@@ -191,7 +191,7 @@ def load_tokenizer(tokenizer_json: Path, allow_fixture_fallback: bool = False):
 
 
 def tokenize_cue(text: str, tok_handle) -> list[int]:
-    """Tokenize cue using Qwen4's exact BPE tokenizer (or explicit fixture mode)."""
+    """Tokenize cue using Zen 7's exact BPE tokenizer (or explicit fixture mode)."""
     mode, obj, _ = tok_handle
     if mode == "hf":
         return list(obj.encode(text, add_special_tokens=False).ids)
@@ -532,7 +532,7 @@ def main() -> None:
     ap.add_argument(
         "--tokenizer",
         type=Path,
-        default=Path("/data/models/qwen4-35b-a3b/hf-ref/tokenizer-compat/tokenizer.json"),
+        default=Path("/data/models/zen7-35b-a3b/hf-ref/tokenizer-compat/tokenizer.json"),
     )
     ap.add_argument("--allow-fixture-tokenizer", action="store_true")
     ap.add_argument("--collision-policy", choices=["reject", "average"], default="reject")

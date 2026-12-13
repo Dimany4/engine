@@ -687,7 +687,7 @@ pub async fn parse_request(
         oairequest.response_format.as_ref(),
     );
     if structured_thinking == Some(false) && template.enable_thinking != Some(false) {
-        // Clear any server-default `reasoning_effort` so templates such as Qwen4/Zen7
+        // Clear any server-default `reasoning_effort` so templates such as Zen 7
         // do not raise `Conflicting thinking settings: enable_thinking=false with reasoning_effort=...`.
         template.reasoning_effort = None;
         template.thinking = false;
@@ -1471,7 +1471,7 @@ mod nano_tools_tests {
     }
 
     #[test]
-    fn multiturn_qwen4_tool_replay_deserializes_edge_cases() {
+    fn multiturn_zen7_tool_replay_deserializes_edge_cases() {
         use crate::openai::Message;
 
         // Covers #192 fixtures: multiple calls, omitted type, object/null/string arguments,
@@ -1504,7 +1504,7 @@ mod nano_tools_tests {
         ]);
 
         let msgs: Vec<Message> = serde_json::from_value(payload)
-            .expect("multi-turn Qwen4/Zen7 tool replay payload must deserialize cleanly");
+            .expect("multi-turn Zen 7 tool replay payload must deserialize cleanly");
         assert_eq!(msgs.len(), 5);
         assert_eq!(
             msgs[1].reasoning_content.as_deref(),

@@ -427,7 +427,7 @@
    "step": "base NVFP4"
   },
   {
-   "evidence": "zen7-35b-a3b-nvfp4 vs qwen4-35b-a3b-nvfp4: 76 different",
+   "evidence": "zen7-35b-a3b-nvfp4 vs base-35b-a3b-nvfp4: 76 different",
    "from": "zenlm/zen7-35b-a3b",
    "revision": "559c0f2e3eee955f94af85ef81b134dd8cc2f8b0",
    "step": "Zen 7 dense tensors",
@@ -727,7 +727,7 @@
   "only_a_by_pattern": {},
   "only_b": 0,
   "only_b_by_pattern": {},
-  "reference": "qwen4-35b-a3b-nvfp4",
+  "reference": "base-35b-a3b-nvfp4",
   "tensors_a": 124267,
   "tensors_b": 124267
  },

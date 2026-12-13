@@ -180,7 +180,10 @@ impl Engine {
             return;
         }
 
-        let passes = match resolve_passes(get_mut_arcmutex!(self.pipeline).recurrence(), request.passes) {
+        let passes = match resolve_passes(
+            get_mut_arcmutex!(self.pipeline).recurrence(),
+            request.passes,
+        ) {
             Ok(n) => n,
             Err(refusal) => {
                 request
@@ -301,7 +304,7 @@ impl Engine {
                 let tools = request.tools.unwrap_or_default();
                 let (enable_thinking, reasoning_effort) = if prefill.is_some() {
                     // Forced tool prefill runs with thinking off; also clear `reasoning_effort`
-                    // so templates such as Qwen4/Zen7 do not raise `Conflicting thinking settings`.
+                    // so templates such as Zen 7 do not raise `Conflicting thinking settings`.
                     (Some(false), None)
                 } else {
                     (enable_thinking, reasoning_effort)
@@ -771,10 +774,8 @@ impl Engine {
             seq.set_memory_snapshot(pinned_memory_snapshot);
             seq.set_passes(passes);
             // A prefix block holds the KV of the passes that wrote it, so only equal pass counts share.
-            let salt = crate::memory::combine_cache_salt(
-                request.cache_salt.clone(),
-                memory_salt_tag,
-            );
+            let salt =
+                crate::memory::combine_cache_salt(request.cache_salt.clone(), memory_salt_tag);
             seq.set_cache_salt(if passes > 1 {
                 crate::memory::combine_cache_salt(salt, Some(format!("passes:{passes}")))
             } else {

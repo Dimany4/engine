@@ -847,7 +847,7 @@ pub(crate) mod tests {
     pub(crate) fn tiny_config() -> Config {
         Config {
             text_config: tiny(),
-            architectures: vec!["Qwen4ExpForConditionalGeneration".into()],
+            architectures: vec!["Zen7ForCausalLM".into()],
             quantization_config: Some(serde_json::json!({
                 "quant_method": "modelopt",
                 "quant_algo": "MIXED_PRECISION",
@@ -2309,11 +2309,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// Exact `config.json` parsing for both reference Qwen4-35B-A3B-NVFP4 checkpoints:
-    /// `RadixArk/Qwen4-35B-A3B-NVFP4` (`modelopt`) and `primitive-ai/Qwen4-35B-A3B-NVFP4`
+    /// Exact `config.json` parsing for both reference NVFP4 checkpoints:
+    /// a ModelOpt build (`modelopt`) and a compressed-tensors build
     /// (`compressed-tensors`), verifying `Zen6Loader::sizes` accounts for BF16 dense layers.
     #[test]
-    fn qwen4_35b_a3b_nvfp4_reference_configs_parse_and_size() -> Result<()> {
+    fn zen7_nvfp4_reference_configs_parse_and_size() -> Result<()> {
         use hanzo_quant::ModuleQuantScheme;
 
         let mut base_text: serde_json::Value = serde_json::from_str(
@@ -2341,7 +2341,6 @@ pub(crate) mod tests {
                 "linear_value_head_dim": 128,
                 "make_ngram_vocab_size_divisible_by": 512,
                 "max_position_embeddings": 1048576,
-                "model_type": "qwen4_moe_text",
                 "moe_intermediate_size": 512,
                 "ngram_size": 3,
                 "ngram_vocab_size_base": 10000000,
@@ -2369,6 +2368,7 @@ pub(crate) mod tests {
             }"#,
         )
         .unwrap();
+        base_text["model_type"] = crate::legacy::spellings::TEXT_MODEL_TYPE.into();
         base_text["layer_types"] = serde_json::json!((0..40)
             .map(|i| if (i + 1) % 4 == 0 {
                 "full_attention"
@@ -2378,8 +2378,8 @@ pub(crate) mod tests {
             .collect::<Vec<_>>());
 
         let radix_json = serde_json::json!({
-            "architectures": ["Qwen4MoeForConditionalGeneration"],
-            "model_type": "qwen4_moe",
+            "architectures": [crate::legacy::spellings::ARCHITECTURE],
+            "model_type": crate::legacy::spellings::MODEL_TYPE,
             "text_config": base_text,
             "quantization_config": {
                 "quant_method": "modelopt",
@@ -2406,8 +2406,8 @@ pub(crate) mod tests {
         });
 
         let primitive_json = serde_json::json!({
-            "architectures": ["Qwen4MoeForConditionalGeneration"],
-            "model_type": "qwen4_moe",
+            "architectures": [crate::legacy::spellings::ARCHITECTURE],
+            "model_type": crate::legacy::spellings::MODEL_TYPE,
             "text_config": base_text,
             "quantization_config": {
                 "quant_method": "compressed-tensors",

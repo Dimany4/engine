@@ -1,8 +1,8 @@
-//! Zen 7 programmable intelligence runtime over the immutable Qwen4 / Zen 6-class backbone.
+//! Zen 7 programmable intelligence runtime over the immutable Zen 6-class backbone.
 //!
 //! Architecture separation:
-//! - **Immutable foundation:** shared Qwen4/Zen7 reasoning weights, original 2-gram PLE tables
-//!   (`rows < QWEN4_THREE_GRAM_ROW_START = 80_000_960`), hyper-connections, GDN, QSA/LSA, and MTP.
+//! - **Immutable foundation:** shared Zen 7 reasoning weights, original 2-gram PLE tables
+//!   (`rows < THREE_GRAM_ROW_START = 80_000_960`), hyper-connections, GDN, QSA/LSA, and MTP.
 //! - **Programmable latent memory (EngramEdit + MoDE):** independently writable, versioned,
 //!   INT4-compressible sparse 3-gram overlays (`rows >= 80_000_960`) mounted per request via
 //!   [`ModeServingSession`] and [`crate::memory::SparseMemoryOverlay`] with atomic
@@ -11,6 +11,9 @@
 //!   `zen7-cyber`, and `zen7-science` by routing and composing specialized memory banks without
 //!   conventional SFT, RL, or full checkpoint rebaking.
 
+/// First row of the PLE table that belongs to the 3-gram overlay; rows below it are the immutable
+/// 2-gram table.
+pub const THREE_GRAM_ROW_START: u32 = crate::legacy::THREE_GRAM_ROW_START;
 pub use crate::memory::{
     MemoryBank, OverlaySelection, OverlaySnapshot, RequestMemoryScope, RowQuant,
     SparseMemoryOverlay as EngineSparseMemoryOverlay,
@@ -26,7 +29,7 @@ pub use crate::models::zen7_adapters::{
 };
 pub use hanzo_ml::ple_ngram::{
     Int4Group64Row, ModeBankRegistry, ModeMemoryBank, ModeNamespace, ModeVerificationReport,
-    SparseMemoryOverlay, QWEN4_THREE_GRAM_ROW_START,
+    SparseMemoryOverlay,
 };
 
 use crate::kv_cache::CacheProvenance;
@@ -99,7 +102,7 @@ impl Zen7ActivationPolicy {
     }
 }
 
-/// Canonical Zen 7 capability profiles served over one immutable shared Qwen4/Zen7 backbone
+/// Canonical Zen 7 capability profiles served over one immutable shared Zen 7 backbone
 /// by mounting specialized MoDE sparse 3-gram memory banks per request.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Zen7Profile {
@@ -402,13 +405,13 @@ mod tests {
 
         let mut hanzo =
             ModeMemoryBank::new("hanzo", ModeNamespace::Public, width, DType::F32, true)?;
-        // 2-gram protection must reject rows < QWEN4_THREE_GRAM_ROW_START
+        // 2-gram protection must reject rows < THREE_GRAM_ROW_START
         assert!(hanzo.write(&[(100, vec![1.0; width])]).is_err());
-        hanzo.write_int4(&[(QWEN4_THREE_GRAM_ROW_START + 1, vec![2.0; width])], 8)?;
+        hanzo.write_int4(&[(THREE_GRAM_ROW_START + 1, vec![2.0; width])], 8)?;
 
         let mut kernel =
             ModeMemoryBank::new("kernel", ModeNamespace::Public, width, DType::F32, true)?;
-        kernel.write_int4(&[(QWEN4_THREE_GRAM_ROW_START + 2, vec![3.0; width])], 8)?;
+        kernel.write_int4(&[(THREE_GRAM_ROW_START + 2, vec![3.0; width])], 8)?;
 
         session.registry_mut().load(hanzo)?;
         session.registry_mut().load(kernel)?;

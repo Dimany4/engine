@@ -580,7 +580,7 @@
    }
   },
   "note": "the 4 shards are repacked (every tensor offset moved); 1243 tensors compared by sha256 of their bytes, streamed from the repositories",
-  "reference": "qwen4-35b-a3b-bf16",
+  "reference": "base-35b-a3b-bf16",
   "shard_numbers_different": [
    28,
    31,

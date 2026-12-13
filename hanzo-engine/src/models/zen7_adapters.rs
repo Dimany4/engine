@@ -82,7 +82,9 @@ fn sha256_file_streaming(path: &Path) -> std::result::Result<String, AdapterLine
 /// `tokenizer.json`, `tokenizer_config.json`, and any co-located PLE tables.
 ///
 /// Byte-for-byte identical to `zen_release_gate.py::compute_canonical_base_sha256`.
-pub fn compute_canonical_base_sha256(base_dir: &Path) -> std::result::Result<String, AdapterLineageError> {
+pub fn compute_canonical_base_sha256(
+    base_dir: &Path,
+) -> std::result::Result<String, AdapterLineageError> {
     if !base_dir.is_dir() {
         return Err(AdapterLineageError::InvalidManifest {
             path: base_dir.to_path_buf(),
@@ -423,12 +425,11 @@ impl SwitchLinearAdapterRegistry {
         let manifest_path = base_dir.join(RELEASE_MANIFEST_FILENAME);
         if manifest_path.is_file() {
             let raw = std::fs::read_to_string(&manifest_path)?;
-            let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-                AdapterLineageError::InvalidManifest {
+            let val: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| AdapterLineageError::InvalidManifest {
                     path: manifest_path.clone(),
                     reason: format!("invalid JSON: {e}"),
-                }
-            })?;
+                })?;
             if let Some(stamped) = val.get("canonical_base_sha256").and_then(|v| v.as_str()) {
                 if stamped != live_sha {
                     return Err(AdapterLineageError::InvalidManifest {
@@ -862,8 +863,7 @@ mod tests {
 
         let sha_v1 = compute_canonical_base_sha256(&base_dir).expect("hash v1");
         assert_eq!(
-            sha_v1,
-            "f46f04ea934316133c8f1695270f1c9d77a0fa39f5b70fee7f8b212e9aef43d7",
+            sha_v1, "f46f04ea934316133c8f1695270f1c9d77a0fa39f5b70fee7f8b212e9aef43d7",
             "Rust canonical_base_sha256 must match Python zen_release_gate.py byte-for-byte"
         );
 
@@ -897,11 +897,13 @@ mod tests {
         .unwrap();
         let sha_v2 = compute_canonical_base_sha256(&base_dir).expect("hash v2");
         assert_eq!(
-            sha_v2,
-            "0235e3bbd25603d9da8d4739e64e3fded013d7afbd25734505d275a94fe0cb86",
+            sha_v2, "0235e3bbd25603d9da8d4739e64e3fded013d7afbd25734505d275a94fe0cb86",
             "Rust v2 canonical_base_sha256 must match Python zen_release_gate.py byte-for-byte"
         );
-        assert_ne!(sha_v1, sha_v2, "1-byte mutation must change canonical_base_sha256");
+        assert_ne!(
+            sha_v1, sha_v2,
+            "1-byte mutation must change canonical_base_sha256"
+        );
 
         // Registry against base v2 MUST reject stale v1 adapter with BaseMismatch!
         let mut reg_v2 = SwitchLinearAdapterRegistry::from_base_dir(&base_dir).expect("reg v2");

@@ -2,10 +2,10 @@
  "schema": "zen7-manifest-index/1",
  "models": [
   {
-   "id": "qwen4-35b-a3b-bf16",
+   "id": "base-35b-a3b-bf16",
    "visibility": "public",
    "manifest_sha256": "5d1229e9f9e6e32ff27f5fab196415e53792048ac32a87c8ede0311f3702b340",
-   "path": "qwen4-35b-a3b-bf16.json"
+   "path": "base-35b-a3b-bf16.json"
   },
   {
    "id": "zen7-35b-a3b-bf16",
@@ -14,10 +14,10 @@
    "path": "zen7-35b-a3b-bf16.json"
   },
   {
-   "id": "qwen4-35b-a3b-nvfp4",
+   "id": "base-35b-a3b-nvfp4",
    "visibility": "public",
    "manifest_sha256": "33c745db22c66c958b364aca57cf301547c3313828d4b2a24c030804d80cb8cb",
-   "path": "qwen4-35b-a3b-nvfp4.json"
+   "path": "base-35b-a3b-nvfp4.json"
   },
   {
    "id": "zen7-35b-a3b-nvfp4-v71",

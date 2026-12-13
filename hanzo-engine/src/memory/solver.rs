@@ -7,7 +7,7 @@
 //! - EMMET equality-constrained batch editor
 //! - AlphaEdit null-space constrained projector (`P_perp = I - U_C U_C^T`)
 //! - Incremental Woodbury / Recursive Least Squares (RLS) updater
-//! - Gate-aware local Jacobian + bounded trust-region solver for Qwen4/Zen7's nonlinear PLE gate
+//! - Gate-aware local Jacobian + bounded trust-region solver for Zen 7's nonlinear PLE gate
 //! - Low-bit + low-rank SVD + sparse sensitive residual decomposition (`W ≈ Q_b(W) + U V^T + S`)
 //!   with optional QuaRot Walsh-Hadamard orthogonal rotation.
 
@@ -653,7 +653,7 @@ impl WoodburyRlsState {
     }
 }
 
-/// Qwen4/Zen7 nonlinear PLE gate parameters for gate-aware EngramEdit optimization.
+/// Zen 7 nonlinear PLE gate parameters for gate-aware EngramEdit optimization.
 #[derive(Clone, Debug)]
 pub struct PleGateParams {
     pub streams: usize,
@@ -691,7 +691,7 @@ pub fn ple_signed_sqrt_deriv(score: f64) -> f64 {
     }
 }
 
-/// Evaluates Qwen4/Zen7's exact per-stream PLE gate and gated value `gv_s = g_s * (W_v e)`.
+/// Evaluates Zen 7's exact per-stream PLE gate and gated value `gv_s = g_s * (W_v e)`.
 /// Returns `(gates [streams], value [hidden], gv [streams * hidden])`.
 pub fn eval_ple_gate(
     params: &PleGateParams,
@@ -814,7 +814,7 @@ pub fn ple_gate_jacobian(
     Ok((gates, value, gv, j_mat))
 }
 
-/// Gate-aware local Jacobian + bounded trust-region solver for Qwen4/Zen7's nonlinear PLE block.
+/// Gate-aware local Jacobian + bounded trust-region solver for Zen 7's nonlinear PLE block.
 ///
 /// Finds a bounded N-gram embedding delta `Δe` (`||Δe||_2 <= max_norm`) such that:
 /// `gv_s(e_0 + Δe) ≈ target_gv_s` across all `streams` (opening the nonlinear PLE gate AND

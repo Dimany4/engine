@@ -118,7 +118,7 @@ CUDA_COMPUTE_CAP=121 cargo build --release --locked --features cuda -p hanzo-cli
 # Zen 7 35B-A3B Flagship / Coder / Cyber NVFP4 (auto-detects NVFP4 + multi-shard FP8 PLE)
 target/release/hanzo-engine serve -m zenlm/zen7-35b-a3b-nvfp4 --host 0.0.0.0 -p 8000
 
-# Optional: enable CUDA decode graphs for Zen 7 / Qwen4Moe single-stream decode
+# Optional: enable CUDA decode graphs for Zen 7 single-stream decode
 ENGINE_ZEN6_CUDA_GRAPHS=1 target/release/hanzo-engine serve -m zenlm/zen7-35b-a3b-nvfp4 -p 8000
 
 # Unified single-process 4-model Zen 7 fleet (zen7/coder/cyber NVFP4 + zen7-mini PQ2_0,
@@ -126,7 +126,7 @@ ENGINE_ZEN6_CUDA_GRAPHS=1 target/release/hanzo-engine serve -m zenlm/zen7-35b-a3
 ENGINE_ZEN6_CUDA_GRAPHS=1 target/release/hanzo-engine from-config -f examples/zen7/zen7-fleet-blackwell-nvfp4.toml
 ```
 
-Supported Zen 7 NVFP4 checkpoints: `zenlm/zen7-35b-a3b-nvfp4`, `zenlm/zen7-coder-35b-a3b-nvfp4`, `zenlm/zen7-cyber-35b-a3b-nvfp4` (with `zen7-mini` served as compact `2.125 bpw` `PQ2_0` GGUF), plus upstream `RadixArk/Qwen4-35B-A3B-NVFP4` (ModelOpt) and `primitive-ai/Qwen4-35B-A3B-NVFP4` (`compressed-tensors`). On non-SM12x CUDA GPUs (Hopper/Ada/Ampere/SM100), `hanzo-engine` falls back cleanly to its CUDA WMMA/vecmat NVFP4 kernels.
+Supported Zen 7 NVFP4 checkpoints: `zenlm/zen7-35b-a3b-nvfp4`, `zenlm/zen7-coder-35b-a3b-nvfp4`, `zenlm/zen7-cyber-35b-a3b-nvfp4` (with `zen7-mini` served as compact `2.125 bpw` `PQ2_0` GGUF). On non-SM12x CUDA GPUs (Hopper/Ada/Ampere/SM100), `hanzo-engine` falls back cleanly to its CUDA WMMA/vecmat NVFP4 kernels.
 
 ### Chat and embeddings on one port
 

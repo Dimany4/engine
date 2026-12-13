@@ -1579,7 +1579,7 @@ mod tests {
 
     /// ModelOpt (`weight` + `weight_scale_2` direct scalar) and `compressed-tensors`
     /// (`weight_packed` + `weight_global_scale` reciprocal `[1]`) dequantize and forward to
-    /// identical results, including at real Qwen4-35B-A3B-NVFP4 global scale magnitudes
+    /// identical results, including at real NVFP4 global scale magnitudes
     /// (`weight_global_scale = 4587.52`, `weight_scale_2 = 1 / 4587.52`).
     #[test]
     fn nvfp4_modelopt_and_compressed_tensors_linear_dequant_parity() -> Result<()> {

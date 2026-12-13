@@ -94,7 +94,7 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
         None
     }
     /// Dynamic per-step eligibility check for CUDA decode graphs (e.g. hybrid recurrent/QSA
-    /// models such as Zen6 / Qwen4Moe NVFP4 skip group-close boundary steps).
+    /// models such as Zen 7 NVFP4 skip group-close boundary steps).
     #[cfg(feature = "cuda")]
     fn can_use_cuda_decode_graph(&self, _seqlen_offsets: &[usize]) -> bool {
         true
@@ -282,7 +282,7 @@ pub enum NormalLoaderType {
     Olmo,
     #[serde(rename = "mamba")]
     Mamba,
-    #[serde(rename = "zen6", alias = "zen7")]
+    #[serde(rename = "zen7", alias = "zen6")]
     Zen6,
 }
 
@@ -321,14 +321,13 @@ impl NormalLoaderType {
             "HunYuanDenseV1ForCausalLM" => Ok(Self::HunYuanDenseV1),
             "HunYuanMoEV1ForCausalLM" => Ok(Self::HunYuanMoEV1),
             "Qwen3NextForCausalLM" | "Zen4NextForCausalLM" => Ok(Self::Qwen3Next),
-            // Upstream and Zen-branded classes for zen6 / zen7 (Qwen3.8-Flash-Next / Qwen4-35B-A3B).
-            "Qwen4ExpForConditionalGeneration"
-            | "Qwen4MoeForConditionalGeneration"
-            | "Zen6ForCausalLM"
+            // Zen 7 and the classes of checkpoints published before it (see `crate::legacy`).
+            "Zen6ForCausalLM"
             | "Zen6ForConditionalGeneration"
             | "Zen7ForCausalLM"
             | "Zen7ForConditionalGeneration"
             | "Zen7MoeForConditionalGeneration" => Ok(Self::Zen6),
+            a if crate::legacy::is_architecture(a) => Ok(Self::Zen6),
             "MiniMaxM2ForCausalLM" => Ok(Self::MiniMaxM2),
             "GPT2LMHeadModel" => Ok(Self::GPT2),
             "FalconForCausalLM" | "RWForCausalLM" => Ok(Self::Falcon),
@@ -377,7 +376,7 @@ impl FromStr for NormalLoaderType {
             "olmo" => Ok(Self::Olmo),
             "mamba" => Ok(Self::Mamba),
             "zen6" | "zen7" => Ok(Self::Zen6),
-            a => Err(format!("Unknown architecture `{a}`. Possible architectures: `mistral`, `gemma`, `mixtral`, `llama`, `phi2`, `phi3`, `qwen2`, `gemma2`, `starcoder2`, `phi3.5moe`, `deepseekv2`, `deepseekv3`, `deepseekv32`, `deepseekv4`, `qwen3`, `glm4`, `glm4moelite`, `glm4moe`, `glm5moe`, `qwen3moe`, `smollm3`, `granitemoehybrid`, `gpt_oss`, `qwen3next`, `minimax_m2`, `gpt2`, `falcon`, `olmo`, `mamba`, `zen1`, `zen2`, `zen3`, `zen4`, `zen5`, `zen6`, `zen7`.")),
+            a => Err(format!("Unknown architecture `{a}`. Possible architectures: `mistral`, `gemma`, `mixtral`, `llama`, `phi2`, `phi3`, `qwen2`, `gemma2`, `starcoder2`, `phi3.5moe`, `deepseekv2`, `deepseekv3`, `deepseekv32`, `deepseekv4`, `qwen3`, `glm4`, `glm4moelite`, `glm4moe`, `glm5moe`, `qwen3moe`, `smollm3`, `granitemoehybrid`, `gpt_oss`, `qwen3next`, `minimax_m2`, `gpt2`, `falcon`, `olmo`, `mamba`, `zen1`, `zen2`, `zen3`, `zen4`, `zen5`, `zen7`.")),
         }
     }
 }
@@ -416,7 +415,7 @@ impl Display for NormalLoaderType {
             Self::Falcon => write!(f, "falcon"),
             Self::Olmo => write!(f, "olmo"),
             Self::Mamba => write!(f, "mamba"),
-            Self::Zen6 => write!(f, "zen6"),
+            Self::Zen6 => write!(f, "zen7"),
         }
     }
 }
@@ -6078,7 +6077,7 @@ impl Zen6Loader {
         let mut rest = 0usize;
         for e in crate::models::zen6::manifest(text)? {
             // When dense layers (self_attn, linear_attn, shared_expert) are listed in `ignore`
-            // (e.g. RadixArk & primitive-ai Qwen4-35B-A3B-NVFP4 keep dense layers in BF16 rather
+            // (e.g. third-party NVFP4 builds of the base keep dense layers in BF16 rather
             // than block-FP8), account for BF16 weight bytes and skip phantom weight_scale_inv.
             let module_path = e
                 .name

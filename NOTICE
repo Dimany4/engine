@@ -94,3 +94,21 @@ Hanzo Engine has diverged substantially from upstream mistral.rs:
     cache for cross-restart sessions and agent prefix reuse.
   - Sandboxed local code execution (hanzo-sandbox, hanzo-code-exec) for the
     agentic runtime.
+
+-------------------------------------------------------------------------------
+Zen 7 base architecture
+-------------------------------------------------------------------------------
+
+Zen 7 is built on the Qwen4-35B-A3B mixture-of-experts architecture, Copyright 2026
+Alibaba Cloud, licensed under the Apache License, Version 2.0. The weights, code files and
+configuration of Zen 7 releases have been modified by Hanzo AI, Inc. and Zoo Labs Foundation.
+Zen 7 is not endorsed by the original licensor.
+
+Checkpoints published before the Zen 7 standard carry the base architecture's own identifiers
+in `config.json`: `model_type` `qwen4_moe`, `architectures` `Qwen4MoeForConditionalGeneration`
+(and `qwen4_moe_text` / `qwen4_moe_vision` in the nested configs), and GGUF
+`general.architecture` `qwen4moe` or `qwen4exp`. They are interoperability identifiers, read by
+third-party loaders, and the engine accepts them (hanzo-engine/src/legacy.rs).
+
+The NVFP4 recipe follows the ModelOpt layout of RadixArk/Qwen4-35B-A3B-NVFP4 and
+primitive-ai/Qwen4-35B-A3B-NVFP4 (Apache-2.0).

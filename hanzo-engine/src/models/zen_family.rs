@@ -4,7 +4,7 @@
 //! so models from Zen 1 (Qwen2 / Qwen2-VL), Zen 2 (Qwen2.5 / Qwen2.5-VL), Zen 3 (Qwen3 / VL /
 //! Omni / ASR / TTS / Guard / Embedding / Musician), Zen 4 (Qwen3 / Qwen3-MoE / Qwen3-Next /
 //! GLM-4.7-Flash / DeepSeek-V3), Zen 5 (Qwen3-MoE / DeepSeek-V4 / Qwen3-VL / Omni), Zen 6
-//! (Qwen3.5 / Qwen4 LSA), and Zen 7 (Programmable Qwen4 + EngramEdit + MoDE) all execute
+//! (Qwen3.5 / Zen 7 LSA), and Zen 7 (Programmable Zen 7 + EngramEdit + MoDE) all execute
 //! natively without external runtimes.
 
 use crate::gguf::GGUFArchitecture;
@@ -24,9 +24,9 @@ pub enum ZenGeneration {
     Zen4,
     /// Zen 5 MoDE generation (Qwen3-MoE, DeepSeek-V4 Pro/Max/Ultra, Qwen3-VL Nano, Qwen3-Omni).
     Zen5,
-    /// Zen 6 Latent Sparse Attention generation (Qwen3.5 Nano/Flash & Qwen4-class hyper-connected PLE).
+    /// Zen 6 Latent Sparse Attention generation (Qwen3.5 Nano/Flash & Zen 7-class hyper-connected PLE).
     Zen6,
-    /// Zen 7 Programmable Intelligence generation (immutable Qwen4 + EngramEdit 3-gram overlays + MoDE).
+    /// Zen 7 Programmable Intelligence generation (immutable Zen 7 + EngramEdit 3-gram overlays + MoDE).
     Zen7,
 }
 
@@ -290,8 +290,14 @@ mod tests {
             ("Glm4MoeForCausalLM", NormalLoaderType::GLM4Moe),
             ("DeepseekV3ForCausalLM", NormalLoaderType::DeepSeekV3),
             ("DeepseekV4ForCausalLM", NormalLoaderType::DeepSeekV4),
-            ("Qwen4ExpForConditionalGeneration", NormalLoaderType::Zen6),
-            ("Qwen4MoeForConditionalGeneration", NormalLoaderType::Zen6),
+            (
+                crate::legacy::spellings::ARCHITECTURES[0],
+                NormalLoaderType::Zen6,
+            ),
+            (
+                crate::legacy::spellings::ARCHITECTURES[1],
+                NormalLoaderType::Zen6,
+            ),
             ("Zen7ForCausalLM", NormalLoaderType::Zen6),
             ("Zen7MoeForConditionalGeneration", NormalLoaderType::Zen6),
         ] {

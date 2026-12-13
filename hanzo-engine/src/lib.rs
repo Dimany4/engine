@@ -58,6 +58,7 @@ pub use video_input::{sample_frame_indices, smart_nframes, VideoInput, DEFAULT_S
 pub(crate) mod disk_kv_cache;
 mod embedding_models;
 mod kv_cache;
+mod legacy;
 pub use kv_cache::{
     active_hybrid_residency_policy, active_kv_phase_policy, evaluate_multiturn_hybrid_prefix_reuse,
     evaluate_phase_aware_kv_precision, hybrid_prefix_cache_enabled,
@@ -74,7 +75,7 @@ pub use kv_cache::{
 pub use models::compiled_graph::{
     compiled_graph_enabled, detect_hw_profile, dtype_to_quant_format,
     global_compiled_graph_runtime, set_compiled_graph_override, CompiledGraphRuntime,
-    CompiledRuntimeStats, PhysicalScratchArena, Qwen4MoeLayerSpec, ScratchArenaStats,
+    CompiledRuntimeStats, PhysicalScratchArena, ScratchArenaStats, Zen7MoeLayerSpec,
     ENV_HANZO_COMPILED_GRAPH,
 };
 pub mod license;
@@ -113,7 +114,7 @@ pub use models::quantized_zen6::ModelWeights as Zen6ModelWeights;
 pub use models::replay_gdn;
 pub use models::{zen5, zen7, zen_family};
 
-/// Load a Zen6/Zen7/Qwen4 GGUF model (optionally split across main + PLE GGUF files) with an
+/// Load a Zen 7 GGUF model (optionally split across main + PLE GGUF files) with an
 /// eager single-slot hybrid cache for offline Stage-1/Stage-2 programmable memory compilation.
 pub fn load_zen6_gguf_for_compile(
     gguf_paths: &[std::path::PathBuf],

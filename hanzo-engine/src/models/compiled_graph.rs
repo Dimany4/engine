@@ -1,8 +1,8 @@
 //! Production Compiled Graph Runtime bridging `hanzo_kernel::compiler::GraphCompiler`
-//! to live Qwen4 / Zen 7 model execution in `hanzo-engine`.
+//! to live Zen 7 model execution in `hanzo-engine`.
 //!
 //! Connects:
-//! 1. **SHA-256 Collision-Verified Plan Cache (`GraphCompiler`)**: Compiles live Qwen4/Zen7
+//! 1. **SHA-256 Collision-Verified Plan Cache (`GraphCompiler`)**: Compiles live Zen 7
 //!    layer IR (shapes, quantization formats, hardware profile, driver caps, MVCC `overlay_rev`,
 //!    and transactional speculative state-effect contracts) into immutable [`CompiledPlan`]s.
 //! 2. **Physical Reusable Scratch Buffer Arena (`PhysicalScratchArena`)**: Allocates a single
@@ -218,9 +218,9 @@ impl PhysicalScratchArena {
     }
 }
 
-/// Live Qwen4 / Zen 7 MoE layer descriptor lowered into [`GraphIr`] for compilation.
+/// Live Zen 7 MoE layer descriptor lowered into [`GraphIr`] for compilation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Qwen4MoeLayerSpec {
+pub struct Zen7MoeLayerSpec {
     pub num_tokens: usize,
     pub hidden_dim: usize,
     pub inter_dim: usize,
@@ -238,7 +238,7 @@ pub struct Qwen4MoeLayerSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct FastMoePlanKey {
     device: DeviceLocation,
-    spec: Qwen4MoeLayerSpec,
+    spec: Zen7MoeLayerSpec,
 }
 
 /// Combined live telemetry from [`CompiledGraphRuntime`].
@@ -272,16 +272,16 @@ impl CompiledGraphRuntime {
         Self::default()
     }
 
-    /// Zero-allocation steady-state lookup for a compiled Qwen4 / Zen 7 MoE layer plan.
+    /// Zero-allocation steady-state lookup for a compiled Zen 7 MoE layer plan.
     ///
     /// On cache hit (shared `RwLock` read), avoids rebuilding `GraphIr`, avoids heap `String`
     /// allocations, and avoids re-running SHA-256 on every layer/token. On first encounter of a
     /// `(device, spec)` tuple, compiles through the full SHA-256 collision-verified
     /// [`GraphCompiler`] pipeline and caches the immutable [`Arc<CompiledPlan>`].
-    pub fn fast_compile_qwen4_moe_layer(
+    pub fn fast_compile_zen7_moe_layer(
         &self,
         device: &Device,
-        spec: &Qwen4MoeLayerSpec,
+        spec: &Zen7MoeLayerSpec,
     ) -> std::result::Result<(Arc<CompiledPlan>, bool), CompileError> {
         let key = FastMoePlanKey {
             device: device.location(),
@@ -293,7 +293,7 @@ impl CompiledGraphRuntime {
                 return Ok((Arc::clone(plan), true));
             }
         }
-        let (plan, hit) = self.compile_qwen4_moe_layer(device, spec)?;
+        let (plan, hit) = self.compile_zen7_moe_layer(device, spec)?;
         let arc = Arc::new(plan);
         if let Ok(mut cache) = self.fast_moe_cache.write() {
             // Bound fast-cache growth for arbitrary prefill lengths while keeping all steady-state
@@ -313,11 +313,11 @@ impl CompiledGraphRuntime {
         self.moe_dispatches.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Build and compile the [`CompiledPlan`] for a live Qwen4 / Zen 7 MoE layer.
-    pub fn compile_qwen4_moe_layer(
+    /// Build and compile the [`CompiledPlan`] for a live Zen 7 MoE layer.
+    pub fn compile_zen7_moe_layer(
         &self,
         device: &Device,
-        spec: &Qwen4MoeLayerSpec,
+        spec: &Zen7MoeLayerSpec,
     ) -> std::result::Result<(CompiledPlan, bool), CompileError> {
         let (hw, driver_tag) = detect_hw_profile(device);
         let act_fmt = dtype_to_quant_format(spec.act_dtype);
@@ -470,7 +470,7 @@ impl CompiledGraphRuntime {
     /// Build and compile an attention/hybrid-state layer plan to obtain the hardware-specialized
     /// Split-KV factor and enforce fail-closed speculative state-effect verification.
     #[allow(clippy::too_many_arguments)]
-    pub fn compile_qwen4_attention_layer(
+    pub fn compile_zen7_attention_layer(
         &self,
         device: &Device,
         num_tokens: usize,
@@ -606,7 +606,7 @@ impl CompiledGraphRuntime {
 
 static GLOBAL_COMPILED_RUNTIME: OnceLock<CompiledGraphRuntime> = OnceLock::new();
 
-/// Process-wide compiled graph runtime shared across Qwen4 / Zen 7 layers.
+/// Process-wide compiled graph runtime shared across Zen 7 layers.
 pub fn global_compiled_graph_runtime() -> &'static CompiledGraphRuntime {
     GLOBAL_COMPILED_RUNTIME.get_or_init(CompiledGraphRuntime::new)
 }
@@ -619,7 +619,7 @@ mod tests {
     fn compiled_graph_runtime_plans_fuses_and_reuses_physical_scratch_arena() -> Result<()> {
         let rt = CompiledGraphRuntime::new();
         let dev = Device::Cpu;
-        let decode_spec = Qwen4MoeLayerSpec {
+        let decode_spec = Zen7MoeLayerSpec {
             num_tokens: 1,
             hidden_dim: 2048,
             inter_dim: 512,
@@ -638,7 +638,7 @@ mod tests {
         };
 
         // 1. First decode compile is a miss; fuses Gate+Up+SwiGLU and Down+Combine (6 -> 3 ops)
-        let (plan1, hit1) = rt.compile_qwen4_moe_layer(&dev, &decode_spec).unwrap();
+        let (plan1, hit1) = rt.compile_zen7_moe_layer(&dev, &decode_spec).unwrap();
         assert!(!hit1);
         assert_eq!(plan1.original_op_count, 6);
         assert_eq!(plan1.fused_op_count, 3);
@@ -647,7 +647,7 @@ mod tests {
 
         // 2. Simulate 48 layers of steady-state decode: 1 physical alloc, 47 zero-alloc reuses!
         for _ in 0..48 {
-            let (p, _) = rt.compile_qwen4_moe_layer(&dev, &decode_spec).unwrap();
+            let (p, _) = rt.compile_zen7_moe_layer(&dev, &decode_spec).unwrap();
             let view = rt.record_moe_execution(&dev, DType::BF16, &p)?;
             assert!(view.elem_count() > 0);
         }
@@ -661,11 +661,11 @@ mod tests {
         assert!(st.scratch.measured_reduction_ratio() >= 0.70);
 
         // 3. Prefill (T=32) compiles CSR-grouped BM=4 schedule with Down separated from Combine
-        let prefill_spec = Qwen4MoeLayerSpec {
+        let prefill_spec = Zen7MoeLayerSpec {
             num_tokens: 32,
             ..decode_spec
         };
-        let (pf_plan, pf_hit) = rt.compile_qwen4_moe_layer(&dev, &prefill_spec).unwrap();
+        let (pf_plan, pf_hit) = rt.compile_zen7_moe_layer(&dev, &prefill_spec).unwrap();
         assert!(!pf_hit);
         assert!(!CompiledGraphRuntime::uses_fused_down_combine(&pf_plan));
         assert!(matches!(
@@ -675,14 +675,14 @@ mod tests {
 
         // 4. Speculative attention verification fails closed without checkpoint, passes with it
         let err = rt
-            .compile_qwen4_attention_layer(&dev, 8, 16_384, 128, 8, DType::BF16, 1, true, false)
+            .compile_zen7_attention_layer(&dev, 8, 16_384, 128, 8, DType::BF16, 1, true, false)
             .unwrap_err();
         assert!(matches!(
             err,
             CompileError::UncheckpointedSpeculativeMutation(StateKind::KvPages)
         ));
         let (attn_plan, _) = rt
-            .compile_qwen4_attention_layer(&dev, 8, 16_384, 128, 8, DType::BF16, 1, true, true)
+            .compile_zen7_attention_layer(&dev, 8, 16_384, 128, 8, DType::BF16, 1, true, true)
             .unwrap();
         assert!(attn_plan.steps.iter().any(|s| s.split_kv.is_some()));
         assert_eq!(rt.stats().speculative_verify_rejections, 1);
@@ -693,7 +693,7 @@ mod tests {
     fn fast_moe_plan_cache_serves_steady_state_without_recompilation() -> Result<()> {
         let rt = CompiledGraphRuntime::new();
         let dev = Device::Cpu;
-        let spec = Qwen4MoeLayerSpec {
+        let spec = Zen7MoeLayerSpec {
             num_tokens: 1,
             hidden_dim: 2048,
             inter_dim: 512,
@@ -708,10 +708,10 @@ mod tests {
             checkpointed: false,
         };
 
-        let (p0, hit0) = rt.fast_compile_qwen4_moe_layer(&dev, &spec).unwrap();
+        let (p0, hit0) = rt.fast_compile_zen7_moe_layer(&dev, &spec).unwrap();
         assert!(!hit0);
         for _ in 0..40 {
-            let (p, hit) = rt.fast_compile_qwen4_moe_layer(&dev, &spec).unwrap();
+            let (p, hit) = rt.fast_compile_zen7_moe_layer(&dev, &spec).unwrap();
             assert!(hit);
             assert!(Arc::ptr_eq(&p0, &p));
             rt.record_gguf_moe_dispatch();

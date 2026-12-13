@@ -2,7 +2,7 @@
 """Zen7 Semantic Memory Bank Compiler (P1 End-to-End Qualification).
 
 Compiles a revision-pinned private factual corpus into a validated `.hmem` bank
-by capturing real Qwen4/Zen7 token embeddings and PLE base rows from the immutable
+by capturing real Zen 7 token embeddings and PLE base rows from the immutable
 GGUF checkpoints and solving coupled gate-aware edits:
   1. Per-stream gate-opening sparse row deltas ΔE_j(k) using exact `blk.1.ple_key`
      and `blk.1.ple_norm_{key,query}` (matching `ngram.rs:932-947`).
@@ -45,7 +45,7 @@ DEFAULT_BACKBONE = Path("/data/models/zen7-35b-a3b/Zen7-35B-A3B-Q4_K_M.gguf")
 DEFAULT_PLE = Path("/data/models/zen7-35b-a3b/Zen7-35B-A3B-PLE-Q8_0.gguf")
 DEFAULT_TOKENIZER = Path("/data/models/zen7-35b-a3b/tokenizer.json")
 
-# Small, revision-pinned private factual corpus (novel entities stock Qwen4/Zen7 cannot know),
+# Small, revision-pinned private factual corpus (novel entities stock Zen 7 cannot know),
 # each paired with held-out paraphrases + unrelated factual controls for preservation testing.
 PRIVATE_CORPUS: dict[str, Any] = {
     "corpus_id": "zen7-private-facts-v1",

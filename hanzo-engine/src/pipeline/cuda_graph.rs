@@ -530,7 +530,7 @@ pub(crate) fn cuda_decode_graphs_enabled() -> bool {
     crate::perf_flags::cuda_graphs_enabled()
 }
 
-/// Explicit opt-in gate for `Model::Zen6` (Qwen4 / Zen 7) GGUF CUDA decode graphs.
+/// Explicit opt-in gate for `Model::Zen6` (Zen 7) GGUF CUDA decode graphs.
 /// Kept off by default (`ENGINE_ZEN6_CUDA_GRAPHS=1`) until hardware qualification passes.
 pub(crate) fn zen6_cuda_decode_graphs_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

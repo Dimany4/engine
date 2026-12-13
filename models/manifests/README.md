@@ -28,7 +28,7 @@ names, other copies are reported as `shadowed_copies`. Tensor classes: `routed_e
 
 What the manifests establish about the public checkpoints:
 
-- `zen7-35b-a3b-bf16` differs from `qwen4-35b-a3b-bf16` in exactly 76 tensors, all dense, all in
+- `zen7-35b-a3b-bf16` differs from `base-35b-a3b-bf16` in exactly 76 tensors, all dense, all in
   layers 24 to 39. 29 of 33 shards are byte-identical; the other four are repacked and were
   compared tensor by tensor (1243 tensors, 1167 identical). PLE tables, routed experts, vision
   and MTP tensors are identical.

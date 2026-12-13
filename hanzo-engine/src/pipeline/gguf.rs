@@ -3092,7 +3092,7 @@ impl Pipeline for GGUFPipeline {
                     }
                     _ => {
                         hanzo_ml::bail!(
-                            "DFlash 2 reads the target's layer hiddens and decodes through its embedding and output head; among GGUF models only Qwen3.5 and Zen6 (Qwen4) lend them."
+                            "DFlash 2 reads the target's layer hiddens and decodes through its embedding and output head; among GGUF models only Qwen3.5 and Zen 7 lend them."
                         );
                     }
                 };

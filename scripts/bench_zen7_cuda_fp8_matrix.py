@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible 4-mode benchmark matrix for Zen 7 / Qwen4 (Issue #63).
+"""Reproducible 4-mode benchmark matrix for Zen 7 (Issue #63).
 
 Modes (CUDA / DGX qualification):
   1. baseline             : ENGINE_CUDA_GRAPHS=0, ENGINE_ZEN6_CUDA_GRAPHS=0, KV=bf16
@@ -7,7 +7,7 @@ Modes (CUDA / DGX qualification):
   3. fp8_kv               : ENGINE_CUDA_GRAPHS=0, ENGINE_ZEN6_CUDA_GRAPHS=0, KV=f8e4m3
   4. cuda_graphs_fp8_kv   : ENGINE_CUDA_GRAPHS=1, ENGINE_ZEN6_CUDA_GRAPHS=1, KV=f8e4m3
 
-Also supports `--endpoint http://127.0.0.1:36900 --model Qwen4-35B-A3B-3bit-text`
+Also supports `--endpoint http://127.0.0.1:36900 --model Zen7-35B-A3B-3bit-text`
 to benchmark an already-running local Metal or CUDA server (prefill, decode,
 TTFT, ITL, RSS memory, 3/3 quality check, and 2-turn tool-call replay).
 """
@@ -227,7 +227,7 @@ def run_probe(base_url, model, pid=None):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Zen 7 / Qwen4 4-mode CUDA + FP8 KV / Metal benchmark")
+    ap = argparse.ArgumentParser(description="Zen 7 4-mode CUDA + FP8 KV / Metal benchmark")
     ap.add_argument("--endpoint", help="Existing OpenAI-compatible endpoint (e.g. http://127.0.0.1:36900)")
     ap.add_argument("--binary", default="hanzo-engine", help="Path to hanzo-engine binary for 4-mode launch")
     ap.add_argument("--model", required=True, help="Model ID or GGUF path")

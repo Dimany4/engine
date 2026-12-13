@@ -777,10 +777,10 @@ pub fn fused_gdn_gating_neg_exp_metal(
     Ok((beta_out, g_out))
 }
 
-/// Whether to route Qwen4 / Zen6 fused Metal ops through the `hanzo-kernel` DSL lowered MSL
+/// Whether to route Zen 7 fused Metal ops through the `hanzo-kernel` DSL lowered MSL
 /// artifacts (`hanzo-ml/src/metal/dsl/*.metal`) instead of the hand-tuned `gdn.metal` peak path.
 /// Per `hanzo-kernel`'s perf-gated migration policy, the hand-tuned peak path stays default on
-/// Metal (73.9 vs 71.8 tok/s on M4 Max Qwen4-35B-A3B); set `HANZO_ZEN6_DSL=1` to force the
+/// Metal (73.9 vs 71.8 tok/s on M4 Max Zen 7 35B-A3B); set `HANZO_ZEN6_DSL=1` to force the
 /// 100% DSL-lowered Zen6 path on Metal (all 22 Zen6 MSL artifacts remain committed & verified).
 #[cfg(feature = "metal")]
 fn use_zen6_dsl() -> bool {

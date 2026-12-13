@@ -1,12 +1,12 @@
-//! Native Qwen4-35B-A3B (`qwen4_moe` / `zen6`) inference benchmark for Hanzo Engine.
+//! Native Zen 7 35B-A3B inference benchmark for Hanzo Engine.
 //!
-//! Works with both MLX AFQ safetensors checkpoints (e.g. `mlx-community/Qwen4-35B-A3B-3bit-text`,
-//! `4bit-text`, `oQ4e-mtp`) and GGUF checkpoints (`qwen4exp`).
+//! Works with both MLX AFQ safetensors checkpoints (e.g. `a 3-bit MLX checkpoint`,
+//! `4bit-text`, `oQ4e-mtp`) and GGUF checkpoints.
 //!
 //! Usage:
 //! ```bash
 //! METAL_COMPUTE_PER_BUFFER=1000 cargo run --release -p hanzo-cli --features metal \
-//!   --example qwen4_moe -- ~/.hanzo/models/Qwen4-35B-A3B-3bit-text
+//!   --example zen7_moe -- ~/.hanzo/models/Zen7-35B-A3B-3bit-text
 //! ```
 
 use std::path::PathBuf;
@@ -164,17 +164,17 @@ async fn run_prompt(
 async fn main() -> Result<()> {
     let model = std::env::args()
         .nth(1)
-        .or_else(|| std::env::var("QWEN4_BENCH_MODEL").ok())
+        .or_else(|| std::env::var("ZEN7_BENCH_MODEL").ok())
         .unwrap_or_else(|| {
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            format!("{home}/.hanzo/models/Qwen4-35B-A3B-3bit-text")
+            format!("{home}/.hanzo/models/Zen7-35B-A3B-3bit-text")
         });
-    let max_tokens: usize = std::env::var("QWEN4_MAX_TOKENS")
+    let max_tokens: usize = std::env::var("ZEN7_MAX_TOKENS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(128);
 
-    eprintln!("[qwen4_moe] loading {model} ...");
+    eprintln!("[zen7_moe] loading {model} ...");
     let t_load = Instant::now();
     let state = ServerBuilder::new()
         .with_model(build_model_selected(&model))
@@ -183,11 +183,11 @@ async fn main() -> Result<()> {
         .build()
         .await?;
     let load_sec = t_load.elapsed().as_secs_f64();
-    eprintln!("[qwen4_moe] loaded in {load_sec:.2}s");
+    eprintln!("[zen7_moe] loaded in {load_sec:.2}s");
 
     let long_ctx = format!(
         "{}Summarize in one sentence what architectural features are listed above.",
-        "The Qwen4-35B-A3B hybrid MoE architecture combines 3:1 Gated DeltaNet linear attention with Qwen Sparse Attention, Hyper-Connections, and Per-Layer N-gram Embeddings. "
+        "The Zen 7 hybrid MoE architecture combines 3:1 Gated DeltaNet linear attention with Qwen Sparse Attention, Hyper-Connections, and Per-Layer N-gram Embeddings. "
             .repeat(25)
     );
     let cases = [
@@ -206,7 +206,7 @@ async fn main() -> Result<()> {
     for (label, prompt) in cases {
         let r = run_prompt(&state, label, prompt, max_tokens).await?;
         eprintln!(
-            "[qwen4_moe] {:20} prompt={:4} tok @ {:6.1} t/s | decode={:3} tok @ {:5.1} t/s | wall={:.2}s",
+            "[zen7_moe] {:20} prompt={:4} tok @ {:6.1} t/s | decode={:3} tok @ {:5.1} t/s | wall={:.2}s",
             r.label,
             r.prompt_tokens,
             r.prompt_tok_per_sec,

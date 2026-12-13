@@ -685,7 +685,7 @@ impl QuantizedConfig {
                     return Some(ModuleQuantScheme::Unquantized);
                 }
                 let entry = recipe_entry(quantized_layers, module_path).or_else(|| {
-                    // ModelOpt checkpoints (e.g. Qwen4-35B-A3B-NVFP4) often key parent containers
+                    // ModelOpt checkpoints (e.g. Zen 7 NVFP4) often key parent containers
                     // like `model.language_model.layers.0.mlp.experts` rather than individual
                     // expert projections `...experts.0.gate_proj`.
                     quantized_layers
@@ -2503,8 +2503,8 @@ mod afq_recipe_tests {
     }
 
     #[test]
-    fn compressed_tensors_and_modelopt_qwen4_configs_parse_and_route() {
-        // Exact quantization_config from RadixArk/Qwen4-35B-A3B-NVFP4 (ModelOpt)
+    fn compressed_tensors_and_modelopt_zen7_configs_parse_and_route() {
+        // Exact quantization_config of a ModelOpt NVFP4 build
         let radix_modelopt = r#"{
             "quant_method": "modelopt",
             "quant_algo": "MIXED_PRECISION",
@@ -2533,7 +2533,7 @@ mod afq_recipe_tests {
             ]
         }"#;
 
-        // Exact quantization_config from primitive-ai/Qwen4-35B-A3B-NVFP4 (compressed-tensors)
+        // Exact quantization_config of a compressed-tensors NVFP4 build
         let primitive_ct = r#"{
             "quant_method": "compressed-tensors",
             "format": "nvfp4-pack-quantized",
@@ -2638,7 +2638,7 @@ mod afq_recipe_tests {
         assert_eq!(radix.pack_factor(DType::BF16), 4);
         assert_eq!(prim.pack_factor(DType::BF16), 4);
 
-        // Both Qwen4 configs must route routed MoE experts to NVFP4 (group_size=16)
+        // Both configs must route routed MoE experts to NVFP4 (group_size=16)
         for cfg in [&radix, &prim] {
             for path in [
                 "model.language_model.layers.0.mlp.experts.0.gate_proj",

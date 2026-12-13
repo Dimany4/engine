@@ -1,7 +1,7 @@
 //! Native Stage-1 + Stage-2 Zen7 Semantic Memory Bank Compiler & Live 40-Layer Evaluator.
 //!
 //! Compiles a revision-pinned private factual corpus into a `.hmem` programmable memory bank
-//! directly against the immutable served Zen7/Qwen4 GGUF model:
+//! directly against the immutable served Zen 7 GGUF model:
 //!   - Stage 0: Captures exact live Layer-0 4-stream hidden states (`capture_ple_layer_input`)
 //!              and solves per-stream PLE gate-opening sparse row deltas `ΔE_j(k)` (`RowQuant::Int8`).
 //!   - Stage 1: Optimizes each fact's 2048-dim Layer-1 PLE target value `v_i^*` directly through
@@ -537,7 +537,7 @@ fn main() -> Result<()> {
     if let Some(ref p) = args.ple_gguf {
         gguf_paths.push(p.clone());
     }
-    println!("[load] Loading Zen7/Qwen4 GGUF onto {:?}...", dev);
+    println!("[load] Loading Zen 7 GGUF onto {:?}...", dev);
     let model = load_zen6_gguf_for_compile(&gguf_paths, &dev, dtype)?;
     let overlay = model
         .memory_overlay()

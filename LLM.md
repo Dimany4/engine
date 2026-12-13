@@ -428,11 +428,10 @@ Avoid returning TODOs.
 
 ## zen6 (Qwen3.8-Flash-Next) — native and GGUF
 
-- **The name is zen6** (upstream: `qwen4_exp`): module, loader, `--arch zen6`, GGUF arch,
-  fixtures, scripts. Upstream spellings are read in two places and never written:
-  `Qwen4ExpForConditionalGeneration` in `NormalLoaderType::from_causal_lm_name`, and GGUF
-  `general.architecture = qwen4exp`, a parse alias on `GGUFArchitecture::Zen6` whose `qwen4exp.*`
-  keys `Content::from_readers` moves under `zen6.*`.
+- **The public name is zen7** (`docs/zen7.md`): `NormalLoaderType::Zen6` prints and parses as `zen7`
+  (`zen6` is still read). Checkpoints published before the standard are matched in one place,
+  `hanzo-engine/src/legacy.rs`, on load only, and never printed. GGUF files of either spelling
+  have their keys moved by `Content::from_readers` under the internal `zen6.*` prefix.
 - **Two doors, one model.** The native safetensors checkpoint (`Zen6Loader`,
   `pipeline/loaders/normal_loaders.rs`) and the same tower quantized upstream to GGUF
   (`pipeline/gguf.rs`) both reach `models/quantized_zen6::ModelWeights`, which is the ONLY place the
@@ -977,7 +976,7 @@ path -> provably lossless (greedy byte-identical on/off). Auto-gates: drafts onl
   -> throughput ~= 1+accepted). Same regime law as the EAGLE/MTP note ("stream weights ONCE for all K").
 
 ## zen6 MTP head (`models/quantized_zen6_mtp.rs`)
-- The head is the MTP GGUF published beside the model (`mtp-Qwen3.8-Flash-Next-{shared-,}Q8_0.gguf`, arch `qwen4exp`, read as zen6,
+- The head is the MTP GGUF published beside the model (`mtp-Qwen3.8-Flash-Next-{shared-,}Q8_0.gguf`, read as zen6,
   `block_count` 49, `nextn_predict_layers` 1). One attention+MoE block at `blk.48`, behind the same
   4-stream hyper-connections as the trunk. Entry: `eh_proj [enorm(embed(x_{t+1})) | hnorm_s(h_t,s)]`
   **per stream**, where `h` is the trunk's wide streams before the output mixer. Exit: its own mixer
@@ -1613,7 +1612,7 @@ Every response strictly separates `inference`, advisory `recommendation`
 A Zen 7 NVFP4 is built from BF16 by our own code, CPU only, one tensor at a time (bounded memory,
 one source shard on disk at a time). The layout is the ModelOpt one the loader already reads.
 
-- **Recipe** (what RadixArk's ModelOpt 0.48.0 `MIXED_PRECISION` PTQ of the Qwen4 MoE contains):
+- **Recipe** (what a ModelOpt 0.48.0 `MIXED_PRECISION` PTQ of the base MoE contains):
   routed experts only, per expert `{gate,up,down}_proj.{weight U8 [n,k/2], weight_scale E4M3
   [n,k/16], weight_scale_2 F32, input_scale F32}`; the layer-1 n-gram table per-tensor E4M3 under
   one F32 `weight_scale[1]`; everything else (attention, GDN, shared experts, routers, hyper-

@@ -243,7 +243,7 @@ impl PleResidencyTier {
     }
 }
 
-/// Unified per-surface residency & compression policy for Qwen4 / Zen 7 hybrid architectures:
+/// Unified per-surface residency & compression policy for Zen 7 hybrid architectures:
 /// - Attention KV pages follow [`KvPhasePolicy`] (BF16 prefill, FP8 E4M3 decode above threshold).
 /// - GDN recurrent + Conv1D state obey [`RecurrentPrecisionFloor`] (>= BF16 / default FP32).
 /// - PLE / N-gram tables obey [`PleResidencyTier`] (GPU-hot vs pinned host + GPU MVCC overlay).
@@ -2768,7 +2768,7 @@ mod tests {
             repetitions: 1,
         };
         let tokens: Vec<u32> = (100..124).collect();
-        let prov_none = CacheProvenance::new(Some("tenant-a"), "qwen4-35b", None);
+        let prov_none = CacheProvenance::new(Some("tenant-a"), "zen7-35b", None);
         let prov_rev1 = prov_none.clone().with_overlay_rev(1);
         let prov_rev2 = prov_none.clone().with_overlay_rev(2);
         assert_ne!(prov_none.isolation_digest(), prov_rev1.isolation_digest());
@@ -2833,7 +2833,7 @@ mod tests {
             DType::BF16
         );
 
-        // Representative Qwen4-35B-A3B 32K context + 2 GiB PLE base table + 16 MiB GPU MVCC overlay
+        // Representative Zen 7 35B-A3B 32K context + 2 GiB PLE base table + 16 MiB GPU MVCC overlay
         let dims = HybridBudgetDims {
             context_len: 32_768,
             kv_layers: 10,
