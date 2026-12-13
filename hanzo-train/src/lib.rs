@@ -17,6 +17,7 @@ pub mod distill;
 pub mod loader;
 pub mod lora;
 pub mod loss;
+pub mod merge;
 pub mod model;
 pub mod run;
 pub mod save;

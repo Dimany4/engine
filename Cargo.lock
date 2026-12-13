@@ -3256,9 +3256,11 @@ dependencies = [
  "minijinja-contrib",
  "qrcode",
  "regex",
+ "reqwest 0.13.4",
  "rustyline",
  "serde",
  "serde_json",
+ "tempfile",
  "tokenizers 0.21.4",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
@@ -3862,6 +3864,7 @@ name = "hanzo-train"
 version = "1.7.109"
 dependencies = [
  "anyhow",
+ "blake3",
  "hanzo-ml",
  "hanzo-nn",
  "hf-hub",

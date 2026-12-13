@@ -153,6 +153,56 @@ pub enum Command {
         emit_config: Option<PathBuf>,
     },
 
+    /// Check a served model against written behaviour cases
+    Eval {
+        /// Base URL of an OpenAI-compatible server.
+        #[arg(long)]
+        url: String,
+
+        /// Model name to request.
+        #[arg(long)]
+        model: String,
+
+        /// Cases: JSONL of {"kind","q","need","never","ignore","test":[[call,value]]}.
+        #[arg(long)]
+        cases: PathBuf,
+
+        /// Where to write one verdict per case.
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Token budget for each reply.
+        #[arg(long, default_value_t = 700)]
+        max_tokens: usize,
+
+        /// Sampling seed sent with each request.
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+    },
+
+    /// Merge a LoRA adapter into a GGUF, keeping each tensor's quantized type
+    Merge {
+        /// GGUF to merge into.
+        #[arg(long)]
+        gguf: PathBuf,
+
+        /// Local safetensors checkpoint the GGUF was converted from.
+        #[arg(long)]
+        base: PathBuf,
+
+        /// Adapter directory (PEFT or MLX layout).
+        #[arg(long)]
+        adapter: PathBuf,
+
+        /// Output GGUF. Must not exist.
+        #[arg(long)]
+        out: PathBuf,
+
+        /// Record the base's hashes for tensors `<gguf>.base.json` does not hold yet.
+        #[arg(long)]
+        bind: bool,
+    },
+
     /// LoRA fine-tune a model on {"prompt","completion"} JSONL (native, Tinker-shaped)
     Train {
         /// Base model: a Hugging Face repo id or a local directory.
