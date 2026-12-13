@@ -1091,7 +1091,13 @@ impl Loader for GGUFLoader {
                 GGUFArchitecture::Qwen35 | GGUFArchitecture::Qwen35MoE => {
                     Model::Qwen35(QQwen35::try_from(model_config)?)
                 }
-                GGUFArchitecture::Zen6 => Model::Zen6(QZen6::try_from(model_config)?),
+                GGUFArchitecture::Zen6 => {
+                    let mut m = QZen6::try_from(model_config)?;
+                    if let Some(dir) = weight_filenames.first().and_then(|p| p.parent()) {
+                        m.attach_loop_from_dir(dir)?;
+                    }
+                    Model::Zen6(m)
+                }
                 GGUFArchitecture::Deepseek2 | GGUFArchitecture::GlmDsa => {
                     Model::Deepseek2(QDeepSeek2::try_from(model_config)?)
                 }
@@ -1121,7 +1127,14 @@ impl Loader for GGUFLoader {
         }
 
         let (cache_config, cache_engine) = if let Some(paged_attn_config) = paged_attn_config {
-            let model_config: &dyn ModelConfigLike = &model_config_metadata;
+            let (model_config, cache_layer_devices): (&dyn ModelConfigLike, Vec<Option<Device>>) =
+                match &model {
+                    Model::Zen6(m) if m.paged_meta().is_some() => (
+                        m.paged_meta().expect("checked"),
+                        m.expand_layer_devices(&layer_devices),
+                    ),
+                    _ => (&model_config_metadata, layer_devices),
+                };
             let cache_config = calculate_cache_config(
                 paged_attn_config.mem_gpu,
                 paged_attn_config.block_size,
@@ -1129,7 +1142,7 @@ impl Loader for GGUFLoader {
                 paged_attn_config.cache_type,
                 model_config,
                 device,
-                &layer_devices,
+                &cache_layer_devices,
                 silent,
                 None,
                 max_kv_tokens,
@@ -1139,7 +1152,7 @@ impl Loader for GGUFLoader {
                 &cache_config,
                 internal_dtype,
                 device,
-                layer_devices,
+                cache_layer_devices,
             )?;
             (Some(cache_config), Some(cache_engine))
         } else {
@@ -2762,7 +2775,7 @@ impl Pipeline for GGUFPipeline {
             flash_meta_full,
             memory_snapshots,
             memory_scopes,
-            passes: _,
+            passes,
         } = *inputs.downcast().expect("Downcast failed.");
         #[cfg(any(feature = "cuda", feature = "rocm"))]
         let graph_pinned_snapshot = if memory_snapshots.len() == 1 {
@@ -2970,7 +2983,7 @@ impl Pipeline for GGUFPipeline {
                 paged_attn_meta,
                 &memory_scopes,
                 &memory_snapshots,
-                &[],
+                &passes,
             )?,
             Model::Qwen3Next(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
@@ -3017,6 +3030,13 @@ impl Pipeline for GGUFPipeline {
     fn indexer_budget(&self) -> Option<usize> {
         match self.model {
             Model::Zen6(ref model) => Some(model.indexer_budget),
+            _ => None,
+        }
+    }
+
+    fn recurrence(&self) -> Option<crate::recurrence::Limits> {
+        match self.model {
+            Model::Zen6(ref model) => model.recurrence_limits(),
             _ => None,
         }
     }

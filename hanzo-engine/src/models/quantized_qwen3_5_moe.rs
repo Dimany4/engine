@@ -3388,6 +3388,7 @@ impl DecoderLayer {
 // ===================== Config extraction =====================
 
 #[allow(dead_code)]
+#[derive(Clone)]
 pub(crate) struct PropsGGUF {
     pub(crate) head_count: usize,
     pub(crate) head_count_kv: usize,

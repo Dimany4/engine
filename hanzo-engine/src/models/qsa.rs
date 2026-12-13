@@ -187,6 +187,11 @@ impl Config {
         self.ratio
     }
 
+    /// Width of each indexer query/key head.
+    pub(crate) fn dim(&self) -> usize {
+        self.dim
+    }
+
     /// Groups a query at `p` sees: those complete by `p`, `(p + 1) / ratio`.
     fn visible(&self, p: usize) -> usize {
         (p + 1) / self.ratio

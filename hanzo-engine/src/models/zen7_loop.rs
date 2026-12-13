@@ -103,7 +103,12 @@ pub(crate) struct Zen7Loop {
 }
 
 /// What the file must hold: tensor name (without the prefix of the file) -> dtype and shape.
-fn manifest(cfg: &LoopConfig, shape: &Shape, entry_rank: usize, mix_rank: usize) -> BTreeMap<String, (safetensors::Dtype, Vec<usize>)> {
+fn manifest(
+    cfg: &LoopConfig,
+    shape: &Shape,
+    entry_rank: usize,
+    mix_rank: usize,
+) -> BTreeMap<String, (safetensors::Dtype, Vec<usize>)> {
     use safetensors::Dtype::{BF16, F32};
     let (n, h) = (shape.streams, shape.hidden);
     let nh = n * h;
@@ -114,12 +119,20 @@ fn manifest(cfg: &LoopConfig, shape: &Shape, entry_rank: usize, mix_rank: usize)
     put(
         format!("{PREFIX}pass_bias"),
         F32,
-        vec![cfg.num_passes - 1, cfg.core_end - cfg.core_start, shape.experts],
+        vec![
+            cfg.num_passes - 1,
+            cfg.core_end - cfg.core_start,
+            shape.experts,
+        ],
     );
     let oc = |k: &str| format!("{OPEN_CHANNEL}{k}");
     put(oc("workspace_entry.norm_a.weight"), F32, vec![n, h]);
     put(oc("workspace_entry.norm_s.weight"), F32, vec![n, h]);
-    put(oc("workspace_entry.entry_a_t"), BF16, vec![2 * nh, entry_rank]);
+    put(
+        oc("workspace_entry.entry_a_t"),
+        BF16,
+        vec![2 * nh, entry_rank],
+    );
     put(oc("workspace_entry.entry_b_t"), BF16, vec![entry_rank, nh]);
     for l in &cfg.mixer_layers {
         put(oc(&format!("mixer.{l}.norm.weight")), F32, vec![n, h]);
@@ -128,10 +141,19 @@ fn manifest(cfg: &LoopConfig, shape: &Shape, entry_rank: usize, mix_rank: usize)
     }
     for p in 1..cfg.num_passes {
         for g in ["gs_tanh", "gm", "gm_tanh"] {
-            put(oc(&format!("pass.{p}.workspace_entry.{g}")), F32, vec![n, h]);
+            put(
+                oc(&format!("pass.{p}.workspace_entry.{g}")),
+                F32,
+                vec![n, h],
+            );
         }
         for l in &cfg.mixer_layers {
-            for g in ["gamma", "gamma_tanh", "one_plus_dkappa", "one_plus_dkappa_tanh"] {
+            for g in [
+                "gamma",
+                "gamma_tanh",
+                "one_plus_dkappa",
+                "one_plus_dkappa_tanh",
+            ] {
                 put(oc(&format!("pass.{p}.mixer.{l}.{g}")), F32, vec![n, h]);
             }
         }
@@ -159,7 +181,13 @@ impl LoopConfig {
         {
             hanzo_ml::bail!("zen7_loop mixer layer {l} is outside the span");
         }
-        if self.pass_bias_shape != [self.num_passes - 1, self.core_end - self.core_start, shape.experts] {
+        if self.pass_bias_shape
+            != [
+                self.num_passes - 1,
+                self.core_end - self.core_start,
+                shape.experts,
+            ]
+        {
             hanzo_ml::bail!(
                 "zen7_loop.pass_bias_shape {:?} disagrees with {} passes, span {}..{}, {} experts",
                 self.pass_bias_shape,
@@ -179,13 +207,33 @@ impl LoopConfig {
     }
 }
 
-/// Every problem of `header` against the manifest, or nothing.
+/// First non-finite element `(flat_index, value)` in a validated `F32` or `BF16` tensor view.
+fn first_non_finite(view: &safetensors::tensor::TensorView<'_>) -> Option<(usize, f32)> {
+    let data = view.data();
+    match view.dtype() {
+        safetensors::Dtype::F32 => data.chunks_exact(4).enumerate().find_map(|(i, b)| {
+            let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            (!v.is_finite()).then_some((i, v))
+        }),
+        safetensors::Dtype::BF16 => data.chunks_exact(2).enumerate().find_map(|(i, b)| {
+            let v = half::bf16::from_le_bytes([b[0], b[1]]).to_f32();
+            (!v.is_finite()).then_some((i, v))
+        }),
+        _ => None,
+    }
+}
+
+/// Every problem of `header` against the manifest (including non-finite weights), or nothing.
 fn validate(bytes: &[u8], cfg: &LoopConfig, shape: &Shape) -> Result<()> {
     let st = safetensors::SafeTensors::deserialize(bytes)
         .map_err(|e| hanzo_ml::Error::Msg(format!("zen7 loop weights: {e}")))?;
     let find = |name: &str| st.tensor(name).ok();
     // The ranks are the files's own; everything else is fixed by the config.
-    let rank = |name: &str| find(name).and_then(|t| t.shape().get(1).copied()).unwrap_or(0);
+    let rank = |name: &str| {
+        find(name)
+            .and_then(|t| t.shape().get(1).copied())
+            .unwrap_or(0)
+    };
     let entry_rank = rank(&format!("{OPEN_CHANNEL}workspace_entry.entry_a_t"));
     let mix_rank = cfg
         .mixer_layers
@@ -204,6 +252,8 @@ fn validate(bytes: &[u8], cfg: &LoopConfig, shape: &Shape) -> Result<()> {
                         t.dtype(),
                         t.shape()
                     ));
+                } else if let Some((idx, bad)) = first_non_finite(&t) {
+                    problems.push(format!("{name}: non-finite value {bad} at index {idx}"));
                 }
             }
         }
@@ -217,7 +267,10 @@ fn validate(bytes: &[u8], cfg: &LoopConfig, shape: &Shape) -> Result<()> {
     if problems.is_empty() {
         Ok(())
     } else {
-        hanzo_ml::bail!("zen7 loop weights do not match the manifest: {}", problems.join("; "))
+        hanzo_ml::bail!(
+            "zen7 loop weights do not match the manifest: {}",
+            problems.join("; ")
+        )
     }
 }
 
@@ -225,13 +278,79 @@ pub(crate) fn hex(digest: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Discover a sibling `zen7_loop` config in `dir` for checkpoints without an embedded config
+/// (e.g., GGUF):
+/// 1. `dir/config.json["zen7_loop"]`,
+/// 2. `dir/zen7_loop.json`,
+/// 3. Zen7-35B default schema when `dir/zen7_loop_weights.safetensors` sits beside a 40-layer,
+///    256-expert model.
+pub(crate) fn discover_in_dir(dir: &Path, shape: &Shape) -> Result<Option<LoopConfig>> {
+    let config_json = dir.join("config.json");
+    if config_json.is_file() {
+        let raw = std::fs::read_to_string(&config_json).map_err(|e| {
+            hanzo_ml::Error::Msg(format!("zen7 loop config {}: {e}", config_json.display()))
+        })?;
+        let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            hanzo_ml::Error::Msg(format!("zen7 loop config {}: {e}", config_json.display()))
+        })?;
+        if let Some(loop_val) = val.get("zen7_loop") {
+            if !loop_val.is_null() {
+                let cfg: LoopConfig = serde_json::from_value(loop_val.clone()).map_err(|e| {
+                    hanzo_ml::Error::Msg(format!(
+                        "zen7_loop section in {}: {e}",
+                        config_json.display()
+                    ))
+                })?;
+                return Ok(Some(cfg));
+            }
+        }
+    }
+
+    let sidecar_json = dir.join("zen7_loop.json");
+    if sidecar_json.is_file() {
+        let raw = std::fs::read_to_string(&sidecar_json).map_err(|e| {
+            hanzo_ml::Error::Msg(format!("zen7 loop config {}: {e}", sidecar_json.display()))
+        })?;
+        let cfg: LoopConfig = serde_json::from_str(&raw).map_err(|e| {
+            hanzo_ml::Error::Msg(format!("zen7 loop config {}: {e}", sidecar_json.display()))
+        })?;
+        return Ok(Some(cfg));
+    }
+
+    if dir.join("zen7_loop_weights.safetensors").is_file()
+        && shape.layers == 40
+        && shape.experts == 256
+    {
+        return Ok(Some(LoopConfig {
+            weights_file: "zen7_loop_weights.safetensors".into(),
+            num_passes: 3,
+            core_start: 12,
+            core_end: 28,
+            mixer_layers: vec![15, 19, 23, 27],
+            s_hat_mode: rms_match_mode(),
+            delta_rms_match: true,
+            pass_bias_shape: vec![2, 16, 256],
+            sha256: None,
+            loop_cd_omega: 0.0,
+        }));
+    }
+
+    Ok(None)
+}
+
 impl Zen7Loop {
     /// Loads and validates `path` (names, dtypes, shapes, the closed set of tensors, and the
     /// recorded SHA-256 when the config carries one) onto `device`.
-    pub(crate) fn load(path: &Path, cfg: &LoopConfig, shape: Shape, device: &Device) -> Result<Self> {
+    pub(crate) fn load(
+        path: &Path,
+        cfg: &LoopConfig,
+        shape: Shape,
+        device: &Device,
+    ) -> Result<Self> {
         cfg.check(&shape)?;
-        let bytes = std::fs::read(path)
-            .map_err(|e| hanzo_ml::Error::Msg(format!("zen7 loop weights {}: {e}", path.display())))?;
+        let bytes = std::fs::read(path).map_err(|e| {
+            hanzo_ml::Error::Msg(format!("zen7 loop weights {}: {e}", path.display()))
+        })?;
         let sha256 = hex(&Sha256::digest(&bytes));
         if let Some(want) = &cfg.sha256 {
             if !want.eq_ignore_ascii_case(&sha256) {
@@ -315,7 +434,9 @@ impl Zen7Loop {
 
 /// `x / rms(x) * w` per stream, `w` = `1 + weight` `[n, h]`, in f32.
 fn norm(x: &Tensor, w: &Tensor) -> Result<Tensor> {
-    let inv = (x.sqr()?.mean_keepdim(D::Minus1)? + RMS_EPS)?.sqrt()?.recip()?;
+    let inv = (x.sqr()?.mean_keepdim(D::Minus1)? + RMS_EPS)?
+        .sqrt()?
+        .recip()?;
     x.broadcast_mul(&inv)?.broadcast_mul(w)
 }
 
@@ -358,7 +479,13 @@ impl Mixer for Zen7Loop {
         out.to_dtype(anchor.dtype())
     }
 
-    fn carry(&self, layer: usize, h: &Tensor, prev: &Tensor, pass: usize) -> Result<Option<Tensor>> {
+    fn carry(
+        &self,
+        layer: usize,
+        h: &Tensor,
+        prev: &Tensor,
+        pass: usize,
+    ) -> Result<Option<Tensor>> {
         let Some(m) = self.mixers.iter().find(|m| m.layer == layer) else {
             return Ok(None);
         };
@@ -369,12 +496,15 @@ impl Mixer for Zen7Loop {
         if self.cfg.delta_rms_match {
             delta = rms_match(&delta, &xf)?;
         }
-        let out = (xf.broadcast_mul(&m.kappa[pass - 1])? + delta.broadcast_mul(&m.gamma[pass - 1])?)?;
+        let out =
+            (xf.broadcast_mul(&m.kappa[pass - 1])? + delta.broadcast_mul(&m.gamma[pass - 1])?)?;
         Ok(Some(out.to_dtype(h.dtype())?))
     }
 
     fn router_bias(&self, layer: usize, pass: usize) -> Option<&Tensor> {
-        self.bias.get(pass - 1)?.get(layer.checked_sub(self.cfg.core_start)?)
+        self.bias
+            .get(pass - 1)?
+            .get(layer.checked_sub(self.cfg.core_start)?)
     }
 }
 
@@ -451,7 +581,12 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn small() -> Shape {
-        Shape { streams: N, hidden: H, layers: 32, experts: EXPERTS }
+        Shape {
+            streams: N,
+            hidden: H,
+            layers: 32,
+            experts: EXPERTS,
+        }
     }
 
     fn load(cfg: &LoopConfig, bytes: &[u8]) -> Result<Zen7Loop> {
@@ -459,7 +594,12 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(format!("w-{}.safetensors", bytes.len() ^ cfg.num_passes));
         std::fs::write(&p, bytes).unwrap();
-        let shape = Shape { streams: N, hidden: H, layers: 32, experts: EXPERTS };
+        let shape = Shape {
+            streams: N,
+            hidden: H,
+            layers: 32,
+            experts: EXPERTS,
+        };
         Zen7Loop::load(&p, cfg, shape, &Device::Cpu)
     }
 
@@ -520,7 +660,10 @@ pub(crate) mod tests {
         // a manifest for other mixer layers: every mixer tensor is missing or unexpected
         let other = cfg(3, (4, 10), &[5, 8]);
         let err = load(&other, &bytes).err().unwrap().to_string();
-        assert!(err.contains("missing") && err.contains("unexpected"), "{err}");
+        assert!(
+            err.contains("missing") && err.contains("unexpected"),
+            "{err}"
+        );
         // a wrong recorded hash
         let mut hashed = c.clone();
         hashed.sha256 = Some("00".repeat(32));
@@ -532,11 +675,19 @@ pub(crate) mod tests {
         // contrastive decoding is refused
         let mut cd = c.clone();
         cd.loop_cd_omega = 0.15;
-        assert!(load(&cd, &bytes).err().unwrap().to_string().contains("loop_cd_omega"));
+        assert!(load(&cd, &bytes)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("loop_cd_omega"));
         // a wrong dtype
         let mut bad = c.clone();
         bad.pass_bias_shape = vec![2, 5, EXPERTS];
-        assert!(load(&bad, &bytes).err().unwrap().to_string().contains("pass_bias_shape"));
+        assert!(load(&bad, &bytes)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("pass_bias_shape"));
     }
 
     #[test]
@@ -567,9 +718,18 @@ pub(crate) mod tests {
         let prev = Tensor::from_vec(s.clone(), (1, tokens, N, H), &Device::Cpu).unwrap();
         let got = f(&z.enter(&anchor, &prev, 1).unwrap());
 
-        let (na_w, ns_w) = (get("workspace_entry.norm_a.weight"), get("workspace_entry.norm_s.weight"));
-        let (ea, eb) = (get("workspace_entry.entry_a_t"), get("workspace_entry.entry_b_t"));
-        let (gs, gm) = (get("pass.1.workspace_entry.gs_tanh"), get("pass.1.workspace_entry.gm_tanh"));
+        let (na_w, ns_w) = (
+            get("workspace_entry.norm_a.weight"),
+            get("workspace_entry.norm_s.weight"),
+        );
+        let (ea, eb) = (
+            get("workspace_entry.entry_a_t"),
+            get("workspace_entry.entry_b_t"),
+        );
+        let (gs, gm) = (
+            get("pass.1.workspace_entry.gs_tanh"),
+            get("pass.1.workspace_entry.gm_tanh"),
+        );
         let norm64 = |x: &[f64], w: &[f64]| -> Vec<f64> {
             let mut out = vec![0.0; x.len()];
             for st in 0..N {
@@ -583,12 +743,20 @@ pub(crate) mod tests {
         };
         // rms over the last axis is per stream
         let per_stream = |src: &[f64], r: &[f64]| -> Vec<f64> {
-            (0..N).flat_map(|st| match64(&src[st * H..(st + 1) * H], &r[st * H..(st + 1) * H])).collect()
+            (0..N)
+                .flat_map(|st| match64(&src[st * H..(st + 1) * H], &r[st * H..(st + 1) * H]))
+                .collect()
         };
         let mut want = Vec::new();
         for t in 0..tokens {
-            let af: Vec<f64> = a[t * nh..(t + 1) * nh].iter().map(|&x| f64::from(x)).collect();
-            let sf: Vec<f64> = s[t * nh..(t + 1) * nh].iter().map(|&x| f64::from(x)).collect();
+            let af: Vec<f64> = a[t * nh..(t + 1) * nh]
+                .iter()
+                .map(|&x| f64::from(x))
+                .collect();
+            let sf: Vec<f64> = s[t * nh..(t + 1) * nh]
+                .iter()
+                .map(|&x| f64::from(x))
+                .collect();
             let na = norm64(&af, &na_w);
             let ns = norm64(&sf, &ns_w);
             let s_hat = per_stream(&ns, &af);
@@ -598,26 +766,47 @@ pub(crate) mod tests {
                 want.push(af[i] + gs[i] * (s_hat[i] - af[i]) + gm[i] * d[i]);
             }
         }
-        let err = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0.0, f64::max);
+        let err = got
+            .iter()
+            .zip(&want)
+            .map(|(g, w)| (g - w).abs())
+            .fold(0.0, f64::max);
         assert!(err < 3e-2, "enter max err {err}");
 
         let xin = fill(13, tokens * nh, 1.0);
         let x = Tensor::from_vec(xin.clone(), (1, tokens, N, H), &Device::Cpu).unwrap();
         let got = f(&z.carry(5, &x, &prev, 1).unwrap().unwrap());
         assert!(z.carry(6, &x, &prev, 1).unwrap().is_none());
-        let (mn, ma, mb) = (get("mixer.5.norm.weight"), get("mixer.5.mix_a_t"), get("mixer.5.mix_b_t"));
-        let (gamma, kappa) = (get("pass.1.mixer.5.gamma_tanh"), get("pass.1.mixer.5.one_plus_dkappa_tanh"));
+        let (mn, ma, mb) = (
+            get("mixer.5.norm.weight"),
+            get("mixer.5.mix_a_t"),
+            get("mixer.5.mix_b_t"),
+        );
+        let (gamma, kappa) = (
+            get("pass.1.mixer.5.gamma_tanh"),
+            get("pass.1.mixer.5.one_plus_dkappa_tanh"),
+        );
         let mut want = Vec::new();
         for t in 0..tokens {
-            let xf: Vec<f64> = xin[t * nh..(t + 1) * nh].iter().map(|&x| f64::from(x)).collect();
-            let sf: Vec<f64> = s[t * nh..(t + 1) * nh].iter().map(|&x| f64::from(x)).collect();
+            let xf: Vec<f64> = xin[t * nh..(t + 1) * nh]
+                .iter()
+                .map(|&x| f64::from(x))
+                .collect();
+            let sf: Vec<f64> = s[t * nh..(t + 1) * nh]
+                .iter()
+                .map(|&x| f64::from(x))
+                .collect();
             let u = norm64(&sf, &mn);
             let d = per_stream(&project64(&u, &ma, &mb, nh), &xf);
             for i in 0..nh {
                 want.push(kappa[i] * xf[i] + gamma[i] * d[i]);
             }
         }
-        let err = got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0.0, f64::max);
+        let err = got
+            .iter()
+            .zip(&want)
+            .map(|(g, w)| (g - w).abs())
+            .fold(0.0, f64::max);
         assert!(err < 3e-2, "carry max err {err}");
     }
 
@@ -631,6 +820,71 @@ pub(crate) mod tests {
             assert_eq!(f(&z.enter(&a, &s, p).unwrap()), f(&a));
             let x = Tensor::from_vec(fill(3, 2 * N * H, 1.0), (1, 2, N, H), &Device::Cpu).unwrap();
             assert_eq!(f(&z.carry(5, &x, &s, p).unwrap().unwrap()), f(&x));
+        }
+    }
+
+    #[test]
+    fn rejects_non_finite_f32_and_bf16_tensors() {
+        let c = cfg(3, (4, 10), &[5]);
+        let shape = small();
+        let clean = file(&c, &shape, false);
+        assert!(load(&c, &clean).is_ok());
+
+        // Helper rebuilding the safetensors buffer with one tensor's element replaced by `bad`.
+        let corrupt = |target: &str, bad: f32| -> Vec<u8> {
+            let st = safetensors::SafeTensors::deserialize(&clean).unwrap();
+            let mut owned: Vec<(String, safetensors::Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+            for (name, view) in st.tensors() {
+                let mut bytes = view.data().to_vec();
+                if name == target {
+                    match view.dtype() {
+                        safetensors::Dtype::F32 => {
+                            bytes[0..4].copy_from_slice(&bad.to_le_bytes());
+                        }
+                        safetensors::Dtype::BF16 => {
+                            let enc = bf16::from_f32(bad).to_le_bytes();
+                            bytes[0..2].copy_from_slice(&enc);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                owned.push((name, view.dtype(), view.shape().to_vec(), bytes));
+            }
+            let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = owned
+                .iter()
+                .map(|(n, dt, sh, b)| {
+                    (
+                        n.clone(),
+                        safetensors::tensor::TensorView::new(*dt, sh.clone(), b).unwrap(),
+                    )
+                })
+                .collect();
+            safetensors::tensor::serialize(views, None).unwrap()
+        };
+
+        for (tensor, bad) in [
+            ("zen7_loop.pass_bias", f32::NAN),
+            (
+                "zen7_loop.open_channel.pass.1.workspace_entry.gs_tanh",
+                f32::INFINITY,
+            ),
+            (
+                "zen7_loop.open_channel.pass.2.mixer.5.gamma_tanh",
+                f32::NEG_INFINITY,
+            ),
+            ("zen7_loop.open_channel.workspace_entry.entry_a_t", f32::NAN),
+            ("zen7_loop.open_channel.mixer.5.mix_a_t", f32::INFINITY),
+            ("zen7_loop.open_channel.mixer.5.mix_b_t", f32::NEG_INFINITY),
+        ] {
+            let bytes = corrupt(tensor, bad);
+            let err = load(&c, &bytes)
+                .err()
+                .unwrap_or_else(|| panic!("expected error for {tensor} = {bad}"))
+                .to_string();
+            assert!(
+                err.contains("non-finite") && err.contains(tensor),
+                "unexpected error for {tensor}={bad}: {err}"
+            );
         }
     }
 }

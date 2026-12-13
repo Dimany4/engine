@@ -353,8 +353,12 @@ pub struct ModelWeights {
     looped: Option<Looped>,
     /// Cache layers: the decoder's, plus one bank of the span per extra pass.
     cache_layers: usize,
-    /// The attention layers' shape and the layers that hold paged K/V (safetensors path).
+    /// The attention layers' shape and the layers that hold paged K/V (safetensors path, or a
+    /// looped GGUF after [`Self::attach_loop_from_dir`]).
     meta: Option<crate::paged_attention::KvLayers<crate::paged_attention::ModelConfigMetadata>>,
+    /// GGUF layer/cache metadata retained so [`Self::attach_loop_from_dir`] can expand `cache` and
+    /// `meta` for a sibling `zen7_loop_weights.safetensors` sidecar after [`FromGGUF::from_gguf`].
+    gguf_props: Option<PropsGGUF>,
 }
 
 /// The loop of a loaded model: its weights, the cache layout of its passes, and the pass counts a
@@ -661,6 +665,7 @@ impl ModelWeights {
                     width: text.indexer_head_dim,
                 },
             )),
+            gguf_props: None,
         })
     }
 }
@@ -837,6 +842,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             looped: None,
             cache_layers: props.block_count,
             meta: None,
+            gguf_props: Some(props),
         })
     }
 }
@@ -1000,6 +1006,148 @@ impl ModelWeights {
     #[allow(dead_code)]
     pub fn qsa_budget(&self) -> usize {
         self.indexer_budget
+    }
+
+    /// Pass-count limits of the attached loop, or `None` when running single-pass.
+    pub(crate) fn recurrence_limits(&self) -> Option<Limits> {
+        self.looped.as_ref().map(|l| l.limits)
+    }
+
+    /// Expanded paged-attention metadata when a loop sidecar is attached (or safetensors load).
+    pub(crate) fn paged_meta(
+        &self,
+    ) -> Option<&crate::paged_attention::KvLayers<crate::paged_attention::ModelConfigMetadata>>
+    {
+        self.meta.as_ref()
+    }
+
+    /// Expand per-decoder-layer device placement across any extra loop pass cache banks.
+    pub(crate) fn expand_layer_devices(&self, base: &[Option<Device>]) -> Vec<Option<Device>> {
+        let Some(u) = self.looped.as_ref().map(|l| l.unroll) else {
+            return base.to_vec();
+        };
+        let mut out = base.to_vec();
+        for c in u.layers..u.total() {
+            let phys = u.start + (c - u.layers) % u.width();
+            out.push(base.get(phys).cloned().flatten());
+        }
+        out
+    }
+
+    /// Discover and attach a sibling `zen7_loop_weights.safetensors` sidecar from `dir` using the
+    /// active server/env pass limits (`pass_limits()`).
+    ///
+    /// Returns `Ok(false)` when single-pass (`limits.max <= 1`, zero overhead), `Ok(true)` when a
+    /// loop sidecar is loaded and its per-pass KV/QSA/GDN banks are wired, or `Err` when multi-pass
+    /// was requested without a valid sidecar.
+    pub fn attach_loop_from_dir(&mut self, dir: &std::path::Path) -> Result<bool> {
+        let limits = pass_limits()?;
+        self.attach_loop_from_dir_with_limits(dir, limits)
+    }
+
+    /// [`Self::attach_loop_from_dir`] with explicit `limits`.
+    pub(crate) fn attach_loop_from_dir_with_limits(
+        &mut self,
+        dir: &std::path::Path,
+        limits: Limits,
+    ) -> Result<bool> {
+        if limits.max <= 1 {
+            return Ok(false);
+        }
+        let Some(props) = self.gguf_props.as_ref() else {
+            hanzo_ml::bail!("attach_loop_from_dir is only for GGUF-loaded zen6/zen7 models");
+        };
+        let experts = props.num_experts.ok_or_else(|| {
+            hanzo_ml::Error::msg("zen7 loop requires an MoE model with expert_count")
+        })?;
+        let shape = LoopShape {
+            streams: self.streams,
+            hidden: props.embedding_length,
+            layers: props.block_count,
+            experts,
+        };
+        let Some(lc) = crate::models::zen7_loop::discover_in_dir(dir, &shape)? else {
+            hanzo_ml::bail!(
+                "ENGINE_ZEN7_MAX_PASSES={} but no zen7_loop config found in {}",
+                limits.max,
+                dir.display()
+            );
+        };
+        if limits.max > lc.num_passes {
+            hanzo_ml::bail!(
+                "ENGINE_ZEN7_MAX_PASSES={} exceeds the {} passes the loop weights hold",
+                limits.max,
+                lc.num_passes
+            );
+        }
+        if (lc.core_start..lc.core_end).contains(&self.ngram_layer) {
+            hanzo_ml::bail!(
+                "the loop span contains the n-gram layer {}",
+                self.ngram_layer
+            );
+        }
+        let path = dir.join(&lc.weights_file);
+        let mixer = Zen7Loop::load(&path, &lc, shape, &self.device)?;
+        let unroll = Unroll::new(props.block_count, lc.core_start, lc.core_end, limits.max)?;
+        let cache_layers = unroll.total();
+        let attention = |i: usize| matches!(self.layers[i].mix, LayerImpl::FullAttention(_));
+        let physical = |c: usize| {
+            if c >= unroll.layers {
+                unroll.start + (c - unroll.layers) % unroll.width()
+            } else {
+                c
+            }
+        };
+        let attention_cache = |c: usize| attention(physical(c));
+        let attention_layers = unroll.expand(&attention);
+        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
+            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
+        };
+        self.cache = hybrid_cache(
+            props,
+            cache_layers,
+            &attention_cache,
+            ngram,
+            attention_layers.len(),
+            self.dtype,
+            &self.device,
+        )?;
+        self.cache_layers = cache_layers;
+        if let Some(qsa) = self.qsa {
+            self.meta = Some(crate::paged_attention::KvLayers::indexed(
+                crate::paged_attention::ModelConfigMetadata {
+                    max_seq_len: props.max_seq_len,
+                    num_layers: cache_layers,
+                    hidden_size: props.embedding_length,
+                    num_kv_heads: props.head_count_kv,
+                    num_attn_heads: props.head_count,
+                    sliding_window: None,
+                    k_head_dim: props.head_dim,
+                    v_head_dim: props.head_dim,
+                    kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
+                },
+                &attention_layers,
+                crate::paged_attention::IndexEntries {
+                    num_layers: cache_layers,
+                    width: qsa.dim(),
+                },
+            ));
+        }
+        tracing::info!(
+            "zen7 loop (gguf): {} passes held of {}, span {}..{}, weights {} sha256 {}",
+            limits.max,
+            lc.num_passes,
+            lc.core_start,
+            lc.core_end,
+            path.display(),
+            mixer.sha256()
+        );
+        self.looped = Some(Looped {
+            mixer,
+            unroll,
+            limits,
+        });
+        Ok(true)
     }
 
     /// Whether this single-token decode step can safely execute via a captured CUDA/ROCm decode
@@ -2624,6 +2772,122 @@ pub(crate) mod tests {
         assert!(err.contains("holds cache for 2"), "{err}");
         let (m, _, _d) = tiny_model(&Device::Cpu, DType::F32)?;
         assert!(crate::pipeline::NormalModel::recurrence(&m).is_none());
+        Ok(())
+    }
+
+    /// GGUF door: sibling `config.json["zen7_loop"]` + `zen7_loop_weights.safetensors` auto-attach,
+    /// expanded paged metadata, `passes` forwarding (`1` bit-exact, `2`/`3` chunked parity, `4`
+    /// refused), and rejection of non-finite sidecars.
+    #[test]
+    fn gguf_loop_attach_from_dir_and_pass_forwarding() -> Result<()> {
+        let bytes = gguf(73)?;
+        let stock_m = model(&bytes)?;
+        let stock = passes_logits(&stock_m, &LOOP_TOKS, &[7], &[])?;
+
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let mut lc = loop_fixture::cfg(3, (2, 4), &[3]);
+        lc.pass_bias_shape = vec![2, 2, EXPERTS];
+        let shape = LoopShape {
+            streams: STREAMS,
+            hidden: HIDDEN,
+            layers: 4,
+            experts: EXPERTS,
+        };
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({ "zen7_loop": lc }).to_string(),
+        )
+        .map_err(hanzo_ml::Error::msg)?;
+        let clean_weights = loop_fixture::file(&lc, &shape, false);
+        std::fs::write(dir.path().join(&lc.weights_file), &clean_weights)
+            .map_err(hanzo_ml::Error::msg)?;
+
+        // max == 1 is a no-op with zero extra cache.
+        let mut m1 = model(&bytes)?;
+        assert!(!m1.attach_loop_from_dir_with_limits(dir.path(), Limits { default: 1, max: 1 })?);
+        assert!(m1.recurrence_limits().is_none());
+        assert!(m1.can_use_decode_graph(&[1]));
+
+        // Attach 3 passes onto GGUF model.
+        let mut m = model(&bytes)?;
+        assert!(m.attach_loop_from_dir_with_limits(dir.path(), Limits { default: 1, max: 3 })?);
+        assert_eq!(m.recurrence_limits(), Some(Limits { default: 1, max: 3 }));
+        assert!(!m.can_use_decode_graph(&[1]));
+        // 3 passes over 1 attention layer in core (layer 3) -> 3 main KV + 3 QSA index = 6 paged entries.
+        let meta = m.paged_meta().expect("looped GGUF expands paged_meta");
+        assert_eq!(
+            crate::paged_attention::ModelConfigLike::kv_layers(meta).len(),
+            6
+        );
+        assert_eq!(m.expand_layer_devices(&vec![None; 4]).len(), 8);
+
+        let fresh_gguf_looped = || -> Result<ModelWeights> {
+            let mut gm = model(&bytes)?;
+            gm.attach_loop_from_dir_with_limits(dir.path(), Limits { default: 1, max: 3 })?;
+            gm.reset_single_slot_cache()?;
+            Ok(gm)
+        };
+
+        // T=1 (named or default) is bit-exact with stock GGUF.
+        assert_eq!(
+            passes_logits(&fresh_gguf_looped()?, &LOOP_TOKS, &[7], &[1])?,
+            stock
+        );
+        assert_eq!(
+            passes_logits(&fresh_gguf_looped()?, &LOOP_TOKS, &[7], &[])?,
+            stock
+        );
+
+        // T=2 and T=3: distinct finite outputs and chunked == one-pass parity.
+        let mut by_t = vec![stock];
+        for t in [2usize, 3] {
+            let whole = passes_logits(&fresh_gguf_looped()?, &LOOP_TOKS, &[7], &[t])?;
+            assert!(whole.iter().all(|v| v.is_finite()), "GGUF T={t}");
+            let chunked = passes_logits(&fresh_gguf_looped()?, &LOOP_TOKS, &[3, 4], &[t])?;
+            assert!(worst(&chunked, &whole) <= 1e-5, "GGUF T={t} chunked");
+            by_t.push(whole);
+        }
+        assert!(worst(&by_t[1], &by_t[0]) > 1e-4, "GGUF T=2 != T=1");
+        assert!(worst(&by_t[2], &by_t[1]) > 1e-4, "GGUF T=3 != T=2");
+
+        // Requesting more passes than cached fails cleanly.
+        let err = passes_logits(&fresh_gguf_looped()?, &LOOP_TOKS, &[7], &[4])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("holds cache for 3"), "{err}");
+
+        // Corrupt (NaN) sidecar rejected cleanly on GGUF attach.
+        let st = safetensors::SafeTensors::deserialize(&clean_weights).unwrap();
+        let mut owned: Vec<(String, safetensors::Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+        for (name, view) in st.tensors() {
+            let mut data = view.data().to_vec();
+            if name == "zen7_loop.pass_bias" {
+                data[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+            }
+            owned.push((name, view.dtype(), view.shape().to_vec(), data));
+        }
+        let views: Vec<(String, safetensors::tensor::TensorView<'_>)> = owned
+            .iter()
+            .map(|(n, dt, sh, b)| {
+                (
+                    n.clone(),
+                    safetensors::tensor::TensorView::new(*dt, sh.clone(), b).unwrap(),
+                )
+            })
+            .collect();
+        std::fs::write(
+            dir.path().join(&lc.weights_file),
+            safetensors::tensor::serialize(views, None).unwrap(),
+        )
+        .map_err(hanzo_ml::Error::msg)?;
+        let mut bad_m = model(&bytes)?;
+        let err = bad_m
+            .attach_loop_from_dir_with_limits(dir.path(), Limits { default: 1, max: 3 })
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("non-finite"), "{err}");
         Ok(())
     }
 
