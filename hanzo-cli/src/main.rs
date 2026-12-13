@@ -150,10 +150,12 @@ async fn main() -> Result<()> {
         } => {
             let report = hanzo_train::merge::merge(&gguf, &base, &adapter, &out, bind)?;
             println!(
-                "{}: {} tensors merged, {} newly bound to the base (adapter blake3:{})",
+                "{}: {} tensors merged, {} newly bound (base sha256:{}, tokenizer sha256:{}, adapter sha256:{})",
                 out.display(),
                 report.tensors,
                 report.bound,
+                &report.base_model_sha256[..12],
+                &report.tokenizer_sha256[..12],
                 &report.adapter_digest[..12]
             );
         }

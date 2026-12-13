@@ -1,11 +1,12 @@
 //! `hanzo eval`: run written behaviour cases against an OpenAI-compatible server.
 //!
 //! A case is one JSON object per line:
-//! `{"kind", "q", "need": [regex], "never": [regex], "ignore": [regex], "test": [[call, value]]}`.
+//! `{"kind", "q", "need": [regex], "never": [regex], "ignore": [regex], "test": [[call, value]], "rubric": "..."}`.
 //! Every `need` must match the reply and no `never` may, once `ignore` matches are removed.
-//! Each `test` call is evaluated against the reply's Python code in the OS sandbox and compared
-//! here with its value, which the code never sees. A pass is not proof of truth: read the
-//! replies.
+//! Each `test` call is evaluated against the reply's Python code in an OS sandbox with a
+//! per-run unforgeable completion token and compared outside the sandbox with its expected
+//! value, which the code never sees. Regex/automated counts are a precheck only, not proof
+//! of truth: read the replies against an independent rubric.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -22,27 +23,79 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
 };
+use uuid::Uuid;
 
 const TEST_SECONDS: u64 = 10;
 const TEST_MEMORY_MB: u64 = 1024;
 const TEST_OUTPUT: u64 = 64 * 1024;
 
-/// The trusted half of a code case. Before it loads any of the reply's code it gives up the
-/// right to fork (which does not bind root) and bounds its CPU time and file sizes; then it
-/// prints the value of each call.
+/// The trusted half of a code case, passed via `-c` (never stored in the writable scratch dir).
+/// Reads `(calls, token)` from stdin and closes fd 0 BEFORE executing `reply.py`, stashes the
+/// completion token in a kernel pipe buffer (out of Python globals), captures immutable
+/// references to `json.dumps` / `os.write` / `os._exit`, enforces resource limits, redirects
+/// fd 1 and `sys.stdout` during untrusted code execution, and emits `{token}:{json}` to the
+/// saved stdout pipe only after every trusted call completes without exception.
 const HARNESS: &str = r#"
-import json, resource, sys, types
-seconds = int(sys.argv[2])
-for name, value in (("CPU", seconds), ("NPROC", 1), ("FSIZE", 1 << 20), ("CORE", 0)):
-    resource.setrlimit(getattr(resource, "RLIMIT_" + name), (value, value))
-module = sys.modules["reply"] = types.ModuleType("reply")
-with open("reply.py") as source:
-    exec(compile(source.read(), "reply.py", "exec"), module.__dict__)
-values = [eval(call, module.__dict__) for call in json.loads(sys.argv[1])]
-sys.stdout.write("\n" + json.dumps(values) + "\n")
+import builtins, io, json, os, resource, sys, types
+
+def _main():
+    _json_dumps = json.dumps
+    _json_loads = json.loads
+    _os_write = os.write
+    _os_read = os.read
+    _os_close = os.close
+    _os_exit = os._exit
+    _compile = compile
+    _exec = exec
+    _eval = eval
+    _open = open
+    _safe_builtins = dict(builtins.__dict__)
+
+    payload = _json_loads(sys.stdin.buffer.read().decode("utf-8"))
+    _os_close(0)
+    calls = payload["calls"]
+    seconds = int(payload["seconds"])
+    tok_bytes = payload["token"].encode("utf-8")
+    r_tok, w_tok = os.pipe()
+    _os_write(w_tok, tok_bytes)
+    _os_close(w_tok)
+    del payload, tok_bytes, w_tok
+
+    for name, value in (("CPU", seconds), ("NPROC", 1), ("FSIZE", 1 << 20), ("CORE", 0)):
+        resource.setrlimit(getattr(resource, "RLIMIT_" + name), (value, value))
+
+    # Keep untrusted `print()` and raw `os.write(1, ...)` out of the real stdout pipe;
+    # only the trusted harness writes the signed result to `real_stdout_fd`.
+    real_stdout_fd = os.dup(1)
+    sink_fd = os.open(".stdout.sink", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.dup2(sink_fd, 1)
+    _os_close(sink_fd)
+    sys.stdout = io.StringIO()
+
+    with _open("reply.py", "r", encoding="utf-8") as source_file:
+        source_text = source_file.read()
+    module = types.ModuleType("reply")
+    module.__dict__["__builtins__"] = dict(_safe_builtins)
+    sys.modules["reply"] = module
+    _exec(_compile(source_text, "reply.py", "exec"), module.__dict__)
+
+    # Restore unmodified builtins for evaluating trusted test calls against `module`.
+    eval_ns = dict(module.__dict__)
+    eval_ns["__builtins__"] = _safe_builtins
+    values = [_eval(call, eval_ns) for call in calls]
+    token = _os_read(r_tok, 256).decode("utf-8")
+    _os_close(r_tok)
+    encoded = ("\n" + token + ":" + _json_dumps(values) + "\n").encode("utf-8")
+    view = memoryview(encoded)
+    written = 0
+    while written < len(encoded):
+        written += _os_write(real_stdout_fd, view[written:])
+    _os_exit(0)
+
+_main()
 "#;
 
 #[derive(Deserialize, Default)]
@@ -58,6 +111,8 @@ struct Case {
     ignore: Vec<String>,
     #[serde(default)]
     test: Vec<(String, Value)>,
+    #[serde(default)]
+    rubric: Option<String>,
 }
 
 /// What the server said.
@@ -80,7 +135,26 @@ struct Verdict<'a> {
     finish_reason: &'a str,
     model: &'a str,
     usage: &'a Value,
+    loop_detected: bool,
+    automated_precheck_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rubric: Option<&'a str>,
     settings: &'a Value,
+}
+
+/// Ensures the entire process group of a sandboxed child is killed on drop (timeout, OOM, or exit).
+#[cfg(unix)]
+struct ProcessGroupGuard(i32);
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            unsafe {
+                libc::kill(-self.0, libc::SIGKILL);
+            }
+        }
+    }
 }
 
 fn pattern(source: &str, dot_all: bool) -> Result<Regex> {
@@ -101,6 +175,8 @@ fn load(path: &Path) -> Result<Vec<Case>> {
         }
         let here = || format!("{}:{}", path.display(), at + 1);
         let case: Case = serde_json::from_str(line).with_context(here)?;
+        ensure!(!case.kind.trim().is_empty(), "{} has empty kind", here());
+        ensure!(!case.q.trim().is_empty(), "{} has empty q", here());
         ensure!(
             !case.need.is_empty() || !case.never.is_empty() || !case.test.is_empty(),
             "{} asserts nothing",
@@ -207,53 +283,103 @@ async fn head(mut pipe: impl AsyncRead + Unpin) -> Vec<u8> {
     kept
 }
 
-/// Resolves when `pid` holds more memory than a test may. macOS sets no such limit itself.
+/// Sum RSS (KiB) across the child's process group (falling back to single PID).
+async fn process_tree_rss_kib(pid: u32) -> Option<u64> {
+    let pid_str = pid.to_string();
+    let listed = Command::new("ps")
+        .args(["-o", "rss=", "-g", &pid_str])
+        .output()
+        .await
+        .ok();
+    if let Some(out) = listed {
+        let sum: u64 = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .filter_map(|tok| tok.parse::<u64>().ok())
+            .sum();
+        if sum > 0 {
+            return Some(sum);
+        }
+    }
+    let listed = Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid_str])
+        .output()
+        .await
+        .ok()?;
+    String::from_utf8_lossy(&listed.stdout)
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+/// Resolves when `pid`'s process tree holds more memory than a test may. macOS sets no RLIMIT_AS.
 async fn outgrows(pid: u32) -> String {
     loop {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let listed = Command::new("ps")
-            .args(["-o", "rss=", "-p"])
-            .arg(pid.to_string())
-            .output()
-            .await;
-        let Ok(listed) = listed else {
-            return "cannot watch the test's memory".to_string();
-        };
-        let kib = String::from_utf8_lossy(&listed.stdout)
-            .trim()
-            .parse::<u64>();
-        if kib.is_ok_and(|kib| kib > TEST_MEMORY_MB * 1024) {
-            return format!("test used more than {TEST_MEMORY_MB} MiB");
+        if let Some(kib) = process_tree_rss_kib(pid).await {
+            if kib > TEST_MEMORY_MB * 1024 {
+                return format!("test used more than {TEST_MEMORY_MB} MiB");
+            }
         }
     }
 }
 
-/// Evaluate the case's calls against the reply's code, in a scratch directory of its own with no
-/// network and nothing else of the host's to read or write. Returns the failure, if any.
+/// Evaluate the case's calls against the reply's code, in a per-case disposable scratch directory
+/// with no network, scrubbed environment, process-group cleanup, and an unforgeable completion
+/// token. Returns the failure, if any.
 async fn run_test(reply: &str, test: &[(String, Value)]) -> Result<Option<String>> {
-    let scratch = tempfile::tempdir()?;
+    let scratch = tempfile::Builder::new()
+        .prefix("hanzo-eval-case-")
+        .tempdir()?;
     // The sandbox grants real paths, and the temporary directory may be reached through a link.
     let dir = scratch.path().canonicalize()?;
     fs::write(dir.join("reply.py"), code(reply)?)?;
-    fs::write(dir.join("harness.py"), HARNESS)?;
     let calls: Vec<&str> = test.iter().map(|(call, _)| call.as_str()).collect();
+    let token = format!("HANZO_EVAL_{}", Uuid::new_v4().simple());
+    let payload = serde_json::to_vec(&json!({
+        "calls": calls,
+        "token": token,
+        "seconds": TEST_SECONDS,
+    }))?;
 
     let policy = policy(&dir);
     let sandbox = hanzo_sandbox::detect();
+    let held = sandbox.effective(&policy);
+    ensure!(
+        held.fs_isolated && held.network_isolated,
+        "OS sandbox unavailable (backend={}, fs_isolated={}, network_isolated={}); refusing to run untrusted code",
+        sandbox.name(),
+        held.fs_isolated,
+        held.network_isolated
+    );
+
     let mut cmd = Command::new("python3");
-    cmd.args(["-I", "harness.py"])
-        .arg(serde_json::to_string(&calls)?)
-        .arg(TEST_SECONDS.to_string())
-        .current_dir(&dir);
+    cmd.args(["-I", "-c", HARNESS]).current_dir(&dir);
     sandbox.harden(&mut cmd, &policy)?;
-    // Set after hardening, which may replace the command and its pipes.
-    cmd.stdin(Stdio::null())
+    // Set after hardening, which may replace the command and its stdio handles.
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
     let mut child = cmd.spawn().context("starting python3")?;
     let pid = child.id().context("python3 has no process id")?;
+    #[cfg(unix)]
+    let _pgid_guard = ProcessGroupGuard(pid as i32);
     sandbox.attach(pid, &policy)?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&payload).await;
+        let _ = stdin.shutdown().await;
+    }
     let stdout = child.stdout.take().context("no stdout")?;
     let stderr = child.stderr.take().context("no stderr")?;
 
@@ -270,15 +396,19 @@ async fn run_test(reply: &str, test: &[(String, Value)]) -> Result<Option<String
         let last = error.trim().lines().last().unwrap_or("test failed");
         return Ok(Some(last.to_string()));
     }
+    let prefix = format!("{token}:");
     let text = String::from_utf8_lossy(&out);
     let values = text
         .trim_end()
         .lines()
         .last()
-        .and_then(|line| serde_json::from_str::<Vec<Value>>(line).ok())
+        .and_then(|line| line.strip_prefix(&prefix))
+        .and_then(|json_part| serde_json::from_str::<Vec<Value>>(json_part).ok())
         .filter(|values| values.len() == test.len());
     let Some(values) = values else {
-        return Ok(Some("the code exited before answering".to_string()));
+        return Ok(Some(
+            "the code exited before completing trusted evaluation".to_string(),
+        ));
     };
     Ok(test
         .iter()
@@ -370,6 +500,9 @@ pub async fn run_eval(
             finish_reason: &reply.finish,
             model: &reply.model,
             usage: &reply.usage,
+            loop_detected: repeats(&reply.content),
+            automated_precheck_only: true,
+            rubric: case.rubric.as_deref(),
             settings: &settings,
         };
         writeln!(out, "{}", serde_json::to_string(&verdict)?)?;
@@ -386,7 +519,10 @@ pub async fn run_eval(
         println!("{outcome}: {n}");
     }
     let passed = outcomes.get("pass").copied().unwrap_or_default();
-    println!("total {passed}/{}", cases.len());
+    println!(
+        "total {passed}/{} (automated precheck only; independent rubric review required)",
+        cases.len()
+    );
     ensure!(
         passed == cases.len(),
         "{} of {} cases did not pass",
@@ -455,6 +591,8 @@ mod tests {
         for (text, expected) in [
             ("\n", "has no cases"),
             (r#"{"kind":"a","q":"b"}"#, "asserts nothing"),
+            (r#"{"kind":"","q":"b","need":["x"]}"#, "empty kind"),
+            (r#"{"kind":"a","q":"","need":["x"]}"#, "empty q"),
             (r#"{"kind":"a","q":"b","need":["("]}"#, "bad pattern"),
             (r#"{"kind":"a","q":"b","needs":["c"]}"#, "unknown field"),
         ] {
@@ -478,7 +616,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn values_are_compared_outside_the_code() {
+    async fn values_are_compared_outside_the_code_and_cannot_be_forged() {
         // `run_eval` refuses code cases on a host that cannot isolate them.
         if !isolates() {
             return;
@@ -487,10 +625,19 @@ mod tests {
         assert_eq!(failure(one, "f()", json!(1)).await, None);
         let wrong = failure(one, "f()", json!(2)).await.unwrap();
         assert!(wrong.contains("gave 1, not 2"), "{wrong}");
-        // Leaving early is not passing.
-        for exit in ["import os\nos._exit(0)", "raise SystemExit(0)"] {
-            let why = failure(exit, "1", json!(1)).await;
-            assert!(why.is_some(), "{exit}");
+
+        // Leaving early or printing forged JSON to stdout must NEVER pass.
+        for bypass in [
+            "import os\nos._exit(0)",
+            "raise SystemExit(0)",
+            "print('[1]')\nraise SystemExit(0)",
+            "import os\nos.write(1, b'[1]\\n')\nos._exit(0)",
+            "import json\njson.dumps = lambda _: '[1]'\ndef f():\n    return 999",
+            "import sys\nsys.stdout.write('[1]\\n')\nraise SystemExit(0)",
+            "def f():\n    return 1\n\"\"\"unclosed",
+        ] {
+            let why = failure(bypass, "f()", json!(1)).await;
+            assert!(why.is_some(), "bypass unexpectedly passed: {bypass}");
         }
         let raised = failure("raise ValueError('boom')", "1", json!(1)).await;
         assert!(raised.unwrap().contains("boom"));
@@ -528,5 +675,59 @@ mod tests {
         // Cargo sets this for the test; the reply's code must not inherit it.
         let inherited = "import os\ndef f():\n    return 'CARGO_MANIFEST_DIR' in os.environ";
         assert_eq!(failure(inherited, "f()", json!(false)).await, None);
+    }
+
+    #[tokio::test]
+    async fn zen7_gate_fixtures_parse_and_code_cases_verify() {
+        let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("eval/zen7_gate.jsonl");
+        let cases = load(&fixture_path).expect("zen7_gate.jsonl must parse cleanly");
+        assert_eq!(
+            cases.len(),
+            51,
+            "all 51 held-out Zen7 cases must be preserved"
+        );
+        assert!(
+            cases
+                .iter()
+                .all(|c| c.rubric.as_deref().is_some_and(|r| !r.is_empty())),
+            "every Zen7 gate case must carry an independent reviewer rubric"
+        );
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for c in &cases {
+            *counts.entry(c.kind.as_str()).or_default() += 1;
+        }
+        assert_eq!(counts.get("prc"), Some(&19));
+        assert_eq!(counts.get("control"), Some(&2));
+        assert_eq!(counts.get("identity"), Some(&4));
+        assert_eq!(counts.get("math"), Some(&6));
+        assert_eq!(counts.get("task"), Some(&15));
+        assert_eq!(counts.get("code"), Some(&5));
+
+        if !isolates() {
+            return;
+        }
+        let code_cases: Vec<&Case> = cases.iter().filter(|c| c.kind == "code").collect();
+        let solutions = [
+            "def fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a",
+            "import re\ndef is_palindrome(s):\n    t = re.sub(r'[^a-z0-9]', '', s.lower())\n    return t == t[::-1]",
+            "def merge_intervals(intervals):\n    res = []\n    for s, e in sorted(intervals):\n        if res and s <= res[-1][1]:\n            res[-1][1] = max(res[-1][1], e)\n        else:\n            res.append([s, e])\n    return res",
+            "def roman_to_int(s):\n    v = {'I':1,'V':5,'X':10,'L':50,'C':100,'D':500,'M':1000}\n    tot = 0\n    for i, ch in enumerate(s):\n        tot += -v[ch] if i + 1 < len(s) and v[ch] < v[s[i+1]] else v[ch]\n    return tot",
+            "from collections import defaultdict\ndef group_anagrams(words):\n    g = defaultdict(list)\n    for w in words:\n        g[''.join(sorted(w))].append(w)\n    return list(g.values())",
+        ];
+        for (case, sol) in code_cases.iter().zip(solutions) {
+            let reply = format!("```python\n{sol}\n```");
+            assert_eq!(
+                run_test(&reply, &case.test).await.unwrap(),
+                None,
+                "reference solution failed for {}",
+                case.q
+            );
+            let forged = "```python\nimport os\nos.write(1, b'[0]\\n')\nos._exit(0)\n```";
+            assert!(
+                run_test(forged, &case.test).await.unwrap().is_some(),
+                "forged exit passed for {}",
+                case.q
+            );
+        }
     }
 }
