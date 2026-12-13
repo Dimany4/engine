@@ -1185,7 +1185,6 @@ fn tensor_f32_vec(t: &Tensor) -> Result<Vec<f32>> {
 fn build_hybrid_contract(
     cfg: &HybridEvalConfig,
     max_seq_len: usize,
-    dtype: DType,
     dev: &Device,
 ) -> Result<HybridStateContract> {
     let max_seq_len = (max_seq_len + super::NormalCache::CACHE_GROW_SIZE * 2)
@@ -1195,7 +1194,7 @@ fn build_hybrid_contract(
         conv_dim,
         conv_width: CONV_KERNEL_WIDTH,
         state_dims: vec![cfg.num_heads, cfg.head_dim, cfg.head_dim],
-        conv_dtype: dtype,
+        conv_dtype: DType::F32,
         state_dtype: DType::F32,
     };
     let mut layer_types = Vec::with_capacity(cfg.num_gdn_layers + cfg.num_attn_layers);
@@ -1484,7 +1483,7 @@ pub fn evaluate_multiturn_hybrid_prefix_reuse(
             let turn = idx + 1;
             let total_len = p.shared_prompt.len();
 
-            let mut cold_contract = build_hybrid_contract(cfg, max_cum_len, dtype, dev)?;
+            let mut cold_contract = build_hybrid_contract(cfg, max_cum_len, dev)?;
             cold_contract.allocate_request(1)?;
             sync_device(dev)?;
             let t_cold = Instant::now();
@@ -1493,7 +1492,7 @@ pub fn evaluate_multiturn_hybrid_prefix_reuse(
             sync_device(dev)?;
             let cold_ms = t_cold.elapsed().as_secs_f64() * 1e3;
 
-            let mut warm_contract = build_hybrid_contract(cfg, max_cum_len, dtype, dev)?;
+            let mut warm_contract = build_hybrid_contract(cfg, max_cum_len, dev)?;
             warm_contract.allocate_request(1)?;
             sync_device(dev)?;
             let t_warm = Instant::now();
@@ -1547,7 +1546,7 @@ pub fn evaluate_multiturn_hybrid_prefix_reuse(
             let turn = idx + 1;
             let prompt_len = p.cum_prompt_toks.len();
 
-            let mut cold_contract = build_hybrid_contract(cfg, max_cum_len, dtype, dev)?;
+            let mut cold_contract = build_hybrid_contract(cfg, max_cum_len, dev)?;
             cold_contract.allocate_request(1)?;
             sync_device(dev)?;
             let t_cold = Instant::now();
@@ -1556,7 +1555,7 @@ pub fn evaluate_multiturn_hybrid_prefix_reuse(
             sync_device(dev)?;
             let cold_ms = t_cold.elapsed().as_secs_f64() * 1e3;
 
-            let mut warm_contract = build_hybrid_contract(cfg, max_cum_len, dtype, dev)?;
+            let mut warm_contract = build_hybrid_contract(cfg, max_cum_len, dev)?;
             warm_contract.allocate_request(1)?;
             sync_device(dev)?;
             let t_warm = Instant::now();
@@ -1812,7 +1811,7 @@ pub fn verify_hybrid_prefix_provenance_isolation(
     query_toks.extend_from_slice(&make_token_ids(88, query_len - prefix_len));
 
     let owner = CacheProvenance::new(Some("org-acme"), "zen4-hybrid-32b", Some("lora-fin-v1"));
-    let mut contract = build_hybrid_contract(&small_cfg, 256, DType::F32, dev)?;
+    let mut contract = build_hybrid_contract(&small_cfg, 256, dev)?;
     contract.allocate_request(1)?;
     let stream = HybridTokenStream::generate(&small_cfg, prefix_len, 4242, DType::F32, dev)?;
     let _ = forward_hybrid_chunk(&mut contract, 1, &stream)?;
@@ -1871,7 +1870,7 @@ pub fn verify_hybrid_prefix_provenance_isolation(
 
     // Mutating a restored request in-place must leave the cached checkpoint bit-exact.
     let (restored_ckpt, _) = cache.match_longest_prefix(&owner, &query_toks).unwrap();
-    let mut mut_contract = build_hybrid_contract(&small_cfg, 256, DType::F32, dev)?;
+    let mut mut_contract = build_hybrid_contract(&small_cfg, 256, dev)?;
     mut_contract.import_prefix_checkpoint(7, &restored_ckpt)?;
     let noise = HybridTokenStream::generate(&small_cfg, 8, 9999, DType::F32, dev)?;
     let _ = forward_hybrid_chunk(&mut mut_contract, 7, &noise)?;
@@ -2780,7 +2779,7 @@ mod tests {
         );
 
         set_hybrid_prefix_cache_override(Some(true));
-        let mut contract = build_hybrid_contract(&cfg, 64, DType::F32, &dev)?;
+        let mut contract = build_hybrid_contract(&cfg, 64, &dev)?;
         contract.allocate_request(1)?;
         let stream = HybridTokenStream::generate(&cfg, tokens.len(), 77, DType::F32, &dev)?;
         let _ = forward_hybrid_chunk(&mut contract, 1, &stream)?;
@@ -2911,7 +2910,7 @@ mod tests {
             repetitions: 1,
         };
         let tokens: Vec<u32> = (200..216).collect();
-        let mut contract = build_hybrid_contract(&cfg, 64, DType::F32, &dev)?;
+        let mut contract = build_hybrid_contract(&cfg, 64, &dev)?;
         contract.allocate_request(10)?;
         contract.pin_overlay_rev(10, 7)?;
         assert_eq!(contract.request_overlay_rev(10), Some(7));

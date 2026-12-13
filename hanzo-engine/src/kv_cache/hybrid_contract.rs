@@ -417,6 +417,7 @@ impl HybridStateContract {
                 let seq_len = step.inputs.q.dim(1)?;
                 if let Some(conv_in) = step.conv_in {
                     cache.trail_conv(conv_in)?;
+                    let conv_in = conv_in.to_dtype(cache.conv_state.dtype())?;
                     let window = Tensor::cat(&[&cache.conv_state, &conv_in.transpose(1, 2)?], 2)?;
                     cache.conv_state = window.narrow(2, seq_len, conv_k)?.contiguous()?;
                 }
@@ -958,6 +959,7 @@ mod tests {
                 |cache: &mut GdnLayerCache| {
                     cache.trail_conv(conv_in)?;
                     let seq_len = conv_in.dim(1)?;
+                    let conv_in = conv_in.to_dtype(cache.conv_state.dtype())?;
                     let window = Tensor::cat(&[&cache.conv_state, &conv_in.transpose(1, 2)?], 2)?;
                     cache.conv_state = window.narrow(2, seq_len, conv_k)?.contiguous()?;
                     let y = cache.recurrence(q, k, v, g, beta)?;
@@ -1015,7 +1017,7 @@ mod tests {
                 conv_dim,
                 conv_width: conv_k,
                 state_dims: vec![n_heads, kd, vd],
-                conv_dtype: dtype,
+                conv_dtype: DType::F32,
                 state_dtype: DType::F32,
             };
             let cfg = HybridCacheConfig::uniform(
@@ -1203,6 +1205,36 @@ mod tests {
         dsl::set_gdn_impl(QkImpl::Legacy);
         dsl::set_flash_impl(QkImpl::Legacy);
         Ok(())
+    }
+
+    /// The stability floor covers the whole recurrent state: a BF16 GDN state or conv ring is
+    /// refused at allocation, and BF16 activations leave an F32 state in the pool.
+    #[test]
+    fn recurrent_state_below_the_floor_is_refused() -> Result<()> {
+        let dev = Device::Cpu;
+        for (conv_dtype, state_dtype) in [(DType::BF16, DType::F32), (DType::F32, DType::BF16)] {
+            let rec_cfg = RecurrentLayerConfig {
+                conv_dim: 16,
+                conv_width: 4,
+                state_dims: vec![4, 64, 64],
+                conv_dtype,
+                state_dtype,
+            };
+            let cfg = HybridCacheConfig::uniform(
+                vec![HybridLayerType::Recurrent, HybridLayerType::Attention],
+                64,
+                rec_cfg,
+            );
+            let mut contract = HybridStateContract::new(HybridCache::new(cfg, &dev)?);
+            let error = contract.allocate_request(1).unwrap_err().to_string();
+            assert!(error.contains("violates stability floor"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hybrid_contract_bf16_activations_keep_f32_state_on_cpu() -> Result<()> {
+        run_hybrid_contract_lifecycle(&Device::Cpu, DType::BF16, false)
     }
 
     #[test]
@@ -1659,7 +1691,7 @@ mod tests {
                 conv_dim,
                 conv_width: conv_k,
                 state_dims: vec![n_heads, kd, vd],
-                conv_dtype: dtype,
+                conv_dtype: DType::F32,
                 state_dtype: DType::F32,
             };
             let cfg = HybridCacheConfig::uniform(
