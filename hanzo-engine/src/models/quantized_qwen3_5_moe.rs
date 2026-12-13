@@ -3024,8 +3024,15 @@ impl QGatedDeltaNet {
             });
         }
 
+        let y_cast;
+        let y_in = if self.out_proj.quantized_act_type().is_none() && y.dtype() != rd {
+            y_cast = y.to_dtype(rd)?;
+            &y_cast
+        } else {
+            &y
+        };
         prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
-            self.out_proj.forward(&y)?.to_dtype(rd)
+            self.out_proj.forward(y_in)?.to_dtype(rd)
         })
     }
 

@@ -861,14 +861,28 @@ impl Engine {
                                 let metadata = PagedAttentionMeta {
                                     block_size,
                                     sliding_window: pipeline.get_metadata().sliding_window,
-                                    attention_backend: pipeline
-                                        .get_metadata()
-                                        .model_metadata
-                                        .as_ref()
-                                        .map(|metadata| metadata.attention_backend_kind())
-                                        .unwrap_or(
-                                            crate::paged_attention::AttentionBackendKind::Standard,
-                                        ),
+                                    attention_backend: if matches!(
+                                        pipeline
+                                            .get_metadata()
+                                            .cache_config
+                                            .as_ref()
+                                            .map(|c| c.cache_type),
+                                        Some(
+                                            crate::paged_attention::PagedCacheType::F8E4M3
+                                                | crate::paged_attention::PagedCacheType::Int8
+                                        )
+                                    ) {
+                                        crate::paged_attention::AttentionBackendKind::Standard
+                                    } else {
+                                        pipeline
+                                            .get_metadata()
+                                            .model_metadata
+                                            .as_ref()
+                                            .map(|metadata| metadata.attention_backend_kind())
+                                            .unwrap_or(
+                                                crate::paged_attention::AttentionBackendKind::Standard,
+                                            )
+                                    },
                                     kv_cache_manager: scheduler.kv_cache_manager().unwrap(),
                                 };
 

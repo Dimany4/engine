@@ -54,6 +54,17 @@ impl QuantMethod for UnquantLinear {
     }
 
     fn forward_raw(&self, a: &Tensor) -> Result<Tensor> {
+        // Align activation dtype to weight dtype when callers pass mixed precision
+        // (e.g. BF16 hidden states into F32 GDN alpha/beta projections, or F32 GDN
+        // prefill output into BF16 out_proj). Zero-cost when dtypes already match.
+        let a_cast;
+        let a = if a.dtype() != self.w.dtype() {
+            a_cast = a.to_dtype(self.w.dtype())?;
+            &a_cast
+        } else {
+            a
+        };
+
         // Batch matrix multiplication
         maybe_init_cublas_lt_wrapper(a.device().clone());
 
@@ -642,6 +653,35 @@ mod tests {
 
         assert_eq!(output.dims(), &[1, 2, 2]);
         assert_eq!(output.flatten_all()?.to_vec1::<f32>()?, &[1., 2., 6., 15.]);
+        Ok(())
+    }
+
+    #[test]
+    fn forward_aligns_mixed_bf16_and_f32_dtypes() -> Result<()> {
+        let device = Device::Cpu;
+        // BF16 activation into F32 weights (GDN in_proj_a / in_proj_b path).
+        let w_f32 = Tensor::from_vec(vec![1f32, 2., 3., 4.], (2, 2), &device)?;
+        let lin_f32 = UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(w_f32, None)))?;
+        let x_bf16 = Tensor::from_vec(vec![2f32, 3.], (1, 1, 2), &device)?.to_dtype(DType::BF16)?;
+        let out_f32 = lin_f32.forward(&x_bf16)?;
+        assert_eq!(out_f32.dtype(), DType::F32);
+        assert_eq!(out_f32.flatten_all()?.to_vec1::<f32>()?, &[8., 18.]);
+
+        // F32 activation into BF16 weights (GDN prefill out_proj path).
+        let w_bf16 =
+            Tensor::from_vec(vec![1f32, 2., 3., 4.], (2, 2), &device)?.to_dtype(DType::BF16)?;
+        let lin_bf16 =
+            UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(w_bf16, None)))?;
+        let x_f32 = Tensor::from_vec(vec![2f32, 3.], (1, 1, 2), &device)?;
+        let out_bf16 = lin_bf16.forward(&x_f32)?;
+        assert_eq!(out_bf16.dtype(), DType::BF16);
+        assert_eq!(
+            out_bf16
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+            &[8., 18.]
+        );
         Ok(())
     }
 }

@@ -86,6 +86,22 @@ impl CacheEngine {
         self.gpu_cache.lock().expect("KV cache mutex was poisoned")
     }
 
+    /// FlashInfer HND only supports unquantized BF16/F16/F32 on CUDA; quantized KV caches
+    /// (`F8E4M3` / Int8 `U32`) and non-CUDA devices route through Standard 5D/4D layout.
+    fn resolve_kv_cache_layout(
+        requested: KvCacheLayout,
+        is_cuda: bool,
+        dtype: DType,
+    ) -> KvCacheLayout {
+        if matches!(requested, KvCacheLayout::FlashInferHnd)
+            && (!is_cuda || matches!(dtype, DType::F8E4M3 | DType::U32))
+        {
+            KvCacheLayout::Standard
+        } else {
+            requested
+        }
+    }
+
     fn allocate_gpu_cache(
         model_config: &dyn ModelConfigLike,
         cache_config: &CacheConfig,
@@ -102,13 +118,7 @@ impl CacheEngine {
             let device = Self::device_for(model_config, &layer_devices, device, layer_idx);
             let requested_kv_cache_layout = model_config.kv_cache_layout_for_layer(layer_idx);
             let kv_cache_layout =
-                if matches!(requested_kv_cache_layout, KvCacheLayout::FlashInferHnd)
-                    && !device.is_cuda()
-                {
-                    KvCacheLayout::Standard
-                } else {
-                    requested_kv_cache_layout
-                };
+                Self::resolve_kv_cache_layout(requested_kv_cache_layout, device.is_cuda(), dtype);
             let (key_blocks, value_blocks) = match kv_cache_layout {
                 KvCacheLayout::Standard | KvCacheLayout::StandardNoFlashInfer => {
                     let key_block_shape = Self::calculate_key_block_shape(
@@ -498,5 +508,25 @@ mod tests {
             CacheEngine::device_for(&Indexed, &layer_devices[..3], &base, 48 + 3),
             &base
         ));
+    }
+
+    #[test]
+    fn quantized_kv_cache_falls_back_from_flashinfer_hnd_to_standard() {
+        assert_eq!(
+            CacheEngine::resolve_kv_cache_layout(KvCacheLayout::FlashInferHnd, true, DType::F8E4M3),
+            KvCacheLayout::Standard
+        );
+        assert_eq!(
+            CacheEngine::resolve_kv_cache_layout(KvCacheLayout::FlashInferHnd, true, DType::U32),
+            KvCacheLayout::Standard
+        );
+        assert_eq!(
+            CacheEngine::resolve_kv_cache_layout(KvCacheLayout::FlashInferHnd, true, DType::BF16),
+            KvCacheLayout::FlashInferHnd
+        );
+        assert_eq!(
+            CacheEngine::resolve_kv_cache_layout(KvCacheLayout::FlashInferHnd, false, DType::BF16),
+            KvCacheLayout::Standard
+        );
     }
 }

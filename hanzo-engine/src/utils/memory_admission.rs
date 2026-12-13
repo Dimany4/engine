@@ -396,6 +396,30 @@ fn current_process_start_ticks(pid: u32) -> Option<u64> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_proc_stat_alive(stat: &str, expected_start_ticks: Option<u64>) -> bool {
+    let Some(rparen) = stat.rfind(')') else {
+        return true;
+    };
+    let Some(rest) = stat.get(rparen + 2..) else {
+        return true;
+    };
+    let mut fields = rest.split_whitespace();
+    // Field 3 is process state; zombies (Z) and dead tasks (X/x) hold no memory.
+    if matches!(fields.next(), Some("Z" | "X" | "x")) {
+        return false;
+    }
+    if let Some(expected) = expected_start_ticks {
+        // Field 22 is index 19 after ") ", i.e. index 18 after consuming field 3.
+        if let Some(actual) = fields.nth(18).and_then(|v| v.parse::<u64>().ok()) {
+            if actual != expected {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn is_pid_alive(pid: u32, expected_start_ticks: Option<u64>) -> bool {
     if pid == 0 {
         return false;
@@ -411,11 +435,13 @@ fn is_pid_alive(pid: u32, expected_start_ticks: Option<u64>) -> bool {
         }
     }
     #[cfg(target_os = "linux")]
-    if let Some(expected) = expected_start_ticks {
-        if let Some(actual) = current_process_start_ticks(pid) {
-            if actual != expected {
+    {
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if !is_linux_proc_stat_alive(&stat, expected_start_ticks) {
                 return false;
             }
+        } else if expected_start_ticks.is_some() {
+            return false;
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -1703,5 +1729,19 @@ drm-memory-gtt:\t29410208 KiB
         let (inos, bytes) = parse_shared_gguf_maps(maps);
         assert_eq!(inos, vec![43778830]);
         assert_eq!(bytes, 0x74668f66c000usize - 0x74617e600000usize);
+    }
+
+    #[test]
+    fn linux_proc_stat_treats_zombies_and_pid_reuse_as_dead() {
+        let zombie = "193327 (hanzo-engine) Z 193233 193327 193233 0 -1 4227084 0 0 0 0 0 0 0 0 20 0 1 0 12267103 0 0";
+        assert!(!is_linux_proc_stat_alive(zombie, Some(12267103)));
+        assert!(!is_linux_proc_stat_alive(zombie, None));
+
+        let dead = "193327 (hanzo (v1)) X 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12267103 0 0";
+        assert!(!is_linux_proc_stat_alive(dead, Some(12267103)));
+
+        let live = "193327 (hanzo-engine) S 193233 193327 193233 0 -1 4227084 0 0 0 0 0 0 0 0 20 0 1 0 12267103 0 0";
+        assert!(is_linux_proc_stat_alive(live, Some(12267103)));
+        assert!(!is_linux_proc_stat_alive(live, Some(99999999)));
     }
 }
