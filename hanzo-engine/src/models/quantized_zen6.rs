@@ -2869,10 +2869,17 @@ pub(crate) mod tests {
         let toks = [1u32, 5, 9, 3, 7, 2, 11];
         let ids = Tensor::new(&toks[..], &dev)?.unsqueeze(0)?;
         let loss = || -> Result<Tensor> {
-            model.forward_train(&ids)?.to_dtype(DType::F64)?.sqr()?.mean_all()
+            model
+                .forward_train(&ids)?
+                .to_dtype(DType::F64)?
+                .sqr()?
+                .mean_all()
         };
         let (l0, l1) = (loss()?.to_scalar::<f64>()?, loss()?.to_scalar::<f64>()?);
-        assert!((l0 - l1).abs() <= 1e-4 * l0.abs(), "forward is not repeatable: {l0} then {l1}");
+        assert!(
+            (l0 - l1).abs() <= 1e-4 * l0.abs(),
+            "forward is not repeatable: {l0} then {l1}"
+        );
         eprintln!("loss {l0}");
         let grads = loss()?.backward()?;
         let mut worst = 0f64;
@@ -3669,7 +3676,10 @@ pub(crate) mod tests {
         // yields the same logits.
         for legacy in crate::legacy::spellings::ARCHITECTURES {
             let legacy_logits = run_variant(legacy, false)?;
-            assert_eq!(modelopt_logits, legacy_logits, "{legacy} must load identically");
+            assert_eq!(
+                modelopt_logits, legacy_logits,
+                "{legacy} must load identically"
+            );
         }
         assert!(modelopt_logits.iter().all(|v| v.is_finite()));
         assert!(ct_logits.iter().all(|v| v.is_finite()));
