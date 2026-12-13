@@ -937,7 +937,10 @@ impl GatedDeltaNet {
 
         let merged = match weight_mode {
             GdnWeightMode::MergedOnly => true,
-            GdnWeightMode::MergedWithFallback => vb_la.contains_tensor("in_proj_qkvz.weight"),
+            GdnWeightMode::MergedWithFallback => {
+                vb_la.contains_tensor("in_proj_qkvz.weight")
+                    || vb_la.contains_tensor("in_proj_qkvz.weight_packed")
+            }
         };
         let in_proj = if merged {
             GdnInProj::Merged {

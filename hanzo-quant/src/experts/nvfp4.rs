@@ -254,12 +254,29 @@ impl Experts {
         weights: &Tensor,
         addend: Option<&Tensor>,
     ) -> Result<Tensor> {
+        use hanzo_ml::cuda::cudarc::driver::sys::CUstreamCaptureStatus;
         let dev = ffi::cuda(x.device())?;
         let (m, k) = ids.dims2()?;
-        let ws = ffi::empty::<u8>(&dev, self.layout(m, k)?.total)?;
+        let need = self.layout(m, k)?.total;
         let out = ffi::empty::<bf16>(&dev, (m, self.hidden))?;
-        let b = self.bind(x, ids, weights, addend, &ws, &out)?;
-        self.exec(&b, Stage::Route, Stage::Combine)?;
+        let capturing = matches!(
+            dev.cuda_stream().capture_status(),
+            Ok(status) if status != CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
+        );
+        if capturing {
+            // During CUDA graph capture, use a stream-ordered workspace whose alloc/free lifecycle
+            // lives strictly inside the captured graph.
+            let ws = ffi::empty::<u8>(&dev, need)?;
+            let b = self.bind(x, ids, weights, addend, &ws, &out)?;
+            self.exec(&b, Stage::Route, Stage::Combine)?;
+        } else {
+            // Outside capture, reuse a per-device monotonically grown transient workspace across
+            // all MoE layers (eliminates 40 cuMemAlloc/cuMemFree pairs per decode token on Zen7).
+            with_reusable_workspace(&dev, need, |ws| {
+                let b = self.bind(x, ids, weights, addend, ws, &out)?;
+                self.exec(&b, Stage::Route, Stage::Combine)
+            })?;
+        }
         Ok(out)
     }
 
@@ -339,6 +356,28 @@ impl Experts {
 
 /// A forward bound to its buffers' device addresses (see [`Experts::bind`]).
 pub struct Bound(Launch);
+
+fn with_reusable_workspace<R>(
+    dev: &hanzo_ml::CudaDevice,
+    need: usize,
+    f: impl FnOnce(&Tensor) -> Result<R>,
+) -> Result<R> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<usize, Tensor>>> = OnceLock::new();
+    let ordinal = dev.cuda_stream().context().ordinal();
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("nvfp4 moe workspace cache poisoned");
+    let realloc = cache.get(&ordinal).is_none_or(|t| t.elem_count() < need);
+    if realloc {
+        let ws = ffi::empty::<u8>(dev, need)?;
+        cache.insert(ordinal, ws);
+    }
+    let ws = cache.get(&ordinal).expect("workspace just inserted");
+    f(ws)
+}
 
 fn prepare(dev: &hanzo_ml::CudaDevice) -> Result<()> {
     use std::sync::{Mutex, OnceLock};

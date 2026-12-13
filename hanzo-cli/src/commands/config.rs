@@ -308,8 +308,14 @@ async fn build_model_configs(
         let model_selected = convert_to_model_selected(&model_type, &matformer)?;
 
         let resolved_loader_id = crate::commands::serve::model_id_of(&model_type);
-        let mut config = ModelConfig::new(entry.model_id.clone(), model_selected);
-        if resolved_loader_id != entry.model_id {
+        let primary_key = entry
+            .alias
+            .clone()
+            .unwrap_or_else(|| entry.model_id.clone());
+        let mut config = ModelConfig::new(primary_key, model_selected);
+        if let Some(alias) = entry.alias.as_ref() {
+            config = config.with_alias(alias.clone());
+        } else if resolved_loader_id != entry.model_id {
             config = config.with_alias(entry.model_id.clone());
         }
 

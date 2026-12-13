@@ -98,6 +98,36 @@ curl 127.0.0.1:1234/v1/models
 
 `hanzo-engine serve -m <model>` listens on `0.0.0.0:1234` unless given `-p` and `--host`, serves a web UI at `/ui`, and advertises itself over mDNS unless given `--no-advertise`. `hanzo-engine tune -m <model> --emit-config config.toml` recommends a quantization and device map for the machine, and `hanzo-engine from-config -f config.toml` runs it.
 
+### Blackwell NVFP4 (RTX PRO 6000 / RTX 5090 & DGX Spark GB10)
+
+`hanzo-engine` compiles native Blackwell CUTLASS block-scaled FP4 (`E2M1` + `FP8 E4M3` block-16 scales) GEMM and 6-stage fused MoE kernels for both **`sm_120a`** (RTX PRO 6000 Blackwell, RTX 5090 — CUDA >= 12.8) and **`sm_121a`** (DGX Spark GB10 — CUDA >= 13.0). NVIDIA ModelOpt (including `0.48.0` and sibling `hf_quant_config.json`) and `compressed-tensors` (`nvfp4-pack-quantized`) checkpoints auto-detect with **zero manual quant flags** (do not pass `--isq`).
+
+**Build for RTX PRO 6000 Blackwell / RTX 5090 (`sm_120a`):**
+```bash
+CUDA_COMPUTE_CAP=120 cargo build --release --locked --features cuda -p hanzo-cli
+```
+
+**Build for NVIDIA DGX Spark GB10 (`sm_121a`):**
+```bash
+# If using CUDA 13.5+, also set CUDARC_CUDA_VERSION=13000
+CUDA_COMPUTE_CAP=121 cargo build --release --locked --features cuda -p hanzo-cli
+```
+
+**Serve Zen 7 NVFP4 (or any ModelOpt / `compressed-tensors` NVFP4 model):**
+```bash
+# Zen 7 35B-A3B Flagship / Coder / Cyber NVFP4 (auto-detects NVFP4 + multi-shard FP8 PLE)
+target/release/hanzo-engine serve -m zenlm/zen7-35b-a3b-nvfp4 --host 0.0.0.0 -p 8000
+
+# Optional: enable CUDA decode graphs for Zen 7 / Qwen4Moe single-stream decode
+ENGINE_ZEN6_CUDA_GRAPHS=1 target/release/hanzo-engine serve -m zenlm/zen7-35b-a3b-nvfp4 -p 8000
+
+# Unified single-process 4-model Zen 7 fleet (zen7/coder/cyber NVFP4 + zen7-mini PQ2_0,
+# sharing one mmap'd PLE table & deduplicated NVFP4 expert banks with per-model prefix caches):
+ENGINE_ZEN6_CUDA_GRAPHS=1 target/release/hanzo-engine from-config -f examples/zen7/zen7-fleet-blackwell-nvfp4.toml
+```
+
+Supported Zen 7 NVFP4 checkpoints: `zenlm/zen7-35b-a3b-nvfp4`, `zenlm/zen7-coder-35b-a3b-nvfp4`, `zenlm/zen7-cyber-35b-a3b-nvfp4` (with `zen7-mini` served as compact `2.125 bpw` `PQ2_0` GGUF), plus upstream `RadixArk/Qwen4-35B-A3B-NVFP4` (ModelOpt) and `primitive-ai/Qwen4-35B-A3B-NVFP4` (`compressed-tensors`). On non-SM12x CUDA GPUs (Hopper/Ada/Ampere/SM100), `hanzo-engine` falls back cleanly to its CUDA WMMA/vecmat NVFP4 kernels.
+
 ### Chat and embeddings on one port
 
 `multi-model` serves several models on one port, and each request names one by `alias`. With this `models.json`:

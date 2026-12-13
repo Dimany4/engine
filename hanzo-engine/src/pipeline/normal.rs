@@ -123,6 +123,7 @@ struct CudaDecodeGraphEntry {
     key: CudaDecodeGraphKey,
     graph: CudaGraphHandle,
     input_ids: Var,
+    ngram_embed: Option<Var>,
     metadata_buffers: CudaDecodeGraphMetadataBuffers,
     _metadata: PagedAttentionInputMetadata,
     logits: Tensor,
@@ -395,6 +396,11 @@ impl Loader for NormalLoader {
     ) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
         let _progress_guard = ProgressScopeGuard::new(silent);
         let config = std::fs::read_to_string(paths.get_config_filename())?;
+        let config = QuantizationConfigShim::merge_sibling_hf_quant_config(
+            paths.get_config_filename(),
+            config,
+        )?;
+        QuantizationConfigShim::reject_isq_for_nvfp4(&config, in_situ_quant)?;
 
         if !self.inner.supports_paged_attention(&config)? {
             paged_attn_config = None;
@@ -1353,9 +1359,11 @@ impl crate::speculative::driver::SpeculativePipelineExt for NormalPipeline {
 
 #[cfg(feature = "cuda")]
 impl NormalPipeline {
+    #[allow(clippy::too_many_arguments)]
     fn try_cuda_decode_graph_forward(
         &self,
         input_ids: &Tensor,
+        prior: &[Vec<u32>],
         seqlen_offsets: &[usize],
         context_lens: &[(usize, usize)],
         position_ids: &[usize],
@@ -1384,13 +1392,19 @@ impl NormalPipeline {
             || context_lens.len() != batch
             || position_ids.len() != batch
             || !input_ids.device().is_cuda()
+            || (self.model.cuda_decode_graph_single_seq_only() && batch != 1)
+            || !self.model.can_use_cuda_decode_graph(seqlen_offsets)
         {
             return Ok(None);
         }
         let Some(cache_config) = self.metadata.cache_config.as_ref() else {
             return Ok(None);
         };
-        let key = CudaDecodeGraphKey::new(input_ids, metadata, cache_config.block_size)?;
+        let overlay_snap = self.model.memory_overlay_snapshot()?;
+        let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
+        let key = CudaDecodeGraphKey::new(input_ids, metadata, cache_config.block_size)?
+            .with_recurrent_slot(self.model.active_recurrent_slot())
+            .with_overlay_rev(overlay_rev);
 
         let mut state = self
             .cuda_decode_graph
@@ -1400,14 +1414,22 @@ impl NormalPipeline {
             return Ok(None);
         }
 
+        let ngram_embed =
+            self.model
+                .compute_decode_ngram_embed(prior, input_ids, overlay_snap.as_ref())?;
+
         if let Some(pos) = state.entries.iter().position(|entry| entry.key == key) {
             let mut entry = state.entries.remove(pos);
             entry.input_ids.set(input_ids)?;
+            if let (Some(var), Some(embed)) = (&entry.ngram_embed, &ngram_embed) {
+                var.set(embed)?;
+            }
             entry.metadata_buffers.copy_from(metadata, seqlen_offsets)?;
             entry
                 .graph
                 .launch()
                 .map_err(|err| hanzo_ml::Error::msg(err.to_string()))?;
+            self.model.advance_hybrid_seqlen_offset(seqlen_offsets);
             self.forward_telemetry.record_decode_replay();
             let logits = entry.logits.clone();
             state.entries.push(entry);
@@ -1425,13 +1447,17 @@ impl NormalPipeline {
             position_ids,
             Some((kv_cache.as_slice(), metadata)),
             flash_meta,
-        );
-        let warmup_logits = self.model.forward(input_ids, &mut ctx)?;
+        )
+        .with_prior(prior);
+        let warmup_logits =
+            self.model
+                .forward_decode_graph(input_ids, ngram_embed.as_ref(), &mut ctx)?;
         input_ids.device().synchronize()?;
 
         let entry = self.capture_cuda_decode_graph(
             key,
             input_ids,
+            ngram_embed.as_ref(),
             &warmup_logits,
             seqlen_offsets,
             context_lens,
@@ -1454,6 +1480,7 @@ impl NormalPipeline {
         &self,
         key: CudaDecodeGraphKey,
         input_ids: &Tensor,
+        ngram_embed: Option<&Tensor>,
         warmup_logits: &Tensor,
         seqlen_offsets: &[usize],
         context_lens: &[(usize, usize)],
@@ -1464,9 +1491,11 @@ impl NormalPipeline {
         block_size: usize,
     ) -> hanzo_ml::Result<CudaDecodeGraphEntry> {
         let input_ids = Var::from_tensor(input_ids)?;
+        let ngram_embed = ngram_embed.map(Var::from_tensor).transpose()?;
         let (metadata_buffers, metadata) =
             CudaDecodeGraphMetadataBuffers::new(metadata, seqlen_offsets, block_size)?;
         let graph_input_ids = input_ids.as_detached_tensor();
+        let graph_ngram_embed = ngram_embed.as_ref().map(Var::as_detached_tensor);
 
         let (graph, logits) =
             capture_cuda_graph_with_output(graph_input_ids.device(), warmup_logits, || {
@@ -1477,13 +1506,18 @@ impl NormalPipeline {
                     Some((kv_cache.as_slice(), &metadata)),
                     flash_meta,
                 );
-                self.model.forward(&graph_input_ids, &mut ctx)
+                self.model.forward_decode_graph(
+                    &graph_input_ids,
+                    graph_ngram_embed.as_ref(),
+                    &mut ctx,
+                )
             })?;
 
         Ok(CudaDecodeGraphEntry {
             key,
             graph,
             input_ids,
+            ngram_embed,
             metadata_buffers,
             _metadata: metadata,
             logits,
@@ -1696,6 +1730,7 @@ impl Pipeline for NormalPipeline {
                 if !return_raw_logits && !overlay_active {
                     match self.try_cuda_decode_graph_forward(
                         &input_ids,
+                        &prior,
                         &seqlen_offsets,
                         &context_lens,
                         &position_ids,

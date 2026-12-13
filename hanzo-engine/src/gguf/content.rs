@@ -323,6 +323,79 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
         hanzo_ml::bail!("Cannot find tensor info for {name}")
     }
 
+    /// Load a tensor by name, sharing an `Arc<QTensor>` across multiple models loaded in the same
+    /// process whenever the underlying GGUF shard file `(dev, ino)` (or canonical path), absolute
+    /// byte offset, shape, dtype, and target device match (e.g. the 20 GiB `per_layer_token_embd`
+    /// PLE n-gram table shared by `zen7`, `zen7-mini`, `zen7-coder`, and `zen7-cyber`).
+    pub fn tensor_shared(
+        &mut self,
+        name: &str,
+        device: &Device,
+    ) -> Result<std::sync::Arc<QTensor>> {
+        use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+        #[derive(Hash, PartialEq, Eq)]
+        struct SharedGgufKey {
+            file_id: (u64, u64),
+            fallback_path: Option<std::path::PathBuf>,
+            abs_offset: u64,
+            dtype: u32,
+            dims: Vec<usize>,
+            device_key: String,
+        }
+
+        static CACHE: OnceLock<Mutex<HashMap<SharedGgufKey, Weak<QTensor>>>> = OnceLock::new();
+
+        let key = self.contents.iter().enumerate().find_map(|(i, c)| {
+            let info = c.tensor_infos.get(name)?;
+            let path = self.stream_paths.get(i)?;
+            let meta = std::fs::metadata(path).ok()?;
+            #[cfg(unix)]
+            let (file_id, fallback_path) = {
+                use std::os::unix::fs::MetadataExt;
+                ((meta.dev(), meta.ino()), None)
+            };
+            #[cfg(not(unix))]
+            let (file_id, fallback_path) = (
+                (0u64, meta.len()),
+                Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.clone())),
+            );
+            Some(SharedGgufKey {
+                file_id,
+                fallback_path,
+                abs_offset: c.tensor_data_offset.saturating_add(info.offset),
+                dtype: info.ggml_dtype as u32,
+                dims: info.shape.dims().to_vec(),
+                device_key: format!("{:?}", device.location()),
+            })
+        });
+
+        if let Some(key) = key {
+            let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            {
+                let mut guard = cache.lock().expect("shared GGUF tensor cache poisoned");
+                if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+                    info!(
+                        tensor = name,
+                        device = ?device.location(),
+                        "GGUF shared tensor dedup hit: reusing already-loaded tensor across models"
+                    );
+                    return Ok(existing);
+                }
+                guard.retain(|_, v| v.strong_count() > 0);
+            }
+            let loaded = Arc::new(self.tensor(name, device)?);
+            let mut guard = cache.lock().expect("shared GGUF tensor cache poisoned");
+            if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+                return Ok(existing);
+            }
+            guard.insert(key, Arc::downgrade(&loaded));
+            return Ok(loaded);
+        }
+
+        Ok(Arc::new(self.tensor(name, device)?))
+    }
+
     /// Check for a tensor, searching through each content.
     pub fn has_tensor(&self, name: &str) -> bool {
         for ct in self.contents.iter() {

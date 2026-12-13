@@ -56,6 +56,7 @@ pub use isq::{
 };
 pub use jepa_encoder::JepaEncoderLoader;
 use llguidance::toktrie::TokEnv;
+pub(crate) use loaders::QuantizationConfigShim;
 pub use loaders::{
     animation_loader, AdapterKind, AnimationComponents, AnimationLoaderType, AnimationModelLoader,
     AutoDeviceMapParams, AutoEmbeddingLoader, AutoMultimodalLoader, AutoNormalLoader, BertLoader,

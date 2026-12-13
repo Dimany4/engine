@@ -1,0 +1,59 @@
+# Unified single-process Zen 7 4-model fleet for NVIDIA Blackwell (DGX Spark GB10 / RTX PRO 6000).
+#
+# Launch:
+#   ENGINE_ZEN6_CUDA_GRAPHS=1 hanzo-engine from-config -f examples/zen7/zen7-fleet-blackwell-nvfp4.toml
+#
+# Memory sharing (automatic inside one process):
+#   - `zen7`, `zen7-coder`, `zen7-cyber` (NVFP4):
+#       * 20.48 GiB FP8 PLE n-gram table mapped ONCE via `Fp8Table::open_shared` (SHA-256 dedup).
+#       * 40/40 NVFP4 routed expert layers (~18 GiB) shared across all 3 via `Weak<Nvfp4FusedExperts>`.
+#       * Total GPU for all 3 NVFP4 models: ~36 GiB (vs ~140 GiB naive).
+#   - `zen7-mini` (`PQ2_0` GGUF, 11.43 GiB, 2.125 bpw):
+#       * Compact 2-bit sub-agent model co-resident in the same unified `hanzo-engine` process.
+#   - Isolated per-model paged KV & prefix caches (`f8e4m3` KV = ~1.25 GiB per model at 128K ctx).
+
+command = "serve"
+default_model_id = "zen7"
+
+[global]
+token_source = "none"
+
+[server]
+host = "0.0.0.0"
+port = 36900
+no_ui = true
+no_advertise = true
+
+[runtime]
+max_seqs = 8
+prefix_cache_n = 16
+
+[paged_attn]
+mode = "on"
+context_len = 131072
+cache_type = "f8e4m3"
+
+[[models]]
+kind = "text"
+alias = "zen7"
+model_id = "/data/models/zen7-35b-a3b-nvfp4"
+
+[[models]]
+kind = "text"
+alias = "zen7-coder"
+model_id = "/data/models/zen7-coder-35b-a3b-nvfp4"
+
+[[models]]
+kind = "text"
+alias = "zen7-cyber"
+model_id = "/data/models/zen7-cyber-35b-a3b-nvfp4"
+
+[[models]]
+kind = "text"
+alias = "zen7-mini"
+model_id = "/data/models/zen7-mini-35b-a3b-gguf"
+tokenizer = "/data/models/zen7-35b-a3b/tokenizer-compat/tokenizer.json"
+chat_template = "/data/models/zen7-35b-a3b/tokenizer-compat/chat_template.jinja"
+[models.format]
+format = "gguf"
+quantized_file = "Zen7-Mini-35B-A3B-PQ2_0.gguf;Zen7-35B-A3B-PLE-Q8_0.gguf"

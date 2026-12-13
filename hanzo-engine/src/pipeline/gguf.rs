@@ -869,9 +869,11 @@ impl Loader for GGUFLoader {
         let stream_experts = env::var("STREAM_EXPERTS")
             .map(|v| v != "0" && !v.is_empty())
             .unwrap_or(false);
+        // Always record shard paths so `Content::tensor_shared` can deduplicate shared PLE /
+        // expert tensors across multi-model slots by `(dev, ino)` even when streaming is off.
+        model.set_stream_paths(weight_filenames.clone());
         if stream_experts {
             hanzo_ml::quantized::expert_stream::set_enabled(true);
-            model.set_stream_paths(weight_filenames.clone());
             if let Some(dir) = weight_filenames.first().and_then(|p| p.parent()) {
                 hanzo_ml::quantized::expert_stream::set_usage_sidecar(
                     dir.join(".hanzo_experts_usage"),

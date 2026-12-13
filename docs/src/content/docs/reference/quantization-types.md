@@ -82,6 +82,25 @@ Native FP8 on NVIDIA GPUs with compute capability 8.9+.
 | `fp8` | 8 | E4M3 (4-bit exponent, 3-bit mantissa) |
 | `f8q8` | 8 | FP8 weights, INT8 activations |
 
+### NVFP4
+
+Pre-quantized 4-bit FP4 (`E2M1` with per-16 `FP8 E4M3` block scales + FP32 global scales) in NVIDIA ModelOpt (including `0.48.0` and sibling `hf_quant_config.json`) or `compressed-tensors` (`nvfp4-pack-quantized`) format.
+
+- **Blackwell (`sm_120a` RTX PRO 6000 / RTX 5090, `sm_121a` DGX Spark GB10)**: native CUTLASS block-scaled W4A4 GEMM (`DECODE_DP32` `128x32x256` for `M <= 32`, cooperative `128x128x128` for `M > 32`) and 6-stage CUTLASS fused MoE (`hanzo_quant::experts::nvfp4`).
+- **Other CUDA GPUs (Ampere/Ada/Hopper/SM100)**: automatic fallback to CUDA WMMA/vecmat NVFP4 kernels.
+- **Zero manual flags**: auto-detected from checkpoint metadata (passing `--isq` over NVFP4 is rejected).
+
+```bash
+# Build for RTX PRO 6000 Blackwell / RTX 5090 (sm_120a, CUDA >= 12.8)
+CUDA_COMPUTE_CAP=120 cargo build --release --locked --features cuda -p hanzo-cli
+
+# Build for DGX Spark GB10 (sm_121a, CUDA >= 13.0)
+CUDA_COMPUTE_CAP=121 cargo build --release --locked --features cuda -p hanzo-cli
+
+# Serve Zen 7 35B-A3B NVFP4
+target/release/hanzo-engine serve -m zenlm/zen7-35b-a3b-nvfp4 -p 8000
+```
+
 ### MXFP4
 
 4-bit microscaling format. Native on Blackwell; emulated elsewhere.
