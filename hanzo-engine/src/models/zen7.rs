@@ -371,7 +371,10 @@ mod tests {
                 let res = Zen7Profile::resolve_sku(&sku);
                 assert_eq!(res.profile, profile, "sku={sku}");
                 assert_eq!(res.format, format, "sku={sku}");
-                assert_eq!(res.activation.is_restricted(), profile == Zen7Profile::Cyber);
+                assert_eq!(
+                    res.activation.is_restricted(),
+                    profile == Zen7Profile::Cyber
+                );
                 assert!(!res.activation.is_production_routable(), "sku={sku}");
                 assert_eq!(res.profile.profile_key(), profile.profile_key());
             }
