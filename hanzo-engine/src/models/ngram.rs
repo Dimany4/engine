@@ -192,6 +192,96 @@ impl Hash {
     }
 }
 
+/// Canonical sorted file-identity key (`(dev, ino)` on Unix, `(0, len) + canonical_path` elsewhere).
+fn canonical_ple_file_ids(
+    weights: &[std::path::PathBuf],
+) -> Vec<((u64, u64), Option<std::path::PathBuf>)> {
+    let mut files: Vec<((u64, u64), Option<std::path::PathBuf>)> = weights
+        .iter()
+        .filter_map(|p| {
+            let meta = std::fs::metadata(p).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                Some(((meta.dev(), meta.ino()), None))
+            }
+            #[cfg(not(unix))]
+            {
+                Some((
+                    (0u64, meta.len()),
+                    Some(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())),
+                ))
+            }
+        })
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+fn ple_mlock_requested() -> bool {
+    std::env::var("HANZO_PLE_MLOCK")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Advise the OS kernel to keep a host-mapped PLE byte range resident in page cache
+/// (`MADV_RANDOM` + `MADV_WILLNEED`), and optionally attempt a non-fatal `mlock` when
+/// `HANZO_PLE_MLOCK=1` is set so random-row PLE lookups do not thrash NVMe under swap pressure.
+#[cfg(unix)]
+fn advise_ple_mmap_resident(map: &memmap2::Mmap, first: usize, end: usize, label: &str) {
+    let hi = end.min(map.len());
+    if hi <= first {
+        return;
+    }
+    let page = unsafe {
+        let ps = libc::sysconf(libc::_SC_PAGESIZE);
+        if ps > 0 {
+            ps as usize
+        } else {
+            4096
+        }
+    };
+    let lo = (first / page) * page;
+    let len = hi.saturating_sub(lo);
+    if len == 0 {
+        return;
+    }
+    let ptr = unsafe { map.as_ptr().add(lo) };
+    unsafe {
+        let _ = libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_RANDOM);
+        let rc = libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_WILLNEED);
+        if rc != 0 {
+            tracing::debug!(
+                label,
+                bytes_mib = len / (1024 * 1024),
+                err = %std::io::Error::last_os_error(),
+                "PLE mmap MADV_WILLNEED advisory returned non-zero (continuing)"
+            );
+        }
+        if ple_mlock_requested() {
+            let lock_rc = libc::mlock(ptr as *const libc::c_void, len);
+            if lock_rc == 0 {
+                tracing::info!(
+                    label,
+                    bytes_mib = len / (1024 * 1024),
+                    "PLE mmap pinned in RAM via mlock (HANZO_PLE_MLOCK=1)"
+                );
+            } else {
+                tracing::warn!(
+                    label,
+                    bytes_mib = len / (1024 * 1024),
+                    err = %std::io::Error::last_os_error(),
+                    "HANZO_PLE_MLOCK=1 mlock failed (falling back to MADV_WILLNEED page-cache residency)"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn advise_ple_mmap_resident(_map: &memmap2::Mmap, _first: usize, _end: usize, _label: &str) {}
+
 /// The FP8 n-gram table of a safetensors checkpoint, read from its file mapping(s) row by row.
 ///
 /// The checkpoint splits the table into `shard_{i}` tensors of `rows_per_shard` rows that may
@@ -315,19 +405,9 @@ impl Fp8Table {
             shards.push((map, *start));
         }
 
-        #[cfg(unix)]
         for (file_idx, (first, end)) in &file_ranges {
             let map = &maps[file_idx];
-            let page = 4096;
-            let lo = first / page * page;
-            let hi = *end;
-            unsafe {
-                libc::madvise(
-                    map.as_ptr().add(lo) as *mut libc::c_void,
-                    hi - lo,
-                    libc::MADV_RANDOM,
-                );
-            }
+            advise_ple_mmap_resident(map, *first, *end, prefix);
         }
 
         let scale_map = match maps.get(&scale_file_idx) {
@@ -404,33 +484,41 @@ impl Fp8Table {
 
     /// Open or reuse an already-mapped `Fp8Table` in the same process whenever the table content
     /// matches (handles both hardlinked shards and differently-sharded layouts like 1-file `zen7`
-    /// + 5-file `zen7-coder`/`zen7-cyber`/`zen7-mini`). Held via `Weak<Fp8Table>` so unloads free
+    /// + 5-file `zen7-coder`/`zen7-cyber`/`zen7-mini`). Backed by the canonical single-flight
+    /// `Weak<Fp8Table>` registry so concurrent opens do not duplicate mmaps and unloads free
     /// automatically.
     pub(crate) fn open_shared(weights: &[std::path::PathBuf], prefix: &str) -> Result<Arc<Self>> {
-        use std::collections::HashMap;
-        use std::sync::{Mutex, OnceLock, Weak};
+        use crate::resident_registry::{fp8_ple_open_flight, fp8_ple_tables, PleFileSetKey};
 
-        static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Weak<Fp8Table>>>> = OnceLock::new();
-
-        let opened = Self::open(weights, prefix)?;
-        let fp = opened.content_fingerprint();
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut guard = cache.lock().expect("shared Fp8Table cache poisoned");
-        if let Some(existing) = guard.get(&fp).and_then(Weak::upgrade) {
-            let saved = existing.total_bytes();
-            drop(opened);
+        let path_key = PleFileSetKey {
+            prefix: prefix.to_string(),
+            files: canonical_ple_file_ids(weights),
+        };
+        let (table, path_hit) = fp8_ple_open_flight().get_or_try_init_arc(path_key, || {
+            let opened = Self::open(weights, prefix)?;
+            let fp = opened.content_fingerprint();
+            let (arc, content_hit) = fp8_ple_tables().get_or_insert_loaded(fp, opened);
+            if content_hit {
+                let saved = arc.total_bytes();
+                tracing::info!(
+                    prefix,
+                    shards = arc.shards.len(),
+                    saved_mib = saved / (1024 * 1024),
+                    "PLE FP8 n-gram table dedup hit: sharing single host mmap across models"
+                );
+            }
+            Ok(arc)
+        })?;
+        if path_hit {
+            let saved = table.total_bytes();
             tracing::info!(
                 prefix,
-                shards = existing.shards.len(),
+                shards = table.shards.len(),
                 saved_mib = saved / (1024 * 1024),
-                "PLE FP8 n-gram table dedup hit: sharing single host mmap across models"
+                "PLE FP8 n-gram table single-flight hit: sharing single host mmap across models"
             );
-            return Ok(existing);
         }
-        guard.retain(|_, v| v.strong_count() > 0);
-        let arc = Arc::new(opened);
-        guard.insert(fp, Arc::downgrade(&arc));
-        Ok(arc)
+        Ok(table)
     }
 
     /// The raw E4M3 bytes of `rows`, `width` each.
@@ -530,20 +618,7 @@ impl AfqTable {
             }
             let map = Arc::new(unsafe { memmap2::Mmap::map(&f).map_err(hanzo_ml::Error::wrap)? });
             for (name, dtype, shape, start, stop) in matches {
-                #[cfg(unix)]
-                {
-                    let page = 4096;
-                    let lo = start / page * page;
-                    if stop > lo {
-                        unsafe {
-                            libc::madvise(
-                                map.as_ptr().add(lo) as *mut libc::c_void,
-                                stop - lo,
-                                libc::MADV_RANDOM,
-                            );
-                        }
-                    }
-                }
+                advise_ple_mmap_resident(&map, start, stop, &name);
                 locs.insert(
                     name,
                     TensorLoc {
@@ -618,7 +693,8 @@ impl AfqTable {
 
     /// Open or reuse an already-mapped `AfqTable` in the same process when the shard files
     /// share identical `(dev, ino)` (enables zero-duplication PLE sharing for MLX/AFQ models on
-    /// Apple Silicon Metal / Hanzo Desktop).
+    /// Apple Silicon Metal / Hanzo Desktop), backed by the canonical single-flight `Weak<AfqTable>`
+    /// registry.
     pub(crate) fn open_shared(
         weights: &[std::path::PathBuf],
         prefix: &str,
@@ -626,68 +702,25 @@ impl AfqTable {
         bits: usize,
         group_size: usize,
     ) -> Result<Arc<Self>> {
-        use std::collections::HashMap;
-        use std::sync::{Mutex, OnceLock, Weak};
+        use crate::resident_registry::{afq_ple_tables, AfqTableKey};
 
-        #[derive(Hash, PartialEq, Eq)]
-        struct AfqKey {
-            prefix: String,
-            num_heads: usize,
-            bits: usize,
-            group_size: usize,
-            files: Vec<((u64, u64), Option<std::path::PathBuf>)>,
-        }
-
-        static CACHE: OnceLock<Mutex<HashMap<AfqKey, Weak<AfqTable>>>> = OnceLock::new();
-
-        let mut files: Vec<((u64, u64), Option<std::path::PathBuf>)> = weights
-            .iter()
-            .filter_map(|p| {
-                let meta = std::fs::metadata(p).ok()?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    Some(((meta.dev(), meta.ino()), None))
-                }
-                #[cfg(not(unix))]
-                {
-                    Some((
-                        (0u64, meta.len()),
-                        Some(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())),
-                    ))
-                }
-            })
-            .collect();
-        files.sort();
-        files.dedup();
-        let key = AfqKey {
+        let key = AfqTableKey {
             prefix: prefix.to_string(),
             num_heads,
             bits,
             group_size,
-            files,
+            files: canonical_ple_file_ids(weights),
         };
-
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        {
-            let mut guard = cache.lock().expect("shared AfqTable cache poisoned");
-            if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
-                tracing::info!(
-                    prefix,
-                    heads = num_heads,
-                    "PLE AFQ n-gram table dedup hit: sharing single host mmap across models"
-                );
-                return Ok(existing);
-            }
-            guard.retain(|_, v| v.strong_count() > 0);
+        let (opened, hit) = afq_ple_tables().get_or_try_init(key, || {
+            Self::open(weights, prefix, num_heads, bits, group_size)
+        })?;
+        if hit {
+            tracing::info!(
+                prefix,
+                heads = num_heads,
+                "PLE AFQ n-gram table dedup hit: sharing single host mmap across models"
+            );
         }
-
-        let opened = Arc::new(Self::open(weights, prefix, num_heads, bits, group_size)?);
-        let mut guard = cache.lock().expect("shared AfqTable cache poisoned");
-        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
-            return Ok(existing);
-        }
-        guard.insert(key, Arc::downgrade(&opened));
         Ok(opened)
     }
 
@@ -2449,6 +2482,20 @@ mod tests {
                 .to_vec1::<f32>()?;
             assert_eq!(unmounted_embed, base_vec);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ple_mmap_willneed_and_optional_mlock_advisory_is_non_fatal() -> Result<()> {
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
+        let path = dir.path().join("ple_test.bin");
+        std::fs::write(&path, vec![0x3Cu8; 32 * 1024]).map_err(hanzo_ml::Error::wrap)?;
+        let f = std::fs::File::open(&path).map_err(hanzo_ml::Error::wrap)?;
+        let map = unsafe { memmap2::Mmap::map(&f).map_err(hanzo_ml::Error::wrap)? };
+        // Unaligned start/end exercises OS page-size alignment + MADV_RANDOM + MADV_WILLNEED.
+        advise_ple_mmap_resident(&map, 123, 24_576, "test.ple");
+        assert_eq!(map[123], 0x3C);
+        assert_eq!(map[24_575], 0x3C);
         Ok(())
     }
 }

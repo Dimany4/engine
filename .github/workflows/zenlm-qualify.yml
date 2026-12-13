@@ -6,6 +6,9 @@ on:
     paths:
       - 'hanzo-engine/src/models/zen*'
       - 'hanzo-engine/src/models/quantized_zen6*'
+      - 'hanzo-engine/src/models/ngram.rs'
+      - 'hanzo-engine/src/resident_registry.rs'
+      - 'hanzo-quant/src/resident_registry.rs'
       - 'hanzo-engine/src/pipeline/loaders/**'
       - 'hanzo-engine/src/gguf/content.rs'
       - 'hanzo-engine/src/utils/memory_admission.rs'
@@ -16,6 +19,9 @@ on:
     paths:
       - 'hanzo-engine/src/models/zen*'
       - 'hanzo-engine/src/models/quantized_zen6*'
+      - 'hanzo-engine/src/models/ngram.rs'
+      - 'hanzo-engine/src/resident_registry.rs'
+      - 'hanzo-quant/src/resident_registry.rs'
       - 'hanzo-engine/src/pipeline/loaders/**'
       - 'hanzo-engine/src/gguf/content.rs'
       - 'hanzo-engine/src/utils/memory_admission.rs'
@@ -50,10 +56,13 @@ jobs:
             hanzo-engine/src/models/zen7.rs
       - name: Run Zen 1-7 qualification regression suite
         run: |
+          cargo test --locked -p hanzo-quant --lib -- resident_registry --nocapture
           cargo test --locked -p hanzo-engine --lib -- \
             zen_family \
             zen5 \
             zen7 \
+            resident_registry \
+            ple_mmap \
             memory_admission \
             qwen4_moe_nvfp4 \
             hf_quant_config \
