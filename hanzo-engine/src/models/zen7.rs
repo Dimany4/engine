@@ -27,6 +27,67 @@ pub use hanzo_ml::ple_ngram::{
 use crate::kv_cache::CacheProvenance;
 use hanzo_ml::Result;
 
+/// Execution / quantization representation of a Zen 7 model artifact.
+///
+/// Kept strictly orthogonal to [`Zen7Profile`] so format-suffixed aliases such as
+/// `zen7-nvfp4`, `zen7-coder-nvfp4`, `zen7-cyber-nvfp4`, or `zen7-mini-pq2` always route
+/// to their canonical capability profile and MoDE memory banks rather than falling through
+/// to a custom profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Zen7ExecutionFormat {
+    /// Enso / runtime selects the best qualified representation for the active hardware.
+    Auto,
+    /// Blackwell native 4-bit FP4 (`-nvfp4`).
+    Nvfp4,
+    /// FP8 checkpoint (`-fp8`).
+    Fp8,
+    /// Standard GGUF quantized checkpoint (`-gguf`, `-q4`, `-q4_k_m`, `-q8`, `-q8_0`).
+    Gguf,
+    /// 2.125 bpw PQ2_0 packed ternary/2-bit GGUF (`-pq2`, `-pq2_0`).
+    Pq2,
+    /// 1.75 bpw PTQ1_0 packed base-3 ternary GGUF (`-ptq1`, `-ptq1_0`).
+    Ptq1,
+    /// Mixed-precision / ultra-hybrid quantized checkpoint (`-mixed`, `-mixed-precision`, `-ultra-hybrid`).
+    MixedPrecision,
+}
+
+impl Zen7ExecutionFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Nvfp4 => "nvfp4",
+            Self::Fp8 => "fp8",
+            Self::Gguf => "gguf",
+            Self::Pq2 => "pq2",
+            Self::Ptq1 => "ptq1",
+            Self::MixedPrecision => "mixed-precision",
+        }
+    }
+}
+
+/// Qualification / production routing gate for a resolved Zen 7 `(profile, format)` pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Zen7ActivationPolicy {
+    /// Qualified for default production traffic routing.
+    Active,
+    /// Registered candidate for evaluation or explicit opt-in selection; not auto-routed.
+    Candidate,
+    /// Private/restricted pending defensive capability and safety evaluation across every representation.
+    RestrictedSafetyGated,
+}
+
+impl Zen7ActivationPolicy {
+    /// Returns `true` only when this `(profile, format)` is cleared for production auto-routing.
+    pub fn is_production_routable(self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    /// Returns `true` when safety gating restricts deployment (e.g. `zen7-cyber*`).
+    pub fn is_restricted(self) -> bool {
+        matches!(self, Self::RestrictedSafetyGated)
+    }
+}
+
 /// Canonical Zen 7 capability profiles served over one immutable shared Qwen4/Zen7 backbone
 /// by mounting specialized MoDE sparse 3-gram memory banks per request.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -37,32 +98,132 @@ pub enum Zen7Profile {
     Coder,
     /// Defensive cybersecurity + auditing + authorization boundaries (`zen7-cyber`).
     Cyber,
+    /// Compressed Zen 7 Mini variant (`zen7-mini`, PQ2/PTQ1/mixed-precision) composing General banks.
+    Mini,
     /// Scientific research, math, and kernel experimentation (`zen7-science`).
     Science,
     /// Custom capability profile routed directly by bank name.
     Custom(String),
 }
 
-impl Zen7Profile {
-    /// Resolve a Zen 7 model/SKU identifier to its canonical capability profile.
-    pub fn from_sku(sku: &str) -> Self {
+/// Full resolution separating canonical capability identity, execution format, and activation gate.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Zen7ModelResolution {
+    pub profile: Zen7Profile,
+    pub format: Zen7ExecutionFormat,
+    pub activation: Zen7ActivationPolicy,
+}
+
+impl Zen7ModelResolution {
+    /// Parse a Zen 7 model/SKU identifier (with optional `org/` prefix, parameter size tag,
+    /// and execution format suffix) into its canonical capability profile, execution format,
+    /// and activation gate.
+    pub fn resolve_sku(sku: &str) -> Self {
         let lower = sku.trim().to_ascii_lowercase();
         let norm = lower
             .rsplit_once('/')
             .map_or(lower.as_str(), |(_, tail)| tail);
-        match norm {
-            "zen7" | "zen7-35b-a3b" | "zen7-base" | "zen7-general" => Self::General,
-            "zen7-coder" | "zen7-code" | "zen7-kernel" => Self::Coder,
-            "zen7-cyber" | "zen7-security" => Self::Cyber,
-            "zen7-science" | "zen7-research" => Self::Science,
-            other => Self::Custom(other.to_string()),
+
+        let (stem_after_fmt, format) = strip_execution_format_suffix(norm);
+        let canonical_stem = strip_size_suffix(stem_after_fmt);
+
+        let profile = match canonical_stem {
+            "zen7" | "zen7-base" | "zen7-general" => Zen7Profile::General,
+            "zen7-coder" | "zen7-code" | "zen7-kernel" => Zen7Profile::Coder,
+            "zen7-cyber" | "zen7-security" => Zen7Profile::Cyber,
+            "zen7-mini" => Zen7Profile::Mini,
+            "zen7-science" | "zen7-research" => Zen7Profile::Science,
+            other => Zen7Profile::Custom(other.to_string()),
+        };
+
+        let activation = match (&profile, format) {
+            // Cyber safety gate is enforced across EVERY representation (GGUF, FP8, NVFP4, ...).
+            (Zen7Profile::Cyber, _) => Zen7ActivationPolicy::RestrictedSafetyGated,
+            // Only the qualified standard Zen 7 baseline is active for automatic production routing.
+            (Zen7Profile::General, Zen7ExecutionFormat::Auto | Zen7ExecutionFormat::Gguf) => {
+                Zen7ActivationPolicy::Active
+            }
+            // Coder, Mini, Science, Custom, and unqualified NVFP4/FP8/PQ2/PTQ1/mixed representations
+            // remain Candidate until representation-specific qualification passes.
+            _ => Zen7ActivationPolicy::Candidate,
+        };
+
+        Self {
+            profile,
+            format,
+            activation,
+        }
+    }
+}
+
+fn strip_execution_format_suffix(s: &str) -> (&str, Zen7ExecutionFormat) {
+    const FORMAT_SUFFIXES: &[(&str, Zen7ExecutionFormat)] = &[
+        ("-mixed-precision", Zen7ExecutionFormat::MixedPrecision),
+        ("-ultra-hybrid", Zen7ExecutionFormat::MixedPrecision),
+        ("-mixed", Zen7ExecutionFormat::MixedPrecision),
+        ("-nvfp4", Zen7ExecutionFormat::Nvfp4),
+        ("-fp8", Zen7ExecutionFormat::Fp8),
+        ("-q4_k_m", Zen7ExecutionFormat::Gguf),
+        ("-q4-k-m", Zen7ExecutionFormat::Gguf),
+        ("-q8_0", Zen7ExecutionFormat::Gguf),
+        ("-q8-0", Zen7ExecutionFormat::Gguf),
+        ("-gguf", Zen7ExecutionFormat::Gguf),
+        ("-q4", Zen7ExecutionFormat::Gguf),
+        ("-q8", Zen7ExecutionFormat::Gguf),
+        ("-pq2_0", Zen7ExecutionFormat::Pq2),
+        ("-pq2-0", Zen7ExecutionFormat::Pq2),
+        ("-pq2", Zen7ExecutionFormat::Pq2),
+        ("-ptq1_0", Zen7ExecutionFormat::Ptq1),
+        ("-ptq1-0", Zen7ExecutionFormat::Ptq1),
+        ("-ptq1", Zen7ExecutionFormat::Ptq1),
+    ];
+    for &(suffix, fmt) in FORMAT_SUFFIXES {
+        if let Some(stem) = s.strip_suffix(suffix) {
+            if !stem.is_empty() {
+                return (stem, fmt);
+            }
+        }
+    }
+    (s, Zen7ExecutionFormat::Auto)
+}
+
+fn strip_size_suffix(s: &str) -> &str {
+    s.strip_suffix("-35b-a3b")
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or(s)
+}
+
+impl Zen7Profile {
+    /// Resolve a Zen 7 model/SKU identifier to its canonical capability profile.
+    ///
+    /// Format suffixes (`-nvfp4`, `-fp8`, `-gguf`, `-pq2`, `-ptq1`, `-mixed`, `-35b-a3b`)
+    /// are stripped before profile matching so execution format never alters bank routing.
+    pub fn from_sku(sku: &str) -> Self {
+        Zen7ModelResolution::resolve_sku(sku).profile
+    }
+
+    /// Resolve both canonical capability profile, execution format, and activation policy.
+    pub fn resolve_sku(sku: &str) -> Zen7ModelResolution {
+        Zen7ModelResolution::resolve_sku(sku)
+    }
+
+    /// Canonical model identifier independent of quantization or runtime format.
+    pub fn canonical_id(&self) -> &str {
+        match self {
+            Self::General => "zen7",
+            Self::Coder => "zen7-coder",
+            Self::Cyber => "zen7-cyber",
+            Self::Mini => "zen7-mini",
+            Self::Science => "zen7-science",
+            Self::Custom(name) => name.as_str(),
         }
     }
 
     /// Profile routing key consumed by [`ModeBankRegistry::route`].
     pub fn profile_key(&self) -> &str {
         match self {
-            Self::General => "zen7",
+            // Mini shares the canonical General capability memory banks over compressed weights.
+            Self::General | Self::Mini => "zen7",
             Self::Coder => "zen7-coder",
             Self::Cyber => "zen7-cyber",
             Self::Science => "zen7-science",
@@ -73,7 +234,7 @@ impl Zen7Profile {
     /// Ordered public MoDE memory banks composed for this profile over the shared backbone.
     pub fn default_public_banks(&self) -> Vec<&str> {
         match self {
-            Self::General => vec!["identity", "general", "hanzo"],
+            Self::General | Self::Mini => vec!["identity", "general", "hanzo"],
             Self::Coder => vec!["identity", "hanzo", "coder", "kernel"],
             Self::Cyber => vec!["identity", "hanzo", "coder", "cyber"],
             Self::Science => vec!["identity", "general", "science", "kernel"],
@@ -99,6 +260,81 @@ mod tests {
     use hanzo_ml::{DType, Device};
 
     #[test]
+    fn zen7_format_suffixes_resolve_to_canonical_profile_and_activation_gate() {
+        // Canonical profiles
+        let g = Zen7Profile::resolve_sku("zen7");
+        assert_eq!(g.profile, Zen7Profile::General);
+        assert_eq!(g.format, Zen7ExecutionFormat::Auto);
+        assert!(g.activation.is_production_routable());
+
+        // Format-suffixed aliases MUST NOT fall through to Zen7Profile::Custom
+        let g_nvfp4 = Zen7Profile::resolve_sku("zen7-nvfp4");
+        assert_eq!(g_nvfp4.profile, Zen7Profile::General);
+        assert_eq!(g_nvfp4.format, Zen7ExecutionFormat::Nvfp4);
+        assert_eq!(g_nvfp4.activation, Zen7ActivationPolicy::Candidate);
+        assert!(!g_nvfp4.activation.is_production_routable());
+
+        let coder_nvfp4 = Zen7Profile::resolve_sku("zenlm/zen7-coder-35b-a3b-nvfp4");
+        assert_eq!(coder_nvfp4.profile, Zen7Profile::Coder);
+        assert_eq!(coder_nvfp4.format, Zen7ExecutionFormat::Nvfp4);
+        assert_eq!(coder_nvfp4.activation, Zen7ActivationPolicy::Candidate);
+
+        // Cyber restriction is enforced across EVERY representation
+        for sku in [
+            "zen7-cyber",
+            "zen7-cyber-gguf",
+            "zen7-cyber-fp8",
+            "zen7-cyber-nvfp4",
+            "zenlm/zen7-cyber-35b-a3b-nvfp4",
+        ] {
+            let res = Zen7Profile::resolve_sku(sku);
+            assert_eq!(res.profile, Zen7Profile::Cyber, "sku={sku}");
+            assert_eq!(
+                res.activation,
+                Zen7ActivationPolicy::RestrictedSafetyGated,
+                "sku={sku}"
+            );
+            assert!(res.activation.is_restricted(), "sku={sku}");
+            assert!(!res.activation.is_production_routable(), "sku={sku}");
+        }
+
+        // Zen 7 Mini representations resolve to Mini (General capability banks), all Candidate
+        for (sku, expected_fmt) in [
+            ("zen7-mini", Zen7ExecutionFormat::Auto),
+            ("zen7-mini-35b-a3b", Zen7ExecutionFormat::Auto),
+            ("zen7-mini-pq2", Zen7ExecutionFormat::Pq2),
+            ("zen7-mini-pq2_0", Zen7ExecutionFormat::Pq2),
+            ("zen7-mini-ptq1", Zen7ExecutionFormat::Ptq1),
+            ("zen7-mini-ptq1_0", Zen7ExecutionFormat::Ptq1),
+            ("zen7-mini-mixed", Zen7ExecutionFormat::MixedPrecision),
+            ("zen7-mini-nvfp4", Zen7ExecutionFormat::Nvfp4),
+        ] {
+            let res = Zen7Profile::resolve_sku(sku);
+            assert_eq!(res.profile, Zen7Profile::Mini, "sku={sku}");
+            assert_eq!(res.format, expected_fmt, "sku={sku}");
+            assert_eq!(res.activation, Zen7ActivationPolicy::Candidate, "sku={sku}");
+            assert_eq!(res.profile.canonical_id(), "zen7-mini");
+            assert_eq!(res.profile.profile_key(), "zen7");
+            assert_eq!(
+                res.profile.default_public_banks(),
+                vec!["identity", "general", "hanzo"]
+            );
+        }
+
+        // Direct from_sku matches resolved profile
+        assert_eq!(Zen7Profile::from_sku("zen7-nvfp4"), Zen7Profile::General);
+        assert_eq!(
+            Zen7Profile::from_sku("zen7-coder-nvfp4"),
+            Zen7Profile::Coder
+        );
+        assert_eq!(
+            Zen7Profile::from_sku("zen7-cyber-nvfp4"),
+            Zen7Profile::Cyber
+        );
+        assert_eq!(Zen7Profile::from_sku("zen7-mini-pq2"), Zen7Profile::Mini);
+    }
+
+    #[test]
     fn zen7_profiles_route_and_isolate_over_shared_backbone() -> Result<()> {
         assert_eq!(Zen7Profile::from_sku("zen7"), Zen7Profile::General);
         assert_eq!(
@@ -107,6 +343,7 @@ mod tests {
         );
         assert_eq!(Zen7Profile::from_sku("zen7-cyber"), Zen7Profile::Cyber);
         assert_eq!(Zen7Profile::from_sku("zen7-science"), Zen7Profile::Science);
+        assert_eq!(Zen7Profile::from_sku("zen7-mini"), Zen7Profile::Mini);
         assert_eq!(
             Zen7Profile::Coder.default_public_banks(),
             vec!["identity", "hanzo", "coder", "kernel"]
@@ -131,12 +368,15 @@ mod tests {
 
         let base = CacheProvenance::new(Some("org-hanzo"), "zen7-35b-a3b", None);
         let (prov_gen, rep_gen) = Zen7Profile::General.bind_session(&mut session, &[], &base)?;
+        let (prov_mini, rep_mini) = Zen7Profile::Mini.bind_session(&mut session, &[], &base)?;
         let (prov_coder, rep_coder) = Zen7Profile::Coder.bind_session(&mut session, &[], &base)?;
 
         assert_eq!(rep_gen.total_rows, 1);
+        assert_eq!(rep_mini.total_rows, 1);
         assert_eq!(rep_coder.total_rows, 2);
         assert_eq!(prov_gen.overlay_rev, Some(1));
-        assert_eq!(prov_coder.overlay_rev, Some(2));
+        assert_eq!(prov_mini.overlay_rev, Some(2));
+        assert_eq!(prov_coder.overlay_rev, Some(3));
         assert_ne!(prov_gen.isolation_digest(), prov_coder.isolation_digest());
 
         let unmounted = session.unmount(&base);

@@ -831,7 +831,23 @@ pub(crate) fn apply_sku_alias_resolution(model_type: &mut ModelType) {
             .find(|entry| entry.sku.eq_ignore_ascii_case(raw))
     });
     if let Some(sku) = resolved {
-        info!("Resolved Zen SKU `{raw}` -> `{}`", sku.hf_repo);
+        if sku.is_restricted() {
+            tracing::warn!(
+                "Resolved safety-restricted Zen SKU `{raw}` (canonical=`{}`) -> `{}`; keep private/blocked from production routing pending safety qualification",
+                sku.canonical_model,
+                sku.hf_repo
+            );
+        } else if !sku.is_production_routable() {
+            info!(
+                "Resolved candidate Zen SKU `{raw}` (canonical=`{}`) -> `{}` (evaluation / opt-in only)",
+                sku.canonical_model, sku.hf_repo
+            );
+        } else {
+            info!(
+                "Resolved Zen SKU `{raw}` (canonical=`{}`) -> `{}`",
+                sku.canonical_model, sku.hf_repo
+            );
+        }
         *model_id_mut(model_type) = sku.hf_repo.to_string();
     }
 }
