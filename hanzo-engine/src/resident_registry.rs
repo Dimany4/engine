@@ -1,12 +1,13 @@
 //! Canonical single-flight `Weak<T>` resident registry for `hanzo-engine`.
 //!
-//! Consolidates ALL large shared resident weight caches across `hanzo-quant` and `hanzo-engine`
+//! Consolidates the shared resident NVFP4 and PLE caches across `hanzo-quant` and `hanzo-engine`
 //! behind one unified primitive (`hanzo_quant::ResidentRegistry`):
 //! - NVFP4 fused Blackwell expert banks (`Weak<Nvfp4FusedExperts>`) in `hanzo-quant`
 //! - NVFP4 stacked expert banks (`Weak<NVFP4Layer>`) in `hanzo-quant`
 //! - FP8 PLE host-mmap n-gram tables (`Weak<Fp8Table>`)
 //! - AFQ PLE host-mmap n-gram tables (`Weak<AfqTable>`)
-//! - Shared GGUF quantized tensors (`Weak<QTensor>`)
+//!
+//! GGUF tensors are shared through `hanzo_ml::resident`, not here.
 //!
 //! Every registry enforces:
 //! 1. **Weak ownership (`Weak<T>`):** dropping the last model `Arc<T>` frees VRAM/mmaps
@@ -17,7 +18,6 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use hanzo_ml::quantized::QTensor;
 pub use hanzo_quant::resident_registry::{RegistryStats, ResidentRegistry};
 
 use crate::models::ngram::{AfqTable, Fp8Table};
@@ -39,17 +39,6 @@ pub(crate) struct AfqTableKey {
     pub(crate) files: Vec<((u64, u64), Option<PathBuf>)>,
 }
 
-/// Canonical key for shared GGUF quantized tensors deduplicated by `(dev, ino)` + offset + device.
-#[derive(Clone, Hash, PartialEq, Eq, Debug)]
-pub(crate) struct SharedGgufKey {
-    pub(crate) file_id: (u64, u64),
-    pub(crate) fallback_path: Option<PathBuf>,
-    pub(crate) abs_offset: u64,
-    pub(crate) dtype: u32,
-    pub(crate) dims: Vec<usize>,
-    pub(crate) device_key: String,
-}
-
 /// Unified runtime statistics across every canonical resident registry in the process.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CanonicalResidentStats {
@@ -57,7 +46,6 @@ pub struct CanonicalResidentStats {
     pub nvfp4_stacked: RegistryStats,
     pub fp8_ple: RegistryStats,
     pub afq_ple: RegistryStats,
-    pub gguf_tensors: RegistryStats,
 }
 
 /// Path-level single-flight gate for `Fp8Table::open_shared` so concurrent callers opening the
@@ -79,20 +67,13 @@ pub(crate) fn afq_ple_tables() -> &'static ResidentRegistry<AfqTableKey, AfqTabl
     REGISTRY.get_or_init(ResidentRegistry::new)
 }
 
-/// Canonical single-flight `Weak<QTensor>` registry for shared GGUF tensors.
-pub(crate) fn gguf_tensors() -> &'static ResidentRegistry<SharedGgufKey, QTensor> {
-    static REGISTRY: OnceLock<ResidentRegistry<SharedGgufKey, QTensor>> = OnceLock::new();
-    REGISTRY.get_or_init(ResidentRegistry::new)
-}
-
-/// Snapshot unified statistics across all 5 canonical resident registries.
+/// Snapshot unified statistics across the canonical resident registries.
 pub fn canonical_stats() -> CanonicalResidentStats {
     CanonicalResidentStats {
         nvfp4_fused: hanzo_quant::nvfp4::fused_experts_registry_stats(),
         nvfp4_stacked: hanzo_quant::nvfp4::stacked_experts_registry_stats(),
         fp8_ple: fp8_ple_tables().stats(),
         afq_ple: afq_ple_tables().stats(),
-        gguf_tensors: gguf_tensors().stats(),
     }
 }
 
