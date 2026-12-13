@@ -147,6 +147,10 @@ impl Kernels {
             include_str!("rmsnorm_residual.metal"),
         );
         file_system.insert("topk_logits.metal", include_str!("topk_logits.metal"));
+        file_system.insert(
+            "lowbit_residual.metal",
+            include_str!("lowbit_residual.metal"),
+        );
 
         // Recursive include preprocessor
         fn preprocess_includes(
@@ -5475,6 +5479,65 @@ pub fn call_kv_append_dual(
         width: flat.div_ceil(group_w),
         height: src_seq,
         depth: 2,
+    };
+    encoder.dispatch_thread_groups(grid, group);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_csr_residual_add(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    dtype: DType,
+    x: (&Buffer, usize),
+    row_ptr: (&Buffer, usize),
+    col_idx: (&Buffer, usize),
+    values: (&Buffer, usize),
+    y: (&Buffer, usize),
+    m_rows: usize,
+    n_out: usize,
+    k_in: usize,
+    gain: f32,
+) -> Result<(), MetalKernelError> {
+    if m_rows == 0 || n_out == 0 || k_in == 0 {
+        return Ok(());
+    }
+    let name = match dtype {
+        DType::F32 => "csr_residual_add_f32",
+        DType::F16 => "csr_residual_add_f16",
+        DType::BF16 => "csr_residual_add_bf16",
+        other => {
+            return Err(MetalKernelError::DTypeMismatch {
+                expected: vec![DType::F32, DType::F16, DType::BF16],
+                got: other,
+            })
+        }
+    };
+    let pipeline = kernels.load_pipeline(device, name)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(x.0), x.1);
+    encoder.set_input_buffer(1, Some(row_ptr.0), row_ptr.1);
+    encoder.set_input_buffer(2, Some(col_idx.0), col_idx.1);
+    encoder.set_input_buffer(3, Some(values.0), values.1);
+    encoder.set_output_buffer(4, Some(y.0), y.1);
+    <u32 as EncoderParam>::set_param(encoder, 5, m_rows as u32);
+    <u32 as EncoderParam>::set_param(encoder, 6, n_out as u32);
+    <u32 as EncoderParam>::set_param(encoder, 7, k_in as u32);
+    <f32 as EncoderParam>::set_param(encoder, 8, gain);
+
+    let group_w = 256usize.min(n_out.max(1));
+    let group = MTLSize {
+        width: group_w,
+        height: 1,
+        depth: 1,
+    };
+    let grid = MTLSize {
+        width: n_out.div_ceil(group_w),
+        height: m_rows,
+        depth: 1,
     };
     encoder.dispatch_thread_groups(grid, group);
     Ok(())

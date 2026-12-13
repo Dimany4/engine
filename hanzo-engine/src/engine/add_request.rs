@@ -738,6 +738,17 @@ impl Engine {
                 eos_toks,
             );
 
+            let memory_scope = match request.memory_namespaces.as_ref() {
+                Some(ns) => crate::memory::RequestMemoryScope::namespaces(ns.iter().cloned()),
+                None if std::env::var("HANZO_MEMORY_ALLOW_UNSCOPED").ok().as_deref()
+                    == Some("1") =>
+                {
+                    crate::memory::RequestMemoryScope::all()
+                }
+                None => crate::memory::RequestMemoryScope::public_only(),
+            };
+            seq.set_memory_scope(memory_scope);
+
             let pinned_memory_snapshot = {
                 let pipeline = get_mut_arcmutex!(self.pipeline);
                 pipeline.memory_overlay_snapshot().ok().flatten()

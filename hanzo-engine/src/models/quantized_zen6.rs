@@ -156,7 +156,7 @@ impl Layer {
                 let Some((bits, group_size)) = qcfg.afq_at(&head0) else {
                     hanzo_ml::bail!("{head0} missing AFQ recipe");
                 };
-                Table::Afq(AfqTable::open(
+                Table::Afq(AfqTable::open_shared(
                     weights,
                     &table_prefix,
                     text.ngram_heads(),
@@ -164,7 +164,7 @@ impl Layer {
                     group_size,
                 )?)
             } else {
-                Table::Fp8(Fp8Table::open(weights, &table_prefix)?)
+                Table::Fp8(Fp8Table::open_shared(weights, &table_prefix)?)
             };
             Some(Ngram::new_with_quant(
                 &ple_vb,
@@ -981,7 +981,8 @@ impl ModelWeights {
                 let sel = snap.select_banks(tokens, Some(ngram.head_width()?), scope, None, 0);
                 return ngram.embed_selected(prior, &ids, &self.device, Some(&sel));
             }
-            return ngram.embed_selected(prior, &ids, &self.device, None);
+            let empty = crate::memory::OverlaySelection::empty(Arc::clone(snap), tokens);
+            return ngram.embed_selected(prior, &ids, &self.device, Some(&empty));
         }
         ngram.embed(prior, &ids, &self.device)
     }
@@ -1185,8 +1186,8 @@ impl ModelWeights {
             context_lens,
             metadata,
             true,
-            &crate::memory::RequestMemoryScope::all(),
-            None,
+            &[],
+            &[],
         )
     }
 
@@ -1200,6 +1201,7 @@ impl ModelWeights {
         context_lens: Vec<(usize, usize)>,
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
     ) -> Result<Tensor> {
+        let all = [crate::memory::RequestMemoryScope::all()];
         self.forward_inner(
             input_ids,
             prior,
@@ -1208,8 +1210,8 @@ impl ModelWeights {
             context_lens,
             metadata,
             false,
-            &crate::memory::RequestMemoryScope::all(),
-            None,
+            &all,
+            &[],
         )
     }
 
@@ -1226,6 +1228,8 @@ impl ModelWeights {
         scope: &crate::memory::RequestMemoryScope,
         pinned_snapshot: Option<Arc<crate::memory::OverlaySnapshot>>,
     ) -> Result<Tensor> {
+        let scopes = [scope.clone()];
+        let snaps = [pinned_snapshot];
         self.forward_inner(
             input_ids,
             prior,
@@ -1234,8 +1238,34 @@ impl ModelWeights {
             context_lens,
             metadata,
             false,
-            scope,
-            pinned_snapshot,
+            &scopes,
+            &snaps,
+        )
+    }
+
+    /// Same as [`Self::forward`], isolating every sequence `b` in a continuous batch to its own
+    /// pinned [`crate::memory::OverlaySnapshot`] and authorized [`crate::memory::RequestMemoryScope`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_batch_memory(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        scopes: &[crate::memory::RequestMemoryScope],
+        pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+    ) -> Result<Tensor> {
+        self.forward_inner(
+            input_ids,
+            prior,
+            None,
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            false,
+            scopes,
+            pinned_snapshots,
         )
     }
 
@@ -1251,6 +1281,7 @@ impl ModelWeights {
         context_lens: Vec<(usize, usize)>,
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
     ) -> Result<Tensor> {
+        let all = [crate::memory::RequestMemoryScope::all()];
         self.forward_inner(
             input_ids,
             prior,
@@ -1259,8 +1290,8 @@ impl ModelWeights {
             context_lens,
             metadata,
             false,
-            &crate::memory::RequestMemoryScope::all(),
-            None,
+            &all,
+            &[],
         )
     }
 
@@ -1274,47 +1305,35 @@ impl ModelWeights {
         context_lens: Vec<(usize, usize)>,
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
         graph_decode: bool,
-        scope: &crate::memory::RequestMemoryScope,
-        pinned_snapshot: Option<Arc<crate::memory::OverlaySnapshot>>,
+        scopes: &[crate::memory::RequestMemoryScope],
+        pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
         let qprof = qwen4_prof::enabled() && seq_len == 1;
         let t_total = qwen4_prof::begin(qprof, &self.device)?;
         let e = self.tok_embeddings.forward(input_ids)?;
 
-        // Pin ONE immutable OverlaySnapshot and compute ONE shared OverlaySelection for this
-        // forward pass so sparse rows AND low-rank value_proj_delta share identical tenant
-        // authorization, top_k_banks, contextual MoDE gains, and MVCC revision.
-        let overlay_selection = if !graph_decode {
-            if let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() {
-                let snap_opt = match pinned_snapshot {
-                    Some(snap) => Some(snap),
-                    None if ngram.overlay().is_active() => Some(ngram.overlay().snapshot()?),
-                    None => None,
-                };
-                if let Some(snap) = snap_opt {
-                    if snap.is_active() {
-                        let hw = ngram.head_width()?;
-                        let h_ctx = if snap.has_contextual_gate {
-                            Some(&e)
-                        } else {
-                            None
-                        };
-                        Some(snap.select_banks_from_device_hidden(
-                            h_ctx,
-                            b_sz * seq_len,
-                            Some(hw),
-                            scope,
-                        )?)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+        // Resolve per-sequence `(pinned_snapshot, scope)` pairs into ONE shared OverlaySelection
+        // so sparse rows AND low-rank value_proj_delta share identical tenant authorization,
+        // top_k_banks, contextual MoDE gains, and MVCC revision per sequence, while explicitly
+        // pinned empty snapshots NEVER fall back to live mounted banks.
+        //
+        // For `graph_decode`, sparse rows were already staged externally and low-rank/contextual
+        // banks are excluded from graph capture; pin an explicit empty selection so live mounts
+        // after capture can never leak into `forward_with_selection`.
+        let overlay_selection = if graph_decode {
+            Some(crate::memory::OverlaySelection::empty_base(b_sz * seq_len))
+        } else if let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() {
+            let hw = ngram.head_width()?;
+            crate::memory::OverlaySelection::from_batch(
+                ngram.overlay(),
+                b_sz,
+                seq_len,
+                Some(hw),
+                Some(&e),
+                pinned_snapshots,
+                scopes,
+            )?
         } else {
             None
         };
@@ -1596,14 +1615,14 @@ impl crate::pipeline::NormalModel for ModelWeights {
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         let metadata = ctx.paged_metadata();
-        self.forward_with_scope(
+        self.forward_with_batch_memory(
             input_ids,
             ctx.prior(),
             ctx.seqlen_offsets(),
             ctx.context_lens_vec(),
             metadata,
-            ctx.memory_scope(),
-            ctx.memory_snapshot().cloned(),
+            ctx.memory_scopes(),
+            ctx.memory_snapshots(),
         )
     }
     fn memory_overlay_snapshot(
@@ -1643,6 +1662,73 @@ impl crate::pipeline::NormalModel for ModelWeights {
     }
     fn config(&self) -> &crate::paged_attention::ModelConfigMetadata {
         self.meta.as_ref().expect("a safetensors zen6").inner()
+    }
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    fn supports_cuda_decode_graphs(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            crate::pipeline::cuda_graph::zen6_cuda_decode_graphs_enabled()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+    #[cfg(feature = "cuda")]
+    fn can_use_cuda_decode_graph(&self, seqlen_offsets: &[usize]) -> bool {
+        self.can_use_decode_graph(seqlen_offsets)
+    }
+    #[cfg(feature = "cuda")]
+    fn cuda_decode_graph_single_seq_only(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "cuda")]
+    fn active_recurrent_slot(&self) -> Option<usize> {
+        self.active_recurrent_slot()
+    }
+    #[cfg(feature = "cuda")]
+    fn memory_overlay_snapshot(&self) -> Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
+        self.memory_overlay_snapshot()
+    }
+    #[cfg(feature = "cuda")]
+    fn compute_decode_ngram_embed(
+        &self,
+        prior: &[Vec<u32>],
+        input_ids: &Tensor,
+        snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
+    ) -> Result<Option<Tensor>> {
+        Ok(Some(self.compute_decode_ngram_embed_pinned(
+            prior, input_ids, snapshot,
+        )?))
+    }
+    #[cfg(feature = "cuda")]
+    fn forward_decode_graph(
+        &self,
+        input_ids: &Tensor,
+        ngram_embed: Option<&Tensor>,
+        ctx: &mut crate::pipeline::ModelForwardContext<'_>,
+    ) -> Result<Tensor> {
+        if let Some(embed) = ngram_embed {
+            self.forward_decode_graph(
+                input_ids,
+                embed,
+                ctx.seqlen_offsets(),
+                ctx.context_lens_vec(),
+                ctx.paged_metadata(),
+            )
+        } else {
+            self.forward(
+                input_ids,
+                ctx.prior(),
+                ctx.seqlen_offsets(),
+                ctx.context_lens_vec(),
+                ctx.paged_metadata(),
+            )
+        }
+    }
+    #[cfg(feature = "cuda")]
+    fn advance_hybrid_seqlen_offset(&self, seqlen_offsets: &[usize]) {
+        self.advance_hybrid_seqlen_offset(seqlen_offsets);
     }
     fn model_config(&self) -> Arc<dyn crate::paged_attention::ModelConfigLike + Send + Sync> {
         Arc::new(self.meta.clone().expect("a safetensors zen6"))
@@ -2241,6 +2327,377 @@ pub(crate) mod tests {
         let want = tiny_last_logits(&T, &[T.len()], DType::F32)?;
         let got = got.flatten_all()?.to_vec1::<f32>()?;
         assert_eq!(got, want);
+        Ok(())
+    }
+
+    fn write_raw_safetensors(
+        path: &std::path::Path,
+        entries: &[(String, Vec<u8>, Vec<usize>, &str)],
+    ) -> Result<()> {
+        let mut header = serde_json::Map::new();
+        let mut at = 0usize;
+        let mut data: Vec<u8> = Vec::new();
+        for (name, bytes, shape, dtype) in entries {
+            header.insert(
+                name.clone(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [at, at + bytes.len()]
+                }),
+            );
+            at += bytes.len();
+            data.extend_from_slice(bytes);
+        }
+        let json = serde_json::to_vec(&header).map_err(hanzo_ml::Error::wrap)?;
+        let mut file = (json.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(&json);
+        file.extend_from_slice(&data);
+        std::fs::write(path, &file).map_err(hanzo_ml::Error::wrap)
+    }
+
+    /// Build a miniature Qwen4-35B-A3B-NVFP4 checkpoint with BF16 dense layers (`self_attn`,
+    /// `linear_attn`, `shared_expert`), multi-file sharded FP8 PLE table (shards split across two
+    /// files, `weight_scale` in either BF16 or F32 and optionally in a third file), and routed
+    /// NVFP4 experts in either ModelOpt (`weight`/`weight_scale_2`/`input_scale`) or
+    /// `compressed-tensors` (`weight_packed`/`weight_global_scale`/`input_global_scale`,
+    /// reciprocal `[1]` scales) layout.
+    fn tiny_qwen4_nvfp4_checkpoint(
+        dir: &std::path::Path,
+        compressed_tensors: bool,
+    ) -> Result<(Vec<std::path::PathBuf>, String)> {
+        let base_dir = dir.join("base");
+        std::fs::create_dir_all(&base_dir).map_err(hanzo_ml::Error::wrap)?;
+        let base_files = tiny_checkpoint(&base_dir)?;
+        let mut tensors = std::collections::HashMap::new();
+        for f in &base_files {
+            tensors.extend(hanzo_ml::safetensors::load(f, &Device::Cpu)?);
+        }
+
+        // Convert block-FP8 dense layers (self_attn, linear_attn, shared_expert) into BF16 dense
+        // weights without `weight_scale_inv`, matching RadixArk and primitive-ai Qwen4-35B-A3B-NVFP4.
+        let scale_inv_keys: Vec<String> = tensors
+            .keys()
+            .filter(|k| k.ends_with(".weight_scale_inv"))
+            .cloned()
+            .collect();
+        for sk in scale_inv_keys {
+            let prefix = sk.strip_suffix(".weight_scale_inv").unwrap();
+            let wk = format!("{prefix}.weight");
+            let w_fp8 = tensors.remove(&wk).expect("weight for weight_scale_inv");
+            let sc = tensors.remove(&sk).expect("weight_scale_inv");
+            let (rows, cols) = w_fp8.dims2()?;
+            let (sr, sc_cols) = sc.dims2()?;
+            let sc_exp = sc
+                .to_dtype(DType::F32)?
+                .reshape((sr, 1, sc_cols, 1))?
+                .broadcast_as((sr, 128, sc_cols, 128))?
+                .reshape((sr * 128, sc_cols * 128))?
+                .narrow(0, 0, rows)?
+                .narrow(1, 0, cols)?;
+            let w_bf16 = (w_fp8.to_dtype(DType::F32)? * sc_exp)?.to_dtype(DType::BF16)?;
+            tensors.insert(wk, w_bf16);
+        }
+
+        // Extract PLE shards and weight_scale to write them across multiple safetensors files.
+        let mut ple_shards: Vec<(usize, String, Vec<u8>, Vec<usize>)> = Vec::new();
+        let shard_keys: Vec<String> = tensors
+            .keys()
+            .filter(|k| k.contains(".ngram_embedding.shard_"))
+            .cloned()
+            .collect();
+        for k in shard_keys {
+            let t = tensors.remove(&k).unwrap();
+            let idx: usize = k
+                .split(".shard_")
+                .nth(1)
+                .unwrap()
+                .strip_suffix(".weight")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let bytes: Vec<u8> = t
+                .flatten_all()?
+                .to_vec1::<float8::F8E4M3>()?
+                .into_iter()
+                .map(|v| v.to_bits())
+                .collect();
+            ple_shards.push((idx, k, bytes, t.dims().to_vec()));
+        }
+        ple_shards.sort_by_key(|(i, _, _, _)| *i);
+
+        let ple_scale_key = tensors
+            .keys()
+            .find(|k| k.ends_with("ngram_embedding.weight_scale"))
+            .cloned()
+            .expect("ple weight_scale");
+        let ple_scale_val = tensors
+            .remove(&ple_scale_key)
+            .unwrap()
+            .flatten_all()?
+            .to_dtype(DType::F32)?
+            .to_vec1::<f32>()?[0];
+
+        // If compressed-tensors, rewrite routed expert keys and invert global scales to F32 [1].
+        if compressed_tensors {
+            let expert_w_keys: Vec<String> = tensors
+                .keys()
+                .filter(|k| k.contains(".mlp.experts.") && k.ends_with(".weight"))
+                .cloned()
+                .collect();
+            for wk in expert_w_keys {
+                let p = wk.strip_suffix(".weight").unwrap();
+                let q = tensors.remove(&wk).unwrap();
+                tensors.insert(format!("{p}.weight_packed"), q);
+
+                let ws2 = tensors
+                    .remove(&format!("{p}.weight_scale_2"))
+                    .unwrap()
+                    .to_scalar::<f32>()?;
+                tensors.insert(
+                    format!("{p}.weight_global_scale"),
+                    Tensor::from_vec(vec![1.0f32 / ws2], (1,), &Device::Cpu)?,
+                );
+
+                let is = tensors
+                    .remove(&format!("{p}.input_scale"))
+                    .unwrap()
+                    .to_scalar::<f32>()?;
+                tensors.insert(
+                    format!("{p}.input_global_scale"),
+                    Tensor::from_vec(vec![1.0f32 / is], (1,), &Device::Cpu)?,
+                );
+            }
+        }
+
+        let main_file = dir.join("model-main.safetensors");
+        hanzo_ml::safetensors::save(&tensors, &main_file)?;
+
+        // Split 4 PLE shards across 2 files; put weight_scale in ple-000 as BF16 (primitive-ai)
+        // or in a separate 3rd file as F32 (RadixArk).
+        let mid = ple_shards.len() / 2;
+        let mut ple0: Vec<(String, Vec<u8>, Vec<usize>, &str)> = Vec::new();
+        let mut ple1: Vec<(String, Vec<u8>, Vec<usize>, &str)> = Vec::new();
+        for (idx, k, bytes, shape) in ple_shards {
+            if idx < mid {
+                ple0.push((k, bytes, shape, "F8_E4M3"));
+            } else {
+                ple1.push((k, bytes, shape, "F8_E4M3"));
+            }
+        }
+        let mut files = vec![main_file];
+        if compressed_tensors {
+            // primitive-ai layout: BF16 [1] weight_scale in ple-000, shards spread across ple-000 & ple-001.
+            ple0.push((
+                ple_scale_key,
+                half::bf16::from_f32(ple_scale_val).to_le_bytes().to_vec(),
+                vec![1],
+                "BF16",
+            ));
+            let f0 = dir.join("ple-000.safetensors");
+            let f1 = dir.join("ple-001.safetensors");
+            write_raw_safetensors(&f0, &ple0)?;
+            write_raw_safetensors(&f1, &ple1)?;
+            files.extend([f0, f1]);
+        } else {
+            // RadixArk layout: shards spread across model-00001 & model-00002, F32 [1] weight_scale in model-00003.
+            let f0 = dir.join("model-00001.safetensors");
+            let f1 = dir.join("model-00002.safetensors");
+            let f2 = dir.join("model-00003.safetensors");
+            write_raw_safetensors(&f0, &ple0)?;
+            write_raw_safetensors(&f1, &ple1)?;
+            write_raw_safetensors(
+                &f2,
+                &[(
+                    ple_scale_key,
+                    ple_scale_val.to_le_bytes().to_vec(),
+                    vec![1],
+                    "F32",
+                )],
+            )?;
+            files.extend([f0, f1, f2]);
+        }
+
+        let quant_json = if compressed_tensors {
+            serde_json::json!({
+                "quant_method": "compressed-tensors",
+                "format": "nvfp4-pack-quantized",
+                "quantization_status": "compressed",
+                "kv_cache_scheme": null,
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["re:.*\\.mlp\\.experts\\.\\d+\\.(gate_proj|up_proj|down_proj)$"],
+                        "weights": {
+                            "num_bits": 4,
+                            "type": "float",
+                            "strategy": "tensor_group",
+                            "group_size": 16,
+                            "symmetric": true,
+                            "dynamic": false,
+                            "observer": "minmax"
+                        },
+                        "input_activations": {
+                            "num_bits": 4,
+                            "type": "float",
+                            "strategy": "tensor_group",
+                            "group_size": 16,
+                            "symmetric": true,
+                            "dynamic": "local",
+                            "observer": null
+                        },
+                        "output_activations": null,
+                        "format": "nvfp4-pack-quantized"
+                    }
+                },
+                "ignore": [
+                    "re:.*\\.ple\\..*",
+                    "re:.*visual.*",
+                    "re:.*embed_tokens.*",
+                    "re:.*mtp.*",
+                    "re:.*norm.*",
+                    "re:.*\\.mlp\\.gate$",
+                    "re:.*shared_expert.*",
+                    "re:.*hyper_connection.*",
+                    "re:.*indexer.*",
+                    "re:.*conv1d.*",
+                    "lm_head",
+                    "re:.*lm_head$",
+                    "re:.*\\.self_attn\\..*",
+                    "re:.*\\.linear_attn\\..*"
+                ]
+            })
+        } else {
+            serde_json::json!({
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.language_model.layers.0.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+                    "model.language_model.layers.1.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+                    "model.language_model.layers.2.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+                    "model.language_model.layers.3.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding": {"quant_algo": "FP8"}
+                },
+                "ignore": [
+                    "lm_head",
+                    "model.language_model.embed_tokens",
+                    "model.language_model.hyper_connection_mixer*",
+                    "model.language_model.layers.*.self_attn*",
+                    "model.language_model.layers.*.linear_attn*",
+                    "model.language_model.layers.*.mlp.gate",
+                    "model.language_model.layers.*.mlp.shared_expert*",
+                    "model.language_model.layers.*.mlp.shared_expert_gate",
+                    "model.language_model.layers.*.attn_hyper_connection*",
+                    "model.language_model.layers.*.mlp_hyper_connection*",
+                    "model.language_model.layers.1.ple.key_proj",
+                    "model.language_model.layers.1.ple.value_proj",
+                    "model.language_model.layers.1.ple.conv1d",
+                    "model.visual*",
+                    "mtp*"
+                ]
+            })
+        };
+
+        let mut cfg = tiny_config();
+        cfg.architectures = vec!["Qwen4MoeForConditionalGeneration".into()];
+        cfg.quantization_config = Some(quant_json);
+        let cfg_str = serde_json::to_string(&cfg).expect("config serializes");
+        Ok((files, cfg_str))
+    }
+
+    /// End-to-end Qwen4MoeForConditionalGeneration (`Zen6Loader`) parity test across BOTH
+    /// `modelopt` (RadixArk) and `compressed-tensors` (primitive-ai) layouts:
+    /// - BF16 dense layers (`self_attn`, `linear_attn`, `shared_expert`, `mlp.gate`, `lm_head`)
+    /// - Multi-file sharded FP8 PLE table (BF16 scale in shard 0 vs F32 scale in separate shard)
+    /// - Routed NVFP4 experts (`weight`/`weight_scale_2`/`input_scale` vs
+    ///   `weight_packed`/`weight_global_scale`/`input_global_scale` reciprocal scales)
+    /// Both checkpoints must load cleanly and produce matching logits!
+    #[test]
+    fn qwen4_moe_nvfp4_modelopt_and_compressed_tensors_parity() -> Result<()> {
+        use crate::pipeline::text_models_inputs_processor::FlashParams;
+        use crate::pipeline::QuantizationConfigShim;
+        use crate::pipeline::{
+            ModelForwardContext, NormalLoaderType, NormalLoadingMetadata, NormalModel,
+            NormalModelLoader,
+        };
+        assert_eq!(
+            NormalLoaderType::from_causal_lm_name("Qwen4MoeForConditionalGeneration").unwrap(),
+            NormalLoaderType::Zen6
+        );
+
+        let dev = Device::Cpu;
+        let run_variant = |compressed_tensors: bool| -> Result<Vec<f32>> {
+            let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+            let (files, cfg_json) = tiny_qwen4_nvfp4_checkpoint(dir.path(), compressed_tensors)?;
+
+            // Verify pack_factor and ISQ guard on both NVFP4 config formats.
+            assert_eq!(
+                QuantizationConfigShim::get_quant_config_pack_factor(&cfg_json, DType::BF16)
+                    .map_err(hanzo_ml::Error::msg)?,
+                4
+            );
+            assert!(
+                QuantizationConfigShim::reject_isq_for_nvfp4(
+                    &cfg_json,
+                    Some(hanzo_quant::IsqType::Q4K)
+                )
+                .is_err(),
+                "--isq must be refused over pre-quantized NVFP4 checkpoints"
+            );
+            QuantizationConfigShim::reject_isq_for_nvfp4(&cfg_json, None)
+                .map_err(hanzo_ml::Error::msg)?;
+
+            let vb = unsafe {
+                hanzo_quant::ShardedSafeTensors::sharded(
+                    &files,
+                    DType::F32,
+                    &dev,
+                    None,
+                    Arc::new(|_| true),
+                )?
+            };
+            let meta = NormalLoadingMetadata {
+                weights: files.clone(),
+                mapper: Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                loading_isq: false,
+                real_device: dev.clone(),
+                multi_progress: Arc::new(indicatif::MultiProgress::new()),
+                matformer_slicing_config: None,
+            };
+            let model = crate::pipeline::Zen6Loader
+                .load(&cfg_json, vb, meta, AttentionImplementation::Eager)
+                .map_err(hanzo_ml::Error::msg)?;
+            {
+                let mut cache = model.cache().hybrid();
+                let slot = cache.allocate_seq().expect("a free recurrent slot") as u32;
+                cache.set_state_indices(Some(Tensor::new(&[slot], &dev)?));
+                cache.set_state_indices_host(Some(vec![slot]));
+            }
+            const T: [u32; 5] = [1, 5, 9, 3, 7];
+            let ids = Tensor::new(&T, &dev)?.unsqueeze(0)?;
+            let (offsets, lens, pos, prior) = ([0usize], [(T.len() - 1, 1)], [0usize], [vec![]]);
+            let flash = FlashParams::empty(true);
+            let mut ctx =
+                ModelForwardContext::new(&offsets, &lens, &pos, None, &flash).with_prior(&prior);
+            let out = NormalModel::forward(model.as_ref(), &ids, &mut ctx)?;
+            out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()
+        };
+
+        let modelopt_logits = run_variant(false)?;
+        let ct_logits = run_variant(true)?;
+        assert!(modelopt_logits.iter().all(|v| v.is_finite()));
+        assert!(ct_logits.iter().all(|v| v.is_finite()));
+        assert_eq!(modelopt_logits.len(), ct_logits.len());
+        let max_diff = modelopt_logits
+            .iter()
+            .zip(&ct_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_diff <= 1e-4,
+            "ModelOpt and compressed-tensors Qwen4Moe logits diverged by {max_diff:e}"
+        );
         Ok(())
     }
 
@@ -3821,9 +4278,11 @@ pub(crate) mod tests {
             let pos_ids = [prompt.len()];
             let flash = FlashParams::empty(false);
             let prior = vec![Vec::new()];
+            let snaps = [snap];
+            let scopes = [scope];
             let mut ctx = ModelForwardContext::new(&offsets, &ctx_lens, &pos_ids, None, &flash)
                 .with_prior(&prior)
-                .with_memory(snap, scope);
+                .with_memory(&snaps, &scopes);
             let logits = NormalModel::forward(&m, &ids, &mut ctx)?;
             logits.to_dtype(DType::F32)?.flatten_all()?.to_vec1()
         };
@@ -3871,6 +4330,315 @@ pub(crate) mod tests {
         let pinned_after_rollback =
             run_normal(Some(snap), RequestMemoryScope::namespaces(["tenant/nvfp4"]))?;
         assert_eq!(pinned_after_rollback, auth);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_memory_overlay_pinned_empty_snapshot_ignores_later_mounts() -> Result<()> {
+        use crate::memory::{
+            LowRankWeightDelta, MemoryBank, MoDEGate, RequestMemoryScope, RowQuant,
+        };
+        let bytes = gguf(61)?;
+        let m = model(&bytes)?;
+        let overlay = m.memory_overlay().expect("zen7 overlay");
+        let hw = m.ple_head_width()?;
+        let num_heads = m.ple_num_heads()?;
+        let hidden = m.tok_embeddings.embeddings().dim(1)?;
+        let e_dim = hw * num_heads;
+
+        let prompt = [3u32, 7, 12, 5];
+        let rows = m.ple_hash_rows(&[], &prompt)?;
+        let ids = Tensor::from_vec(prompt.to_vec(), (1, prompt.len()), &Device::Cpu)?;
+
+        // Capture baseline logits AND pin the rev-0 empty snapshot BEFORE any bank is mounted.
+        let snap_empty = m
+            .memory_overlay_snapshot()?
+            .expect("model exposes rev-0 empty snapshot");
+        assert_eq!(snap_empty.rev, 0);
+        assert!(!snap_empty.is_active());
+
+        m.reset_single_slot_cache()?;
+        let base_logits: Vec<f32> = m
+            .forward_with_scope(
+                &ids,
+                &[Vec::new()],
+                &[0],
+                vec![(prompt.len() - 1, 1)],
+                None,
+                &RequestMemoryScope::all(),
+                Some(Arc::clone(&snap_empty)),
+            )?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1()?;
+        let base_ngram: Vec<f32> = m
+            .embed_ngram_with_snapshot(
+                &[Vec::new()],
+                &ids,
+                Some(&snap_empty),
+                &RequestMemoryScope::all(),
+            )?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1()?;
+
+        // Now mount an active coupled bank (BOTH sparse rows AND low-rank value_proj_delta!).
+        let mut bank = MemoryBank::new(
+            "later-bank",
+            "public",
+            hw,
+            RowQuant::F32,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        for &r in &rows {
+            bank.insert_row(r, &vec![0.75f32; hw])?;
+        }
+        bank.value_proj_delta = Some(LowRankWeightDelta {
+            d_out: hidden,
+            d_in: e_dim,
+            rank: 2,
+            u: vec![0.25f32; hidden * 2],
+            v: vec![0.15f32; e_dim * 2],
+        });
+        overlay.mount(bank)?;
+
+        // Sanity: a new request (pinned to rev 1) sees the newly mounted bank.
+        let snap_r1 = m.memory_overlay_snapshot()?.expect("rev 1");
+        m.reset_single_slot_cache()?;
+        let active_logits: Vec<f32> = m
+            .forward_with_scope(
+                &ids,
+                &[Vec::new()],
+                &[0],
+                vec![(prompt.len() - 1, 1)],
+                None,
+                &RequestMemoryScope::all(),
+                Some(snap_r1),
+            )?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1()?;
+        assert_ne!(active_logits, base_logits);
+
+        // Defect #1 check: the request pinned to `snap_empty` (rev 0) MUST stay bit-exact with
+        // baseline on BOTH `forward_with_scope` AND `embed_ngram_with_snapshot` (never falling
+        // through to the newly mounted live overlay!).
+        m.reset_single_slot_cache()?;
+        let pinned_empty_logits: Vec<f32> = m
+            .forward_with_scope(
+                &ids,
+                &[Vec::new()],
+                &[0],
+                vec![(prompt.len() - 1, 1)],
+                None,
+                &RequestMemoryScope::all(),
+                Some(Arc::clone(&snap_empty)),
+            )?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1()?;
+        let pinned_empty_ngram: Vec<f32> = m
+            .embed_ngram_with_snapshot(
+                &[Vec::new()],
+                &ids,
+                Some(&snap_empty),
+                &RequestMemoryScope::all(),
+            )?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1()?;
+        assert_eq!(
+            pinned_empty_logits, base_logits,
+            "explicitly pinned empty snapshot must ignore later mounted rows & low-rank deltas"
+        );
+        assert_eq!(
+            pinned_empty_ngram, base_ngram,
+            "embed_ngram_with_snapshot with pinned empty snapshot must ignore later mounts"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_memory_overlay_mixed_batch_per_sequence_snapshot_and_scope_isolation() -> Result<()> {
+        use crate::memory::{
+            LowRankWeightDelta, MemoryBank, MoDEGate, RequestMemoryScope, RowQuant,
+        };
+        let bytes = gguf(67)?;
+        let m = model(&bytes)?;
+        let overlay = m.memory_overlay().expect("zen7 overlay");
+        let hw = m.ple_head_width()?;
+        let num_heads = m.ple_num_heads()?;
+        let hidden = m.tok_embeddings.embeddings().dim(1)?;
+        let e_dim = hw * num_heads;
+
+        let p0 = [2u32, 5, 9, 13];
+        let p1 = [4u32, 8, 11, 14];
+        let rows0 = m.ple_hash_rows(&[], &p0)?;
+        let rows1 = m.ple_hash_rows(&[], &p1)?;
+
+        let snap_empty = m.memory_overlay_snapshot()?.expect("rev 0");
+
+        // Mount bank_a in tenant/alpha (rev 1) with sparse rows + low-rank delta.
+        let mut bank_a = MemoryBank::new(
+            "bank_a",
+            "tenant/alpha",
+            hw,
+            RowQuant::F32,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        for &r in rows0.iter().chain(&rows1) {
+            bank_a.insert_row(r, &vec![0.5f32; hw])?;
+        }
+        bank_a.value_proj_delta = Some(LowRankWeightDelta {
+            d_out: hidden,
+            d_in: e_dim,
+            rank: 1,
+            u: vec![0.2f32; hidden],
+            v: vec![0.1f32; e_dim],
+        });
+        overlay.mount(bank_a)?;
+
+        // Mount bank_b in tenant/beta (rev 2) with opposite sign rows + low-rank delta.
+        let mut bank_b = MemoryBank::new(
+            "bank_b",
+            "tenant/beta",
+            hw,
+            RowQuant::F32,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        for &r in rows0.iter().chain(&rows1) {
+            bank_b.insert_row(r, &vec![-0.7f32; hw])?;
+        }
+        bank_b.value_proj_delta = Some(LowRankWeightDelta {
+            d_out: hidden,
+            d_in: e_dim,
+            rank: 1,
+            u: vec![-0.3f32; hidden],
+            v: vec![0.15f32; e_dim],
+        });
+        overlay.mount(bank_b)?;
+        let snap_r2 = m.memory_overlay_snapshot()?.expect("rev 2");
+
+        // Helper: run a single sequence isolated in its own slot.
+        let run_single = |prompt: &[u32],
+                          snap: Arc<crate::memory::OverlaySnapshot>,
+                          scope: RequestMemoryScope|
+         -> Result<Vec<f32>> {
+            m.reset_single_slot_cache()?;
+            let ids = Tensor::from_vec(prompt.to_vec(), (1, prompt.len()), &Device::Cpu)?;
+            m.forward_with_scope(
+                &ids,
+                &[Vec::new()],
+                &[0],
+                vec![(prompt.len() - 1, 1)],
+                None,
+                &scope,
+                Some(snap),
+            )?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1()
+        };
+
+        let ref_p0_alpha = run_single(
+            &p0,
+            Arc::clone(&snap_r2),
+            RequestMemoryScope::namespaces(["tenant/alpha"]),
+        )?;
+        let ref_p1_beta = run_single(
+            &p1,
+            Arc::clone(&snap_r2),
+            RequestMemoryScope::namespaces(["tenant/beta"]),
+        )?;
+        let ref_p1_alpha = run_single(
+            &p1,
+            Arc::clone(&snap_r2),
+            RequestMemoryScope::namespaces(["tenant/alpha"]),
+        )?;
+        let ref_p0_empty = run_single(&p0, Arc::clone(&snap_empty), RequestMemoryScope::all())?;
+        assert_ne!(ref_p1_beta, ref_p1_alpha);
+        assert_ne!(ref_p0_alpha, ref_p0_empty);
+
+        // Helper: run a batch of 2 sequences with per-sequence snapshots and scopes.
+        let run_batch2 = |snaps: [Option<Arc<crate::memory::OverlaySnapshot>>; 2],
+                          scopes: [RequestMemoryScope; 2]|
+         -> Result<(Vec<f32>, Vec<f32>)> {
+            {
+                let mut cache = m.cache.hybrid();
+                cache.reset();
+                let s0 = cache.allocate_seq().expect("slot 0") as u32;
+                let s1 = cache.allocate_seq().expect("slot 1") as u32;
+                cache.set_state_indices(Some(Tensor::new(&[s0, s1], &Device::Cpu)?));
+                cache.set_state_indices_host(Some(vec![s0, s1]));
+            }
+            let mut flat = Vec::with_capacity(p0.len() + p1.len());
+            flat.extend_from_slice(&p0);
+            flat.extend_from_slice(&p1);
+            let ids = Tensor::from_vec(flat, (2, p0.len()), &Device::Cpu)?;
+            let logits = m
+                .forward_with_batch_memory(
+                    &ids,
+                    &[Vec::new(), Vec::new()],
+                    &[0, 0],
+                    vec![(p0.len() - 1, 1), (p1.len() - 1, 1)],
+                    None,
+                    &scopes,
+                    &snaps,
+                )?
+                .to_dtype(DType::F32)?;
+            let l0: Vec<f32> = logits.narrow(0, 0, 1)?.flatten_all()?.to_vec1()?;
+            let l1: Vec<f32> = logits.narrow(0, 1, 1)?.flatten_all()?.to_vec1()?;
+            Ok((l0, l1))
+        };
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+
+        // Case 1: Mixed-tenant batch (Seq 0 = tenant/alpha, Seq 1 = tenant/beta).
+        let (b1_l0, b1_l1) = run_batch2(
+            [Some(Arc::clone(&snap_r2)), Some(Arc::clone(&snap_r2))],
+            [
+                RequestMemoryScope::namespaces(["tenant/alpha"]),
+                RequestMemoryScope::namespaces(["tenant/beta"]),
+            ],
+        )?;
+        assert!(
+            max_diff(&b1_l0, &ref_p0_alpha) < 1e-4,
+            "Seq 0 in mixed-tenant batch diverged from isolated tenant/alpha: {}",
+            max_diff(&b1_l0, &ref_p0_alpha)
+        );
+        assert!(
+            max_diff(&b1_l1, &ref_p1_beta) < 1e-4,
+            "Seq 1 in mixed-tenant batch diverged from isolated tenant/beta: {}",
+            max_diff(&b1_l1, &ref_p1_beta)
+        );
+        assert!(
+            max_diff(&b1_l1, &ref_p1_alpha) > 1e-3,
+            "Seq 1 must NOT collapse onto Seq 0's tenant/alpha scope!"
+        );
+
+        // Case 2: Mixed-revision batch (Seq 0 = pinned empty rev 0, Seq 1 = rev 2 tenant/beta).
+        let (b2_l0, b2_l1) = run_batch2(
+            [Some(Arc::clone(&snap_empty)), Some(Arc::clone(&snap_r2))],
+            [
+                RequestMemoryScope::all(),
+                RequestMemoryScope::namespaces(["tenant/beta"]),
+            ],
+        )?;
+        assert!(
+            max_diff(&b2_l0, &ref_p0_empty) < 1e-4,
+            "Seq 0 pinned empty in mixed-rev batch diverged from baseline: {}",
+            max_diff(&b2_l0, &ref_p0_empty)
+        );
+        assert!(
+            max_diff(&b2_l1, &ref_p1_beta) < 1e-4,
+            "Seq 1 active in mixed-rev batch diverged from isolated tenant/beta: {}",
+            max_diff(&b2_l1, &ref_p1_beta)
+        );
         Ok(())
     }
 }

@@ -24,11 +24,40 @@ pub struct PinnedFile {
     pub sha256: String,
 }
 
+/// Activation gate for a pinned catalog artifact.
+///
+/// Defaults to [`PinActivation::Active`] so existing published catalog pins remain unchanged.
+/// [`PinActivation::Candidate`] and [`PinActivation::Restricted`] pins are never auto-selected
+/// by [`super::select`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PinActivation {
+    #[default]
+    Active,
+    Candidate,
+    Restricted,
+}
+
+impl PinActivation {
+    pub fn is_auto_selectable(self) -> bool {
+        matches!(self, Self::Active)
+    }
+}
+
 /// A tested Zen model at one commit: the weights, their licence files, and what it needs to run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ZenPin {
     pub id: String,
+    /// Optional canonical model identity separated from execution format (e.g. `zen7`, `zen7-mini`).
+    #[serde(default)]
+    pub canonical_model: Option<String>,
+    /// Optional representation format label (e.g. `pq2`, `ptq1`, `gguf`, `nvfp4`, `fp8`).
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Activation policy controlling whether automatic selection may pick this pin.
+    #[serde(default)]
+    pub activation: PinActivation,
     pub repo: String,
     pub revision: String,
     pub license: String,
@@ -48,6 +77,11 @@ impl ZenPin {
 
     pub fn total_bytes(&self) -> u64 {
         self.all_files().map(|f| f.size).sum()
+    }
+
+    /// Canonical model identity, falling back to `self.id` for legacy single-format pins.
+    pub fn canonical_id(&self) -> &str {
+        self.canonical_model.as_deref().unwrap_or(self.id.as_str())
     }
 }
 

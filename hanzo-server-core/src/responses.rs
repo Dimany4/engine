@@ -1682,7 +1682,7 @@ async fn parse_openresponses_request(
 
     let (mut request, is_streaming) =
         parse_chat_request(chat_request, state, defaults, tx, None, None, None).await?;
-    crate::tenant::partition(&mut request, crate::tenant::salt(org.as_deref(), None));
+    crate::tenant::partition_for_org(&mut request, org.as_deref(), None);
     Ok((
         request,
         is_streaming,

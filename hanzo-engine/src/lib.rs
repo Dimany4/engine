@@ -1304,6 +1304,7 @@ impl Hanzo {
                     session_id: None,
                     files: None,
                     cache_salt: None,
+                    memory_namespaces: None,
                 }));
                 debug!("Beginning dummy run.");
                 let start = Instant::now();

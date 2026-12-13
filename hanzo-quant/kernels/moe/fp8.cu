@@ -37,7 +37,14 @@
 #include "cutlass/numeric_types.h"
 #include "cutlass/util/packed_stride.hpp"
 
+#ifndef HANZO_NVFP4_TARGET_SM_MINOR
+#define HANZO_NVFP4_TARGET_SM_MINOR 1
+#endif
+#if HANZO_NVFP4_TARGET_SM_MINOR >= 1
 static_assert(CUDART_VERSION >= 13000);
+#else
+static_assert(CUDART_VERSION >= 12080);
+#endif
 
 namespace moe_fp8 {
 using namespace cute;

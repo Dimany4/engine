@@ -2304,4 +2304,222 @@ pub(crate) mod tests {
             None
         );
     }
+
+    /// Exact `config.json` parsing for both reference Qwen4-35B-A3B-NVFP4 checkpoints:
+    /// `RadixArk/Qwen4-35B-A3B-NVFP4` (`modelopt`) and `primitive-ai/Qwen4-35B-A3B-NVFP4`
+    /// (`compressed-tensors`), verifying `Zen6Loader::sizes` accounts for BF16 dense layers.
+    #[test]
+    fn qwen4_35b_a3b_nvfp4_reference_configs_parse_and_size() -> Result<()> {
+        use hanzo_quant::ModuleQuantScheme;
+
+        let mut base_text: serde_json::Value = serde_json::from_str(
+            r#"{
+                "attention_bias": false,
+                "bos_token_id": 248044,
+                "dtype": "bfloat16",
+                "eos_token_id": 248044,
+                "full_attention_interval": 4,
+                "hc_count": 4,
+                "hc_lowrank": 256,
+                "head_dim": 256,
+                "heads_per_ngram": 8,
+                "hidden_act": "silu",
+                "hidden_size": 2048,
+                "indexer_budget": 2048,
+                "indexer_compress_ratio": 4,
+                "indexer_head_dim": 128,
+                "indexer_kv_heads": 1,
+                "indexer_n_heads": 4,
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 128,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_value_head_dim": 128,
+                "make_ngram_vocab_size_divisible_by": 512,
+                "max_position_embeddings": 1048576,
+                "model_type": "qwen4_moe_text",
+                "moe_intermediate_size": 512,
+                "ngram_size": 3,
+                "ngram_vocab_size_base": 10000000,
+                "num_attention_heads": 16,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "num_hidden_layers": 40,
+                "num_key_value_heads": 2,
+                "partial_rotary_factor": 0.25,
+                "ple_conv_kernel_size": 4,
+                "ple_embed_dim": 2048,
+                "ple_layer_ids": [2],
+                "rms_norm_eps": 1e-6,
+                "rope_parameters": {
+                    "mrope_interleaved": true,
+                    "mrope_section": [11, 11, 10],
+                    "partial_rotary_factor": 0.25,
+                    "rope_theta": 10000000,
+                    "rope_type": "default"
+                },
+                "shared_expert_intermediate_size": 512,
+                "split_ngram_parts": 128,
+                "tie_word_embeddings": false,
+                "vocab_size": 248320
+            }"#,
+        )
+        .unwrap();
+        base_text["layer_types"] = serde_json::json!((0..40)
+            .map(|i| if (i + 1) % 4 == 0 {
+                "full_attention"
+            } else {
+                "linear_attention"
+            })
+            .collect::<Vec<_>>());
+
+        let radix_json = serde_json::json!({
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "model_type": "qwen4_moe",
+            "text_config": base_text,
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {
+                    "model.language_model.layers.0.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding": {"quant_algo": "FP8"},
+                    "model.language_model.layers.39.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16}
+                },
+                "ignore": [
+                    "lm_head",
+                    "model.language_model.embed_tokens",
+                    "model.language_model.hyper_connection_mixer*",
+                    "model.language_model.layers.0.linear_attn*",
+                    "model.language_model.layers.0.mlp.gate",
+                    "model.language_model.layers.0.mlp.shared_expert*",
+                    "model.language_model.layers.0.mlp.shared_expert_gate",
+                    "model.language_model.layers.3.self_attn*",
+                    "model.language_model.layers.1.ple.key_proj",
+                    "model.visual*",
+                    "mtp*"
+                ]
+            }
+        });
+
+        let primitive_json = serde_json::json!({
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "model_type": "qwen4_moe",
+            "text_config": base_text,
+            "quantization_config": {
+                "quant_method": "compressed-tensors",
+                "format": "nvfp4-pack-quantized",
+                "quantization_status": "compressed",
+                "kv_cache_scheme": null,
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["re:.*\\.mlp\\.experts\\.\\d+\\.(gate_proj|up_proj|down_proj)$"],
+                        "weights": {
+                            "num_bits": 4,
+                            "type": "float",
+                            "strategy": "tensor_group",
+                            "group_size": 16,
+                            "symmetric": true,
+                            "dynamic": false,
+                            "observer": "minmax"
+                        },
+                        "input_activations": {
+                            "num_bits": 4,
+                            "type": "float",
+                            "strategy": "tensor_group",
+                            "group_size": 16,
+                            "symmetric": true,
+                            "dynamic": "local",
+                            "observer": null
+                        },
+                        "output_activations": null,
+                        "format": "nvfp4-pack-quantized"
+                    }
+                },
+                "ignore": [
+                    "re:.*\\.ple\\..*",
+                    "re:.*visual.*",
+                    "re:.*embed_tokens.*",
+                    "re:.*mtp.*",
+                    "re:.*norm.*",
+                    "re:.*\\.mlp\\.gate$",
+                    "re:.*shared_expert.*",
+                    "re:.*hyper_connection.*",
+                    "re:.*hc_norm.*",
+                    "re:.*indexer.*",
+                    "re:.*conv1d.*",
+                    "re:.*(A_log|dt_bias|in_proj_a|in_proj_b)$",
+                    "re:.*input_mix_weight.*",
+                    "re:.*block_inject.*",
+                    "lm_head",
+                    "re:.*lm_head$",
+                    "re:.*\\.self_attn\\..*",
+                    "re:.*\\.linear_attn\\..*"
+                ]
+            }
+        });
+
+        for (label, raw) in [("radixark", &radix_json), ("primitive-ai", &primitive_json)] {
+            let s = serde_json::to_string(raw).unwrap();
+            let cfg: Config = serde_json::from_str(&s).expect(label);
+            let q = cfg.quant()?.expect("quantization_config");
+            assert!(q.is_nvfp4(), "{label} must be detected as NVFP4");
+            assert_eq!(
+                q.resolve_module_scheme("model.language_model.layers.0.mlp.experts.0.gate_proj"),
+                Some(ModuleQuantScheme::Nvfp4 { group_size: 16 }),
+                "{label} routed expert must be NVFP4"
+            );
+            assert_eq!(
+                q.resolve_module_scheme("model.language_model.layers.3.self_attn.q_proj"),
+                Some(ModuleQuantScheme::Unquantized),
+                "{label} self_attn must stay BF16"
+            );
+            assert_eq!(
+                q.resolve_module_scheme("model.language_model.layers.0.linear_attn.in_proj_qkv"),
+                Some(ModuleQuantScheme::Unquantized),
+                "{label} linear_attn must stay BF16"
+            );
+            assert_eq!(
+                q.resolve_module_scheme(
+                    "model.language_model.layers.0.mlp.shared_expert.gate_proj"
+                ),
+                Some(ModuleQuantScheme::Unquantized),
+                "{label} shared_expert must stay BF16"
+            );
+            assert_eq!(
+                q.resolve_module_scheme("model.language_model.layers.0.mlp.gate"),
+                Some(ModuleQuantScheme::Unquantized),
+                "{label} router gate must stay BF16"
+            );
+            assert_eq!(
+                q.resolve_module_scheme("lm_head"),
+                Some(ModuleQuantScheme::Unquantized),
+                "{label} lm_head must stay BF16"
+            );
+            let props = cfg.props()?;
+            assert_eq!(props.block_count, 40);
+            assert_eq!(props.num_experts, Some(256));
+            let (layers, rest) =
+                crate::pipeline::Zen6Loader::sizes(&s).map_err(hanzo_ml::Error::msg)?;
+            assert_eq!(layers.len(), 40);
+            assert!(rest > 0);
+        }
+
+        // BF16-dense primitive-ai layer 0 must estimate strictly larger device bytes than an
+        // fp8hybrid config with empty ignore list.
+        let mut fp8_hybrid = radix_json.clone();
+        fp8_hybrid["quantization_config"]["ignore"] = serde_json::json!([]);
+        let (bf16_layers, _) =
+            crate::pipeline::Zen6Loader::sizes(&serde_json::to_string(&primitive_json).unwrap())
+                .map_err(hanzo_ml::Error::msg)?;
+        let (fp8_layers, _) =
+            crate::pipeline::Zen6Loader::sizes(&serde_json::to_string(&fp8_hybrid).unwrap())
+                .map_err(hanzo_ml::Error::msg)?;
+        assert!(
+            bf16_layers[0] > fp8_layers[0],
+            "BF16 dense layer 0 ({}) should charge more bytes than FP8 dense ({})",
+            bf16_layers[0],
+            fp8_layers[0]
+        );
+        Ok(())
+    }
 }

@@ -26,9 +26,15 @@
 #include "cutlass/numeric_types.h"
 #include "cutlass/util/packed_stride.hpp"
 
-// Upstream asserts 13.3. 13.0 is the oldest toolkit measured to compile this
-// and produce correct sm_121a SASS on a GB10, so that is the floor here.
+// sm_120a requires CUDA >= 12.8; sm_121a (GB10) requires CUDA >= 13.0.
+#ifndef HANZO_NVFP4_TARGET_SM_MINOR
+#define HANZO_NVFP4_TARGET_SM_MINOR 1
+#endif
+#if HANZO_NVFP4_TARGET_SM_MINOR >= 1
 static_assert(CUDART_VERSION >= 13000);
+#else
+static_assert(CUDART_VERSION >= 12080);
+#endif
 
 namespace hanzo_nvfp4 {
 using namespace cute;
@@ -383,7 +389,7 @@ extern "C" int hanzo_nvfp4_prepare(int32_t device, int32_t dtype,
   error = cudaGetDeviceProperties(&props, device);
   if (error != cudaSuccess)
     return -static_cast<int>(error);
-  if (props.major != 12 || props.minor != 1)
+  if (props.major != 12 || props.minor != HANZO_NVFP4_TARGET_SM_MINOR)
     return -static_cast<int>(cudaErrorNotSupported);
   hanzo_nvfp4_context context{device, props.multiProcessorCount, dtype,
                                   kernel};

@@ -300,6 +300,11 @@ pub struct NormalRequest {
     /// server sets it from the caller's tenant so one tenant's prompt never decodes against another's.
     #[serde(default)]
     pub cache_salt: Option<String>,
+    /// Authorized programmable memory bank namespaces derived from the authenticated caller
+    /// principal (e.g. `x-org-id`). When `None`, the engine fails closed to `["public"]` unless
+    /// `HANZO_MEMORY_ALLOW_UNSCOPED=1` is explicitly configured for a dedicated single-tenant host.
+    #[serde(default)]
+    pub memory_namespaces: Option<Vec<String>>,
 }
 
 impl NormalRequest {
@@ -338,6 +343,7 @@ impl NormalRequest {
             session_id: None,
             files: None,
             cache_salt: None,
+            memory_namespaces: None,
         }
     }
 }

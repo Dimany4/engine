@@ -708,7 +708,7 @@ impl Sequence {
             prefix_cache_len: 0,
             cache_salt: None,
             memory_snapshot: None,
-            memory_scope: crate::memory::RequestMemoryScope::all(),
+            memory_scope: crate::memory::RequestMemoryScope::none(),
             recurrent_snapshot_target: None,
             suffix,
             prefix,

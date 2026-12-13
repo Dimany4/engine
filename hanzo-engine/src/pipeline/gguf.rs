@@ -869,9 +869,11 @@ impl Loader for GGUFLoader {
         let stream_experts = env::var("STREAM_EXPERTS")
             .map(|v| v != "0" && !v.is_empty())
             .unwrap_or(false);
+        // Always record shard paths so `Content::tensor_shared` can deduplicate shared PLE /
+        // expert tensors across multi-model slots by `(dev, ino)` even when streaming is off.
+        model.set_stream_paths(weight_filenames.clone());
         if stream_experts {
             hanzo_ml::quantized::expert_stream::set_enabled(true);
-            model.set_stream_paths(weight_filenames.clone());
             if let Some(dir) = weight_filenames.first().and_then(|p| p.parent()) {
                 hanzo_ml::quantized::expert_stream::set_usage_sidecar(
                     dir.join(".hanzo_experts_usage"),
@@ -2761,9 +2763,20 @@ impl Pipeline for GGUFPipeline {
             memory_snapshots,
             memory_scopes,
         } = *inputs.downcast().expect("Downcast failed.");
-        let pinned_snapshot = memory_snapshots.first().and_then(|s| s.as_ref());
-        let default_scope = crate::memory::RequestMemoryScope::all();
-        let memory_scope = memory_scopes.first().unwrap_or(&default_scope);
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        let graph_pinned_snapshot = if memory_snapshots.len() == 1 {
+            memory_snapshots[0].as_ref()
+        } else {
+            None
+        };
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        let fail_closed_scope = crate::memory::RequestMemoryScope::none();
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        let graph_memory_scope = if memory_scopes.len() == 1 {
+            &memory_scopes[0]
+        } else {
+            &fail_closed_scope
+        };
         let metadata = self.get_metadata();
         let paged_attn_meta = match (&metadata.cache_engine, &paged_attn_meta) {
             (Some(engine), Some(meta)) => Some((engine.get_kv_cache().clone(), meta)),
@@ -2812,8 +2825,8 @@ impl Pipeline for GGUFPipeline {
                     &context_lens,
                     kv_cache,
                     meta,
-                    pinned_snapshot,
-                    memory_scope,
+                    graph_pinned_snapshot,
+                    graph_memory_scope,
                 ) {
                     Ok(Some(logits)) => {
                         return if return_raw_logits {
@@ -2842,8 +2855,8 @@ impl Pipeline for GGUFPipeline {
                     &context_lens,
                     kv_cache,
                     meta,
-                    pinned_snapshot,
-                    memory_scope,
+                    graph_pinned_snapshot,
+                    graph_memory_scope,
                 ) {
                     Ok(Some(logits)) => {
                         return if return_raw_logits {
@@ -2948,14 +2961,14 @@ impl Pipeline for GGUFPipeline {
             Model::Qwen35(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
             }
-            Model::Zen6(ref model) => model.forward_with_scope(
+            Model::Zen6(ref model) => model.forward_with_batch_memory(
                 &input_ids,
                 &prior,
                 &seqlen_offsets,
                 context_lens,
                 paged_attn_meta,
-                memory_scope,
-                pinned_snapshot.cloned(),
+                &memory_scopes,
+                &memory_snapshots,
             )?,
             Model::Qwen3Next(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
@@ -3368,7 +3381,7 @@ impl crate::speculative::driver::SpeculativePipelineExt for GGUFPipeline {
             flash_meta: input_meta.flash_meta,
             flash_meta_full: None,
             memory_snapshots: vec![snap],
-            memory_scopes: vec![crate::memory::RequestMemoryScope::all()],
+            memory_scopes: vec![crate::memory::RequestMemoryScope::none()],
         }))
     }
 }
