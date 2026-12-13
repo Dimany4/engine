@@ -1182,8 +1182,10 @@ impl OverlaySnapshot {
                 selection.per_token.len()
             );
         }
-        // Group per-token gains by bank_idx so each active low-rank bank executes one batched matmul on device!
-        let mut active_gains: HashMap<usize, Vec<f32>> = HashMap::new();
+        // Group per-token gains by bank_idx in deterministic bank_idx order (BTreeMap, never
+        // HashMap) so multi-bank FP32 accumulation is bit-exact across calls, reloads, and
+        // unrelated tenant mount/unmount operations (preventing MoE router flip jitter).
+        let mut active_gains: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
         for (t, sel) in selection.per_token.iter().enumerate() {
             for &(bank_idx, gain) in sel {
                 let bank = &self.banks[bank_idx];
@@ -2203,6 +2205,81 @@ mod tests {
         assert_eq!(
             mixed_rev.snapshot.banks[mixed_rev.per_token[1][0].0].namespace,
             "tenant/beta"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn multi_bank_value_proj_delta_is_bit_exact_deterministic() -> Result<()> {
+        let overlay = SparseMemoryOverlay::new();
+        let d_in = 8usize;
+        let d_out = 8usize;
+        let mk_bank = |id: &str, ns: &str, scale: f32| {
+            let mut b =
+                MemoryBank::new(id, ns, 4, RowQuant::Int8, MoDEGate::Constant { gain: 1.0 });
+            let u: Vec<f32> = (0..d_out)
+                .map(|i| scale * ((i as f32) * 0.37 - 1.1))
+                .collect();
+            let v: Vec<f32> = (0..d_in)
+                .map(|i| scale * ((i as f32) * 0.19 + 0.25))
+                .collect();
+            b.value_proj_delta = Some(LowRankWeightDelta {
+                d_out,
+                d_in,
+                rank: 1,
+                u,
+                v,
+            });
+            b
+        };
+        // Mount 4 large-magnitude beta banks + 2 unrelated alpha banks (large opposing signs expose FP order!).
+        overlay.mount(mk_bank("alpha-0", "tenant/alpha", 50.0))?;
+        overlay.mount(mk_bank("beta-0", "tenant/beta", 100.0))?;
+        overlay.mount(mk_bank("beta-1", "tenant/beta", -99.9999))?;
+        overlay.mount(mk_bank("beta-2", "tenant/beta", 0.0013))?;
+        overlay.mount(mk_bank("beta-3", "tenant/beta", -0.0007))?;
+        overlay.mount(mk_bank("alpha-1", "tenant/alpha", -75.0))?;
+
+        let scope_beta = RequestMemoryScope::namespaces(["tenant/beta"]);
+        let e = Tensor::from_slice(
+            &[0.3f32, -1.2, 0.7, 2.1, -0.5, 0.9, -1.7, 0.4],
+            (1, 1, d_in),
+            &Device::Cpu,
+        )?;
+        let snap_with_alpha = overlay.snapshot()?;
+        let sel1 = snap_with_alpha.select_banks(1, Some(4), &scope_beta, None, 0);
+        let ref_out = snap_with_alpha
+            .eval_value_proj_delta_selected(&sel1, &e, d_out)?
+            .expect("beta low-rank output")
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+        // Repeated calls on the same snapshot must be 100% bit-identical (no HashMap order jitter).
+        for _ in 0..16 {
+            let sel = snap_with_alpha.select_banks(1, Some(4), &scope_beta, None, 0);
+            let out = snap_with_alpha
+                .eval_value_proj_delta_selected(&sel, &e, d_out)?
+                .expect("beta low-rank output")
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(
+                out, ref_out,
+                "multi-bank low-rank output drifted across identical calls"
+            );
+        }
+
+        // Unmounting unrelated tenant/alpha banks must leave tenant/beta's output 100% bit-identical!
+        overlay.unmount_namespace("tenant/alpha")?;
+        let snap_no_alpha = overlay.snapshot()?;
+        let sel_no_alpha = snap_no_alpha.select_banks(1, Some(4), &scope_beta, None, 0);
+        let out_no_alpha = snap_no_alpha
+            .eval_value_proj_delta_selected(&sel_no_alpha, &e, d_out)?
+            .expect("beta low-rank output")
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(
+            out_no_alpha, ref_out,
+            "unmounting unrelated tenant/alpha changed tenant/beta low-rank output"
         );
         Ok(())
     }
