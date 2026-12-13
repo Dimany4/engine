@@ -42,6 +42,10 @@ use hanzo_ml::Result;
 pub enum Zen7ExecutionFormat {
     /// Enso / runtime selects the best qualified representation for the active hardware.
     Auto,
+    /// MLX interchange checkpoint, loaded by the native runtime.
+    Mlx,
+    /// Unquantized BF16 safetensors checkpoint.
+    Bf16,
     /// Blackwell native 4-bit FP4 (`-nvfp4`).
     Nvfp4,
     /// FP8 checkpoint (`-fp8`).
@@ -60,6 +64,8 @@ impl Zen7ExecutionFormat {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Mlx => "mlx",
+            Self::Bf16 => "bf16",
             Self::Nvfp4 => "nvfp4",
             Self::Fp8 => "fp8",
             Self::Gguf => "gguf",
@@ -165,6 +171,13 @@ fn strip_execution_format_suffix(s: &str) -> (&str, Zen7ExecutionFormat) {
         ("-mixed-precision", Zen7ExecutionFormat::MixedPrecision),
         ("-ultra-hybrid", Zen7ExecutionFormat::MixedPrecision),
         ("-mixed", Zen7ExecutionFormat::MixedPrecision),
+        ("-mlx-2bit", Zen7ExecutionFormat::Mlx),
+        ("-mlx-3bit", Zen7ExecutionFormat::Mlx),
+        ("-mlx-4bit", Zen7ExecutionFormat::Mlx),
+        ("-mlx-6bit", Zen7ExecutionFormat::Mlx),
+        ("-mlx-8bit", Zen7ExecutionFormat::Mlx),
+        ("-mlx", Zen7ExecutionFormat::Mlx),
+        ("-bf16", Zen7ExecutionFormat::Bf16),
         ("-nvfp4", Zen7ExecutionFormat::Nvfp4),
         ("-fp8", Zen7ExecutionFormat::Fp8),
         ("-q4_k_m", Zen7ExecutionFormat::Gguf),
@@ -336,6 +349,36 @@ mod tests {
             Zen7Profile::Cyber
         );
         assert_eq!(Zen7Profile::from_sku("zen7-mini-pq2"), Zen7Profile::Mini);
+    }
+
+    #[test]
+    fn published_zen7_checkpoint_aliases_preserve_profile_and_gate() {
+        for (stem, profile) in [
+            ("zen7", Zen7Profile::General),
+            ("zen7-coder", Zen7Profile::Coder),
+            ("zen7-mini", Zen7Profile::Mini),
+            ("zen7-cyber", Zen7Profile::Cyber),
+        ] {
+            for (suffix, format) in [
+                ("mlx-2bit", Zen7ExecutionFormat::Mlx),
+                ("mlx-3bit", Zen7ExecutionFormat::Mlx),
+                ("mlx-4bit", Zen7ExecutionFormat::Mlx),
+                ("mlx-6bit", Zen7ExecutionFormat::Mlx),
+                ("mlx-8bit", Zen7ExecutionFormat::Mlx),
+                ("bf16", Zen7ExecutionFormat::Bf16),
+            ] {
+                let sku = format!("zenlm/{stem}-35b-a3b-{suffix}");
+                let res = Zen7Profile::resolve_sku(&sku);
+                assert_eq!(res.profile, profile, "sku={sku}");
+                assert_eq!(res.format, format, "sku={sku}");
+                assert_eq!(
+                    res.activation.is_restricted(),
+                    profile == Zen7Profile::Cyber
+                );
+                assert!(!res.activation.is_production_routable(), "sku={sku}");
+                assert_eq!(res.profile.profile_key(), profile.profile_key());
+            }
+        }
     }
 
     #[test]
