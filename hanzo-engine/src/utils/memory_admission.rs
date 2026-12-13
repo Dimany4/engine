@@ -251,6 +251,33 @@ impl AdmissionPolicy {
     }
 }
 
+/// Backing file identity for a `MAP_SHARED`-mmapped host weight file (e.g. a shared
+/// `Zen7-35B-A3B-PLE-Q8_0.gguf` table) whose OS page-cache pages are deduplicated across
+/// processes opening the same `(dev, ino)` inode.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct SharedWeightInode {
+    pub dev: u64,
+    pub ino: u64,
+    pub bytes: usize,
+}
+
+/// Weight footprint split into private (per-process wired) bytes and `MAP_SHARED` file inodes
+/// whose physical RAM pages are shared by the OS page cache across processes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WeightFootprint {
+    pub private_bytes: usize,
+    pub shared_inodes: Vec<SharedWeightInode>,
+}
+
+impl WeightFootprint {
+    pub fn total_bytes(&self) -> usize {
+        self.shared_inodes
+            .iter()
+            .map(|s| s.bytes)
+            .fold(self.private_bytes, usize::saturating_add)
+    }
+}
+
 /// On-disk record of one active physical-memory reservation held by a live process.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MemoryLeaseRecord {
@@ -265,6 +292,9 @@ pub struct MemoryLeaseRecord {
     pub overhead_bytes: usize,
     pub total_bytes: usize,
     pub updated_at_unix: u64,
+    /// `MAP_SHARED` weight inodes opened by this lease (e.g. shared PLE GGUF tables).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_inodes: Vec<SharedWeightInode>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -393,26 +423,158 @@ fn is_pid_alive(pid: u32, expected_start_ticks: Option<u64>) -> bool {
     true
 }
 
-/// Best-effort live physical RSS of `pid` (Linux `/proc/<pid>/status` VmRSS), used so already-wired
-/// memory in `MemAvailable` is not double-counted while unmaterialized reservations ARE deducted.
+/// Parses Linux `/proc/<pid>/fdinfo/*` DRM client memory counters (`drm-resident-gtt`,
+/// `drm-resident-vram`, falling back to `drm-memory-gtt`/`drm-memory-vram`). Deduplicates by
+/// `drm-client-id` so duplicated file descriptors are never double-counted.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_drm_fdinfo_entries(fdinfos: &[String]) -> usize {
+    let mut per_client: HashMap<String, usize> = HashMap::new();
+    for (idx, content) in fdinfos.iter().enumerate() {
+        let mut client_id: Option<String> = None;
+        let mut resident_gtt: Option<usize> = None;
+        let mut resident_vram: Option<usize> = None;
+        let mut memory_gtt: Option<usize> = None;
+        let mut memory_vram: Option<usize> = None;
+        for line in content.lines() {
+            let Some((key, val)) = line.split_once(':') else {
+                continue;
+            };
+            let key = key.trim();
+            let val = val.trim();
+            match key {
+                "drm-client-id" => client_id = Some(val.to_string()),
+                "drm-resident-gtt" => resident_gtt = parse_kib_or_bytes(val),
+                "drm-resident-vram" => resident_vram = parse_kib_or_bytes(val),
+                "drm-memory-gtt" => memory_gtt = parse_kib_or_bytes(val),
+                "drm-memory-vram" => memory_vram = parse_kib_or_bytes(val),
+                _ => {}
+            }
+        }
+        let gtt = resident_gtt.or(memory_gtt).unwrap_or(0);
+        let vram = resident_vram.or(memory_vram).unwrap_or(0);
+        let total = gtt.saturating_add(vram);
+        if total > 0 {
+            let cid = client_id.unwrap_or_else(|| format!("anon-{idx}"));
+            let entry = per_client.entry(cid).or_insert(0);
+            if total > *entry {
+                *entry = total;
+            }
+        }
+    }
+    per_client
+        .values()
+        .copied()
+        .fold(0usize, usize::saturating_add)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_kib_or_bytes(val: &str) -> Option<usize> {
+    let mut parts = val.split_whitespace();
+    let num = parts.next()?.parse::<u64>().ok()?;
+    let unit = parts.next().unwrap_or("");
+    let bytes = match unit {
+        "KiB" | "kB" | "KB" => num.saturating_mul(1024),
+        "MiB" | "MB" => num.saturating_mul(1024 * 1024),
+        "GiB" | "GB" => num.saturating_mul(1024 * 1024 * 1024),
+        _ => num,
+    };
+    usize::try_from(bytes).ok()
+}
+
+/// Parses Linux `/proc/<pid>/maps` for `MAP_SHARED` (`r--s`) GGUF mappings, returning
+/// `(inodes_set, total_mapped_bytes)`. Used both to detect shared PLE inodes opened by peer
+/// processes (even those started by older binaries) and to avoid treating reclaimable shared
+/// page-cache mappings as unmaterialized private wired RAM.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_shared_gguf_maps(maps: &str) -> (Vec<u64>, usize) {
+    let mut inos = Vec::new();
+    let mut total_bytes = 0usize;
+    for line in maps.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(range) = parts.next() else { continue };
+        let Some(perms) = parts.next() else { continue };
+        if !perms.ends_with('s') {
+            continue;
+        }
+        let _offset = parts.next();
+        let _dev = parts.next();
+        let Some(ino_str) = parts.next() else {
+            continue;
+        };
+        let Some(path) = parts.next() else { continue };
+        if !path.to_ascii_lowercase().ends_with(".gguf") {
+            continue;
+        }
+        if let Ok(ino) = ino_str.parse::<u64>() {
+            if ino != 0 && !inos.contains(&ino) {
+                inos.push(ino);
+            }
+        }
+        if let Some((start_s, end_s)) = range.split_once('-') {
+            if let (Ok(start), Ok(end)) = (
+                usize::from_str_radix(start_s, 16),
+                usize::from_str_radix(end_s, 16),
+            ) {
+                total_bytes = total_bytes.saturating_add(end.saturating_sub(start));
+            }
+        }
+    }
+    (inos, total_bytes)
+}
+
+fn live_pid_shared_inodes(pid: u32) -> Vec<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string(format!("/proc/{pid}/maps"))
+            .map(|m| parse_shared_gguf_maps(&m).0)
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        Vec::new()
+    }
+}
+
+/// Best-effort live physical footprint of `pid` (Linux `/proc/<pid>/status` `VmRSS` plus
+/// AMD/DRM `drm-resident-gtt`/`drm-resident-vram` from `/proc/<pid>/fdinfo/*` plus `MAP_SHARED`
+/// `.gguf` mappings from `/proc/<pid>/maps`), used so already-wired GPU/unified memory (including
+/// ROCm GTT allocations that do not appear in `VmRSS`) and shared page-cache mappings are not
+/// double-counted as unmaterialized reservations.
 fn live_pid_rss_bytes(pid: u32) -> usize {
     #[cfg(target_os = "linux")]
     {
-        let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
-            return 0;
-        };
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
-                if let Some(kb) = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|v| v.parse::<u64>().ok())
-                {
-                    return usize::try_from(kb.saturating_mul(1024)).unwrap_or(0);
+        let mut rss = 0usize;
+        if let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                    {
+                        rss = usize::try_from(kb.saturating_mul(1024)).unwrap_or(0);
+                        break;
+                    }
                 }
             }
         }
-        0
+        let mut fdinfos = Vec::new();
+        if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fdinfo")) {
+            for entry in entries.flatten() {
+                if let Ok(text) = fs::read_to_string(entry.path()) {
+                    if text.contains("drm-") {
+                        fdinfos.push(text);
+                    }
+                }
+            }
+        }
+        let drm_bytes = parse_drm_fdinfo_entries(&fdinfos);
+        let shared_gguf_bytes = fs::read_to_string(format!("/proc/{pid}/maps"))
+            .map(|m| parse_shared_gguf_maps(&m).1)
+            .unwrap_or(0);
+        rss.saturating_add(drm_bytes)
+            .saturating_add(shared_gguf_bytes)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -523,20 +685,43 @@ impl AdmissionController {
         kv_bytes: usize,
         overhead_bytes: usize,
     ) -> anyhow::Result<MemoryLeaseRecord> {
+        self.acquire_with_shared_inodes(
+            lease_id,
+            model_id,
+            weights_bytes,
+            Vec::new(),
+            kv_bytes,
+            overhead_bytes,
+        )
+    }
+
+    /// Atomically reserves physical memory while deduplicating `MAP_SHARED` weight inodes (such
+    /// as shared `Zen7-35B-A3B-PLE-Q8_0.gguf` tables) that are already resident in peer leases.
+    pub fn acquire_with_shared_inodes(
+        &self,
+        lease_id: String,
+        model_id: String,
+        private_weights_bytes: usize,
+        shared_inodes: Vec<SharedWeightInode>,
+        kv_bytes: usize,
+        overhead_bytes: usize,
+    ) -> anyhow::Result<MemoryLeaseRecord> {
         let phys = PhysicalMemory::read_host()?;
         let policy = AdmissionPolicy::for_host(phys);
-        self.acquire_with_probes(
+        self.acquire_with_probes_and_shared(
             lease_id,
             std::process::id(),
             current_process_start_ticks(std::process::id()),
             model_id,
-            weights_bytes,
+            private_weights_bytes,
+            shared_inodes,
             kv_bytes,
             overhead_bytes,
             phys,
             policy,
             is_pid_alive,
             live_pid_rss_bytes,
+            live_pid_shared_inodes,
         )
     }
 
@@ -554,19 +739,55 @@ impl AdmissionController {
         phys: PhysicalMemory,
         policy: AdmissionPolicy,
         alive_fn: FAlive,
-        mut rss_fn: FRss,
+        rss_fn: FRss,
     ) -> anyhow::Result<MemoryLeaseRecord>
     where
         FAlive: FnMut(u32, Option<u64>) -> bool,
         FRss: FnMut(u32) -> usize,
     {
+        self.acquire_with_probes_and_shared(
+            lease_id,
+            pid,
+            start_ticks,
+            model_id,
+            weights_bytes,
+            Vec::new(),
+            kv_bytes,
+            overhead_bytes,
+            phys,
+            policy,
+            alive_fn,
+            rss_fn,
+            |_| Vec::new(),
+        )
+    }
+
+    /// Testable atomic reservation core with shared-inode (`MAP_SHARED`) page-cache deduplication.
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_with_probes_and_shared<FAlive, FRss, FSharedInos>(
+        &self,
+        lease_id: String,
+        pid: u32,
+        start_ticks: Option<u64>,
+        model_id: String,
+        private_weights_bytes: usize,
+        shared_inodes: Vec<SharedWeightInode>,
+        kv_bytes: usize,
+        overhead_bytes: usize,
+        phys: PhysicalMemory,
+        policy: AdmissionPolicy,
+        alive_fn: FAlive,
+        mut rss_fn: FRss,
+        mut peer_shared_inos_fn: FSharedInos,
+    ) -> anyhow::Result<MemoryLeaseRecord>
+    where
+        FAlive: FnMut(u32, Option<u64>) -> bool,
+        FRss: FnMut(u32) -> usize,
+        FSharedInos: FnMut(u32) -> Vec<u64>,
+    {
         let _guard = FlockGuard::lock(&self.ledger_path)?;
         let mut ledger = self.read_ledger_unlocked();
         Self::reap_dead_leases(&mut ledger.leases, alive_fn);
-
-        let requested_total = weights_bytes
-            .saturating_add(kv_bytes)
-            .saturating_add(overhead_bytes);
 
         let prior_self = ledger
             .leases
@@ -579,6 +800,50 @@ impl AdmissionController {
             .iter()
             .filter(|l| l.lease_id != lease_id)
             .collect();
+
+        // Collect all `MAP_SHARED` weight inodes already held by live peer leases (either recorded
+        // explicitly in the ledger or discovered in `/proc/<peer_pid>/maps` for backward
+        // compatibility with older binaries).
+        let mut peer_dev_inos: std::collections::HashSet<(u64, u64)> =
+            std::collections::HashSet::new();
+        let mut peer_inos_only: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for peer in &other_leases {
+            for s in &peer.shared_inodes {
+                peer_dev_inos.insert((s.dev, s.ino));
+                peer_inos_only.insert(s.ino);
+            }
+            for ino in peer_shared_inos_fn(peer.pid) {
+                peer_inos_only.insert(ino);
+            }
+        }
+
+        // Only charge physical RAM for `MAP_SHARED` inodes that are NOT already resident in a
+        // live peer lease. When e.g. `zen7-mini` opens the exact same `Zen7-35B-A3B-PLE-Q8_0.gguf`
+        // inode as `zen7`, Linux page cache stores only one physical copy (0 duplicate PLE RAM).
+        let mut deduped_shared_bytes = 0usize;
+        let mut newly_charged_shared_bytes = 0usize;
+        for s in &shared_inodes {
+            let already_resident =
+                peer_dev_inos.contains(&(s.dev, s.ino)) || peer_inos_only.contains(&s.ino);
+            if already_resident {
+                deduped_shared_bytes = deduped_shared_bytes.saturating_add(s.bytes);
+            } else {
+                newly_charged_shared_bytes = newly_charged_shared_bytes.saturating_add(s.bytes);
+            }
+        }
+
+        let weights_bytes = private_weights_bytes.saturating_add(newly_charged_shared_bytes);
+        if deduped_shared_bytes > 0 {
+            info!(
+                "Unified-memory admission deduplicated {:.2} GiB of MAP_SHARED weight inode(s) already resident in peer lease(s) for model '{}'",
+                to_gib(deduped_shared_bytes),
+                model_id,
+            );
+        }
+
+        let requested_total = weights_bytes
+            .saturating_add(kv_bytes)
+            .saturating_add(overhead_bytes);
 
         // Invariant 0: By default, at most `max_concurrent_large_models` (1) large (>= 8 GiB)
         // inference instances may coexist on a constrained unified-memory node. Small sidecars
@@ -671,6 +936,15 @@ impl AdmissionController {
             );
         }
 
+        let preserved_shared = if shared_inodes.is_empty() {
+            prior_self
+                .as_ref()
+                .map(|p| p.shared_inodes.clone())
+                .unwrap_or_default()
+        } else {
+            shared_inodes
+        };
+
         let record = MemoryLeaseRecord {
             lease_id: lease_id.clone(),
             pid,
@@ -681,6 +955,7 @@ impl AdmissionController {
             overhead_bytes,
             total_bytes: requested_total,
             updated_at_unix: now_unix(),
+            shared_inodes: preserved_shared,
         };
 
         ledger.version = 1;
@@ -813,6 +1088,46 @@ pub fn sum_weight_file_bytes(paths: &[PathBuf]) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
+/// Returns `true` for host-resident `MAP_SHARED`-mmapped PLE GGUF shards whose OS page-cache
+/// pages are shared across co-resident processes opening the same inode.
+fn is_shared_ple_gguf(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".gguf") && (lower.contains("-ple-") || lower.contains("_ple_"))
+}
+
+/// Splits model weight files into private wired bytes vs. `MAP_SHARED` page-cache-deduplicated
+/// inodes (such as shared `Zen7-35B-A3B-PLE-Q8_0.gguf` tables).
+pub fn classify_weight_files(paths: &[PathBuf]) -> WeightFootprint {
+    let mut footprint = WeightFootprint::default();
+    let mut seen_shared: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    for p in paths {
+        let Ok(meta) = fs::metadata(p) else {
+            continue;
+        };
+        let bytes = meta.len() as usize;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if is_shared_ple_gguf(p) {
+                let key = (meta.dev(), meta.ino());
+                if seen_shared.insert(key) {
+                    footprint.shared_inodes.push(SharedWeightInode {
+                        dev: key.0,
+                        ino: key.1,
+                        bytes,
+                    });
+                }
+                continue;
+            }
+        }
+        footprint.private_bytes = footprint.private_bytes.saturating_add(bytes);
+    }
+    footprint
+}
+
 /// Acquires an atomic unified-memory admission lease BEFORE GPU weight allocation starts.
 ///
 /// No-op (`Ok(None)`) on discrete-VRAM GPUs (where dedicated VRAM is isolated from system RAM).
@@ -823,6 +1138,24 @@ pub fn admit_model_load(
     weights_bytes: usize,
     initial_kv_bytes: usize,
 ) -> anyhow::Result<Option<Arc<AdmissionGuard>>> {
+    admit_model_load_with_shared(
+        device,
+        model_id,
+        weights_bytes,
+        Vec::new(),
+        initial_kv_bytes,
+    )
+}
+
+/// Variant of [`admit_model_load`] that deduplicates `MAP_SHARED` weight inodes already resident
+/// in live peer leases on the same host.
+pub fn admit_model_load_with_shared(
+    device: &Device,
+    model_id: &str,
+    private_weights_bytes: usize,
+    shared_inodes: Vec<SharedWeightInode>,
+    initial_kv_bytes: usize,
+) -> anyhow::Result<Option<Arc<AdmissionGuard>>> {
     if !is_unified_memory_device(device) {
         return Ok(None);
     }
@@ -831,12 +1164,13 @@ pub fn admit_model_load(
         "pid-{}-{}-{}",
         std::process::id(),
         now_unix(),
-        weights_bytes ^ initial_kv_bytes
+        private_weights_bytes ^ initial_kv_bytes
     );
-    let rec = controller.acquire(
+    let rec = controller.acquire_with_shared_inodes(
         lease_id.clone(),
         model_id.to_string(),
-        weights_bytes,
+        private_weights_bytes,
+        shared_inodes,
         initial_kv_bytes,
         DEFAULT_RUNTIME_OVERHEAD_BYTES,
     )?;
@@ -890,6 +1224,28 @@ impl ScopedLoadLease {
         initial_kv_bytes: usize,
     ) -> anyhow::Result<Self> {
         let guard = admit_model_load(device, model_id, weights_bytes, initial_kv_bytes)?;
+        Ok(Self {
+            guard,
+            committed: false,
+        })
+    }
+
+    /// Acquires a unified-memory lease for a set of weight files, deduplicating `MAP_SHARED`
+    /// host-resident PLE GGUF inodes already opened by live peer leases on the same host.
+    pub fn acquire_for_files(
+        device: &Device,
+        model_id: &str,
+        paths: &[PathBuf],
+        initial_kv_bytes: usize,
+    ) -> anyhow::Result<Self> {
+        let footprint = classify_weight_files(paths);
+        let guard = admit_model_load_with_shared(
+            device,
+            model_id,
+            footprint.private_bytes,
+            footprint.shared_inodes,
+            initial_kv_bytes,
+        )?;
         Ok(Self {
             guard,
             committed: false,
@@ -1260,5 +1616,92 @@ SwapFree:        72351744 kB
         assert_eq!(ok.total_bytes, 70 * GIB);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn shared_ple_inode_is_deduplicated_across_co_resident_models() {
+        let path = temp_ledger("shared-ple");
+        let ctrl = AdmissionController::with_path(path.clone());
+        let policy = AdmissionPolicy {
+            infra_reserve_bytes: 16 * GIB,
+            host_budget_bytes: 96 * GIB,
+            max_concurrent_large_models: 2,
+        };
+        let ple_inode = SharedWeightInode {
+            dev: 103,
+            ino: 43778830,
+            bytes: 21 * GIB,
+        };
+
+        // Process 1: zen7 (21 GiB Q4_K_M + 21 GiB shared PLE + 3 GiB KV + 2 GiB overhead = 47 GiB).
+        let zen7 = ctrl
+            .acquire_with_probes_and_shared(
+                "zen7".into(),
+                4001,
+                Some(10),
+                "zen7".into(),
+                21 * GIB,
+                vec![ple_inode.clone()],
+                3 * GIB,
+                2 * GIB,
+                dgx_gb10_phys(80, 0),
+                policy,
+                |_, _| true,
+                |_| 0,
+                |_| Vec::new(),
+            )
+            .expect("zen7 base must be admitted");
+        assert_eq!(zen7.weights_bytes, 42 * GIB);
+        assert_eq!(zen7.total_bytes, 47 * GIB);
+
+        // Process 2: zen7-mini (12 GiB PQ2_0 + SAME 21 GiB PLE inode + 1 GiB KV + 2 GiB overhead).
+        // With 37 GiB MemAvailable (e.g. evo Strix Halo), charging 33 GiB + 16 GiB reserve would
+        // fail, but deduplicating the shared 21 GiB PLE inode charges only 15 GiB incremental.
+        let mini = ctrl
+            .acquire_with_probes_and_shared(
+                "zen7-mini".into(),
+                4002,
+                Some(20),
+                "zen7-mini".into(),
+                12 * GIB,
+                vec![ple_inode],
+                1 * GIB,
+                2 * GIB,
+                dgx_gb10_phys(37, 0),
+                policy,
+                |_, _| true,
+                |pid| if pid == 4001 { 47 * GIB } else { 0 },
+                |_| Vec::new(),
+            )
+            .expect("zen7-mini sharing PLE inode must be admitted with 0 duplicate PLE bytes");
+        assert_eq!(mini.weights_bytes, 12 * GIB);
+        assert_eq!(mini.total_bytes, 15 * GIB);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn parse_drm_fdinfo_counts_rocm_gtt_once_per_client() {
+        let fd1 = "\
+drm-driver:\tamdgpu
+drm-client-id:\t9611
+drm-resident-gtt:\t29410208 KiB
+drm-resident-vram:\t23932 KiB
+drm-memory-gtt:\t29410208 KiB
+";
+        let fd2 = fd1; // dup'd fd for same drm-client-id must not double-count
+        let total = parse_drm_fdinfo_entries(&[fd1.to_string(), fd2.to_string()]);
+        assert_eq!(total, (29_410_208 + 23_932) * 1024);
+    }
+
+    #[test]
+    fn parse_shared_gguf_maps_extracts_inode_and_size() {
+        let maps = "\
+74617e600000-74668f66c000 r--s 00000000 103:05 43778830 /data/models/zen7-35b-a3b/Zen7-35B-A3B-PLE-Q8_0.gguf
+7fff00000000-7fff00001000 r--p 00000000 103:05 12345 /usr/lib/libc.so.6
+";
+        let (inos, bytes) = parse_shared_gguf_maps(maps);
+        assert_eq!(inos, vec![43778830]);
+        assert_eq!(bytes, 0x74668f66c000usize - 0x74617e600000usize);
     }
 }

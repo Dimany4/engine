@@ -19,6 +19,10 @@ pub use crate::models::ngram::ModeServingSession;
 pub use crate::models::quantized_zen6::ModelWeights as Zen7ModelWeights;
 #[allow(unused_imports)]
 pub(crate) use crate::models::zen6::{Config as Zen7Config, TextConfig as Zen7TextConfig};
+pub use crate::models::zen7_adapters::{
+    AdapterPin, LazyAdapterPool, LoadedSwitchLinearAdapter, SwitchLinearAdapterRegistry,
+    SwitchLinearAdapterSpec, SwitchLinearExpertDelta, SwitchLinearProjection,
+};
 pub use hanzo_ml::ple_ngram::{
     Int4Group64Row, ModeBankRegistry, ModeMemoryBank, ModeNamespace, ModeVerificationReport,
     SparseMemoryOverlay, QWEN4_THREE_GRAM_ROW_START,
@@ -33,6 +37,8 @@ use hanzo_ml::Result;
 pub enum Zen7Profile {
     /// General reasoning + Hanzo identity + platform bank (`zen7`, `zen7-35b-a3b`).
     General,
+    /// Compact PQ2_0/PTQ1_0 Zen 7 Mini sharing the base `Zen7-35B-A3B-PLE-Q8_0.gguf` inode (`zen7-mini`).
+    Mini,
     /// Software engineering + repositories + Hanzo DSL / GPU kernel bank (`zen7-coder`).
     Coder,
     /// Defensive cybersecurity + auditing + authorization boundaries (`zen7-cyber`).
@@ -52,6 +58,7 @@ impl Zen7Profile {
             .map_or(lower.as_str(), |(_, tail)| tail);
         match norm {
             "zen7" | "zen7-35b-a3b" | "zen7-base" | "zen7-general" => Self::General,
+            "zen7-mini" | "zen7-mini-35b-a3b" => Self::Mini,
             "zen7-coder" | "zen7-code" | "zen7-kernel" => Self::Coder,
             "zen7-cyber" | "zen7-security" => Self::Cyber,
             "zen7-science" | "zen7-research" => Self::Science,
@@ -63,6 +70,7 @@ impl Zen7Profile {
     pub fn profile_key(&self) -> &str {
         match self {
             Self::General => "zen7",
+            Self::Mini => "zen7-mini",
             Self::Coder => "zen7-coder",
             Self::Cyber => "zen7-cyber",
             Self::Science => "zen7-science",
@@ -73,7 +81,7 @@ impl Zen7Profile {
     /// Ordered public MoDE memory banks composed for this profile over the shared backbone.
     pub fn default_public_banks(&self) -> Vec<&str> {
         match self {
-            Self::General => vec!["identity", "general", "hanzo"],
+            Self::General | Self::Mini => vec!["identity", "general", "hanzo"],
             Self::Coder => vec!["identity", "hanzo", "coder", "kernel"],
             Self::Cyber => vec!["identity", "hanzo", "coder", "cyber"],
             Self::Science => vec!["identity", "general", "science", "kernel"],

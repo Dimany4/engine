@@ -1048,14 +1048,13 @@ impl Loader for GGUFLoader {
             .model_id
             .clone()
             .unwrap_or_else(|| self.quantized_model_id.clone());
-        let admission_weights_bytes =
-            crate::utils::memory_admission::sum_weight_file_bytes(&weight_filenames);
         // Atomic physical-memory admission BEFORE allocating GPU weight tensors (prevents
-        // concurrent/duplicate model loads from exhausting unified RAM; swap excluded).
-        let admission_lease = crate::utils::memory_admission::ScopedLoadLease::acquire(
+        // concurrent/duplicate model loads from exhausting unified RAM; deduplicates MAP_SHARED
+        // host-resident PLE GGUF inodes already opened by peer processes; swap excluded).
+        let admission_lease = crate::utils::memory_admission::ScopedLoadLease::acquire_for_files(
             device,
             &model_name_for_admission,
-            admission_weights_bytes,
+            &weight_filenames,
             0,
         )?;
 
