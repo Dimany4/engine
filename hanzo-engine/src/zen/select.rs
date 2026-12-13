@@ -46,24 +46,27 @@ impl Hardware {
     }
 }
 
-/// The highest-ranked pin that fits, or an error naming the smallest pin and the shortfall.
+/// The highest-ranked active pin that fits, or an error naming the smallest active pin and the shortfall.
+///
+/// Candidate and safety-restricted pins are intentionally excluded from automatic hardware
+/// selection so unqualified or restricted models never receive default traffic.
 pub fn select<'a>(catalog: &'a Catalog, hw: &Hardware) -> Result<&'a ZenPin, ZenError> {
-    if let Some(best) = catalog
-        .pins
-        .iter()
-        .filter(|p| hw.fits(p).is_ok())
-        .max_by(|a, b| {
-            a.rank
-                .cmp(&b.rank)
-                .then(b.memory_bytes.cmp(&a.memory_bytes))
-        })
-    {
+    let active_pins = || {
+        catalog
+            .pins
+            .iter()
+            .filter(|p| p.activation.is_auto_selectable())
+    };
+    if let Some(best) = active_pins().filter(|p| hw.fits(p).is_ok()).max_by(|a, b| {
+        a.rank
+            .cmp(&b.rank)
+            .then(b.memory_bytes.cmp(&a.memory_bytes))
+    }) {
         return Ok(best);
     }
-    let smallest = catalog
-        .pins
-        .iter()
+    let smallest = active_pins()
         .min_by_key(|p| p.memory_bytes)
+        .or_else(|| catalog.pins.iter().min_by_key(|p| p.memory_bytes))
         .expect("a validated catalog has pins");
     Err(ZenError::NoFit {
         smallest: smallest.id.clone(),
@@ -193,5 +196,41 @@ mod tests {
             }
             other => panic!("{other}"),
         }
+    }
+
+    #[test]
+    fn candidate_and_restricted_pins_are_skipped_by_auto_select() {
+        let make_pin = |id: &str, rank: u32, activation: &str| {
+            serde_json::json!({
+                "id": id,
+                "canonical_model": "zen7",
+                "format": "gguf",
+                "activation": activation,
+                "repo": "zenlm/x",
+                "revision": "a".repeat(40),
+                "license": "mit",
+                "params": "35B",
+                "rank": rank,
+                "memory_bytes": 2 * GIB,
+                "weights": {"path": format!("{id}.gguf"), "size": 1, "sha256": "a".repeat(64)},
+                "files": []
+            })
+        };
+        let cat = Catalog::parse(
+            &serde_json::json!({
+                "version": 1,
+                "pins": [
+                    make_pin("zen7-active", 1, "active"),
+                    make_pin("zen7-mini-pq2", 5, "candidate"),
+                    make_pin("zen7-cyber-nvfp4", 9, "restricted")
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let hw = Hardware::from_system(&system(64 * GIB, vec![]), false);
+        let picked = select(&cat, &hw).unwrap();
+        assert_eq!(picked.id, "zen7-active");
+        assert_eq!(picked.canonical_id(), "zen7");
     }
 }

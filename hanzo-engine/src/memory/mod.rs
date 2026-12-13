@@ -31,6 +31,7 @@ use std::sync::{Arc, RwLock};
 
 use hanzo_ml::{bail, DType, Device, DeviceLocation, Result, Tensor};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const HMEM_MAGIC: &[u8; 4] = b"HMEM";
 const HMEM_VERSION: u32 = 1;
@@ -38,6 +39,31 @@ const HMEM_VERSION: u32 = 1;
 pub const MAX_HMEM_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
 /// Default number of historical MVCC snapshots retained in memory (in addition to rev 0).
 pub const DEFAULT_MAX_HISTORY_SNAPSHOTS: usize = 16;
+
+fn sha256_update_len_bytes(h: &mut Sha256, bytes: &[u8]) {
+    h.update((bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
+}
+
+fn sha256_update_opt_str(h: &mut Sha256, opt: Option<&str>) {
+    match opt {
+        None => h.update([0u8]),
+        Some(s) => {
+            h.update([1u8]);
+            sha256_update_len_bytes(h, s.as_bytes());
+        }
+    }
+}
+
+fn hex_lower_32(bytes: &[u8; 32]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(LUT[(b >> 4) as usize] as char);
+        out.push(LUT[(b & 0x0f) as usize] as char);
+    }
+    out
+}
 
 /// Storage precision for sparse N-gram row deltas `ΔE_j(k)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -599,19 +625,119 @@ impl MemoryBank {
         bank.validate()?;
         Ok(bank)
     }
+
+    /// Cryptographic SHA-256 digest committing every byte of this memory bank's weights, sparse
+    /// rows, scales, low-rank projection factors, routing gate parameters, and model/tokenizer
+    /// provenance (`hanzo.hmem.bank.v1`).
+    pub fn content_sha256(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"hanzo.hmem.bank.v1\0");
+        sha256_update_len_bytes(&mut h, self.namespace.as_bytes());
+        sha256_update_len_bytes(&mut h, self.bank_id.as_bytes());
+        h.update(self.version.to_le_bytes());
+        h.update((self.head_width as u64).to_le_bytes());
+        let qtag = |q: RowQuant| -> u8 {
+            match q {
+                RowQuant::F32 => 0,
+                RowQuant::Int8 => 1,
+                RowQuant::Int4 => 2,
+            }
+        };
+        h.update([qtag(self.quant)]);
+        match &self.gate {
+            MoDEGate::Constant { gain } => {
+                h.update([0u8]);
+                h.update(gain.to_bits().to_le_bytes());
+            }
+            MoDEGate::Contextual {
+                router_key,
+                temperature,
+                bias,
+                gain,
+            } => {
+                h.update([1u8]);
+                h.update((router_key.len() as u64).to_le_bytes());
+                for &v in router_key {
+                    h.update(v.to_bits().to_le_bytes());
+                }
+                h.update(temperature.to_bits().to_le_bytes());
+                h.update(bias.to_bits().to_le_bytes());
+                h.update(gain.to_bits().to_le_bytes());
+            }
+        }
+        // Commit all sparse rows in deterministic row_id order.
+        let mut row_ids: Vec<u32> = self.rows.keys().copied().collect();
+        row_ids.sort_unstable();
+        h.update((row_ids.len() as u64).to_le_bytes());
+        for row_id in row_ids {
+            let qrow = &self.rows[&row_id];
+            h.update(row_id.to_le_bytes());
+            h.update([qtag(qrow.quant)]);
+            h.update((qrow.width as u64).to_le_bytes());
+            h.update(qrow.scale.to_bits().to_le_bytes());
+            sha256_update_len_bytes(&mut h, &qrow.payload);
+        }
+        // Commit low-rank value projection delta (all U and V float bits).
+        match &self.value_proj_delta {
+            None => h.update([0u8]),
+            Some(lr) => {
+                h.update([1u8]);
+                h.update((lr.d_out as u64).to_le_bytes());
+                h.update((lr.d_in as u64).to_le_bytes());
+                h.update((lr.rank as u64).to_le_bytes());
+                for &v in &lr.u {
+                    h.update(v.to_bits().to_le_bytes());
+                }
+                for &v in &lr.v {
+                    h.update(v.to_bits().to_le_bytes());
+                }
+            }
+        }
+        // Commit model, tokenizer, PLE hash, and corpus provenance.
+        sha256_update_len_bytes(&mut h, self.provenance.source_repo.as_bytes());
+        sha256_update_len_bytes(&mut h, self.provenance.git_commit.as_bytes());
+        sha256_update_len_bytes(&mut h, self.provenance.compiler_version.as_bytes());
+        sha256_update_opt_str(&mut h, self.provenance.model_arch.as_deref());
+        sha256_update_opt_str(&mut h, self.provenance.tokenizer_sha256.as_deref());
+        sha256_update_opt_str(&mut h, self.provenance.tokenizer_mode.as_deref());
+        sha256_update_opt_str(&mut h, self.provenance.ple_hash_fingerprint.as_deref());
+        sha256_update_opt_str(&mut h, self.provenance.corpus_sha256.as_deref());
+        h.finalize().into()
+    }
 }
 
 /// Request-scoped tenant authorization filter for multi-tenant serving.
 ///
-/// - `RequestMemoryScope::all()`: dedicated single-tenant instance; every mounted bank is visible.
-/// - `RequestMemoryScope::namespaces(["tenant/a"])`: only banks whose `namespace` is explicitly
-///   authorized may contribute to sparse rows OR low-rank projections.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// - `RequestMemoryScope::none()` (also `Default`): fail-closed deny-all; no mounted bank is visible.
+/// - `RequestMemoryScope::public_only()`: only banks in the `"public"` namespace are visible.
+/// - `RequestMemoryScope::namespaces(["tenant/a", "public"])`: only banks whose `namespace` is
+///   explicitly authorized may contribute to sparse rows OR low-rank projections.
+/// - `RequestMemoryScope::all()`: explicit opt-in for dedicated single-tenant instances or tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestMemoryScope {
     allowed_namespaces: Option<HashSet<String>>,
 }
 
+impl Default for RequestMemoryScope {
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
 impl RequestMemoryScope {
+    /// Fail-closed scope authorizing zero memory namespaces.
+    pub fn none() -> Self {
+        Self {
+            allowed_namespaces: Some(HashSet::new()),
+        }
+    }
+
+    /// Scope authorizing only shared `"public"` memory banks.
+    pub fn public_only() -> Self {
+        Self::namespaces(["public"])
+    }
+
+    /// Unrestricted scope for explicitly dedicated single-tenant deployments or direct tests.
     pub fn all() -> Self {
         Self {
             allowed_namespaces: None,
@@ -633,6 +759,68 @@ impl RequestMemoryScope {
         match &self.allowed_namespaces {
             None => true,
             Some(set) => set.contains(namespace),
+        }
+    }
+
+    #[inline]
+    pub fn is_all(&self) -> bool {
+        self.allowed_namespaces.is_none()
+    }
+
+    #[inline]
+    pub fn is_none(&self) -> bool {
+        self.allowed_namespaces
+            .as_ref()
+            .is_some_and(HashSet::is_empty)
+    }
+
+    /// Domain-separated SHA-256 digest of the authorized namespace policy.
+    pub fn sha256(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"hanzo.hmem.scope.v1\0");
+        match &self.allowed_namespaces {
+            None => h.update([0u8]),
+            Some(set) => {
+                h.update([1u8]);
+                let mut sorted: Vec<&str> = set.iter().map(String::as_str).collect();
+                sorted.sort_unstable();
+                h.update((sorted.len() as u64).to_le_bytes());
+                for ns in sorted {
+                    sha256_update_len_bytes(&mut h, ns.as_bytes());
+                }
+            }
+        }
+        h.finalize().into()
+    }
+
+    /// Deterministic 64-bit fingerprint derived from [`Self::sha256`] (`0` for `all()`).
+    pub fn fingerprint(&self) -> u64 {
+        if self.allowed_namespaces.is_none() {
+            return 0;
+        }
+        let d = self.sha256();
+        u64::from_le_bytes(d[..8].try_into().expect("8 bytes"))
+    }
+}
+
+/// Fold an optional memory-overlay cache tag into an existing request `cache_salt`, isolating
+/// KV blocks, prefix-cache entries, and recurrent GDN/conv snapshots across overlay contents,
+/// routing policies, and tenant scopes without altering unmounted (`None`) cache keys.
+///
+/// When `memory_tag` is `Some`, uses unambiguous length-prefixed domain-separated SHA-256
+/// (`hanzo.cache_salt.v1`) so arbitrary delimiters (e.g. `|`, JSON) inside `user_salt` or
+/// `memory_tag` can never collide.
+pub fn combine_cache_salt(user_salt: Option<String>, memory_tag: Option<String>) -> Option<String> {
+    match (user_salt, memory_tag) {
+        (None, None) => None,
+        (Some(u), None) => Some(u),
+        (user_opt, Some(m)) => {
+            let mut h = Sha256::new();
+            h.update(b"hanzo.cache_salt.v1\0");
+            sha256_update_opt_str(&mut h, user_opt.as_deref());
+            sha256_update_opt_str(&mut h, Some(m.as_str()));
+            let digest: [u8; 32] = h.finalize().into();
+            Some(format!("hzsalt-v1:{}", hex_lower_32(&digest)))
         }
     }
 }
@@ -687,6 +875,9 @@ pub struct OverlaySnapshot {
     pub top_k_banks: Option<usize>,
     pub has_contextual_gate: bool,
     pub has_value_proj_delta: bool,
+    /// Full cryptographic SHA-256 digest over routing policy + every bank's `content_sha256()`.
+    pub content_digest_sha256: [u8; 32],
+    /// 64-bit prefix of `content_digest_sha256` retained for compact metrics/keys.
     pub content_fingerprint: u64,
     lr_device_cache: DeviceLowRankCache,
 }
@@ -695,37 +886,79 @@ impl OverlaySnapshot {
     fn build(rev: u32, banks: Vec<Arc<MemoryBank>>, top_k_banks: Option<usize>) -> Self {
         let has_contextual_gate = banks.iter().any(|b| b.gate.is_contextual());
         let has_value_proj_delta = banks.iter().any(|b| b.value_proj_delta.is_some());
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut mix = |bytes: &[u8]| {
-            for &b in bytes {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        let mut h = Sha256::new();
+        h.update(b"hanzo.hmem.snapshot.v1\0");
+        match top_k_banks {
+            None => h.update([0u8]),
+            Some(k) => {
+                h.update([1u8]);
+                h.update((k as u64).to_le_bytes());
             }
-        };
-        mix(&rev.to_le_bytes());
-        mix(&(top_k_banks.unwrap_or(usize::MAX) as u64).to_le_bytes());
-        for b in &banks {
-            mix(b.namespace.as_bytes());
-            mix(b"/");
-            mix(b.bank_id.as_bytes());
-            mix(&b.version.to_le_bytes());
-            mix(&(b.rows.len() as u64).to_le_bytes());
-            mix(b.provenance.git_commit.as_bytes());
         }
+        h.update((banks.len() as u64).to_le_bytes());
+        for b in &banks {
+            h.update(b.content_sha256());
+        }
+        let content_digest_sha256: [u8; 32] = h.finalize().into();
+        let content_fingerprint =
+            u64::from_le_bytes(content_digest_sha256[..8].try_into().expect("8 bytes"));
         Self {
             rev,
             banks,
             top_k_banks,
             has_contextual_gate,
             has_value_proj_delta,
-            content_fingerprint: h,
+            content_digest_sha256,
+            content_fingerprint,
             lr_device_cache: DeviceLowRankCache::new(),
         }
+    }
+
+    /// Lowercase hex encoding of `content_digest_sha256`.
+    pub fn content_digest_hex(&self) -> String {
+        hex_lower_32(&self.content_digest_sha256)
     }
 
     #[inline]
     pub fn is_active(&self) -> bool {
         !self.banks.is_empty()
+    }
+
+    /// Cryptographic, domain-separated cache-isolation salt for KV blocks, prefix caches, and
+    /// recurrent GDN/conv snapshots (`hanzo.hmem.cache_tag.v1`).
+    ///
+    /// Commits `top_k_banks` and the full `content_sha256()` (weights, rows, scales, low-rank
+    /// factors, gates, model/tokenizer/PLE/corpus provenance) of every bank authorized under
+    /// `scope`. Returns `None` when zero authorized banks are visible so unmounted or unauthorized
+    /// requests share clean unedited prefix keys without leaking other tenants' bank mounts.
+    pub fn cache_salt_tag(&self, scope: &RequestMemoryScope) -> Option<String> {
+        if !self.is_active() {
+            return None;
+        }
+        let authorized: Vec<&Arc<MemoryBank>> = self
+            .banks
+            .iter()
+            .filter(|b| scope.allows(&b.namespace))
+            .collect();
+        if authorized.is_empty() {
+            return None;
+        }
+        let mut h = Sha256::new();
+        h.update(b"hanzo.hmem.cache_tag.v1\0");
+        h.update(scope.sha256());
+        match self.top_k_banks {
+            None => h.update([0u8]),
+            Some(k) => {
+                h.update([1u8]);
+                h.update((k as u64).to_le_bytes());
+            }
+        }
+        h.update((authorized.len() as u64).to_le_bytes());
+        for b in authorized {
+            h.update(b.content_sha256());
+        }
+        let digest: [u8; 32] = h.finalize().into();
+        Some(format!("hmem-v1:{}", hex_lower_32(&digest)))
     }
 
     /// Compute the shared per-token bank selection `(bank_idx, gain)` ONCE for a token batch,
@@ -996,7 +1229,8 @@ impl OverlaySnapshot {
     }
 }
 
-/// Shared per-token bank selection produced from one immutable [`OverlaySnapshot`].
+/// Shared per-token bank selection produced from one immutable [`OverlaySnapshot`] (or a
+/// per-sequence union snapshot for heterogeneous continuous batches).
 #[derive(Clone)]
 pub struct OverlaySelection {
     pub snapshot: Arc<OverlaySnapshot>,
@@ -1004,11 +1238,198 @@ pub struct OverlaySelection {
     pub per_token: Vec<Vec<(usize, f32)>>,
 }
 
+impl OverlaySelection {
+    /// Explicit empty selection pinned to `snapshot` (prevents fallback to live overlay).
+    pub fn empty(snapshot: Arc<OverlaySnapshot>, tokens: usize) -> Self {
+        Self {
+            snapshot,
+            per_token: vec![Vec::new(); tokens],
+        }
+    }
+
+    /// Explicit empty selection backed by a fresh zero-bank snapshot (e.g. graph-decode guard).
+    pub fn empty_base(tokens: usize) -> Self {
+        Self::empty(
+            Arc::new(OverlaySnapshot::build(0, Vec::new(), None)),
+            tokens,
+        )
+    }
+
+    /// Resolve per-sequence `(pinned_snapshot, scope)` pairs across a batch of `b_sz` sequences
+    /// (each of length `seq_len`) into ONE shared [`OverlaySelection`].
+    ///
+    /// Guarantees:
+    /// - Explicitly pinned empty snapshots (`Some(snap)` where `!snap.is_active()`) are preserved
+    ///   as `Some(OverlaySelection::empty(...))` and NEVER fall back to newly mounted live banks.
+    /// - Heterogeneous batches (different tenants, different MVCC revisions, or pinned-empty +
+    ///   active sequences in the same continuous batch) isolate every sequence's tokens strictly
+    ///   to its own pinned snapshot, authorized namespace scope, and `top_k_banks` policy.
+    /// - Homogeneous batches (`b_sz == 1` or identical snapshot + scope) take the zero-copy fast path.
+    pub fn from_batch(
+        live_overlay: &SparseMemoryOverlay,
+        b_sz: usize,
+        seq_len: usize,
+        head_width: Option<usize>,
+        h_tok: Option<&Tensor>,
+        pinned_snapshots: &[Option<Arc<OverlaySnapshot>>],
+        scopes: &[RequestMemoryScope],
+    ) -> Result<Option<Self>> {
+        if b_sz == 0 || seq_len == 0 {
+            return Ok(None);
+        }
+        let tokens = b_sz * seq_len;
+        let mut live_snap_cache: Option<Arc<OverlaySnapshot>> = None;
+        let mut resolved_snaps: Vec<Option<Arc<OverlaySnapshot>>> = Vec::with_capacity(b_sz);
+        let mut resolved_scopes: Vec<RequestMemoryScope> = Vec::with_capacity(b_sz);
+        let mut any_explicit_pin = false;
+
+        for b in 0..b_sz {
+            let explicit_pin = pinned_snapshots.get(b).and_then(|o| o.as_ref());
+            let snap = if let Some(s) = explicit_pin {
+                any_explicit_pin = true;
+                Some(Arc::clone(s))
+            } else if live_overlay.is_active() {
+                let live = match &live_snap_cache {
+                    Some(s) => Arc::clone(s),
+                    None => {
+                        let s = live_overlay.snapshot()?;
+                        live_snap_cache = Some(Arc::clone(&s));
+                        s
+                    }
+                };
+                Some(live)
+            } else {
+                None
+            };
+            let scope = if let Some(sc) = scopes.get(b) {
+                sc.clone()
+            } else if scopes.len() == 1 {
+                scopes[0].clone()
+            } else {
+                // Fail-closed if a multi-sequence batch is missing a per-sequence scope entry.
+                RequestMemoryScope::none()
+            };
+            resolved_snaps.push(snap);
+            resolved_scopes.push(scope);
+        }
+
+        // Fast path 0: nothing pinned and live overlay is inactive.
+        if !any_explicit_pin && resolved_snaps.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+
+        // Fast path 1: every sequence resolved to an empty/absent snapshot (at least one was
+        // explicitly pinned empty). Return an explicit empty selection so downstream evaluators
+        // NEVER fall through to live `self.overlay`.
+        if resolved_snaps
+            .iter()
+            .all(|s| s.as_ref().is_none_or(|snap| !snap.is_active()))
+        {
+            let empty_snap = resolved_snaps
+                .into_iter()
+                .flatten()
+                .next()
+                .unwrap_or_else(|| Arc::new(OverlaySnapshot::build(0, Vec::new(), None)));
+            return Ok(Some(Self::empty(empty_snap, tokens)));
+        }
+
+        // Fast path 2: homogeneous batch — all sequences share the exact same snapshot pointer
+        // and equal scope (covers 100% of b_sz == 1 and single-tenant same-rev batches).
+        let first_snap = &resolved_snaps[0];
+        let first_scope = &resolved_scopes[0];
+        let homogeneous = resolved_snaps.iter().zip(&resolved_scopes).all(|(s, sc)| {
+            let same_snap = match (first_snap, s) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            same_snap && sc == first_scope
+        });
+        if homogeneous {
+            let snap = first_snap
+                .as_ref()
+                .expect("at least one active snapshot checked above");
+            let h_ctx = if snap.has_contextual_gate {
+                h_tok
+            } else {
+                None
+            };
+            return Ok(Some(snap.select_banks_from_device_hidden(
+                h_ctx,
+                tokens,
+                head_width,
+                first_scope,
+            )?));
+        }
+
+        // General mixed batch: build a pointer-deduplicated union snapshot of all active banks
+        // referenced by any sequence, and populate `per_token` strictly per sequence using that
+        // sequence's own pinned snapshot, authorized scope, and `top_k_banks`.
+        let mut union_banks: Vec<Arc<MemoryBank>> = Vec::new();
+        let mut ptr_to_union_idx: HashMap<usize, usize> = HashMap::new();
+        for snap in resolved_snaps.iter().flatten() {
+            for bank in &snap.banks {
+                let ptr = Arc::as_ptr(bank) as usize;
+                if let std::collections::hash_map::Entry::Vacant(e) = ptr_to_union_idx.entry(ptr) {
+                    let idx = union_banks.len();
+                    union_banks.push(Arc::clone(bank));
+                    e.insert(idx);
+                }
+            }
+        }
+        let union_snap = Arc::new(OverlaySnapshot::build(0, union_banks, None));
+        let mut per_token: Vec<Vec<(usize, f32)>> = Vec::with_capacity(tokens);
+        for b in 0..b_sz {
+            let Some(snap) = resolved_snaps[b].as_ref() else {
+                for _ in 0..seq_len {
+                    per_token.push(Vec::new());
+                }
+                continue;
+            };
+            if !snap.is_active() {
+                for _ in 0..seq_len {
+                    per_token.push(Vec::new());
+                }
+                continue;
+            }
+            let h_seq = if snap.has_contextual_gate {
+                match h_tok {
+                    Some(t) => Some(t.narrow(0, b, 1)?),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let seq_sel = snap.select_banks_from_device_hidden(
+                h_seq.as_ref(),
+                seq_len,
+                head_width,
+                &resolved_scopes[b],
+            )?;
+            for tok_picks in seq_sel.per_token {
+                let remapped = tok_picks
+                    .into_iter()
+                    .map(|(local_idx, gain)| {
+                        let ptr = Arc::as_ptr(&snap.banks[local_idx]) as usize;
+                        (ptr_to_union_idx[&ptr], gain)
+                    })
+                    .collect();
+                per_token.push(remapped);
+            }
+        }
+        Ok(Some(Self {
+            snapshot: union_snap,
+            per_token,
+        }))
+    }
+}
+
 /// Summary metadata for observability, memory accounting, and receipts.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OverlayStats {
     pub mvcc_rev: u32,
     pub content_fingerprint: u64,
+    pub content_digest_sha256: String,
     pub mounted_banks: usize,
     pub top_k_banks: Option<usize>,
     pub total_sparse_rows: usize,
@@ -1283,6 +1704,7 @@ impl SparseMemoryOverlay {
         Ok(OverlayStats {
             mvcc_rev: cur.rev,
             content_fingerprint: cur.content_fingerprint,
+            content_digest_sha256: cur.content_digest_hex(),
             mounted_banks: cur.banks.len(),
             top_k_banks: cur.top_k_banks,
             total_sparse_rows: total_rows,
@@ -1544,6 +1966,244 @@ mod tests {
         let decoded = bank.rows[&42].decode();
         assert!((decoded[0] - 0.10).abs() < 1e-5);
         assert!((decoded[1] + 0.10).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_cache_salt_isolates_revisions_policy_and_tenants() -> Result<()> {
+        let overlay = SparseMemoryOverlay::new();
+        let all = RequestMemoryScope::all();
+        let alpha = RequestMemoryScope::namespaces(["tenant/alpha"]);
+        let beta = RequestMemoryScope::namespaces(["tenant/beta"]);
+
+        // Unmounted base returns None so unedited prefix-cache keys stay untouched.
+        let s0 = overlay.snapshot()?;
+        assert_eq!(s0.cache_salt_tag(&all), None);
+        assert_eq!(
+            combine_cache_salt(Some("user-a".into()), s0.cache_salt_tag(&all)),
+            Some("user-a".into())
+        );
+
+        let mut b_a = MemoryBank::new(
+            "bank",
+            "tenant/alpha",
+            4,
+            RowQuant::F32,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        b_a.insert_row(1, &[0.5, 0.0, 0.0, 0.0])?;
+        overlay.mount(b_a)?;
+        let s1 = overlay.snapshot()?;
+        let tag_all_r1 = s1.cache_salt_tag(&all).expect("active rev 1 salt");
+        let tag_alpha_r1 = s1.cache_salt_tag(&alpha).expect("alpha authorized salt");
+        // Beta has no authorized banks in s1 -> returns None (strictly isolated from alpha's salt!).
+        assert_eq!(s1.cache_salt_tag(&beta), None);
+        assert_ne!(tag_all_r1, tag_alpha_r1);
+
+        // Changing top_k_banks advances rev and changes the salt!
+        overlay.set_top_k_banks(Some(1))?;
+        let s2 = overlay.snapshot()?;
+        let tag_alpha_r2 = s2.cache_salt_tag(&alpha).expect("rev 2 salt");
+        assert_ne!(tag_alpha_r1, tag_alpha_r2);
+
+        // Mounting a second tenant bank gives beta a distinct salt from alpha.
+        let mut b_b = MemoryBank::new(
+            "bank",
+            "tenant/beta",
+            4,
+            RowQuant::F32,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        b_b.insert_row(1, &[-0.5, 0.0, 0.0, 0.0])?;
+        overlay.mount(b_b)?;
+        let s3 = overlay.snapshot()?;
+        let tag_alpha_r3 = s3.cache_salt_tag(&alpha).expect("alpha rev 3 salt");
+        let tag_beta_r3 = s3.cache_salt_tag(&beta).expect("beta rev 3 salt");
+        assert_ne!(tag_alpha_r3, tag_beta_r3);
+
+        // Verify combine_cache_salt preserves user salt and prevents cross-tenant collisions.
+        assert_ne!(
+            combine_cache_salt(Some("sess".into()), Some(tag_alpha_r3)),
+            combine_cache_salt(Some("sess".into()), Some(tag_beta_r3)),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn crypto_content_digest_detects_single_byte_row_and_provenance_changes_and_salt_is_collision_free(
+    ) -> Result<()> {
+        // Default scope MUST be fail-closed deny-all.
+        let def_scope = RequestMemoryScope::default();
+        assert!(def_scope.is_none());
+        assert!(!def_scope.allows("public"));
+        assert!(!def_scope.allows("tenant/alpha"));
+        assert!(RequestMemoryScope::public_only().allows("public"));
+        assert!(!RequestMemoryScope::public_only().allows("tenant/alpha"));
+
+        let mut base = MemoryBank::new(
+            "bank",
+            "tenant/alpha",
+            4,
+            RowQuant::Int8,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        base.insert_row(7, &[0.5, -0.25, 0.75, 0.125])?;
+        base.value_proj_delta = Some(LowRankWeightDelta {
+            d_out: 2,
+            d_in: 4,
+            rank: 1,
+            u: vec![0.1, -0.2],
+            v: vec![0.3, 0.4, -0.5, 0.6],
+        });
+        base.provenance.model_arch = Some("zen7".into());
+        base.provenance.tokenizer_sha256 = Some("tok_aaa".into());
+        base.provenance.ple_hash_fingerprint = Some("ple_111".into());
+        let d_base = base.content_sha256();
+
+        // 1. Mutating a single row payload byte MUST change content_sha256 (even with identical metadata!).
+        let mut row_mut = base.clone();
+        row_mut.rows.get_mut(&7).unwrap().payload[0] ^= 0x01;
+        assert_ne!(d_base, row_mut.content_sha256());
+
+        // 2. Mutating a single low-rank U/V float MUST change content_sha256.
+        let mut lr_mut = base.clone();
+        lr_mut.value_proj_delta.as_mut().unwrap().u[1] += 1e-4;
+        assert_ne!(d_base, lr_mut.content_sha256());
+
+        // 3. Mutating tokenizer_sha256 provenance MUST change content_sha256.
+        let mut prov_mut = base.clone();
+        prov_mut.provenance.tokenizer_sha256 = Some("tok_bbb".into());
+        assert_ne!(d_base, prov_mut.content_sha256());
+
+        // 4. Snapshot cache_salt_tag changes when row bytes change with same metadata.
+        let ov_a = SparseMemoryOverlay::new();
+        ov_a.mount(base.clone())?;
+        let ov_b = SparseMemoryOverlay::new();
+        ov_b.mount(row_mut)?;
+        let scope = RequestMemoryScope::namespaces(["tenant/alpha"]);
+        let tag_a = ov_a.snapshot()?.cache_salt_tag(&scope).unwrap();
+        let tag_b = ov_b.snapshot()?.cache_salt_tag(&scope).unwrap();
+        assert!(tag_a.starts_with("hmem-v1:"));
+        assert_ne!(tag_a, tag_b);
+
+        // 5. Domain-separated length-prefixed combine_cache_salt cannot collide on delimiter injection.
+        let s1 = combine_cache_salt(Some("a|b".into()), Some("c".into()));
+        let s2 = combine_cache_salt(Some("a".into()), Some("b|c".into()));
+        let s3 = combine_cache_salt(None, Some("c".into()));
+        let s4 = combine_cache_salt(Some(String::new()), Some("c".into()));
+        assert_ne!(s1, s2);
+        assert_ne!(s3, s4);
+        assert_ne!(s1, s3);
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_selection_from_batch_preserves_empty_pin_and_isolates_mixed_batch() -> Result<()> {
+        let overlay = SparseMemoryOverlay::new();
+        let snap_empty = overlay.snapshot()?; // rev 0 empty!
+
+        let mut b_a = MemoryBank::new(
+            "bank_a",
+            "tenant/alpha",
+            4,
+            RowQuant::F32,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        b_a.insert_row(1, &[1.0, 0.0, 0.0, 0.0])?;
+        overlay.mount(b_a)?;
+        let snap_r1 = overlay.snapshot()?;
+
+        let mut b_b = MemoryBank::new(
+            "bank_b",
+            "tenant/beta",
+            4,
+            RowQuant::F32,
+            MoDEGate::Constant { gain: 2.0 },
+        );
+        b_b.insert_row(1, &[0.0, 1.0, 0.0, 0.0])?;
+        overlay.mount(b_b)?;
+        let snap_r2 = overlay.snapshot()?;
+
+        // Case 1: Explicitly pinned empty snapshot MUST return Some(empty selection), NEVER None.
+        let empty_sel = OverlaySelection::from_batch(
+            &overlay,
+            1,
+            2,
+            Some(4),
+            None,
+            &[Some(Arc::clone(&snap_empty))],
+            &[RequestMemoryScope::all()],
+        )?
+        .expect("explicit empty snapshot must return Some(empty selection)");
+        assert!(!empty_sel.snapshot.is_active());
+        assert_eq!(empty_sel.per_token.len(), 2);
+        assert!(empty_sel.per_token.iter().all(Vec::is_empty));
+
+        // Case 2: Mixed batch of 3 sequences:
+        //   Seq 0: pinned empty (rev 0), scope all -> 0 banks
+        //   Seq 1: pinned rev 2, scope tenant/alpha -> only bank_a
+        //   Seq 2: pinned rev 2, scope tenant/beta -> only bank_b
+        let mixed = OverlaySelection::from_batch(
+            &overlay,
+            3,
+            2,
+            Some(4),
+            None,
+            &[
+                Some(Arc::clone(&snap_empty)),
+                Some(Arc::clone(&snap_r2)),
+                Some(Arc::clone(&snap_r2)),
+            ],
+            &[
+                RequestMemoryScope::all(),
+                RequestMemoryScope::namespaces(["tenant/alpha"]),
+                RequestMemoryScope::namespaces(["tenant/beta"]),
+            ],
+        )?
+        .expect("mixed batch selection");
+        assert_eq!(mixed.per_token.len(), 6);
+        // Seq 0 tokens (0, 1): empty!
+        assert!(mixed.per_token[0].is_empty());
+        assert!(mixed.per_token[1].is_empty());
+        // Seq 1 tokens (2, 3): only tenant/alpha!
+        for t in [2, 3] {
+            assert_eq!(mixed.per_token[t].len(), 1);
+            let (idx, gain) = mixed.per_token[t][0];
+            assert_eq!(mixed.snapshot.banks[idx].namespace, "tenant/alpha");
+            assert!((gain - 1.0).abs() < 1e-6);
+        }
+        // Seq 2 tokens (4, 5): only tenant/beta!
+        for t in [4, 5] {
+            assert_eq!(mixed.per_token[t].len(), 1);
+            let (idx, gain) = mixed.per_token[t][0];
+            assert_eq!(mixed.snapshot.banks[idx].namespace, "tenant/beta");
+            assert!((gain - 2.0).abs() < 1e-6);
+        }
+
+        // Case 3: Mixed revisions (Seq 0 rev 1 all vs Seq 1 rev 2 beta).
+        let mixed_rev = OverlaySelection::from_batch(
+            &overlay,
+            2,
+            1,
+            Some(4),
+            None,
+            &[Some(Arc::clone(&snap_r1)), Some(Arc::clone(&snap_r2))],
+            &[
+                RequestMemoryScope::all(),
+                RequestMemoryScope::namespaces(["tenant/beta"]),
+            ],
+        )?
+        .expect("mixed rev selection");
+        assert_eq!(mixed_rev.per_token[0].len(), 1);
+        assert_eq!(
+            mixed_rev.snapshot.banks[mixed_rev.per_token[0][0].0].namespace,
+            "tenant/alpha"
+        );
+        assert_eq!(mixed_rev.per_token[1].len(), 1);
+        assert_eq!(
+            mixed_rev.snapshot.banks[mixed_rev.per_token[1][0].0].namespace,
+            "tenant/beta"
+        );
         Ok(())
     }
 }

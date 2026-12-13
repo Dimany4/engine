@@ -738,7 +738,29 @@ impl Engine {
                 eos_toks,
             );
 
-            seq.set_cache_salt(request.cache_salt.clone());
+            let memory_scope = match request.memory_namespaces.as_ref() {
+                Some(ns) => crate::memory::RequestMemoryScope::namespaces(ns.iter().cloned()),
+                None if std::env::var("HANZO_MEMORY_ALLOW_UNSCOPED").ok().as_deref()
+                    == Some("1") =>
+                {
+                    crate::memory::RequestMemoryScope::all()
+                }
+                None => crate::memory::RequestMemoryScope::public_only(),
+            };
+            seq.set_memory_scope(memory_scope);
+
+            let pinned_memory_snapshot = {
+                let pipeline = get_mut_arcmutex!(self.pipeline);
+                pipeline.memory_overlay_snapshot().ok().flatten()
+            };
+            let memory_salt_tag = pinned_memory_snapshot
+                .as_ref()
+                .and_then(|snap| snap.cache_salt_tag(seq.memory_scope()));
+            seq.set_memory_snapshot(pinned_memory_snapshot);
+            seq.set_cache_salt(crate::memory::combine_cache_salt(
+                request.cache_salt.clone(),
+                memory_salt_tag,
+            ));
             if let Some(params) = animation_params {
                 seq.set_animation_params(params);
             }

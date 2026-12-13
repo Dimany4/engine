@@ -2164,6 +2164,10 @@ pub mod text_models_inputs_processor {
         pub paged_attn_meta: Option<PagedAttentionInputMetadata>,
         pub flash_meta: FlashParams,
         pub flash_meta_full: Option<FlashParams>,
+        /// Per-sequence pinned Zen7 memory overlay snapshots (captured at admission).
+        pub memory_snapshots: Vec<Option<Arc<crate::memory::OverlaySnapshot>>>,
+        /// Per-sequence authorized tenant memory scopes.
+        pub memory_scopes: Vec<crate::memory::RequestMemoryScope>,
     }
 
     pub struct TextInputsProcessor;
@@ -2237,6 +2241,14 @@ pub mod text_models_inputs_processor {
                         },
                     seq_indices: _,
                 } = completion;
+                let memory_snapshots = input_seqs
+                    .iter()
+                    .map(|seq| seq.memory_snapshot().cloned())
+                    .collect();
+                let memory_scopes = input_seqs
+                    .iter()
+                    .map(|seq| seq.memory_scope().clone())
+                    .collect();
                 let inputs: Box<dyn Any> = Box::new(ModelInputs {
                     input_ids,
                     input_ids_full: Some(input_ids_full),
@@ -2248,6 +2260,8 @@ pub mod text_models_inputs_processor {
                     paged_attn_meta,
                     flash_meta,
                     flash_meta_full: Some(flash_meta_full),
+                    memory_snapshots,
+                    memory_scopes,
                 });
                 Ok(InputProcessorOutput {
                     inputs,
@@ -2279,6 +2293,14 @@ pub mod text_models_inputs_processor {
                         },
                     seq_indices,
                 } = metadata;
+                let memory_snapshots = input_seqs
+                    .iter()
+                    .map(|seq| seq.memory_snapshot().cloned())
+                    .collect();
+                let memory_scopes = input_seqs
+                    .iter()
+                    .map(|seq| seq.memory_scope().clone())
+                    .collect();
                 let inputs: Box<dyn Any> = Box::new(ModelInputs {
                     input_ids: input_ids.clone(),
                     input_ids_full: Some(input_ids),
@@ -2290,6 +2312,8 @@ pub mod text_models_inputs_processor {
                     paged_attn_meta,
                     flash_meta: flash_meta.clone(),
                     flash_meta_full: Some(flash_meta),
+                    memory_snapshots,
+                    memory_scopes,
                 });
                 Ok(InputProcessorOutput {
                     inputs,
@@ -2321,6 +2345,14 @@ pub mod text_models_inputs_processor {
                         },
                     seq_indices,
                 } = metadata;
+                let memory_snapshots = input_seqs
+                    .iter()
+                    .map(|seq| seq.memory_snapshot().cloned())
+                    .collect();
+                let memory_scopes = input_seqs
+                    .iter()
+                    .map(|seq| seq.memory_scope().clone())
+                    .collect();
                 let inputs: Box<dyn Any> = Box::new(ModelInputs {
                     input_ids,
                     input_ids_full: None,
@@ -2332,6 +2364,8 @@ pub mod text_models_inputs_processor {
                     paged_attn_meta,
                     flash_meta,
                     flash_meta_full: None,
+                    memory_snapshots,
+                    memory_scopes,
                 });
                 Ok(InputProcessorOutput {
                     inputs,
@@ -2364,6 +2398,14 @@ pub mod text_models_inputs_processor {
                         },
                     seq_indices,
                 } = metadata;
+                let memory_snapshots = input_seqs
+                    .iter()
+                    .map(|seq| seq.memory_snapshot().cloned())
+                    .collect();
+                let memory_scopes = input_seqs
+                    .iter()
+                    .map(|seq| seq.memory_scope().clone())
+                    .collect();
                 let inputs: Box<dyn Any> = Box::new(ModelInputs {
                     input_ids,
                     input_ids_full: None,
@@ -2375,6 +2417,8 @@ pub mod text_models_inputs_processor {
                     paged_attn_meta,
                     flash_meta,
                     flash_meta_full: None,
+                    memory_snapshots,
+                    memory_scopes,
                 });
                 Ok(InputProcessorOutput {
                     inputs,

@@ -199,13 +199,32 @@ pub async fn run_server(
     Ok(())
 }
 
-/// Advertise the ready engine over mDNS (unless `--no-advertise`) and observe
-/// model-list changes to re-publish. Failure to advertise never blocks serving.
+/// Returns `true` when `host` is a loopback bind address (`127.0.0.1`, `::1`, `localhost`,
+/// or any loopback IP) so local test servers are never auto-discovered by production routers.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Advertise the ready engine over mDNS (unless `--no-advertise` or bound to a loopback
+/// host) and observe model-list changes to re-publish. Failure to advertise never blocks serving.
 fn start_advertiser(
     server: &ServerOptions,
     hanzo: hanzo_server_core::types::SharedState,
 ) -> Option<Arc<Advertiser>> {
     if server.no_advertise {
+        return None;
+    }
+    if is_loopback_host(&server.host) {
+        info!(
+            "mDNS advertise disabled automatically for loopback bind host `{}`",
+            server.host
+        );
         return None;
     }
     let models = hanzo.list_models().unwrap_or_default();
@@ -831,7 +850,23 @@ pub(crate) fn apply_sku_alias_resolution(model_type: &mut ModelType) {
             .find(|entry| entry.sku.eq_ignore_ascii_case(raw))
     });
     if let Some(sku) = resolved {
-        info!("Resolved Zen SKU `{raw}` -> `{}`", sku.hf_repo);
+        if sku.is_restricted() {
+            tracing::warn!(
+                "Resolved safety-restricted Zen SKU `{raw}` (canonical=`{}`) -> `{}`; keep private/blocked from production routing pending safety qualification",
+                sku.canonical_model,
+                sku.hf_repo
+            );
+        } else if !sku.is_production_routable() {
+            info!(
+                "Resolved candidate Zen SKU `{raw}` (canonical=`{}`) -> `{}` (evaluation / opt-in only)",
+                sku.canonical_model, sku.hf_repo
+            );
+        } else {
+            info!(
+                "Resolved Zen SKU `{raw}` (canonical=`{}`) -> `{}`",
+                sku.canonical_model, sku.hf_repo
+            );
+        }
         *model_id_mut(model_type) = sku.hf_repo.to_string();
     }
 }
@@ -1136,6 +1171,19 @@ mod tests {
             extract_sandbox_settings(sandbox, hanzo_sandbox::SandboxProfile::Developer).unwrap();
         assert_eq!(policy.network, NetworkMode::Loopback);
         assert!(policy.extra_env.is_empty());
+    }
+
+    #[test]
+    fn loopback_hosts_never_advertise_mdns() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.0.42"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(!is_loopback_host("0.0.0.0"));
+        assert!(!is_loopback_host("::"));
+        assert!(!is_loopback_host("10.0.0.5"));
     }
 
     #[test]

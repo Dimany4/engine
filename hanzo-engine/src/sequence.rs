@@ -565,6 +565,11 @@ pub struct Sequence {
     prefix_cache_len: usize,
     /// Prefix-cache partition of the request; `None` shares with every other unsalted request.
     cache_salt: Option<String>,
+    /// Immutable request-pinned Zen7 memory overlay snapshot (captured at admission so concurrent
+    /// mounts/unmounts/rollbacks cannot drift a request mid-prefill or mid-decode).
+    memory_snapshot: Option<Arc<crate::memory::OverlaySnapshot>>,
+    /// Tenant namespace authorization boundary for this request's programmable memory banks.
+    memory_scope: crate::memory::RequestMemoryScope,
     /// Optional block-aligned prefix length where a hybrid model's paged prefill should
     /// split and capture a recurrent prefix snapshot (set when a KV prefix cache hit
     /// misses or partially hits the recurrent snapshot cache so subsequent requests reuse it).
@@ -702,6 +707,8 @@ impl Sequence {
             prefill_prompt_toks: None,
             prefix_cache_len: 0,
             cache_salt: None,
+            memory_snapshot: None,
+            memory_scope: crate::memory::RequestMemoryScope::none(),
             recurrent_snapshot_target: None,
             suffix,
             prefix,
@@ -915,6 +922,22 @@ impl Sequence {
 
     pub fn cache_salt(&self) -> Option<&str> {
         self.cache_salt.as_deref()
+    }
+
+    pub fn set_memory_snapshot(&mut self, snapshot: Option<Arc<crate::memory::OverlaySnapshot>>) {
+        self.memory_snapshot = snapshot;
+    }
+
+    pub fn memory_snapshot(&self) -> Option<&Arc<crate::memory::OverlaySnapshot>> {
+        self.memory_snapshot.as_ref()
+    }
+
+    pub fn set_memory_scope(&mut self, scope: crate::memory::RequestMemoryScope) {
+        self.memory_scope = scope;
+    }
+
+    pub fn memory_scope(&self) -> &crate::memory::RequestMemoryScope {
+        &self.memory_scope
     }
 
     /// The extra hash keys of every prefix-cache block this sequence writes or reads.

@@ -992,6 +992,92 @@ impl Ngram {
         self.hash.rows(prior, chunk)
     }
 
+    /// Number of PLE hash heads per token.
+    pub(crate) fn num_heads(&self) -> usize {
+        self.hash.size.len()
+    }
+
+    /// Gather the immutable base PLE embeddings `e_0` (`[seq, embed_dim]`, F32 CPU) and base
+    /// `ple_value(e_0)` (`[seq, hidden]`, F32 CPU) without any mounted overlay applied.
+    pub(crate) fn base_embed_and_value_f32(
+        &self,
+        prior: &[u32],
+        chunk: &[u32],
+        dev: &Device,
+        dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
+        let rows = self.hash.rows(prior, chunk);
+        let seq = chunk.len();
+        let base = match &self.table {
+            Table::Gguf(table) => {
+                let row_t =
+                    Tensor::from_vec(rows.clone(), (1, seq, self.hash.size.len()), &Device::Cpu)?;
+                table
+                    .embedding(&row_t)?
+                    .reshape((1, seq, ()))?
+                    .to_device(dev)?
+            }
+            Table::Fp8(table) => {
+                let bytes = table.bytes(&rows)?;
+                Tensor::from_raw_buffer(
+                    &bytes,
+                    DType::F8E4M3,
+                    &[1, seq, self.hash.size.len() * table.width],
+                    &Device::Cpu,
+                )?
+                .to_device(dev)?
+                .to_dtype(DType::F32)?
+                .affine(f64::from(table.scale), 0.0)?
+                .to_dtype(DType::BF16)?
+            }
+            Table::Afq(table) => table.gather_dequant(&rows, &self.hash.offset, 1, seq, dev)?,
+        };
+        let v = self.value.forward(&base.to_dtype(dtype)?)?;
+        let e_cpu = base
+            .squeeze(0)?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        let v_cpu = v
+            .squeeze(0)?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        Ok((e_cpu, v_cpu))
+    }
+
+    /// Recover `(w_key [c, embed_dim], w_value [hidden, embed_dim], norm_query [c], norm_key [c])`
+    /// as F32 CPU tensors for closed-form per-stream PLE gate and null-space compilation.
+    pub(crate) fn key_value_norm_weights_f32(
+        &self,
+        dev: &Device,
+        dtype: DType,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        let embed_dim = self.head_width()? * self.hash.size.len();
+        let eye = Tensor::eye(embed_dim, dtype, dev)?;
+        let w_key = self
+            .key
+            .forward(&eye)?
+            .t()?
+            .contiguous()?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        let w_val = self
+            .value
+            .forward(&eye)?
+            .t()?
+            .contiguous()?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        let nq = self
+            .norm_query
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        let nk = self
+            .norm_key
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        Ok((w_key, w_val, nq, nk))
+    }
+
     /// The conv history a sequence carries: (channels, rows), rows = (kernel - 1) · dilation, and
     /// the dilation is the n-gram order.
     pub(crate) fn history(&self) -> Result<(usize, usize)> {
@@ -1108,6 +1194,40 @@ impl Ngram {
             }
         }
         Ok(base)
+    }
+
+    /// Gather n-gram rows and apply an optional MVCC-pinned `hanzo_ml::ple_ngram::SparseMemoryOverlay`
+    /// without mutating or copying the immutable base PLE table. When `overlay` is `None` or no
+    /// queried row hits the overlay, returns the exact baseline `embed` tensor.
+    pub(crate) fn embed_with_overlay(
+        &self,
+        prior: &[Vec<u32>],
+        ids: &[Vec<u32>],
+        overlay: Option<(&hanzo_ml::ple_ngram::SparseMemoryOverlay, u32)>,
+        dev: &Device,
+    ) -> Result<Tensor> {
+        let base = self.embed(prior, ids, dev)?;
+        let Some((ov, pinned_rev)) = overlay else {
+            return Ok(base);
+        };
+        let seq = ids.first().map_or(0, Vec::len);
+        if ids.is_empty() || seq == 0 {
+            return Ok(base);
+        }
+        let rows: Vec<u32> = prior
+            .iter()
+            .zip(ids)
+            .flat_map(|(p, c)| self.hash.rows(p, c))
+            .collect();
+        let total_heads = self.hash.size.len();
+        let embed_width = base.dim(2)?;
+        if total_heads == 0 || !embed_width.is_multiple_of(total_heads) {
+            bail!("n-gram embed width {embed_width} is not divisible by head count {total_heads}");
+        }
+        let row_width = embed_width / total_heads;
+        let flat = base.reshape((rows.len(), row_width))?;
+        let patched = ov.apply_to_gathered(&rows, pinned_rev, &flat)?;
+        patched.reshape((ids.len(), seq, embed_width))
     }
 
     /// The raw table bytes of `chunk`'s rows (tests).
@@ -1330,6 +1450,80 @@ impl Ngram {
         }
         let out = out.to_dtype(u.dtype())?.to_dtype(DType::F32)?;
         hanzo_nn::ops::silu(&out)?.to_dtype(u.dtype())
+    }
+}
+
+/// Native MoDE (Mixture of Diverse Experts) serving session binding `ModeBankRegistry`
+/// to `CacheProvenance.overlay_rev` so every bank composition, live update, rollback,
+/// or private-namespace mount atomically isolates hybrid KV + GDN + Conv1D prefix caches
+/// over a single immutable Qwen4 / Zen 7 resident backbone.
+#[derive(Clone, Debug)]
+pub struct ModeServingSession {
+    registry: hanzo_ml::ple_ngram::ModeBankRegistry,
+}
+
+impl ModeServingSession {
+    pub fn new(row_width: usize, dtype: DType, device: &Device) -> Self {
+        Self {
+            registry: hanzo_ml::ple_ngram::ModeBankRegistry::new(row_width, dtype, device),
+        }
+    }
+
+    pub fn registry(&self) -> &hanzo_ml::ple_ngram::ModeBankRegistry {
+        &self.registry
+    }
+
+    pub fn registry_mut(&mut self) -> &mut hanzo_ml::ple_ngram::ModeBankRegistry {
+        &mut self.registry
+    }
+
+    /// Route a capability profile (`zen7`, `zen7-coder`, `zen7-cyber`, `zen7-science`) +
+    /// optional authorized private namespaces, compose the authorized banks into an atomic
+    /// MVCC `SparseMemoryOverlay`, and stamp `CacheProvenance.overlay_rev`.
+    pub fn bind_request(
+        &mut self,
+        profile: &str,
+        authorized_private_ns: &[&str],
+        base_provenance: &crate::kv_cache::CacheProvenance,
+    ) -> Result<(
+        crate::kv_cache::CacheProvenance,
+        hanzo_ml::ple_ngram::ModeVerificationReport,
+    )> {
+        let banks = self.registry.route(profile, authorized_private_ns);
+        self.compose_banks(&banks, authorized_private_ns, base_provenance)
+    }
+
+    /// Compose an explicit set of named banks under strict private-namespace authorization
+    /// and stamp `CacheProvenance.overlay_rev` with the new monotone composition revision.
+    pub fn compose_banks(
+        &mut self,
+        bank_names: &[String],
+        authorized_private_ns: &[&str],
+        base_provenance: &crate::kv_cache::CacheProvenance,
+    ) -> Result<(
+        crate::kv_cache::CacheProvenance,
+        hanzo_ml::ple_ngram::ModeVerificationReport,
+    )> {
+        let report = self.registry.compose(bank_names, authorized_private_ns)?;
+        let mut prov = base_provenance.clone();
+        prov.overlay_rev = (report.overlay_revision > 0).then_some(report.overlay_revision);
+        Ok((prov, report))
+    }
+
+    /// Return the active MVCC `(overlay, pinned_revision)` snapshot for `Ngram::embed_with_overlay`.
+    pub fn snapshot(&self) -> Option<(&hanzo_ml::ple_ngram::SparseMemoryOverlay, u32)> {
+        self.registry.snapshot()
+    }
+
+    /// Unmount all active banks and restore exact baseline `CacheProvenance` (`overlay_rev = None`).
+    pub fn unmount(
+        &mut self,
+        base_provenance: &crate::kv_cache::CacheProvenance,
+    ) -> crate::kv_cache::CacheProvenance {
+        self.registry.unmount();
+        let mut prov = base_provenance.clone();
+        prov.overlay_rev = None;
+        prov
     }
 }
 
@@ -2132,6 +2326,129 @@ mod tests {
             "identical FP8 PLE tables must share one Arc<Fp8Table> even across 1-file vs multi-file layouts"
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn mode_serving_session_routes_isolates_overrides_and_unmounts_exact() -> Result<()> {
+        use crate::kv_cache::CacheProvenance;
+        use hanzo_ml::ple_ngram::{ModeMemoryBank, ModeNamespace, QWEN4_THREE_GRAM_ROW_START};
+
+        let (ngram, _) = fixture(23)?;
+        let prior = vec![vec![5, 1]];
+        let ids = vec![vec![2, 9, 4]];
+        let hashed_rows = ngram.hash.rows(&prior[0], &ids[0]);
+        let two_gram_row = hashed_rows[0];
+        let target_row_a = hashed_rows[2];
+        let target_row_b = hashed_rows[3];
+        assert_ne!(target_row_a, target_row_b);
+        assert_ne!(two_gram_row, target_row_a);
+
+        // Strict 3-gram protection + INT4 group-64 bank storage
+        let mut strict_bank =
+            ModeMemoryBank::new("strict_3gram", ModeNamespace::Public, 16, DType::F32, true)?;
+        assert!(strict_bank.write(&[(42, vec![1.0; 16])]).is_err());
+        let r_int4 =
+            strict_bank.write_int4(&[(QWEN4_THREE_GRAM_ROW_START + 7, vec![2.5; 16])], 8)?;
+        assert_eq!(r_int4, 1);
+        assert!(strict_bank.memory_bytes() < 16 * 2);
+
+        let mut devices = vec![Device::Cpu];
+        #[cfg(feature = "cuda")]
+        if let Ok(cuda_dev) = Device::new_cuda(0) {
+            devices.push(cuda_dev);
+        }
+
+        for dev in devices {
+            let base_prov = CacheProvenance::new(Some("tenant-a"), "zen7-35b-a3b", None);
+            let base_vec = ngram
+                .embed(&prior, &ids, &dev)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            let mut session = ModeServingSession::new(ROW, DType::F32, &dev);
+            let mut hanzo =
+                ModeMemoryBank::new("hanzo", ModeNamespace::Public, ROW, DType::F32, false)?;
+            hanzo.write(&[(target_row_a, vec![3.25; ROW])])?;
+            let mut coder =
+                ModeMemoryBank::new("coder", ModeNamespace::Public, ROW, DType::F32, false)?;
+            coder.write(&[(target_row_a, vec![5.25; ROW])])?;
+            let mut priv_bank = ModeMemoryBank::new(
+                "private_hanzo_inc",
+                ModeNamespace::Private("hanzo-inc".into()),
+                ROW,
+                DType::F32,
+                false,
+            )?;
+            priv_bank.write(&[(target_row_b, vec![-6.5; ROW])])?;
+
+            session.registry_mut().load(hanzo)?;
+            session.registry_mut().load(coder)?;
+            session.registry_mut().load(priv_bank)?;
+
+            assert!(session
+                .compose_banks(&["private_hanzo_inc".into()], &[], &base_prov)
+                .is_err());
+
+            let (prov_pub, rep_pub) = session.bind_request("zen7-coder", &[], &base_prov)?;
+            assert_eq!(rep_pub.overlay_revision, 1);
+            assert_eq!(prov_pub.overlay_rev, Some(1));
+            assert_eq!(rep_pub.cross_bank_collisions, 1);
+            assert_ne!(prov_pub.isolation_digest(), base_prov.isolation_digest());
+
+            let pub_embed = ngram
+                .embed_with_overlay(&prior, &ids, session.snapshot(), &dev)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(&pub_embed[0..ROW], &base_vec[0..ROW]);
+            assert!(pub_embed[2 * ROW..3 * ROW]
+                .iter()
+                .all(|&v| (v - 4.25).abs() < 1e-5));
+            assert_eq!(&pub_embed[3 * ROW..4 * ROW], &base_vec[3 * ROW..4 * ROW]);
+
+            let (prov_priv, rep_priv) =
+                session.bind_request("zen7-coder", &["hanzo-inc"], &base_prov)?;
+            assert_eq!(rep_priv.overlay_revision, 2);
+            assert_eq!(prov_priv.overlay_rev, Some(2));
+            assert_ne!(prov_priv.isolation_digest(), prov_pub.isolation_digest());
+
+            let priv_embed = ngram
+                .embed_with_overlay(&prior, &ids, session.snapshot(), &dev)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert!(priv_embed[3 * ROW..4 * ROW]
+                .iter()
+                .all(|&v| (v - (-6.5)).abs() < 1e-5));
+
+            session.registry_mut().rollback_bank("coder", 0)?;
+            let (prov_rb, rep_rb) = session.bind_request("zen7-coder", &[], &base_prov)?;
+            assert_eq!(rep_rb.overlay_revision, 3);
+            assert_ne!(prov_rb.isolation_digest(), prov_pub.isolation_digest());
+            let rb_embed = ngram
+                .embed_with_overlay(&prior, &ids, session.snapshot(), &dev)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert!(rb_embed[2 * ROW..3 * ROW]
+                .iter()
+                .all(|&v| (v - 3.25).abs() < 1e-5));
+
+            let restored_prov = session.unmount(&base_prov);
+            assert_eq!(restored_prov.overlay_rev, None);
+            assert_eq!(
+                restored_prov.isolation_digest(),
+                base_prov.isolation_digest()
+            );
+            let unmounted_embed = ngram
+                .embed_with_overlay(&prior, &ids, session.snapshot(), &dev)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(unmounted_embed, base_vec);
+        }
         Ok(())
     }
 }

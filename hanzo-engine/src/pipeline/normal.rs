@@ -1351,6 +1351,8 @@ impl crate::speculative::driver::SpeculativePipelineExt for NormalPipeline {
             paged_attn_meta: input_meta.paged_attn_meta,
             flash_meta: input_meta.flash_meta,
             flash_meta_full: None,
+            memory_snapshots: Vec::new(),
+            memory_scopes: Vec::new(),
         }))
     }
 }
@@ -1662,6 +1664,12 @@ impl NormalPipeline {
 
 #[async_trait::async_trait]
 impl Pipeline for NormalPipeline {
+    fn memory_overlay_snapshot(
+        &self,
+    ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
+        self.model.memory_overlay_snapshot()
+    }
+
     fn has_active_speculative_proposer(&self) -> bool {
         // Gates the step-start staged-token clear (pipeline/mod.rs): without this
         // override the default `false` wipes every staged DSpark/draft proposal
@@ -1686,7 +1694,19 @@ impl Pipeline for NormalPipeline {
             paged_attn_meta,
             flash_meta,
             flash_meta_full,
+            memory_snapshots,
+            memory_scopes,
         } = *inputs.downcast().expect("Downcast failed.");
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        let overlay_active = memory_snapshots
+            .iter()
+            .any(|s| s.as_ref().is_some_and(|snap| snap.is_active()))
+            || self
+                .model
+                .memory_overlay_snapshot()
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.is_active());
         let metadata = self.get_metadata();
         let paged_attn_meta = match (&metadata.cache_engine, &paged_attn_meta) {
             (Some(cache_engine), Some(meta)) => Some((cache_engine, meta)),
@@ -1707,7 +1727,7 @@ impl Pipeline for NormalPipeline {
                     .map(|meta| (meta.0.get_kv_cache().clone(), meta.1.clone()));
 
                 #[cfg(feature = "cuda")]
-                if !return_raw_logits {
+                if !return_raw_logits && !overlay_active {
                     match self.try_cuda_decode_graph_forward(
                         &input_ids,
                         &prior,
@@ -1726,7 +1746,7 @@ impl Pipeline for NormalPipeline {
                 }
 
                 #[cfg(feature = "metal")]
-                if !return_raw_logits {
+                if !return_raw_logits && !overlay_active {
                     match self.try_metal_decode_graph_forward(
                         &input_ids,
                         &seqlen_offsets,
@@ -1752,7 +1772,8 @@ impl Pipeline for NormalPipeline {
                         .map(|(kv_cache, meta)| (kv_cache.as_slice(), meta)),
                     &flash_meta,
                 )
-                .with_prior(&prior);
+                .with_prior(&prior)
+                .with_memory(&memory_snapshots, &memory_scopes);
                 self.model.forward(&input_ids, &mut ctx)?
             }
             true => self.model.xlora_forward(

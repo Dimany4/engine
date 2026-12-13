@@ -1610,6 +1610,7 @@ impl GGUFPipeline {
     /// analog of `NormalPipeline::try_cuda_decode_graph_forward`, structured like the
     /// ROCm path below: on a capture failure it disables the path and returns the
     /// already-correct warmup logits instead of propagating (no lost/recomputed token).
+    #[allow(clippy::too_many_arguments)]
     fn try_cuda_decode_graph_forward(
         &self,
         input_ids: &Tensor,
@@ -1618,6 +1619,8 @@ impl GGUFPipeline {
         context_lens: &[(usize, usize)],
         kv_cache: &[(Tensor, Tensor)],
         metadata: &PagedAttentionInputMetadata,
+        pinned_snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
+        memory_scope: &crate::memory::RequestMemoryScope,
     ) -> Result<Option<Tensor>, hanzo_ml::Error> {
         if !cuda_decode_graphs_enabled() || !self.model_supports_decode_graph() {
             return Ok(None);
@@ -1661,10 +1664,16 @@ impl GGUFPipeline {
             return Ok(None);
         };
         let block_size = cache_config.block_size;
-        let overlay_snap = match self.model {
-            Model::Zen6(ref model) => model.memory_overlay_snapshot()?,
+        let overlay_snap = match (pinned_snapshot, &self.model) {
+            (Some(s), Model::Zen6(_)) => Some(Arc::clone(s)),
+            (None, Model::Zen6(ref model)) => model.memory_overlay_snapshot()?,
             _ => None,
         };
+        if let Some(ref snap) = overlay_snap {
+            if snap.has_contextual_gate || snap.has_value_proj_delta {
+                return Ok(None);
+            }
+        }
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
         let key = CudaDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
@@ -1696,6 +1705,7 @@ impl GGUFPipeline {
                 prior,
                 input_ids,
                 overlay_snap.as_ref(),
+                memory_scope,
             )?),
             _ => None,
         };
@@ -2086,6 +2096,7 @@ impl GGUFPipeline {
     /// Attempts to satisfy a single decode step via a captured HIP graph. Returns
     /// `Ok(None)` when the graph path does not apply (caller runs eager). Mirrors
     /// `NormalPipeline::try_cuda_decode_graph_forward`.
+    #[allow(clippy::too_many_arguments)]
     fn try_rocm_decode_graph_forward(
         &self,
         input_ids: &Tensor,
@@ -2094,6 +2105,8 @@ impl GGUFPipeline {
         context_lens: &[(usize, usize)],
         kv_cache: &[(Tensor, Tensor)],
         metadata: &PagedAttentionInputMetadata,
+        pinned_snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
+        memory_scope: &crate::memory::RequestMemoryScope,
     ) -> Result<Option<Tensor>, hanzo_ml::Error> {
         if !rocm_decode_graphs_enabled() || !self.model_supports_decode_graph() {
             return Ok(None);
@@ -2143,10 +2156,16 @@ impl GGUFPipeline {
             return Ok(None);
         };
         let block_size = cache_config.block_size;
-        let overlay_snap = match self.model {
-            Model::Zen6(ref model) => model.memory_overlay_snapshot()?,
+        let overlay_snap = match (pinned_snapshot, &self.model) {
+            (Some(s), Model::Zen6(_)) => Some(Arc::clone(s)),
+            (None, Model::Zen6(ref model)) => model.memory_overlay_snapshot()?,
             _ => None,
         };
+        if let Some(ref snap) = overlay_snap {
+            if snap.has_contextual_gate || snap.has_value_proj_delta {
+                return Ok(None);
+            }
+        }
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
         let key = RocmDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
@@ -2157,6 +2176,7 @@ impl GGUFPipeline {
                 prior,
                 input_ids,
                 overlay_snap.as_ref(),
+                memory_scope,
             )?),
             _ => None,
         };
@@ -2741,7 +2761,23 @@ impl Pipeline for GGUFPipeline {
             paged_attn_meta,
             flash_meta,
             flash_meta_full,
+            memory_snapshots,
+            memory_scopes,
         } = *inputs.downcast().expect("Downcast failed.");
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        let graph_pinned_snapshot = if memory_snapshots.len() == 1 {
+            memory_snapshots[0].as_ref()
+        } else {
+            None
+        };
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        let fail_closed_scope = crate::memory::RequestMemoryScope::none();
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        let graph_memory_scope = if memory_scopes.len() == 1 {
+            &memory_scopes[0]
+        } else {
+            &fail_closed_scope
+        };
         let metadata = self.get_metadata();
         let paged_attn_meta = match (&metadata.cache_engine, &paged_attn_meta) {
             (Some(engine), Some(meta)) => Some((engine.get_kv_cache().clone(), meta)),
@@ -2790,6 +2826,8 @@ impl Pipeline for GGUFPipeline {
                     &context_lens,
                     kv_cache,
                     meta,
+                    graph_pinned_snapshot,
+                    graph_memory_scope,
                 ) {
                     Ok(Some(logits)) => {
                         return if return_raw_logits {
@@ -2818,6 +2856,8 @@ impl Pipeline for GGUFPipeline {
                     &context_lens,
                     kv_cache,
                     meta,
+                    graph_pinned_snapshot,
+                    graph_memory_scope,
                 ) {
                     Ok(Some(logits)) => {
                         return if return_raw_logits {
@@ -2922,12 +2962,14 @@ impl Pipeline for GGUFPipeline {
             Model::Qwen35(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
             }
-            Model::Zen6(ref model) => model.forward(
+            Model::Zen6(ref model) => model.forward_with_batch_memory(
                 &input_ids,
                 &prior,
                 &seqlen_offsets,
                 context_lens,
                 paged_attn_meta,
+                &memory_scopes,
+                &memory_snapshots,
             )?,
             Model::Qwen3Next(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
@@ -2949,6 +2991,14 @@ impl Pipeline for GGUFPipeline {
             Ok(ForwardInputsResult::RawLogits { logits })
         } else {
             Ok(ForwardInputsResult::CausalGeneration { logits })
+        }
+    }
+    fn memory_overlay_snapshot(
+        &self,
+    ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
+        match self.model {
+            Model::Zen6(ref model) => model.memory_overlay_snapshot(),
+            _ => Ok(None),
         }
     }
     fn has_active_speculative_proposer(&self) -> bool {
@@ -3319,6 +3369,7 @@ impl crate::speculative::driver::SpeculativePipelineExt for GGUFPipeline {
         input_meta: crate::pipeline::text_models_inputs_processor::InputMetadata,
         prior: Vec<Vec<u32>>,
     ) -> hanzo_ml::Result<Box<dyn Any>> {
+        let snap = self.memory_overlay_snapshot()?;
         Ok(Box::new(ModelInputs {
             input_ids: input_meta.input,
             input_ids_full: None,
@@ -3330,6 +3381,8 @@ impl crate::speculative::driver::SpeculativePipelineExt for GGUFPipeline {
             paged_attn_meta: input_meta.paged_attn_meta,
             flash_meta: input_meta.flash_meta,
             flash_meta_full: None,
+            memory_snapshots: vec![snap],
+            memory_scopes: vec![crate::memory::RequestMemoryScope::none()],
         }))
     }
 }

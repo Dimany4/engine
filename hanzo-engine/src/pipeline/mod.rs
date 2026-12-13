@@ -360,6 +360,10 @@ pub(crate) struct ModelForwardContext<'a> {
     /// The tokens before each sequence's chunk that an n-gram embedding hashes with its first
     /// tokens (`ModelInputs::prior`); empty for models that need none.
     prior: &'a [Vec<u32>],
+    /// Per-sequence request-pinned Zen7 programmable memory overlay snapshots.
+    memory_snapshots: &'a [Option<Arc<crate::memory::OverlaySnapshot>>],
+    /// Per-sequence authorized tenant namespace scopes for programmable memory banks.
+    memory_scopes: &'a [crate::memory::RequestMemoryScope],
 }
 
 #[allow(dead_code)]
@@ -379,6 +383,8 @@ impl<'a> ModelForwardContext<'a> {
             position_ids,
             flash_params,
             prior: &[],
+            memory_snapshots: &[],
+            memory_scopes: &[],
         }
     }
 
@@ -397,6 +403,8 @@ impl<'a> ModelForwardContext<'a> {
             position_ids,
             flash_params,
             prior: &[],
+            memory_snapshots: &[],
+            memory_scopes: &[],
         }
     }
 
@@ -405,8 +413,29 @@ impl<'a> ModelForwardContext<'a> {
         Self { prior, ..self }
     }
 
+    /// The same context pinned to per-sequence immutable memory overlay snapshots and tenant scopes.
+    pub(crate) fn with_memory(
+        self,
+        memory_snapshots: &'a [Option<Arc<crate::memory::OverlaySnapshot>>],
+        memory_scopes: &'a [crate::memory::RequestMemoryScope],
+    ) -> Self {
+        Self {
+            memory_snapshots,
+            memory_scopes,
+            ..self
+        }
+    }
+
     pub(crate) fn prior(&self) -> &[Vec<u32>] {
         self.prior
+    }
+
+    pub(crate) fn memory_snapshots(&self) -> &[Option<Arc<crate::memory::OverlaySnapshot>>] {
+        self.memory_snapshots
+    }
+
+    pub(crate) fn memory_scopes(&self) -> &[crate::memory::RequestMemoryScope] {
+        self.memory_scopes
     }
 
     pub(crate) fn cache(&self) -> &ForwardCache<'a> {
@@ -1126,6 +1155,14 @@ pub trait Pipeline:
     /// The sparse-attention indexer's key budget per query, for a model that carries one.
     fn indexer_budget(&self) -> Option<usize> {
         None
+    }
+
+    /// Capture an immutable request-pinned snapshot of the model's active programmable memory
+    /// overlay (if any) at request admission time.
+    fn memory_overlay_snapshot(
+        &self,
+    ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
+        Ok(None)
     }
 
     #[allow(clippy::too_many_arguments)]

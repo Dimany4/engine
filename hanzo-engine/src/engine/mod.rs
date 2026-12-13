@@ -424,7 +424,10 @@ impl Engine {
             }
 
             let scheduler_idle = {
-                let scheduler = get_mut_arcmutex!(self.scheduler);
+                let mut scheduler = get_mut_arcmutex!(self.scheduler);
+                // Reap any errored/finished sequences before checking idle or scheduling
+                // (covers early `continue 'lp` jumps from `handle_pipeline_forward_error!`).
+                self.reap_finished_sequences(&mut *scheduler);
                 self.publish(&*scheduler);
                 scheduler.waiting_len() == 0 && scheduler.running_len() == 0
             };
@@ -1030,26 +1033,33 @@ impl Engine {
                 }
             }
 
-            // Free recurrent state pool slots for finished sequences (hybrid models)
-            {
-                let pipeline = get_mut_arcmutex!(self.pipeline);
-                if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
-                    let recurrent_indices = scheduler.get_finished_recurrent_indices();
-                    if !recurrent_indices.is_empty() {
-                        let mut hybrid_cache = pipeline.cache().hybrid();
-                        for idx in recurrent_indices {
-                            hybrid_cache.free_seq(idx);
-                        }
+            self.reap_finished_sequences(&mut *scheduler);
+        }
+    }
+
+    /// Reap finished and errored sequences from `scheduler`, freeing hybrid recurrent-state
+    /// slots, paged KV blocks, and speculative draft caches. Called both at the end of each
+    /// step and at the top of `'lp` so early `continue 'lp` jumps from
+    /// `handle_pipeline_forward_error!` never resurrect or infinitely retry failed sequences.
+    fn reap_finished_sequences(&self, scheduler: &mut dyn Scheduler) {
+        {
+            let pipeline = get_mut_arcmutex!(self.pipeline);
+            if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
+                let recurrent_indices = scheduler.get_finished_recurrent_indices();
+                if !recurrent_indices.is_empty() {
+                    let mut hybrid_cache = pipeline.cache().hybrid();
+                    for idx in recurrent_indices {
+                        hybrid_cache.free_seq(idx);
                     }
                 }
             }
-            scheduler.free_finished_sequence_groups();
-
-            // Release speculative draft-proposer per-seq KV caches for sequences reaped this step
-            // so a long-running server doesn't leak; no-op unless a draft proposer is attached.
-            let live = scheduler.running_seq_ids();
-            get_mut_arcmutex!(self.pipeline).retain_speculative_seqs(&live);
         }
+        scheduler.free_finished_sequence_groups();
+
+        // Release speculative draft-proposer per-seq KV caches for sequences reaped this step
+        // so a long-running server doesn't leak; no-op unless a draft proposer is attached.
+        let live = scheduler.running_seq_ids();
+        get_mut_arcmutex!(self.pipeline).retain_speculative_seqs(&live);
     }
 
     /// Publish the scheduler's load, the paged pool's occupancy and the prefix cache's counts to

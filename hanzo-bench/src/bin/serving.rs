@@ -289,6 +289,7 @@ fn make_request(
         session_id: None,
         files: None,
         cache_salt: None,
+        memory_namespaces: None,
     }))
 }
 

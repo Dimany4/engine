@@ -336,6 +336,7 @@ pub fn parse_request(
             session_id: None,
             files: None,
             cache_salt: None,
+            memory_namespaces: None,
         })),
         is_streaming,
     ))
@@ -374,13 +375,13 @@ pub async fn completions(
         structured_schema: None,
     };
 
-    let salt = crate::tenant::cache_salt(&headers, oairequest.cache_salt.take());
+    let requested_salt = oairequest.cache_salt.take();
     let (mut request, is_streaming) = match parse_request(oairequest, state.clone(), &defaults, tx)
     {
         Ok(x) => x,
         Err(e) => return handle_request_error(state, e),
     };
-    crate::tenant::partition(&mut request, salt);
+    crate::tenant::partition_for_headers(&mut request, &headers, requested_salt);
 
     if let Err(e) = send_request(&state, request).await {
         return handle_error(state, e.into());

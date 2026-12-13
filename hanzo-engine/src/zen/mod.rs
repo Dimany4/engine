@@ -9,7 +9,7 @@ mod store;
 use std::path::PathBuf;
 
 pub use bundle::{export_bundle, import_bundle, BundleManifest, BUNDLE_FORMAT, BUNDLE_MANIFEST};
-pub use catalog::{Catalog, PinnedFile, ZenPin, ALLOWED_LICENSES};
+pub use catalog::{Catalog, PinActivation, PinnedFile, ZenPin, ALLOWED_LICENSES};
 pub use select::{select, Hardware};
 pub use state::{default_state_path, ZenState};
 pub use store::{disk_free_bytes, ModelStore, VerifiedModel, DISK_HEADROOM_BYTES};

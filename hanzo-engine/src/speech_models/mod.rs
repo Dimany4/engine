@@ -25,7 +25,7 @@ impl FromStr for AsrLoaderType {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "qwen3_asr" | "qwen3-asr" => Ok(Self::Qwen3Asr),
+            "qwen3_asr" | "qwen3-asr" | "zen3_asr" | "zen3-asr" => Ok(Self::Qwen3Asr),
             a => Err(format!(
                 "Unknown ASR architecture `{a}`. Possible architectures: `qwen3_asr`."
             )),
@@ -72,7 +72,8 @@ impl FromStr for SpeechLoaderType {
         match s {
             "dia" => Ok(Self::Dia),
             "qwen3_tts" | "qwen3-tts" | "zen3_tts" | "zen3-tts" => Ok(Self::Qwen3Tts),
-            "ace_step" | "ace-step" | "acestep" => Ok(Self::AceStep),
+            "ace_step" | "ace-step" | "acestep" | "zen-musician" | "zen_musician"
+            | "zen3-musician" => Ok(Self::AceStep),
             a => Err(format!(
                 "Unknown architecture `{a}`. Possible architectures: `dia`, `qwen3_tts`, `ace_step`."
             )),

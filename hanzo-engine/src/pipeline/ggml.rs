@@ -547,6 +547,7 @@ impl Pipeline for GGMLPipeline {
             paged_attn_meta: _, // NOTE(hanzoai): ignore it for ggml
             flash_meta,         // NOTE(hanzoai): ignore it for ggml dequant into f32
             flash_meta_full,    // NOTE(hanzoai): ignore it for ggml dequant into f32
+            ..
         } = *inputs.downcast().expect("Downcast failed.");
         let logits = match self.model {
             Model::Llama(ref model) => {
