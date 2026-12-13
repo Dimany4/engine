@@ -1353,6 +1353,7 @@ impl crate::speculative::driver::SpeculativePipelineExt for NormalPipeline {
             flash_meta_full: None,
             memory_snapshots: Vec::new(),
             memory_scopes: Vec::new(),
+            passes: Vec::new(),
         }))
     }
 }
@@ -1668,6 +1669,10 @@ impl NormalPipeline {
 
 #[async_trait::async_trait]
 impl Pipeline for NormalPipeline {
+    fn recurrence(&self) -> Option<crate::recurrence::Limits> {
+        self.model.recurrence()
+    }
+
     fn memory_overlay_snapshot(
         &self,
     ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
@@ -1700,6 +1705,7 @@ impl Pipeline for NormalPipeline {
             flash_meta_full,
             memory_snapshots,
             memory_scopes,
+            passes,
         } = *inputs.downcast().expect("Downcast failed.");
         #[cfg(any(feature = "cuda", feature = "metal"))]
         let overlay_active = memory_snapshots
@@ -1782,7 +1788,8 @@ impl Pipeline for NormalPipeline {
                     &flash_meta,
                 )
                 .with_prior(&prior)
-                .with_memory(&memory_snapshots, &memory_scopes);
+                .with_memory(&memory_snapshots, &memory_scopes)
+                .with_passes(&passes);
                 self.model.forward(&input_ids, &mut ctx)?
             }
             true => self.model.xlora_forward(

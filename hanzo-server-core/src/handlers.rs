@@ -212,7 +212,11 @@ pub async fn metrics(State(state): ExtractedState) -> impl IntoResponse {
         .unwrap_or_default();
     (
         [(CONTENT_TYPE, observe::METRICS_CONTENT_TYPE)],
-        observe::metrics(&totals, &previous, &loads),
+        format!(
+            "{}{}",
+            observe::metrics(&totals, &previous, &loads),
+            observe::work_metrics(&hanzo_engine::recurrence::WORK.snapshot())
+        ),
     )
 }
 

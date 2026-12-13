@@ -2168,6 +2168,8 @@ pub mod text_models_inputs_processor {
         pub memory_snapshots: Vec<Option<Arc<crate::memory::OverlaySnapshot>>>,
         /// Per-sequence authorized tenant memory scopes.
         pub memory_scopes: Vec<crate::memory::RequestMemoryScope>,
+        /// Per-sequence pass counts of a looped model.
+        pub passes: Vec<usize>,
     }
 
     pub struct TextInputsProcessor;
@@ -2262,6 +2264,7 @@ pub mod text_models_inputs_processor {
                     flash_meta_full: Some(flash_meta_full),
                     memory_snapshots,
                     memory_scopes,
+                    passes: input_seqs.iter().map(|seq| seq.passes()).collect(),
                 });
                 Ok(InputProcessorOutput {
                     inputs,
@@ -2314,6 +2317,7 @@ pub mod text_models_inputs_processor {
                     flash_meta_full: Some(flash_meta),
                     memory_snapshots,
                     memory_scopes,
+                    passes: input_seqs.iter().map(|seq| seq.passes()).collect(),
                 });
                 Ok(InputProcessorOutput {
                     inputs,
@@ -2366,6 +2370,7 @@ pub mod text_models_inputs_processor {
                     flash_meta_full: None,
                     memory_snapshots,
                     memory_scopes,
+                    passes: input_seqs.iter().map(|seq| seq.passes()).collect(),
                 });
                 Ok(InputProcessorOutput {
                     inputs,
@@ -2419,6 +2424,7 @@ pub mod text_models_inputs_processor {
                     flash_meta_full: None,
                     memory_snapshots,
                     memory_scopes,
+                    passes: input_seqs.iter().map(|seq| seq.passes()).collect(),
                 });
                 Ok(InputProcessorOutput {
                     inputs,

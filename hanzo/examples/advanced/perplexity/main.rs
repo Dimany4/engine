@@ -68,6 +68,7 @@ async fn process_chunk(runner: &Hanzo, chunk: Vec<u32>) -> anyhow::Result<(Tenso
         files: None,
         cache_salt: None,
         memory_namespaces: None,
+        passes: None,
     }));
 
     runner.get_sender(None)?.send(request).await?;

@@ -134,6 +134,7 @@ async fn greedy(
         files: None,
         cache_salt: None,
         memory_namespaces: None,
+        passes: None,
     }));
 
     let start = Instant::now();

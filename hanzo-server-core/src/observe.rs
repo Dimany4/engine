@@ -470,6 +470,29 @@ fn rate(tokens: u64, seconds: f64) -> f64 {
 /// rows. Counters are the process-wide ledger totals; the two rate gauges cover the requests that
 /// finished since `previous`, the totals at the last scrape. Load is summed over every loaded
 /// engine, and the KV rows appear only when some engine has a paged pool.
+/// Decoder-layer work in layer-tokens, by where it ran and what the layer is.
+pub fn work_metrics(work: &[u64; 4]) -> String {
+    let mut out = String::from(
+        "# HELP hanzo:layer_tokens_total Decoder layer executions in layer-tokens.\n\
+         # TYPE hanzo:layer_tokens_total counter\n",
+    );
+    for (i, (at, kind)) in [
+        ("stock", "recurrent"),
+        ("stock", "attention"),
+        ("extra_pass", "recurrent"),
+        ("extra_pass", "attention"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        out.push_str(&format!(
+            "hanzo:layer_tokens_total{{pass=\"{at}\",kind=\"{kind}\"}} {}\n",
+            work[i]
+        ));
+    }
+    out
+}
+
 pub fn metrics(totals: &Totals, previous: &Totals, loads: &[Load]) -> String {
     let mut out = String::new();
     let mut row = |name: &str, kind: &str, help: &str, value: String| {

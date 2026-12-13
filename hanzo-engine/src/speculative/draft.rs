@@ -138,6 +138,7 @@ impl DraftModelProposer {
             flash_meta_full: None,
             memory_snapshots: Vec::new(),
             memory_scopes: Vec::new(),
+            passes: Vec::new(),
         };
         match draft.forward_inputs(Box::new(inputs), false)? {
             ForwardInputsResult::CausalGeneration { logits } => Ok(logits),

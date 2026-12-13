@@ -89,6 +89,10 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn supports_metal_decode_graphs(&self) -> bool {
         self.supports_cuda_decode_graphs()
     }
+    /// The pass counts of a looped model; `None` when it runs once.
+    fn recurrence(&self) -> Option<crate::recurrence::Limits> {
+        None
+    }
     /// Dynamic per-step eligibility check for CUDA decode graphs (e.g. hybrid recurrent/QSA
     /// models such as Zen6 / Qwen4Moe NVFP4 skip group-close boundary steps).
     #[cfg(feature = "cuda")]
