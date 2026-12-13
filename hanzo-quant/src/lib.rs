@@ -32,6 +32,7 @@ mod fp8;
 pub mod gemv;
 mod gguf;
 pub mod gguf_export;
+pub mod compressed_delta;
 mod gptq;
 mod hqq;
 mod imatrix;
@@ -108,6 +109,7 @@ pub use lora::{
     clear_applied_loras, get_applied_loras, linear_no_bias_static_lora, push_applied_lora,
     LoraAdapter, LoraConfig, StaticLoraConfig, MULTI_LORA_DELIMITER,
 };
+pub use compressed_delta::{CompressedDeltaBundle, CompressedDeltaModule, FactorEncoding};
 pub use lowbit_residual::{
     HadamardRotation, LowBitCompressionReport, LowBitResidualLinear, LowRankResidual,
     SparseCsrResidual,
