@@ -204,6 +204,18 @@ impl Layer {
 
     /// This layer over the streams `x` `[b, s, n, h]`.
     fn forward(&self, i: usize, x: Tensor, step: &mut Step<'_>) -> Result<Tensor> {
+        self.forward_with_bias(i, x, step, None)
+    }
+
+    /// This layer over the streams `x` `[b, s, n, h]`, with optional Zen 7 pass-specific MoE
+    /// router bias (`[num_experts]` F32) for recurrent Core passes (`pass_id >= 1`).
+    fn forward_with_bias(
+        &self,
+        i: usize,
+        x: Tensor,
+        step: &mut Step<'_>,
+        router_bias: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let prof = qwen4_prof::enabled() && x.dim(1)? == 1;
         let mut x = x;
         if let Some(ngram) = &self.ngram {
@@ -311,7 +323,7 @@ impl Layer {
         let t_ffn = qwen4_prof::begin(prof, x.device())?;
         let out = self.ffn.apply(&x, |v| {
             let t_moe = qwen4_prof::begin(prof, v.device())?;
-            let r = self.moe.forward(v)?;
+            let r = self.moe.forward_with_router_bias(v, router_bias)?;
             qwen4_prof::end(t_moe, r.device(), &qwen4_prof::MOE_NS)?;
             Ok(r)
         })?;
@@ -345,6 +357,71 @@ pub struct ModelWeights {
     pub(crate) spec_capture: crate::speculative::HiddenPrefixCapture,
     /// The attention layers' shape and the layers that hold paged K/V (safetensors path).
     meta: Option<crate::paged_attention::KvLayers<crate::paged_attention::ModelConfigMetadata>>,
+    /// GDN recurrent layer config, retained so `attach_zen7_loop` can build independent Core caches.
+    gdn_pool_config: RecurrentLayerConfig,
+    /// Native Universal Recurrence (`zen7_loop`) runtime (`None` when single-pass or absent).
+    zen7_loop: Option<crate::models::zen7_loop::Zen7LoopRuntime>,
+    /// Active recurrence pass count (`1` = bit-exact single-pass default).
+    num_loops: usize,
+    /// Independent per-pass Core caches for extra passes `1..num_loops-1` so Pass 0 KV/GDN caches
+    /// are never corrupted or duplicated across recurrent passes.
+    loop_core_caches: Vec<Mutex<HybridCache>>,
+}
+
+/// Build `num_loops - 1` independent Core `HybridCache`s covering `core_start..core_end`.
+fn build_loop_core_caches(
+    layers: &[Layer],
+    core_start: usize,
+    core_end: usize,
+    num_loops: usize,
+    gdn_pool_config: &RecurrentLayerConfig,
+    max_seq_len: usize,
+    dtype: DType,
+    device: &Device,
+) -> Result<Vec<Mutex<HybridCache>>> {
+    if num_loops <= 1 || core_start >= core_end || core_end > layers.len() {
+        return Ok(Vec::new());
+    }
+    let layer_types: Vec<HybridLayerType> = layers[core_start..core_end]
+        .iter()
+        .map(|l| match l.mix {
+            LayerImpl::FullAttention(_) => HybridLayerType::Attention,
+            LayerImpl::LinearAttention(_) => HybridLayerType::Recurrent,
+        })
+        .collect();
+    let recurrent = layer_types
+        .iter()
+        .filter(|t| **t == HybridLayerType::Recurrent)
+        .count();
+    let core_ngram_pool = layers[core_start..core_end]
+        .iter()
+        .find_map(|l| l.ngram.as_ref())
+        .map(|ng| ng.pool(dtype))
+        .transpose()?;
+    let side_kv = layers[core_start..core_end]
+        .iter()
+        .filter(|l| l.index.is_some())
+        .count();
+    let mut out = Vec::with_capacity(num_loops - 1);
+    for _ in 1..num_loops {
+        let mut pools = vec![gdn_pool_config.clone(); recurrent];
+        if let Some(ref ng_pool) = core_ngram_pool {
+            pools.push(ng_pool.clone());
+        }
+        let mut cache = HybridCache::new(
+            HybridCacheConfig {
+                layer_types: layer_types.clone(),
+                max_seq_len,
+                pools,
+                side_kv,
+            },
+            device,
+        )
+        .map_err(|e| hanzo_ml::Error::Msg(format!("Failed to create zen7_loop core cache: {e}")))?;
+        let _ = cache.allocate_seq();
+        out.push(Mutex::new(cache));
+    }
+    Ok(out)
 }
 
 /// The hybrid cache: one pool per gated delta-net layer (f32 state, conv history in `dtype`),
@@ -505,6 +582,60 @@ impl ModelWeights {
             dtype,
             &device,
         )?;
+        let key_dim = props.num_k_heads * props.head_k_dim;
+        let gdn_pool_config = RecurrentLayerConfig {
+            conv_dim: key_dim * 2 + props.num_v_heads * props.head_v_dim,
+            conv_width: props.conv_kernel,
+            state_dims: vec![props.num_v_heads, props.head_k_dim, props.head_v_dim],
+            conv_dtype: dtype,
+            state_dtype: DType::F32,
+        };
+        let requested_loops = crate::models::zen7_loop::resolve_zen7_num_loops();
+        let (zen7_loop, num_loops, loop_core_caches) = if requested_loops > 1 {
+            if let Some(loop_path) =
+                crate::models::zen7_loop::Zen7LoopRuntime::discover_weights_path(
+                    weights,
+                    cfg.zen7_loop.as_ref(),
+                )
+            {
+                let loop_cfg = cfg.zen7_loop.clone().unwrap_or_default();
+                let rt = crate::models::zen7_loop::Zen7LoopRuntime::load_from_safetensors(
+                    &loop_path,
+                    loop_cfg,
+                    streams,
+                    text.hidden_size,
+                    text.num_experts,
+                    dtype,
+                    &device,
+                )?;
+                let caches = build_loop_core_caches(
+                    &layers,
+                    rt.cfg.core_start,
+                    rt.cfg.core_end,
+                    requested_loops,
+                    &gdn_pool_config,
+                    props.max_seq_len,
+                    dtype,
+                    &device,
+                )?;
+                tracing::info!(
+                    path = %loop_path.display(),
+                    num_loops = requested_loops,
+                    core_start = rt.cfg.core_start,
+                    core_end = rt.cfg.core_end,
+                    "Zen 7 native universal recurrence (zen7_loop) active"
+                );
+                (Some(rt), requested_loops, caches)
+            } else {
+                tracing::warn!(
+                    requested_loops,
+                    "HANZO_ZEN7_LOOPS/--num-loops > 1 requested, but sibling zen7_loop_weights.safetensors was not found; falling back to single-pass (num_loops=1)"
+                );
+                (None, 1, Vec::new())
+            }
+        } else {
+            (None, 1, Vec::new())
+        };
         Ok(Self {
             tok_embeddings: Embedding::new(tok_embeddings, text.hidden_size),
             streams,
@@ -540,6 +671,10 @@ impl ModelWeights {
                     width: text.indexer_head_dim,
                 },
             )),
+            gdn_pool_config,
+            zen7_loop,
+            num_loops,
+            loop_core_caches,
         })
     }
 }
@@ -688,6 +823,15 @@ impl ModelConfig::FromGGUF for ModelWeights {
             total_ms,
         );
 
+        let key_dim = props.num_k_heads * props.head_k_dim;
+        let gdn_pool_config = RecurrentLayerConfig {
+            conv_dim: key_dim * 2 + props.num_v_heads * props.head_v_dim,
+            conv_width: props.conv_kernel,
+            state_dims: vec![props.num_v_heads, props.head_k_dim, props.head_v_dim],
+            conv_dtype: dtype,
+            state_dtype: DType::F32,
+        };
+
         Ok(Self {
             tok_embeddings: Embedding::new(tok_embeddings, props.embedding_length),
             streams,
@@ -706,6 +850,10 @@ impl ModelConfig::FromGGUF for ModelWeights {
             mtp: Default::default(),
             spec_capture: crate::speculative::HiddenPrefixCapture::default(),
             meta: None,
+            gdn_pool_config,
+            zen7_loop: None,
+            num_loops: 1,
+            loop_core_caches: Vec::new(),
         })
     }
 }
@@ -880,8 +1028,52 @@ impl ModelWeights {
     ///   QSA runs host-side sparse top-k selection eagerly) and off group-closing boundaries
     ///   (`(offset + 1) % cfg.ratio != 0`, so every `ratio`-th token runs eager to read the prior
     ///   `ratio - 1` raw keys and write the compressed group key cleanly).
+    /// Returns true when native Zen 7 multi-pass recurrence (`num_loops > 1`) is active.
+    #[inline]
+    pub fn is_multi_pass(&self) -> bool {
+        self.num_loops > 1 && self.zen7_loop.is_some()
+    }
+
+    /// Programmatically attach a loaded [`crate::models::zen7_loop::Zen7LoopRuntime`] and set
+    /// the active loop pass count (`1` keeps bit-exact single-pass behavior; `> 1` allocates
+    /// independent per-pass Core caches).
+    pub fn attach_zen7_loop(
+        &mut self,
+        runtime: crate::models::zen7_loop::Zen7LoopRuntime,
+        num_loops: usize,
+    ) -> Result<()> {
+        let n = num_loops.max(1);
+        if runtime.cfg.core_end > self.layers.len()
+            || runtime.cfg.core_start >= runtime.cfg.core_end
+        {
+            hanzo_ml::bail!(
+                "zen7_loop core range {}..{} out of bounds for {} layers",
+                runtime.cfg.core_start,
+                runtime.cfg.core_end,
+                self.layers.len()
+            );
+        }
+        let caches = build_loop_core_caches(
+            &self.layers,
+            runtime.cfg.core_start,
+            runtime.cfg.core_end,
+            n,
+            &self.gdn_pool_config,
+            self.max_seq_len,
+            self.dtype,
+            &self.device,
+        )?;
+        self.zen7_loop = Some(runtime);
+        self.num_loops = n;
+        self.loop_core_caches = caches;
+        Ok(())
+    }
+
     #[allow(dead_code)]
     pub(crate) fn can_use_decode_graph(&self, seqlen_offsets: &[usize]) -> bool {
+        if self.is_multi_pass() {
+            return false;
+        }
         let [offset] = *seqlen_offsets else {
             return false;
         };
@@ -1464,48 +1656,170 @@ impl ModelWeights {
         } else {
             None
         };
-        for (i, layer) in self.layers.iter().enumerate() {
-            if let Some(ref mapper) = self.mapper {
-                x = mapper.map(x, i)?;
-            }
-            // Qwen4 DFlash 2 taps the pre-attention Hyper-Connection block input of layer `l + 1`
-            // (`target_layer_ids = [19, 23, 27, 31, 35]` -> layers 20, 24, 28, 32, 36).
-            let want_u = !capture_layers.is_empty() && i > 0 && capture_layers.contains(&(i - 1));
-            step.capture_attn_in = if want_u { Some(None) } else { None };
-            if prof {
-                let is_attn = matches!(layer.mix, LayerImpl::FullAttention(_));
-                let has_ng = layer.ngram.is_some();
-                let t0 = std::time::Instant::now();
-                x = layer.forward(i, x, &mut step)?;
-                let _ = x.device().synchronize();
-                let dt = t0.elapsed().as_nanos();
-                if has_ng {
-                    t_ngram += dt;
-                } else if is_attn {
-                    t_attn += dt;
-                } else {
-                    t_gdn += dt;
+        if !self.is_multi_pass() {
+            for (i, layer) in self.layers.iter().enumerate() {
+                if let Some(ref mapper) = self.mapper {
+                    x = mapper.map(x, i)?;
                 }
-                let _ = &mut t_moe;
-            } else {
-                x = layer.forward(i, x, &mut step)?;
-            }
-            if want_u {
-                if let Some(Some(tapped)) = step.capture_attn_in.take() {
-                    let target_id = i - 1;
-                    for (slot_idx, &lid) in capture_layers.iter().enumerate() {
-                        if lid == target_id {
-                            captured[slot_idx] = Some(tapped.clone());
+                // Qwen4 DFlash 2 taps the pre-attention Hyper-Connection block input of layer `l + 1`
+                // (`target_layer_ids = [19, 23, 27, 31, 35]` -> layers 20, 24, 28, 32, 36).
+                let want_u =
+                    !capture_layers.is_empty() && i > 0 && capture_layers.contains(&(i - 1));
+                step.capture_attn_in = if want_u { Some(None) } else { None };
+                if prof {
+                    let is_attn = matches!(layer.mix, LayerImpl::FullAttention(_));
+                    let has_ng = layer.ngram.is_some();
+                    let t0 = std::time::Instant::now();
+                    x = layer.forward(i, x, &mut step)?;
+                    let _ = x.device().synchronize();
+                    let dt = t0.elapsed().as_nanos();
+                    if has_ng {
+                        t_ngram += dt;
+                    } else if is_attn {
+                        t_attn += dt;
+                    } else {
+                        t_gdn += dt;
+                    }
+                    let _ = &mut t_moe;
+                } else {
+                    x = layer.forward(i, x, &mut step)?;
+                }
+                if want_u {
+                    if let Some(Some(tapped)) = step.capture_attn_in.take() {
+                        let target_id = i - 1;
+                        for (slot_idx, &lid) in capture_layers.iter().enumerate() {
+                            if lid == target_id {
+                                captured[slot_idx] = Some(tapped.clone());
+                            }
                         }
                     }
                 }
+                trace("layer", i, &x)?;
+                // Metal recycles pooled buffers without a completion check; drain large prefill
+                // chunks (`seq_len >= 64`) while keeping small speculative verification blocks
+                // (`seq_len = 2..16`) pipelined without 40 host sync bubbles.
+                if seq_len >= 64 && x.device().is_metal() {
+                    x.device().synchronize()?;
+                }
             }
-            trace("layer", i, &x)?;
-            // Metal recycles pooled buffers without a completion check; drain large prefill
-            // chunks (`seq_len >= 64`) while keeping small speculative verification blocks
-            // (`seq_len = 2..16`) pipelined without 40 host sync bubbles.
-            if seq_len >= 64 && x.device().is_metal() {
-                x.device().synchronize()?;
+        } else {
+            let rt = self
+                .zen7_loop
+                .as_ref()
+                .expect("is_multi_pass requires zen7_loop runtime");
+            let core_start = rt.cfg.core_start;
+            let core_end = rt.cfg.core_end;
+            let core_len = core_end - core_start;
+
+            // 1. Prelude (`0..core_start`) + Core Pass 0 (`core_start..core_end`) on main cache.
+            let mut anchor: Option<Tensor> = None;
+            for i in 0..core_end {
+                if i == core_start {
+                    anchor = Some(x.clone());
+                }
+                if let Some(ref mapper) = self.mapper {
+                    x = mapper.map(x, i)?;
+                }
+                x = self.layers[i].forward(i, x, &mut step)?;
+                trace("layer", i, &x)?;
+            }
+            let anchor = anchor.expect("core_start < core_end guarantees anchor capture");
+            let mut s_prev = x;
+
+            // 2. Recurrent Core passes `1..num_loops` against independent per-pass Core caches
+            //    so Pass 0 KV/QSA/GDN state is never overwritten or duplicated.
+            let max_slot = state_indices_host
+                .as_ref()
+                .and_then(|v| v.iter().copied().max())
+                .unwrap_or(0) as usize;
+            let core_has_ngram = self.layers[core_start..core_end]
+                .iter()
+                .any(|l| l.ngram.is_some());
+            let core_index_opt = batch.as_ref().map(|b| Index {
+                batch: b,
+                eager: core_len + usize::from(core_has_ngram),
+                paged: 0,
+            });
+            for pass_id in 1..self.num_loops {
+                let mut x_p = rt.workspace_entry.forward(&anchor, &s_prev, pass_id)?;
+                let mut core_cache = self.loop_core_caches[pass_id - 1]
+                    .lock()
+                    .expect("zen7_loop core cache poisoned");
+                if offset == 0 {
+                    core_cache.reset();
+                }
+                // Ensure every recurrent pool in this pass's cache has slots up to `max_slot`.
+                for c in &mut core_cache.caches {
+                    if let HybridLayerCache::Recurrent(pool) = c {
+                        while pool.capacity() <= max_slot {
+                            if pool.allocate().is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let core_slots = || -> Result<PoolSlots<'_>> {
+                    if b_sz == 1 {
+                        let slot = state_indices_host
+                            .as_ref()
+                            .and_then(|s| s.first().copied())
+                            .ok_or_else(|| {
+                                hanzo_ml::Error::msg("missing host recurrent state index")
+                            })?;
+                        Ok(PoolSlots::One {
+                            slot: slot as usize,
+                            offset,
+                        })
+                    } else {
+                        Ok(PoolSlots::Many(state_indices.as_ref().ok_or_else(
+                            || hanzo_ml::Error::msg("missing recurrent state indices"),
+                        )?))
+                    }
+                };
+                let mut core_step = Step {
+                    cache: &mut core_cache,
+                    slots: &core_slots,
+                    trail,
+                    mask: &mask,
+                    cos_sin: &cos_sin,
+                    paged: None,
+                    kv_layer: 0,
+                    ngram: Some(g),
+                    side: core_len,
+                    index: core_index_opt.as_ref().map(|idx| Index {
+                        batch: idx.batch,
+                        eager: idx.eager,
+                        paged: idx.paged,
+                    }),
+                    capture_attn_in: None,
+                    overlay_selection: overlay_selection.as_ref(),
+                };
+                for (rel_i, lid) in (core_start..core_end).enumerate() {
+                    if let Some(mixer) = rt.mixers.get(&lid) {
+                        x_p = mixer.forward(&x_p, &s_prev, pass_id)?;
+                    }
+                    if let Some(ref mapper) = self.mapper {
+                        x_p = mapper.map(x_p, lid)?;
+                    }
+                    let bias = rt.pass_bias_for(pass_id, rel_i)?;
+                    x_p = self.layers[lid].forward_with_bias(
+                        rel_i,
+                        x_p,
+                        &mut core_step,
+                        bias.as_ref(),
+                    )?;
+                }
+                s_prev = x_p;
+            }
+            x = s_prev;
+
+            // 3. Coda (`core_end..layers.len()`) on main cache.
+            for i in core_end..self.layers.len() {
+                if let Some(ref mapper) = self.mapper {
+                    x = mapper.map(x, i)?;
+                }
+                x = self.layers[i].forward(i, x, &mut step)?;
+                trace("layer", i, &x)?;
             }
         }
 
@@ -4635,6 +4949,221 @@ pub(crate) mod tests {
             max_diff(&b2_l1, &ref_p1_beta) < 1e-4,
             "Seq 1 active in mixed-rev batch diverged from isolated tenant/beta: {}",
             max_diff(&b2_l1, &ref_p1_beta)
+        );
+        Ok(())
+    }
+
+    /// End-to-end native Zen 7 universal recurrence (`zen7_loop`) verification:
+    /// 1. `num_loops == 1` with `zen7_loop` attached matches unlooped single-pass **bit-exact** (0.0 diff).
+    /// 2. `num_loops == 3` produces finite, non-divergent logits across prefill + autoregressive decode,
+    ///    keeps Pass-0 main KV/GDN cache lengths identical to single-pass (no cache duplication/corruption),
+    ///    and advances independent extra-pass Core caches cleanly.
+    #[test]
+    fn zen7_loop_single_pass_parity_and_multipass_isolated_caches() -> Result<()> {
+        use crate::models::zen7_loop::{Zen7LoopConfig, Zen7LoopRuntime};
+
+        let dev = Device::Cpu;
+        let cfg = tiny_config();
+        let text = cfg.text();
+        let n_layers = text.num_hidden_layers;
+        assert!(
+            n_layers >= 3,
+            "tiny_model needs >= 3 layers for prelude/core/coda"
+        );
+        let core_start = 1usize;
+        let core_end = n_layers - 1;
+        let mixer_layer = core_end - 1;
+
+        let loop_cfg = Zen7LoopConfig {
+            core_start,
+            core_end,
+            mixer_layers: vec![mixer_layer],
+            num_passes: 3,
+            ..Default::default()
+        };
+
+        let make_rt = |gate_scale: f32| -> Result<Zen7LoopRuntime> {
+            let mut m = std::collections::HashMap::new();
+            let hc = text.hc_count;
+            let d = text.hidden_size;
+            let sdim = hc * d;
+            let rank = 4usize;
+            m.insert(
+                "zen7_loop.open_channel.workspace_entry.norm_a.weight".to_string(),
+                Tensor::zeros((hc, d), DType::F32, &dev)?,
+            );
+            m.insert(
+                "zen7_loop.open_channel.workspace_entry.norm_s.weight".to_string(),
+                Tensor::zeros((hc, d), DType::F32, &dev)?,
+            );
+            let a_vals: Vec<f32> = (0..(2 * sdim * rank))
+                .map(|i| ((i % 13) as f32 - 6.0) * 0.02)
+                .collect();
+            let b_vals: Vec<f32> = (0..(rank * sdim))
+                .map(|i| ((i % 11) as f32 - 5.0) * 0.02)
+                .collect();
+            m.insert(
+                "zen7_loop.open_channel.workspace_entry.entry_a_t".to_string(),
+                Tensor::from_vec(a_vals, (2 * sdim, rank), &dev)?,
+            );
+            m.insert(
+                "zen7_loop.open_channel.workspace_entry.entry_b_t".to_string(),
+                Tensor::from_vec(b_vals, (rank, sdim), &dev)?,
+            );
+            for p in 1..=2usize {
+                m.insert(
+                    format!("zen7_loop.open_channel.pass.{p}.workspace_entry.gs_tanh"),
+                    Tensor::full(gate_scale * (p as f32), (hc, d), &dev)?,
+                );
+                let gm = Tensor::full(gate_scale * 0.5 * (p as f32), (hc, d), &dev)?;
+                m.insert(
+                    format!("zen7_loop.open_channel.pass.{p}.workspace_entry.gm"),
+                    gm.clone(),
+                );
+                m.insert(
+                    format!("zen7_loop.open_channel.pass.{p}.workspace_entry.gm_tanh"),
+                    gm,
+                );
+            }
+            m.insert(
+                format!("zen7_loop.open_channel.mixer.{mixer_layer}.norm.weight"),
+                Tensor::zeros((hc, d), DType::F32, &dev)?,
+            );
+            let ma: Vec<f32> = (0..(sdim * rank))
+                .map(|i| ((i % 7) as f32 - 3.0) * 0.03)
+                .collect();
+            let mb: Vec<f32> = (0..(rank * sdim))
+                .map(|i| ((i % 5) as f32 - 2.0) * 0.03)
+                .collect();
+            m.insert(
+                format!("zen7_loop.open_channel.mixer.{mixer_layer}.mix_a_t"),
+                Tensor::from_vec(ma, (sdim, rank), &dev)?,
+            );
+            m.insert(
+                format!("zen7_loop.open_channel.mixer.{mixer_layer}.mix_b_t"),
+                Tensor::from_vec(mb, (rank, sdim), &dev)?,
+            );
+            for p in 1..=2usize {
+                let g = Tensor::full(gate_scale * 0.25 * (p as f32), (hc, d), &dev)?;
+                let one = Tensor::ones((hc, d), DType::F32, &dev)?;
+                m.insert(
+                    format!("zen7_loop.open_channel.pass.{p}.mixer.{mixer_layer}.gamma"),
+                    g.clone(),
+                );
+                m.insert(
+                    format!("zen7_loop.open_channel.pass.{p}.mixer.{mixer_layer}.gamma_tanh"),
+                    g,
+                );
+                m.insert(
+                    format!("zen7_loop.open_channel.pass.{p}.mixer.{mixer_layer}.one_plus_dkappa"),
+                    one.clone(),
+                );
+                m.insert(
+                    format!(
+                        "zen7_loop.open_channel.pass.{p}.mixer.{mixer_layer}.one_plus_dkappa_tanh"
+                    ),
+                    one,
+                );
+            }
+            let pb_vals: Vec<f32> = (0..(2 * (core_end - core_start) * text.num_experts))
+                .map(|i| ((i % 9) as f32 - 4.0) * 0.08)
+                .collect();
+            m.insert(
+                "zen7_loop.pass_bias".to_string(),
+                Tensor::from_vec(pb_vals, (2, core_end - core_start, text.num_experts), &dev)?,
+            );
+            Zen7LoopRuntime::from_tensor_map(
+                &m,
+                loop_cfg.clone(),
+                hc,
+                d,
+                text.num_experts,
+                DType::F32,
+                &dev,
+            )
+        };
+
+        let run_seq = |model: &ModelWeights| -> Result<(Vec<f32>, Vec<usize>)> {
+            let toks: [u32; 5] = [1, 5, 9, 3, 7];
+            // 3-token prefill + two 1-token decode steps.
+            let mut last = Vec::new();
+            let mut at = 0usize;
+            for len in [3usize, 1, 1] {
+                let ids = Tensor::new(&toks[at..at + len], &dev)?.unsqueeze(0)?;
+                let prior = vec![toks[at.saturating_sub(2)..at].to_vec()];
+                let logits = model.forward(&ids, &prior, &[at], vec![(len - 1, 1)], None)?;
+                last = logits
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                at += len;
+            }
+            let kv_lens: Vec<usize> = model
+                .cache
+                .hybrid()
+                .caches
+                .iter()
+                .filter_map(|c| match c {
+                    HybridLayerCache::Attention(kv) => Some(kv.current_seq_len()),
+                    _ => None,
+                })
+                .collect();
+            Ok((last, kv_lens))
+        };
+
+        // 1. Baseline unlooped model (`num_loops == 1`).
+        let (base_model, _, _d0) = tiny_model(&dev, DType::F32)?;
+        assert!(!base_model.is_multi_pass());
+        let (base_logits, base_kv_lens) = run_seq(&base_model)?;
+        assert!(base_logits.iter().all(|v| v.is_finite()));
+
+        // 2. Attached `zen7_loop` with `num_loops == 1` -> MUST be bit-exact (0.0 diff).
+        let (mut p1_model, _, _d1) = tiny_model(&dev, DType::F32)?;
+        p1_model.attach_zen7_loop(make_rt(0.25)?, 1)?;
+        assert!(!p1_model.is_multi_pass());
+        let (p1_logits, p1_kv_lens) = run_seq(&p1_model)?;
+        assert_eq!(
+            p1_logits, base_logits,
+            "num_loops=1 must be bit-exact with single-pass"
+        );
+        assert_eq!(p1_kv_lens, base_kv_lens);
+
+        // 3. Attached `zen7_loop` with `num_loops == 3` -> finite, distinct logits, ZERO Pass-0 KV corruption.
+        let (mut p3_model, _, _d3) = tiny_model(&dev, DType::F32)?;
+        p3_model.attach_zen7_loop(make_rt(0.25)?, 3)?;
+        assert!(p3_model.is_multi_pass());
+        assert!(!p3_model.can_use_decode_graph(&[1]));
+        let (p3_logits, p3_kv_lens) = run_seq(&p3_model)?;
+        assert!(
+            p3_logits.iter().all(|v| v.is_finite()),
+            "multi-pass zen7_loop produced non-finite logits"
+        );
+        assert_eq!(
+            p3_kv_lens, base_kv_lens,
+            "extra recurrent passes must NEVER duplicate or corrupt Pass-0 main KV cache lengths"
+        );
+        assert_eq!(p3_model.loop_core_caches.len(), 2);
+        for (idx, c_lock) in p3_model.loop_core_caches.iter().enumerate() {
+            let guard = c_lock.lock().unwrap();
+            for layer_c in &guard.caches {
+                if let HybridLayerCache::Attention(kv) = layer_c {
+                    assert_eq!(
+                        kv.current_seq_len(),
+                        5,
+                        "extra pass {} core KV cache must hold exactly 5 tokens",
+                        idx + 1
+                    );
+                }
+            }
+        }
+        let max_delta = p3_logits
+            .iter()
+            .zip(&base_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_delta > 1e-4,
+            "multi-pass recurrence with active gates must refine logits (max_delta={max_delta})"
         );
         Ok(())
     }

@@ -364,7 +364,7 @@ impl Sha256Mini {
     }
 }
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct Nvfp4ExpertBankKey {
     device_key: String,
     dtype_tag: u8,
@@ -372,6 +372,40 @@ struct Nvfp4ExpertBankKey {
     n: usize,
     k: usize,
     digest: [u8; 32],
+}
+
+#[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
+fn fused_experts_registry(
+) -> &'static crate::resident_registry::ResidentRegistry<Nvfp4ExpertBankKey, Nvfp4FusedExperts> {
+    static REGISTRY: OnceLock<
+        crate::resident_registry::ResidentRegistry<Nvfp4ExpertBankKey, Nvfp4FusedExperts>,
+    > = OnceLock::new();
+    REGISTRY.get_or_init(crate::resident_registry::ResidentRegistry::new)
+}
+
+fn stacked_experts_registry(
+) -> &'static crate::resident_registry::ResidentRegistry<Nvfp4ExpertBankKey, NVFP4Layer> {
+    static REGISTRY: OnceLock<
+        crate::resident_registry::ResidentRegistry<Nvfp4ExpertBankKey, NVFP4Layer>,
+    > = OnceLock::new();
+    REGISTRY.get_or_init(crate::resident_registry::ResidentRegistry::new)
+}
+
+/// Snapshot runtime statistics for the canonical NVFP4 fused-expert resident registry.
+pub fn fused_experts_registry_stats() -> crate::resident_registry::RegistryStats {
+    #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
+    {
+        fused_experts_registry().stats()
+    }
+    #[cfg(not(all(feature = "cuda", has_nvfp4_cutlass_kernels)))]
+    {
+        crate::resident_registry::RegistryStats::default()
+    }
+}
+
+/// Snapshot runtime statistics for the canonical NVFP4 stacked-expert resident registry.
+pub fn stacked_experts_registry_stats() -> crate::resident_registry::RegistryStats {
+    stacked_experts_registry().stats()
 }
 
 fn dtype_tag(dt: DType) -> u8 {
@@ -520,13 +554,8 @@ impl Nvfp4FusedExperts {
 
             // Content-address the assembled expert bank BEFORE GPU upload & CUTLASS scale swizzle
             // so identical routed-expert layers across `zen7`, `zen7-coder`, `zen7-cyber` share
-            // ONE resident GPU bank via `Weak<Nvfp4FusedExperts>` (0 bytes extra VRAM).
-            use std::collections::HashMap;
-            use std::sync::Weak;
-            static FUSED_CACHE: OnceLock<
-                Mutex<HashMap<Nvfp4ExpertBankKey, Weak<Nvfp4FusedExperts>>>,
-            > = OnceLock::new();
-
+            // ONE resident GPU bank via the canonical single-flight `Weak<Nvfp4FusedExperts>`
+            // registry (0 bytes extra VRAM, zero TOCTOU double-upload race).
             let bank_bytes = w13_buf.len() + w13_sc_buf.len() + w2_buf.len() + w2_sc_buf.len();
             let mut hasher = Sha256Mini::new();
             hasher.update(&w13_buf);
@@ -547,66 +576,54 @@ impl Nvfp4FusedExperts {
                 digest: hasher.finalize(),
             };
 
-            let cache = FUSED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-            {
-                let mut guard = cache
-                    .lock()
-                    .expect("nvfp4 fused expert bank cache poisoned");
-                if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
-                    tracing::debug!(
-                        prefix = vb.prefix(),
-                        saved_mib = bank_bytes / (1024 * 1024),
-                        "NVFP4 fused expert bank dedup hit: reusing GPU weights"
-                    );
-                    return Ok(Some((existing, bank_bytes)));
-                }
-                guard.retain(|_, v| v.strong_count() > 0);
-            }
-
-            let w13 = Tensor::from_vec(w13_buf, (experts, 2 * inter, hidden / 2), &Device::Cpu)?
+            let (arc, hit) = fused_experts_registry().get_or_try_init(key, || {
+                let w13 =
+                    Tensor::from_vec(w13_buf, (experts, 2 * inter, hidden / 2), &Device::Cpu)?
+                        .to_device(&dev)?;
+                let w13_scale = Tensor::from_vec(
+                    w13_sc_buf,
+                    (experts, 2 * inter, hidden / NVFP4_BLOCK_SIZE),
+                    &Device::Cpu,
+                )?
                 .to_device(&dev)?;
-            let w13_scale = Tensor::from_vec(
-                w13_sc_buf,
-                (experts, 2 * inter, hidden / NVFP4_BLOCK_SIZE),
-                &Device::Cpu,
-            )?
-            .to_device(&dev)?;
-            let w2 = Tensor::from_vec(w2_buf, (experts, hidden, inter / 2), &Device::Cpu)?
+                let w2 = Tensor::from_vec(w2_buf, (experts, hidden, inter / 2), &Device::Cpu)?
+                    .to_device(&dev)?;
+                let w2_scale = Tensor::from_vec(
+                    w2_sc_buf,
+                    (experts, hidden, inter / NVFP4_BLOCK_SIZE),
+                    &Device::Cpu,
+                )?
                 .to_device(&dev)?;
-            let w2_scale = Tensor::from_vec(
-                w2_sc_buf,
-                (experts, hidden, inter / NVFP4_BLOCK_SIZE),
-                &Device::Cpu,
-            )?
-            .to_device(&dev)?;
-            let w13_global = Tensor::from_vec(g13, experts, &Device::Cpu)?;
-            let w13_input = Tensor::from_vec(i13, (experts, 2), &Device::Cpu)?;
-            let w2_global = Tensor::from_vec(g2, experts, &Device::Cpu)?;
-            let w2_input = Tensor::from_vec(i2, experts, &Device::Cpu)?;
+                let w13_global = Tensor::from_vec(g13, experts, &Device::Cpu)?;
+                let w13_input = Tensor::from_vec(i13, (experts, 2), &Device::Cpu)?;
+                let w2_global = Tensor::from_vec(g2, experts, &Device::Cpu)?;
+                let w2_input = Tensor::from_vec(i2, experts, &Device::Cpu)?;
 
-            let inner = crate::experts::nvfp4::Experts::new(
-                &w13,
-                &w13_scale,
-                &w13_global,
-                &w13_input,
-                &w2,
-                &w2_scale,
-                &w2_global,
-                &w2_input,
-            )?;
-            let backend = match cutlass::compiled_arch_name() {
-                "sm_120a" => "fused_moe_nvfp4_cutlass_sm120a",
-                _ => "fused_moe_nvfp4_cutlass_sm121a",
-            };
-            log_nvfp4_backend_once("moe", backend, Some(layout));
-            let arc = Arc::new(Self { inner });
-            let mut guard = cache
-                .lock()
-                .expect("nvfp4 fused expert bank cache poisoned");
-            if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
-                return Ok(Some((existing, bank_bytes)));
+                let inner = crate::experts::nvfp4::Experts::new(
+                    &w13,
+                    &w13_scale,
+                    &w13_global,
+                    &w13_input,
+                    &w2,
+                    &w2_scale,
+                    &w2_global,
+                    &w2_input,
+                )?;
+                let backend = match cutlass::compiled_arch_name() {
+                    "sm_120a" => "fused_moe_nvfp4_cutlass_sm120a",
+                    _ => "fused_moe_nvfp4_cutlass_sm121a",
+                };
+                log_nvfp4_backend_once("moe", backend, Some(layout));
+                Ok(Self { inner })
+            })?;
+            if hit {
+                tracing::debug!(
+                    prefix = vb.prefix(),
+                    saved_mib = bank_bytes / (1024 * 1024),
+                    "NVFP4 fused expert bank dedup hit: reusing GPU weights"
+                );
+                return Ok(Some((arc, bank_bytes)));
             }
-            guard.insert(key, Arc::downgrade(&arc));
             Ok(Some((arc, 0)))
         }
         #[cfg(not(all(feature = "cuda", has_nvfp4_cutlass_kernels)))]
@@ -1212,12 +1229,6 @@ impl NVFP4Layer {
         k: usize,
         dtype: DType,
     ) -> Result<(Arc<Self>, usize)> {
-        use std::collections::HashMap;
-        use std::sync::Weak;
-
-        static STACKED_CACHE: OnceLock<Mutex<HashMap<Nvfp4ExpertBankKey, Weak<NVFP4Layer>>>> =
-            OnceLock::new();
-
         let host = vb.clone().set_device(Device::Cpu);
         let dev = vb.device().clone();
         let layout = Nvfp4Layout::detect(&host.pp(0).pp(proj));
@@ -1291,40 +1302,25 @@ impl NVFP4Layer {
             digest: hasher.finalize(),
         };
 
-        let cache = STACKED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        {
-            let mut guard = cache
-                .lock()
-                .expect("nvfp4 stacked expert bank cache poisoned");
-            if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
-                return Ok((existing, bank_bytes));
-            }
-            guard.retain(|_, v| v.strong_count() > 0);
-        }
-
-        let q = Tensor::from_vec(q_buf, (experts, n, k / 2), &Device::Cpu)?.to_device(&dev)?;
-        let scale = Tensor::from_vec(sc_buf, (experts, n, k / NVFP4_BLOCK_SIZE), &Device::Cpu)?
-            .to_device(&dev)?;
-        let layer = Arc::new(Self {
-            weight: Weight::Stacked {
-                q,
-                scale,
-                global: Tensor::from_vec(global, experts, &dev)?,
-                alpha: Tensor::from_vec(alpha, experts, &dev)?,
-                gs: 1.0 / input_scale,
-                dtype,
-            },
-            bias: None,
-        });
-        log_nvfp4_backend_once("moe", layer.active_backend_name(), Some(layout));
-        let mut guard = cache
-            .lock()
-            .expect("nvfp4 stacked expert bank cache poisoned");
-        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
-            return Ok((existing, bank_bytes));
-        }
-        guard.insert(key, Arc::downgrade(&layer));
-        Ok((layer, 0))
+        let (layer, hit) = stacked_experts_registry().get_or_try_init(key, || {
+            let q = Tensor::from_vec(q_buf, (experts, n, k / 2), &Device::Cpu)?.to_device(&dev)?;
+            let scale = Tensor::from_vec(sc_buf, (experts, n, k / NVFP4_BLOCK_SIZE), &Device::Cpu)?
+                .to_device(&dev)?;
+            let layer = Self {
+                weight: Weight::Stacked {
+                    q,
+                    scale,
+                    global: Tensor::from_vec(global, experts, &dev)?,
+                    alpha: Tensor::from_vec(alpha, experts, &dev)?,
+                    gs: 1.0 / input_scale,
+                    dtype,
+                },
+                bias: None,
+            };
+            log_nvfp4_backend_once("moe", layer.active_backend_name(), Some(layout));
+            Ok(layer)
+        })?;
+        Ok((layer, if hit { bank_bytes } else { 0 }))
     }
 
     /// Load an NVFP4 linear layer from the VarBuilder (ModelOpt or `compressed-tensors`).

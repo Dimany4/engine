@@ -52,6 +52,12 @@ pub struct FormatOptions {
     #[arg(long, default_value_t = 1)]
     #[serde(default = "default_gqa")]
     pub gqa: usize,
+
+    /// Number of Zen 7 universal recurrence passes (`1` = single-pass bit-exact default;
+    /// `> 1` loads sibling `zen7_loop_weights.safetensors`, e.g. `--num-loops 3`).
+    #[arg(long = "num-loops", default_value_t = 1)]
+    #[serde(default = "default_num_loops")]
+    pub num_loops: usize,
 }
 
 /// Model format type
@@ -180,6 +186,10 @@ fn parse_dtype(s: &str) -> Result<ModelDType, String> {
 }
 
 fn default_gqa() -> usize {
+    1
+}
+
+fn default_num_loops() -> usize {
     1
 }
 

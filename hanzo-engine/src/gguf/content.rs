@@ -332,19 +332,8 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
         name: &str,
         device: &Device,
     ) -> Result<std::sync::Arc<QTensor>> {
-        use std::sync::{Arc, Mutex, OnceLock, Weak};
-
-        #[derive(Hash, PartialEq, Eq)]
-        struct SharedGgufKey {
-            file_id: (u64, u64),
-            fallback_path: Option<std::path::PathBuf>,
-            abs_offset: u64,
-            dtype: u32,
-            dims: Vec<usize>,
-            device_key: String,
-        }
-
-        static CACHE: OnceLock<Mutex<HashMap<SharedGgufKey, Weak<QTensor>>>> = OnceLock::new();
+        use crate::resident_registry::{gguf_tensors, SharedGgufKey};
+        use std::sync::Arc;
 
         let key = self.contents.iter().enumerate().find_map(|(i, c)| {
             let info = c.tensor_infos.get(name)?;
@@ -371,25 +360,15 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
         });
 
         if let Some(key) = key {
-            let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-            {
-                let mut guard = cache.lock().expect("shared GGUF tensor cache poisoned");
-                if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
-                    info!(
-                        tensor = name,
-                        device = ?device.location(),
-                        "GGUF shared tensor dedup hit: reusing already-loaded tensor across models"
-                    );
-                    return Ok(existing);
-                }
-                guard.retain(|_, v| v.strong_count() > 0);
+            let (loaded, hit) =
+                gguf_tensors().get_or_try_init(key, || self.tensor(name, device))?;
+            if hit {
+                info!(
+                    tensor = name,
+                    device = ?device.location(),
+                    "GGUF shared tensor dedup hit: reusing already-loaded tensor across models"
+                );
             }
-            let loaded = Arc::new(self.tensor(name, device)?);
-            let mut guard = cache.lock().expect("shared GGUF tensor cache poisoned");
-            if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
-                return Ok(existing);
-            }
-            guard.insert(key, Arc::downgrade(&loaded));
             return Ok(loaded);
         }
 

@@ -47,6 +47,11 @@ pub mod poi;
 pub mod poi_forward;
 pub mod poi_graph;
 pub mod poi_transcript;
+pub mod resident_registry;
+pub use models::zen7_loop::{
+    clear_zen7_num_loops_override, resolve_zen7_num_loops, set_zen7_num_loops_override,
+    Zen7LoopConfig, Zen7LoopRuntime,
+};
 mod video_input;
 mod vulkan;
 pub use model_loader::{
