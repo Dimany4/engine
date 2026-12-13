@@ -36,6 +36,7 @@ mod gptq;
 mod hqq;
 mod imatrix;
 mod lora;
+pub mod lowbit_residual;
 #[cfg(all(feature = "cuda", feature = "cutile"))]
 pub mod moe;
 mod mxfp4;
@@ -104,6 +105,10 @@ pub use imatrix::{CollectedImatrixData, ImatrixLayerStats};
 pub use lora::{
     clear_applied_loras, get_applied_loras, linear_no_bias_static_lora, push_applied_lora,
     LoraAdapter, LoraConfig, StaticLoraConfig, MULTI_LORA_DELIMITER,
+};
+pub use lowbit_residual::{
+    HadamardRotation, LowBitCompressionReport, LowBitResidualLinear, LowRankResidual,
+    SparseCsrResidual,
 };
 pub use mxfp4::MXFP4Layer;
 pub use nvfp4::NVFP4Layer;
