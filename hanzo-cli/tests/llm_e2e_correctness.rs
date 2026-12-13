@@ -186,6 +186,7 @@ async fn greedy_complete(
         truncate_sequence: false,
         files: None,
         cache_salt: None,
+        memory_namespaces: None,
     }));
 
     sender.send(req).await.expect("send request");

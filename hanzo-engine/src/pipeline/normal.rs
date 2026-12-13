@@ -1663,12 +1663,16 @@ impl Pipeline for NormalPipeline {
             memory_snapshots,
             memory_scopes,
         } = *inputs.downcast().expect("Downcast failed.");
-        let pinned_snapshot = memory_snapshots.first().and_then(|s| s.clone());
-        let memory_scope = memory_scopes
-            .first()
-            .cloned()
-            .unwrap_or_else(crate::memory::RequestMemoryScope::all);
-        let overlay_active = pinned_snapshot.as_ref().is_some_and(|s| s.is_active());
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        let overlay_active = memory_snapshots
+            .iter()
+            .any(|s| s.as_ref().is_some_and(|snap| snap.is_active()))
+            || self
+                .model
+                .memory_overlay_snapshot()
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.is_active());
         let metadata = self.get_metadata();
         let paged_attn_meta = match (&metadata.cache_engine, &paged_attn_meta) {
             (Some(cache_engine), Some(meta)) => Some((cache_engine, meta)),
@@ -1734,7 +1738,7 @@ impl Pipeline for NormalPipeline {
                     &flash_meta,
                 )
                 .with_prior(&prior)
-                .with_memory(pinned_snapshot, memory_scope);
+                .with_memory(&memory_snapshots, &memory_scopes);
                 self.model.forward(&input_ids, &mut ctx)?
             }
             true => self.model.xlora_forward(

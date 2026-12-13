@@ -97,6 +97,7 @@ pub fn parse_request(
         session_id: None,
         files: None,
         cache_salt: None,
+        memory_namespaces: None,
     }));
 
     Ok((request, oairequest.response_format))

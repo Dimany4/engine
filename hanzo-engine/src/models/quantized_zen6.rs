@@ -981,7 +981,8 @@ impl ModelWeights {
                 let sel = snap.select_banks(tokens, Some(ngram.head_width()?), scope, None, 0);
                 return ngram.embed_selected(prior, &ids, &self.device, Some(&sel));
             }
-            return ngram.embed_selected(prior, &ids, &self.device, None);
+            let empty = crate::memory::OverlaySelection::empty(Arc::clone(snap), tokens);
+            return ngram.embed_selected(prior, &ids, &self.device, Some(&empty));
         }
         ngram.embed(prior, &ids, &self.device)
     }
@@ -1185,8 +1186,8 @@ impl ModelWeights {
             context_lens,
             metadata,
             true,
-            &crate::memory::RequestMemoryScope::all(),
-            None,
+            &[],
+            &[],
         )
     }
 
@@ -1200,6 +1201,7 @@ impl ModelWeights {
         context_lens: Vec<(usize, usize)>,
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
     ) -> Result<Tensor> {
+        let all = [crate::memory::RequestMemoryScope::all()];
         self.forward_inner(
             input_ids,
             prior,
@@ -1208,8 +1210,8 @@ impl ModelWeights {
             context_lens,
             metadata,
             false,
-            &crate::memory::RequestMemoryScope::all(),
-            None,
+            &all,
+            &[],
         )
     }
 
@@ -1226,6 +1228,8 @@ impl ModelWeights {
         scope: &crate::memory::RequestMemoryScope,
         pinned_snapshot: Option<Arc<crate::memory::OverlaySnapshot>>,
     ) -> Result<Tensor> {
+        let scopes = [scope.clone()];
+        let snaps = [pinned_snapshot];
         self.forward_inner(
             input_ids,
             prior,
@@ -1234,8 +1238,34 @@ impl ModelWeights {
             context_lens,
             metadata,
             false,
-            scope,
-            pinned_snapshot,
+            &scopes,
+            &snaps,
+        )
+    }
+
+    /// Same as [`Self::forward`], isolating every sequence `b` in a continuous batch to its own
+    /// pinned [`crate::memory::OverlaySnapshot`] and authorized [`crate::memory::RequestMemoryScope`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_batch_memory(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        scopes: &[crate::memory::RequestMemoryScope],
+        pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+    ) -> Result<Tensor> {
+        self.forward_inner(
+            input_ids,
+            prior,
+            None,
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            false,
+            scopes,
+            pinned_snapshots,
         )
     }
 
@@ -1251,6 +1281,7 @@ impl ModelWeights {
         context_lens: Vec<(usize, usize)>,
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
     ) -> Result<Tensor> {
+        let all = [crate::memory::RequestMemoryScope::all()];
         self.forward_inner(
             input_ids,
             prior,
@@ -1259,8 +1290,8 @@ impl ModelWeights {
             context_lens,
             metadata,
             false,
-            &crate::memory::RequestMemoryScope::all(),
-            None,
+            &all,
+            &[],
         )
     }
 
@@ -1274,47 +1305,35 @@ impl ModelWeights {
         context_lens: Vec<(usize, usize)>,
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
         graph_decode: bool,
-        scope: &crate::memory::RequestMemoryScope,
-        pinned_snapshot: Option<Arc<crate::memory::OverlaySnapshot>>,
+        scopes: &[crate::memory::RequestMemoryScope],
+        pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
         let qprof = qwen4_prof::enabled() && seq_len == 1;
         let t_total = qwen4_prof::begin(qprof, &self.device)?;
         let e = self.tok_embeddings.forward(input_ids)?;
 
-        // Pin ONE immutable OverlaySnapshot and compute ONE shared OverlaySelection for this
-        // forward pass so sparse rows AND low-rank value_proj_delta share identical tenant
-        // authorization, top_k_banks, contextual MoDE gains, and MVCC revision.
-        let overlay_selection = if !graph_decode {
-            if let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() {
-                let snap_opt = match pinned_snapshot {
-                    Some(snap) => Some(snap),
-                    None if ngram.overlay().is_active() => Some(ngram.overlay().snapshot()?),
-                    None => None,
-                };
-                if let Some(snap) = snap_opt {
-                    if snap.is_active() {
-                        let hw = ngram.head_width()?;
-                        let h_ctx = if snap.has_contextual_gate {
-                            Some(&e)
-                        } else {
-                            None
-                        };
-                        Some(snap.select_banks_from_device_hidden(
-                            h_ctx,
-                            b_sz * seq_len,
-                            Some(hw),
-                            scope,
-                        )?)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+        // Resolve per-sequence `(pinned_snapshot, scope)` pairs into ONE shared OverlaySelection
+        // so sparse rows AND low-rank value_proj_delta share identical tenant authorization,
+        // top_k_banks, contextual MoDE gains, and MVCC revision per sequence, while explicitly
+        // pinned empty snapshots NEVER fall back to live mounted banks.
+        //
+        // For `graph_decode`, sparse rows were already staged externally and low-rank/contextual
+        // banks are excluded from graph capture; pin an explicit empty selection so live mounts
+        // after capture can never leak into `forward_with_selection`.
+        let overlay_selection = if graph_decode {
+            Some(crate::memory::OverlaySelection::empty_base(b_sz * seq_len))
+        } else if let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() {
+            let hw = ngram.head_width()?;
+            crate::memory::OverlaySelection::from_batch(
+                ngram.overlay(),
+                b_sz,
+                seq_len,
+                Some(hw),
+                Some(&e),
+                pinned_snapshots,
+                scopes,
+            )?
         } else {
             None
         };
@@ -1596,14 +1615,14 @@ impl crate::pipeline::NormalModel for ModelWeights {
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         let metadata = ctx.paged_metadata();
-        self.forward_with_scope(
+        self.forward_with_batch_memory(
             input_ids,
             ctx.prior(),
             ctx.seqlen_offsets(),
             ctx.context_lens_vec(),
             metadata,
-            ctx.memory_scope(),
-            ctx.memory_snapshot().cloned(),
+            ctx.memory_scopes(),
+            ctx.memory_snapshots(),
         )
     }
     fn memory_overlay_snapshot(
@@ -3821,9 +3840,11 @@ pub(crate) mod tests {
             let pos_ids = [prompt.len()];
             let flash = FlashParams::empty(false);
             let prior = vec![Vec::new()];
+            let snaps = [snap];
+            let scopes = [scope];
             let mut ctx = ModelForwardContext::new(&offsets, &ctx_lens, &pos_ids, None, &flash)
                 .with_prior(&prior)
-                .with_memory(snap, scope);
+                .with_memory(&snaps, &scopes);
             let logits = NormalModel::forward(&m, &ids, &mut ctx)?;
             logits.to_dtype(DType::F32)?.flatten_all()?.to_vec1()
         };
@@ -3871,6 +3892,315 @@ pub(crate) mod tests {
         let pinned_after_rollback =
             run_normal(Some(snap), RequestMemoryScope::namespaces(["tenant/nvfp4"]))?;
         assert_eq!(pinned_after_rollback, auth);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_memory_overlay_pinned_empty_snapshot_ignores_later_mounts() -> Result<()> {
+        use crate::memory::{
+            LowRankWeightDelta, MemoryBank, MoDEGate, RequestMemoryScope, RowQuant,
+        };
+        let bytes = gguf(61)?;
+        let m = model(&bytes)?;
+        let overlay = m.memory_overlay().expect("zen7 overlay");
+        let hw = m.ple_head_width()?;
+        let num_heads = m.ple_num_heads()?;
+        let hidden = m.tok_embeddings.embeddings().dim(1)?;
+        let e_dim = hw * num_heads;
+
+        let prompt = [3u32, 7, 12, 5];
+        let rows = m.ple_hash_rows(&[], &prompt)?;
+        let ids = Tensor::from_vec(prompt.to_vec(), (1, prompt.len()), &Device::Cpu)?;
+
+        // Capture baseline logits AND pin the rev-0 empty snapshot BEFORE any bank is mounted.
+        let snap_empty = m
+            .memory_overlay_snapshot()?
+            .expect("model exposes rev-0 empty snapshot");
+        assert_eq!(snap_empty.rev, 0);
+        assert!(!snap_empty.is_active());
+
+        m.reset_single_slot_cache()?;
+        let base_logits: Vec<f32> = m
+            .forward_with_scope(
+                &ids,
+                &[Vec::new()],
+                &[0],
+                vec![(prompt.len() - 1, 1)],
+                None,
+                &RequestMemoryScope::all(),
+                Some(Arc::clone(&snap_empty)),
+            )?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1()?;
+        let base_ngram: Vec<f32> = m
+            .embed_ngram_with_snapshot(
+                &[Vec::new()],
+                &ids,
+                Some(&snap_empty),
+                &RequestMemoryScope::all(),
+            )?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1()?;
+
+        // Now mount an active coupled bank (BOTH sparse rows AND low-rank value_proj_delta!).
+        let mut bank = MemoryBank::new(
+            "later-bank",
+            "public",
+            hw,
+            RowQuant::F32,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        for &r in &rows {
+            bank.insert_row(r, &vec![0.75f32; hw])?;
+        }
+        bank.value_proj_delta = Some(LowRankWeightDelta {
+            d_out: hidden,
+            d_in: e_dim,
+            rank: 2,
+            u: vec![0.25f32; hidden * 2],
+            v: vec![0.15f32; e_dim * 2],
+        });
+        overlay.mount(bank)?;
+
+        // Sanity: a new request (pinned to rev 1) sees the newly mounted bank.
+        let snap_r1 = m.memory_overlay_snapshot()?.expect("rev 1");
+        m.reset_single_slot_cache()?;
+        let active_logits: Vec<f32> = m
+            .forward_with_scope(
+                &ids,
+                &[Vec::new()],
+                &[0],
+                vec![(prompt.len() - 1, 1)],
+                None,
+                &RequestMemoryScope::all(),
+                Some(snap_r1),
+            )?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1()?;
+        assert_ne!(active_logits, base_logits);
+
+        // Defect #1 check: the request pinned to `snap_empty` (rev 0) MUST stay bit-exact with
+        // baseline on BOTH `forward_with_scope` AND `embed_ngram_with_snapshot` (never falling
+        // through to the newly mounted live overlay!).
+        m.reset_single_slot_cache()?;
+        let pinned_empty_logits: Vec<f32> = m
+            .forward_with_scope(
+                &ids,
+                &[Vec::new()],
+                &[0],
+                vec![(prompt.len() - 1, 1)],
+                None,
+                &RequestMemoryScope::all(),
+                Some(Arc::clone(&snap_empty)),
+            )?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1()?;
+        let pinned_empty_ngram: Vec<f32> = m
+            .embed_ngram_with_snapshot(
+                &[Vec::new()],
+                &ids,
+                Some(&snap_empty),
+                &RequestMemoryScope::all(),
+            )?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1()?;
+        assert_eq!(
+            pinned_empty_logits, base_logits,
+            "explicitly pinned empty snapshot must ignore later mounted rows & low-rank deltas"
+        );
+        assert_eq!(
+            pinned_empty_ngram, base_ngram,
+            "embed_ngram_with_snapshot with pinned empty snapshot must ignore later mounts"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_memory_overlay_mixed_batch_per_sequence_snapshot_and_scope_isolation() -> Result<()> {
+        use crate::memory::{
+            LowRankWeightDelta, MemoryBank, MoDEGate, RequestMemoryScope, RowQuant,
+        };
+        let bytes = gguf(67)?;
+        let m = model(&bytes)?;
+        let overlay = m.memory_overlay().expect("zen7 overlay");
+        let hw = m.ple_head_width()?;
+        let num_heads = m.ple_num_heads()?;
+        let hidden = m.tok_embeddings.embeddings().dim(1)?;
+        let e_dim = hw * num_heads;
+
+        let p0 = [2u32, 5, 9, 13];
+        let p1 = [4u32, 8, 11, 14];
+        let rows0 = m.ple_hash_rows(&[], &p0)?;
+        let rows1 = m.ple_hash_rows(&[], &p1)?;
+
+        let snap_empty = m.memory_overlay_snapshot()?.expect("rev 0");
+
+        // Mount bank_a in tenant/alpha (rev 1) with sparse rows + low-rank delta.
+        let mut bank_a = MemoryBank::new(
+            "bank_a",
+            "tenant/alpha",
+            hw,
+            RowQuant::F32,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        for &r in rows0.iter().chain(&rows1) {
+            bank_a.insert_row(r, &vec![0.5f32; hw])?;
+        }
+        bank_a.value_proj_delta = Some(LowRankWeightDelta {
+            d_out: hidden,
+            d_in: e_dim,
+            rank: 1,
+            u: vec![0.2f32; hidden],
+            v: vec![0.1f32; e_dim],
+        });
+        overlay.mount(bank_a)?;
+
+        // Mount bank_b in tenant/beta (rev 2) with opposite sign rows + low-rank delta.
+        let mut bank_b = MemoryBank::new(
+            "bank_b",
+            "tenant/beta",
+            hw,
+            RowQuant::F32,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        for &r in rows0.iter().chain(&rows1) {
+            bank_b.insert_row(r, &vec![-0.7f32; hw])?;
+        }
+        bank_b.value_proj_delta = Some(LowRankWeightDelta {
+            d_out: hidden,
+            d_in: e_dim,
+            rank: 1,
+            u: vec![-0.3f32; hidden],
+            v: vec![0.15f32; e_dim],
+        });
+        overlay.mount(bank_b)?;
+        let snap_r2 = m.memory_overlay_snapshot()?.expect("rev 2");
+
+        // Helper: run a single sequence isolated in its own slot.
+        let run_single = |prompt: &[u32],
+                          snap: Arc<crate::memory::OverlaySnapshot>,
+                          scope: RequestMemoryScope|
+         -> Result<Vec<f32>> {
+            m.reset_single_slot_cache()?;
+            let ids = Tensor::from_vec(prompt.to_vec(), (1, prompt.len()), &Device::Cpu)?;
+            m.forward_with_scope(
+                &ids,
+                &[Vec::new()],
+                &[0],
+                vec![(prompt.len() - 1, 1)],
+                None,
+                &scope,
+                Some(snap),
+            )?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1()
+        };
+
+        let ref_p0_alpha = run_single(
+            &p0,
+            Arc::clone(&snap_r2),
+            RequestMemoryScope::namespaces(["tenant/alpha"]),
+        )?;
+        let ref_p1_beta = run_single(
+            &p1,
+            Arc::clone(&snap_r2),
+            RequestMemoryScope::namespaces(["tenant/beta"]),
+        )?;
+        let ref_p1_alpha = run_single(
+            &p1,
+            Arc::clone(&snap_r2),
+            RequestMemoryScope::namespaces(["tenant/alpha"]),
+        )?;
+        let ref_p0_empty = run_single(&p0, Arc::clone(&snap_empty), RequestMemoryScope::all())?;
+        assert_ne!(ref_p1_beta, ref_p1_alpha);
+        assert_ne!(ref_p0_alpha, ref_p0_empty);
+
+        // Helper: run a batch of 2 sequences with per-sequence snapshots and scopes.
+        let run_batch2 = |snaps: [Option<Arc<crate::memory::OverlaySnapshot>>; 2],
+                          scopes: [RequestMemoryScope; 2]|
+         -> Result<(Vec<f32>, Vec<f32>)> {
+            {
+                let mut cache = m.cache.hybrid();
+                cache.reset();
+                let s0 = cache.allocate_seq().expect("slot 0") as u32;
+                let s1 = cache.allocate_seq().expect("slot 1") as u32;
+                cache.set_state_indices(Some(Tensor::new(&[s0, s1], &Device::Cpu)?));
+                cache.set_state_indices_host(Some(vec![s0, s1]));
+            }
+            let mut flat = Vec::with_capacity(p0.len() + p1.len());
+            flat.extend_from_slice(&p0);
+            flat.extend_from_slice(&p1);
+            let ids = Tensor::from_vec(flat, (2, p0.len()), &Device::Cpu)?;
+            let logits = m
+                .forward_with_batch_memory(
+                    &ids,
+                    &[Vec::new(), Vec::new()],
+                    &[0, 0],
+                    vec![(p0.len() - 1, 1), (p1.len() - 1, 1)],
+                    None,
+                    &scopes,
+                    &snaps,
+                )?
+                .to_dtype(DType::F32)?;
+            let l0: Vec<f32> = logits.narrow(0, 0, 1)?.flatten_all()?.to_vec1()?;
+            let l1: Vec<f32> = logits.narrow(0, 1, 1)?.flatten_all()?.to_vec1()?;
+            Ok((l0, l1))
+        };
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+
+        // Case 1: Mixed-tenant batch (Seq 0 = tenant/alpha, Seq 1 = tenant/beta).
+        let (b1_l0, b1_l1) = run_batch2(
+            [Some(Arc::clone(&snap_r2)), Some(Arc::clone(&snap_r2))],
+            [
+                RequestMemoryScope::namespaces(["tenant/alpha"]),
+                RequestMemoryScope::namespaces(["tenant/beta"]),
+            ],
+        )?;
+        assert!(
+            max_diff(&b1_l0, &ref_p0_alpha) < 1e-4,
+            "Seq 0 in mixed-tenant batch diverged from isolated tenant/alpha: {}",
+            max_diff(&b1_l0, &ref_p0_alpha)
+        );
+        assert!(
+            max_diff(&b1_l1, &ref_p1_beta) < 1e-4,
+            "Seq 1 in mixed-tenant batch diverged from isolated tenant/beta: {}",
+            max_diff(&b1_l1, &ref_p1_beta)
+        );
+        assert!(
+            max_diff(&b1_l1, &ref_p1_alpha) > 1e-3,
+            "Seq 1 must NOT collapse onto Seq 0's tenant/alpha scope!"
+        );
+
+        // Case 2: Mixed-revision batch (Seq 0 = pinned empty rev 0, Seq 1 = rev 2 tenant/beta).
+        let (b2_l0, b2_l1) = run_batch2(
+            [Some(Arc::clone(&snap_empty)), Some(Arc::clone(&snap_r2))],
+            [
+                RequestMemoryScope::all(),
+                RequestMemoryScope::namespaces(["tenant/beta"]),
+            ],
+        )?;
+        assert!(
+            max_diff(&b2_l0, &ref_p0_empty) < 1e-4,
+            "Seq 0 pinned empty in mixed-rev batch diverged from baseline: {}",
+            max_diff(&b2_l0, &ref_p0_empty)
+        );
+        assert!(
+            max_diff(&b2_l1, &ref_p1_beta) < 1e-4,
+            "Seq 1 active in mixed-rev batch diverged from isolated tenant/beta: {}",
+            max_diff(&b2_l1, &ref_p1_beta)
+        );
         Ok(())
     }
 }

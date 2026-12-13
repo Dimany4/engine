@@ -346,6 +346,7 @@ async fn text_interactive_mode(hanzo: Arc<Hanzo>, do_search: bool, enable_thinki
             truncate_sequence: false,
             files: None,
             cache_salt: None,
+            memory_namespaces: None,
         }));
         sender.send(req).await.unwrap();
         let start_ttft = Instant::now();
@@ -720,6 +721,7 @@ async fn multimodal_interactive_mode(
             truncate_sequence: false,
             files: None,
             cache_salt: None,
+            memory_namespaces: None,
         }));
         sender.send(req).await.unwrap();
         let start_ttft = Instant::now();
@@ -918,6 +920,7 @@ async fn diffusion_interactive_mode(hanzo: Arc<Hanzo>, do_search: bool) {
             truncate_sequence: false,
             files: None,
             cache_salt: None,
+            memory_namespaces: None,
         }));
 
         let start = Instant::now();
@@ -1018,6 +1021,7 @@ async fn speech_interactive_mode(hanzo: Arc<Hanzo>, do_search: bool) {
             truncate_sequence: false,
             files: None,
             cache_salt: None,
+            memory_namespaces: None,
         }));
 
         let start = Instant::now();

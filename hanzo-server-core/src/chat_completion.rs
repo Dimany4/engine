@@ -1169,6 +1169,7 @@ pub async fn parse_request(
             model_id,
             truncate_sequence: oairequest.truncate_sequence.unwrap_or(false),
             cache_salt: None,
+            memory_namespaces: None,
         })),
         is_streaming,
     ))
@@ -1253,7 +1254,7 @@ pub async fn chatcompletions(
         Some(oairequest.model.clone())
     };
 
-    let salt = crate::tenant::cache_salt(&headers, oairequest.cache_salt.take());
+    let requested_salt = oairequest.cache_salt.take();
     // tool_dispatch_url is server-level only (not settable per-request via HTTP API) for security
     let (mut request, is_streaming) = match parse_request(
         oairequest,
@@ -1269,7 +1270,7 @@ pub async fn chatcompletions(
         Ok(x) => x,
         Err(e) => return handle_request_error(state, e),
     };
-    crate::tenant::partition(&mut request, salt);
+    crate::tenant::partition_for_headers(&mut request, &headers, requested_salt);
 
     if let Err(e) = send_request_with_model(&state, request, model_id.as_deref()).await {
         return handle_error(state, e.into());

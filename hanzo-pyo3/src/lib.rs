@@ -1335,6 +1335,7 @@ impl Runner {
                     .clone()
                     .map(|fs| fs.into_iter().map(Into::into).collect()),
                 cache_salt: None,
+                memory_namespaces: None,
             }));
 
             let is_streaming = request.stream;
@@ -1425,6 +1426,7 @@ impl Runner {
                         session_id: None,
                         files: None,
                         cache_salt: None,
+                        memory_namespaces: None,
                     }));
 
                     sender
@@ -1554,6 +1556,7 @@ impl Runner {
                 session_id: None,
                 files: None,
                 cache_salt: None,
+                memory_namespaces: None,
             }));
 
             let debug_repr = format!("{request:?}");
@@ -1623,6 +1626,7 @@ impl Runner {
             session_id: None,
             files: None,
             cache_salt: None,
+            memory_namespaces: None,
         }));
 
         let runner = self.runner.clone();
@@ -1684,6 +1688,7 @@ impl Runner {
             session_id: None,
             files: None,
             cache_salt: None,
+            memory_namespaces: None,
         }));
 
         let runner = self.runner.clone();
@@ -2240,6 +2245,7 @@ impl Runner {
                     .clone()
                     .map(|fs| fs.into_iter().map(Into::into).collect()),
                 cache_salt: None,
+                memory_namespaces: None,
             }));
 
             let is_streaming = request.stream;
@@ -2357,6 +2363,7 @@ impl Runner {
                 session_id: None,
                 files: None,
                 cache_salt: None,
+                memory_namespaces: None,
             }));
 
             let debug_repr = format!("{request:?}");

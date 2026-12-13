@@ -1698,7 +1698,7 @@ pub async fn messages(
         Ok(x) => x,
         Err(e) => return anthropic_api_error(ApiError::from_request(&e)),
     };
-    crate::tenant::partition(&mut request, crate::tenant::cache_salt(&headers, None));
+    crate::tenant::partition_for_headers(&mut request, &headers, None);
 
     if let Err(e) = send_request_with_model(&state, request, model_id.as_deref()).await {
         return anthropic_error(
