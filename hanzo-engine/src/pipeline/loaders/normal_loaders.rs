@@ -92,6 +92,13 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn model_config(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
         Arc::new(self.config().clone())
     }
+    /// Capture an immutable request-pinned snapshot of this model's active programmable memory
+    /// overlay (if any), matching `GGUFPipeline` for safetensors / NVFP4 Zen6/Zen7 checkpoints.
+    fn memory_overlay_snapshot(
+        &self,
+    ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
+        Ok(None)
+    }
 }
 
 /// Metadata for loading a model with ISQ or device mapping.

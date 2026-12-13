@@ -359,6 +359,10 @@ pub(crate) struct ModelForwardContext<'a> {
     /// The tokens before each sequence's chunk that an n-gram embedding hashes with its first
     /// tokens (`ModelInputs::prior`); empty for models that need none.
     prior: &'a [Vec<u32>],
+    /// Optional request-pinned Zen7 programmable memory overlay snapshot.
+    memory_snapshot: Option<Arc<crate::memory::OverlaySnapshot>>,
+    /// Authorized tenant namespace scope for programmable memory banks.
+    memory_scope: crate::memory::RequestMemoryScope,
 }
 
 #[allow(dead_code)]
@@ -378,6 +382,8 @@ impl<'a> ModelForwardContext<'a> {
             position_ids,
             flash_params,
             prior: &[],
+            memory_snapshot: None,
+            memory_scope: crate::memory::RequestMemoryScope::all(),
         }
     }
 
@@ -396,6 +402,8 @@ impl<'a> ModelForwardContext<'a> {
             position_ids,
             flash_params,
             prior: &[],
+            memory_snapshot: None,
+            memory_scope: crate::memory::RequestMemoryScope::all(),
         }
     }
 
@@ -404,8 +412,29 @@ impl<'a> ModelForwardContext<'a> {
         Self { prior, ..self }
     }
 
+    /// The same context pinned to a request's immutable memory overlay snapshot and tenant scope.
+    pub(crate) fn with_memory(
+        self,
+        memory_snapshot: Option<Arc<crate::memory::OverlaySnapshot>>,
+        memory_scope: crate::memory::RequestMemoryScope,
+    ) -> Self {
+        Self {
+            memory_snapshot,
+            memory_scope,
+            ..self
+        }
+    }
+
     pub(crate) fn prior(&self) -> &[Vec<u32>] {
         self.prior
+    }
+
+    pub(crate) fn memory_snapshot(&self) -> Option<&Arc<crate::memory::OverlaySnapshot>> {
+        self.memory_snapshot.as_ref()
+    }
+
+    pub(crate) fn memory_scope(&self) -> &crate::memory::RequestMemoryScope {
+        &self.memory_scope
     }
 
     pub(crate) fn cache(&self) -> &ForwardCache<'a> {

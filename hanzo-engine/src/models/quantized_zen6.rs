@@ -1596,13 +1596,20 @@ impl crate::pipeline::NormalModel for ModelWeights {
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         let metadata = ctx.paged_metadata();
-        self.forward(
+        self.forward_with_scope(
             input_ids,
             ctx.prior(),
             ctx.seqlen_offsets(),
             ctx.context_lens_vec(),
             metadata,
+            ctx.memory_scope(),
+            ctx.memory_snapshot().cloned(),
         )
+    }
+    fn memory_overlay_snapshot(
+        &self,
+    ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
+        ModelWeights::memory_overlay_snapshot(self)
     }
     fn xlora_forward(
         &self,
@@ -3788,6 +3795,82 @@ pub(crate) mod tests {
         overlay.rollback_to(0)?;
         let restored_cue = eval_logits(&cue_prompt, &RequestMemoryScope::all())?;
         assert_eq!(restored_cue, base_cue);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_memory_overlay_normal_model_context_snapshot_and_scope_parity() -> Result<()> {
+        use crate::memory::{MemoryBank, MoDEGate, RequestMemoryScope, RowQuant};
+        use crate::pipeline::{
+            text_models_inputs_processor::FlashParams, ModelForwardContext, NormalModel,
+        };
+        let bytes = gguf(53)?;
+        let m = model(&bytes)?;
+        let overlay = m.memory_overlay().expect("zen6 overlay");
+        let hw = m.ple_head_width()?;
+
+        let prompt = [2u32, 9, 4, 11];
+        let rows = m.ple_hash_rows(&[], &prompt)?;
+        let run_normal = |snap: Option<Arc<crate::memory::OverlaySnapshot>>,
+                          scope: RequestMemoryScope|
+         -> Result<Vec<f32>> {
+            m.cache.hybrid().reset();
+            let ids = Tensor::from_vec(prompt.to_vec(), (1, prompt.len()), &Device::Cpu)?;
+            let offsets = [0usize];
+            let ctx_lens = [(prompt.len() - 1, 1)];
+            let pos_ids = [prompt.len()];
+            let flash = FlashParams::empty(false);
+            let prior = vec![Vec::new()];
+            let mut ctx = ModelForwardContext::new(&offsets, &ctx_lens, &pos_ids, None, &flash)
+                .with_prior(&prior)
+                .with_memory(snap, scope);
+            let logits = NormalModel::forward(&m, &ids, &mut ctx)?;
+            logits.to_dtype(DType::F32)?.flatten_all()?.to_vec1()
+        };
+
+        let base = run_normal(None, RequestMemoryScope::all())?;
+
+        let mut bank = MemoryBank::new(
+            "nvfp4-bank",
+            "tenant/nvfp4",
+            hw,
+            RowQuant::Int8,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        for &r in &rows {
+            bank.insert_row(r, &vec![0.6f32; hw])?;
+        }
+        overlay.mount(bank)?;
+
+        let snap = NormalModel::memory_overlay_snapshot(&m)?
+            .expect("NormalModel must expose active overlay snapshot");
+        assert_eq!(snap.rev, 1);
+        assert!(snap
+            .cache_salt_tag(&RequestMemoryScope::namespaces(["tenant/nvfp4"]))
+            .is_some());
+        assert!(snap
+            .cache_salt_tag(&RequestMemoryScope::namespaces(["tenant/other"]))
+            .is_none());
+
+        let auth = run_normal(
+            Some(Arc::clone(&snap)),
+            RequestMemoryScope::namespaces(["tenant/nvfp4"]),
+        )?;
+        let unauth = run_normal(
+            Some(Arc::clone(&snap)),
+            RequestMemoryScope::namespaces(["tenant/other"]),
+        )?;
+        assert_ne!(auth, base, "authorized NormalModel request must see bank");
+        assert_eq!(
+            unauth, base,
+            "unauthorized NormalModel request must receive bit-exact base logits"
+        );
+
+        // Concurrent rollback_to(0) must not alter an in-flight request's pinned snapshot!
+        overlay.rollback_to(0)?;
+        let pinned_after_rollback =
+            run_normal(Some(snap), RequestMemoryScope::namespaces(["tenant/nvfp4"]))?;
+        assert_eq!(pinned_after_rollback, auth);
         Ok(())
     }
 }
