@@ -19,6 +19,11 @@ pub use crate::models::ngram::ModeServingSession;
 pub use crate::models::quantized_zen6::ModelWeights as Zen7ModelWeights;
 #[allow(unused_imports)]
 pub(crate) use crate::models::zen6::{Config as Zen7Config, TextConfig as Zen7TextConfig};
+pub use crate::models::zen7_adapters::{
+    compute_canonical_base_sha256, read_adapter_parent_base_sha256, AdapterLineageError,
+    AdapterPin, LazyAdapterPool, LoadedSwitchLinearAdapter, SwitchLinearAdapterRegistry,
+    SwitchLinearAdapterSpec, SwitchLinearExpertDelta, SwitchLinearProjection,
+};
 pub use hanzo_ml::ple_ngram::{
     Int4Group64Row, ModeBankRegistry, ModeMemoryBank, ModeNamespace, ModeVerificationReport,
     SparseMemoryOverlay, QWEN4_THREE_GRAM_ROW_START,
@@ -123,7 +128,6 @@ impl Zen7ModelResolution {
         let norm = lower
             .rsplit_once('/')
             .map_or(lower.as_str(), |(_, tail)| tail);
-
         let (stem_after_fmt, format) = strip_execution_format_suffix(norm);
         let canonical_stem = strip_size_suffix(stem_after_fmt);
 

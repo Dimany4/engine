@@ -65,4 +65,5 @@ pub(crate) mod starcoder2;
 pub mod zen5;
 pub(crate) mod zen6;
 pub mod zen7;
+pub mod zen7_adapters;
 pub mod zen_family;
