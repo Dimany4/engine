@@ -785,7 +785,7 @@ impl FusedMoe {
             hanzo_quant::linear_no_bias(i, o, q, vb.pp(name))
         };
         let load_nvfp4_banks = |experts: &hanzo_quant::ShardedVarBuilder| -> Result<Banks> {
-            if allow_fused_nvfp4 {
+            if allow_fused_nvfp4 && !hanzo_quant::projection::training() {
                 if let Some((fused, saved_bytes)) =
                     hanzo_quant::Nvfp4FusedExperts::try_load_shared(experts, e, h, ff, dtype)?
                 {
@@ -807,10 +807,14 @@ impl FusedMoe {
                     let _ = saved_bytes;
                     Ok(layer)
                 };
+            let mlp = vb.prefix();
+            let held = |proj: &str, layer: Arc<dyn QuantMethod>, i: usize, o: usize| {
+                hanzo_quant::projection::wrap(&format!("{mlp}.switch_mlp.{proj}"), i, o, layer)
+            };
             Ok(Banks::Quant([
-                bank("gate_proj", &["up_proj"], ff, h)?,
-                bank("up_proj", &["gate_proj"], ff, h)?,
-                bank("down_proj", &[], h, ff)?,
+                held("gate_proj", bank("gate_proj", &["up_proj"], ff, h)?, h, ff),
+                held("up_proj", bank("up_proj", &["gate_proj"], ff, h)?, h, ff),
+                held("down_proj", bank("down_proj", &[], h, ff)?, ff, h),
             ]))
         };
         let banks = if let Some(q) = quant
@@ -864,13 +868,14 @@ impl FusedMoe {
                     Default::default(),
                     DType::F32,
                 )?;
-                hanzo_quant::blockwise_fp8_act(
+                let layer = hanzo_quant::blockwise_fp8_act(
                     w,
                     sc,
                     vec![128, 128],
                     dtype,
                     hanzo_quant::quantize::Fp8Mode::Eager,
-                )
+                )?;
+                Ok(hanzo_quant::projection::wrap(&p.prefix(), i, o, layer))
             } else {
                 lin(i, o, quant, name)
             }
@@ -1841,6 +1846,8 @@ pub(crate) struct GatedFullAttention {
     v_had: Option<Arc<DeviceHadamard>>,
     o_had: Option<Arc<DeviceHadamard>>,
     presigned_input: bool,
+    /// Built for training: attends over this forward's own keys and writes no cache.
+    stateless: bool,
 }
 
 impl GatedFullAttention {
@@ -1917,7 +1924,12 @@ impl GatedFullAttention {
             v_had: None,
             o_had: None,
             presigned_input: false,
+            stateless: hanzo_quant::projection::training(),
         })
+    }
+
+    pub(crate) fn stateless(&self) -> bool {
+        self.stateless
     }
 
     /// Attend with the QSA kernel's math (zen6's attention in both formats).
@@ -2010,6 +2022,7 @@ impl GatedFullAttention {
             v_had: None,
             o_had: None,
             presigned_input: false,
+            stateless: false,
         })
     }
 
@@ -2253,7 +2266,11 @@ impl GatedFullAttention {
                 )?
             }
             (None, _) if self.qsa => {
-                let (k, v) = kv_cache.append(k, v)?;
+                let (k, v) = if self.stateless {
+                    (k.clone(), v.clone())
+                } else {
+                    kv_cache.append(k, v)?
+                };
                 // On Metal, use native Metal SDPA (sdpa_vector / steel_attention with native GQA
                 // and head_dim=256) instead of eager F32 expansion in `qsa::attend`.
                 if q.device().is_metal() {

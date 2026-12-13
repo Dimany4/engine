@@ -1,12 +1,15 @@
 //! LoRA over Zen 7's serving projections: a `QuantMethod` wrapper with a frozen quantized base.
 //! Dense: A [r,in], B [out,r]. Switch (routed experts): A [E,r,in], B [E,out,r]. delta = scale * (x A^T) B^T.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
 
 use hanzo_ml::{CpuStorage, CustomOp1, DType, Device, Layout, Result, Shape, Tensor, Var};
+use hanzo_quant::projection::{self, Hook};
 use hanzo_quant::{IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedSerde};
 use serde_json::json;
 
@@ -138,7 +141,7 @@ fn by_expert(ids: &Tensor) -> Result<Vec<(usize, Tensor)>> {
 #[derive(Debug)]
 pub struct LoraQuant {
     base: Arc<dyn QuantMethod>,
-    factors: Factors,
+    factors: Option<Factors>,
     scale: f64,
 }
 
@@ -146,15 +149,24 @@ impl LoraQuant {
     pub fn new(base: Arc<dyn QuantMethod>, factors: Factors, scale: f64) -> Arc<dyn QuantMethod> {
         Arc::new(Self {
             base,
-            factors,
+            factors: Some(factors),
             scale,
         })
     }
 
+    /// A frozen base that passes its input gradient through, with no factors.
+    pub fn frozen(base: Arc<dyn QuantMethod>) -> Arc<dyn QuantMethod> {
+        Arc::new(Self {
+            base,
+            factors: None,
+            scale: 0.0,
+        })
+    }
+
     /// scale * (x A^T) B^T, dense shape.
-    fn delta(&self, x: &Tensor) -> Result<Tensor> {
-        let a = self.factors.a.as_tensor().to_dtype(x.dtype())?;
-        let b = self.factors.b.as_tensor().to_dtype(x.dtype())?;
+    fn delta(&self, f: &Factors, x: &Tensor) -> Result<Tensor> {
+        let a = f.a.as_tensor().to_dtype(x.dtype())?;
+        let b = f.b.as_tensor().to_dtype(x.dtype())?;
         x.broadcast_matmul(&a.t()?)?.broadcast_matmul(&b.t()?)? * self.scale
     }
 }
@@ -172,12 +184,14 @@ impl QuantMethod for LoraQuant {
 
     fn dequantize_w(&self) -> Result<Tensor> {
         let w = self.base.dequantize_w()?;
-        let merged = merged_delta(&self.factors, self.scale)?.to_dtype(w.dtype())?;
-        w + merged
+        match &self.factors {
+            Some(f) => w.clone() + merged_delta(f, self.scale)?.to_dtype(w.dtype())?,
+            None => Ok(w),
+        }
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        if self.factors.experts().is_some() {
+        if self.factors.as_ref().is_some_and(|f| f.experts().is_some()) {
             hanzo_ml::bail!("a switch LoRA runs through gather_forward");
         }
         let y = if x.track_op() {
@@ -186,7 +200,10 @@ impl QuantMethod for LoraQuant {
         } else {
             self.base.forward(x)?
         };
-        y + self.delta(x)?
+        match &self.factors {
+            Some(f) => y + self.delta(f, x)?,
+            None => Ok(y),
+        }
     }
 
     fn forward_raw(&self, x: &Tensor) -> Result<Tensor> {
@@ -194,9 +211,9 @@ impl QuantMethod for LoraQuant {
     }
 
     fn gather_forward(&self, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
-        let Some(_) = self.factors.experts() else {
+        if self.factors.as_ref().is_some_and(|f| f.experts().is_none()) {
             hanzo_ml::bail!("a dense LoRA runs through forward");
-        };
+        }
         let y = if x.track_op() {
             let y = self.base.gather_forward(&x.detach(), ids)?;
             let bwd = GatherBwd {
@@ -207,6 +224,9 @@ impl QuantMethod for LoraQuant {
         } else {
             self.base.gather_forward(x, ids)?
         };
+        let Some(f) = &self.factors else {
+            return Ok(y);
+        };
         let (t, k) = ids.dims2()?;
         let in_dim = x.dim(2)?;
         let out_dim = y.dim(2)?;
@@ -214,8 +234,8 @@ impl QuantMethod for LoraQuant {
             .broadcast_as((t, k, in_dim))?
             .contiguous()?
             .reshape((t * k, in_dim))?;
-        let a = self.factors.a.as_tensor().to_dtype(x.dtype())?;
-        let b = self.factors.b.as_tensor().to_dtype(x.dtype())?;
+        let a = f.a.as_tensor().to_dtype(x.dtype())?;
+        let b = f.b.as_tensor().to_dtype(x.dtype())?;
         let mut delta = Tensor::zeros((t * k, out_dim), x.dtype(), x.device())?;
         for (e, pos) in by_expert(ids)? {
             let rows = xs.index_select(&pos, 0)?;
@@ -268,8 +288,70 @@ pub fn merge_weight(w: &Tensor, f: &Factors, scale: f64) -> Result<Tensor> {
     (w.to_dtype(DType::F32)? + delta)?.to_dtype(w.dtype())
 }
 
+/// Builds the hook a model load runs under so its projections come out trainable.
+pub struct Training {
+    spec: LoraSpec,
+    experts: usize,
+    device: Device,
+    modules: Rc<RefCell<BTreeMap<String, Factors>>>,
+}
+
+impl Training {
+    pub fn new(spec: LoraSpec, experts: usize, device: Device) -> Self {
+        Self {
+            spec,
+            experts,
+            device,
+            modules: Rc::default(),
+        }
+    }
+
+    /// Runs `load` with every projection wrapped: adapted ones get factors, the rest pass gradients.
+    pub fn load<R>(&self, load: impl FnOnce() -> R) -> R {
+        let (spec, experts, device) = (self.spec.clone(), self.experts, self.device.clone());
+        let modules = self.modules.clone();
+        let hook: Hook = Rc::new(move |prefix, in_dim, out_dim, base| {
+            let adapted = prefix.split_once("layers.").and_then(|(_, rest)| {
+                let (l, module) = rest.split_once('.')?;
+                let l: usize = l.parse().ok()?;
+                let switch = module.starts_with("mlp.switch_mlp.");
+                let on = spec.covers(l)
+                    && ((spec.attention && module.starts_with("self_attn.") && module.ends_with("_proj"))
+                        || (spec.shared && module.starts_with("mlp.shared_expert."))
+                        || (spec.routed && switch));
+                on.then(|| (format!("layers.{l}.{module}"), switch))
+            });
+            match adapted {
+                Some((key, switch)) => {
+                    let f = Factors::init(
+                        switch.then_some(experts),
+                        spec.rank,
+                        in_dim,
+                        out_dim,
+                        &device,
+                    )
+                    .expect("LoRA factors allocate");
+                    let first = modules.borrow_mut().insert(key.clone(), f.clone());
+                    assert!(first.is_none(), "{key} was built twice under one training scope");
+                    LoraQuant::new(base, f, spec.scale())
+                }
+                None if base.unquant_weight_bias().is_some() => base,
+                None => LoraQuant::frozen(base),
+            }
+        });
+        projection::scope(hook, load)
+    }
+
+    pub fn adapter(&self) -> Adapter {
+        Adapter {
+            spec: self.spec.clone(),
+            modules: self.modules.borrow().clone(),
+        }
+    }
+}
+
 /// Trained modules keyed `layers.{L}.{module}`, e.g. `layers.24.mlp.switch_mlp.down_proj`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Adapter {
     pub spec: LoraSpec,
     pub modules: BTreeMap<String, Factors>,

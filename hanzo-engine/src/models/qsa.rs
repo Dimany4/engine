@@ -1237,6 +1237,7 @@ pub(crate) fn forward(
             let rows = |t: &Tensor| t.reshape((b_sz * seq, 1, cfg.dim))?.to_dtype(write_dtype);
             indexer.write_paged(&rows(&closed)?, &rows(&raw)?, index, meta)?
         }
+        _ if attn.stateless() => {}
         _ => {
             store
                 .index
@@ -1250,6 +1251,9 @@ pub(crate) fn forward(
         return attn.output(&y, &gate, u.dtype());
     };
 
+    if attn.stateless() {
+        hanzo_ml::bail!("training attends densely: the context must fit the indexer budget");
+    }
     let (heads, kv_heads, head_dim) = attn.heads();
     match (main_paged, meta) {
         (Some(main), Some(meta)) => {

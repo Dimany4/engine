@@ -1486,6 +1486,13 @@ impl ModelWeights {
         Ok(())
     }
 
+    /// Logits `[1, seq, vocab]` for every position of one sequence from a clean state, for training.
+    pub fn forward_train(&self, input_ids: &Tensor) -> Result<Tensor> {
+        let seq = input_ids.dim(1)?;
+        self.reset_single_slot_cache()?;
+        self.forward(input_ids, &[vec![]], &[0], vec![(0, seq)], None)
+    }
+
     /// Gather immutable base PLE embeddings `e_0` (`[seq, embed_dim]`, F32 CPU) and base
     /// `ple_value(e_0)` (`[seq, hidden]`, F32 CPU) without mounted overlays.
     pub fn ple_base_embed_and_value(
@@ -2835,6 +2842,69 @@ pub(crate) mod tests {
                 "chunks {chunks:?}: worst relative error {worst:e}"
             );
         }
+        Ok(())
+    }
+
+    /// d(loss)/d(factors) through the whole serving forward against central differences.
+    #[test]
+    fn lora_gradients_match_finite_differences_through_the_model() -> Result<()> {
+        use crate::models::zen7_lora::{LoraSpec, Training};
+        let dev = Device::Cpu;
+        let spec = LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers: 0..=3,
+            attention: true,
+            shared: true,
+            routed: true,
+        };
+        let train = Training::new(spec, tiny_config().text().num_experts, dev.clone());
+        let (model, _, _dir) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+        assert!(!adapter.modules.is_empty());
+        // B starts at zero; give every B and A a value so each gradient is live.
+        for f in adapter.modules.values() {
+            f.b.set(&(f.b.as_tensor().randn_like(0.0, 0.02))?)?;
+        }
+        let toks = [1u32, 5, 9, 3, 7, 2, 11];
+        let ids = Tensor::new(&toks[..], &dev)?.unsqueeze(0)?;
+        let loss = || -> Result<Tensor> {
+            model.forward_train(&ids)?.to_dtype(DType::F64)?.sqr()?.mean_all()
+        };
+        let (l0, l1) = (loss()?.to_scalar::<f64>()?, loss()?.to_scalar::<f64>()?);
+        assert!((l0 - l1).abs() <= 1e-4 * l0.abs(), "forward is not repeatable: {l0} then {l1}");
+        eprintln!("loss {l0}");
+        let grads = loss()?.backward()?;
+        let mut worst = 0f64;
+        for (key, f) in &adapter.modules {
+            for (name, var) in [("a", &f.a), ("b", &f.b)] {
+                let g = grads
+                    .get(var.as_tensor())
+                    .ok_or_else(|| hanzo_ml::Error::msg(format!("{key}.{name} has no gradient")))?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let vals = var.as_tensor().flatten_all()?.to_vec1::<f32>()?;
+                for i in [0, vals.len() / 2, vals.len() - 1] {
+                    let eps = 1e-2f32;
+                    let set = |d: f32| -> Result<()> {
+                        let mut v = vals.clone();
+                        v[i] += d;
+                        var.set(&Tensor::from_vec(v, var.shape().clone(), &dev)?)
+                    };
+                    set(eps)?;
+                    let up = loss()?.to_scalar::<f64>()?;
+                    set(-eps)?;
+                    let down = loss()?.to_scalar::<f64>()?;
+                    set(0.0)?;
+                    let fd = (up - down) / (2.0 * f64::from(eps));
+                    let g = f64::from(g[i]);
+                    let err = (g - fd).abs() / (1.0 + fd.abs());
+                    eprintln!("FD {key}.{name}[{i}] analytic {g} fd {fd} err {err:e}");
+                    worst = worst.max(err);
+                }
+            }
+        }
+        assert!(worst < 5e-2, "worst relative error {worst:e}");
         Ok(())
     }
 

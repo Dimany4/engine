@@ -20,6 +20,7 @@ pub mod metal_kernels;
 mod afq;
 mod bitsandbytes;
 pub mod blockwise_fp8;
+pub mod projection;
 pub mod cublaslt;
 #[cfg(all(feature = "cuda", feature = "cutile"))]
 pub mod cutile;
@@ -2215,7 +2216,13 @@ pub fn linear_no_bias(
             Arc::new(layer) as Arc<dyn QuantMethod>
         }
     };
-    apply_immediate_isq(layer, base_vb)
+    let prefix = base_vb.prefix();
+    Ok(projection::wrap(
+        &prefix,
+        in_dim,
+        out_dim,
+        apply_immediate_isq(layer, base_vb)?,
+    ))
 }
 
 pub fn linear(
