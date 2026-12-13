@@ -105,13 +105,6 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn active_recurrent_slot(&self) -> Option<usize> {
         None
     }
-    /// Optional immutable memory overlay snapshot pinned for the decode step.
-    #[cfg(feature = "cuda")]
-    fn memory_overlay_snapshot(
-        &self,
-    ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
-        Ok(None)
-    }
     /// Optional host-computed PLE n-gram embedding staged outside CUDA graph capture/replay.
     #[cfg(feature = "cuda")]
     fn compute_decode_ngram_embed(
@@ -119,6 +112,7 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
         _prior: &[Vec<u32>],
         _input_ids: &Tensor,
         _snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
+        _scope: &crate::memory::RequestMemoryScope,
     ) -> hanzo_ml::Result<Option<Tensor>> {
         Ok(None)
     }
