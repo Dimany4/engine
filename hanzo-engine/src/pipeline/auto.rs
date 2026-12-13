@@ -181,6 +181,20 @@ struct AutoConfig {
     base_model_type: Option<String>,
 }
 
+/// The loader for a config that names a `model_type` and no architectures.
+fn from_model_type(model_type: &str) -> Option<Detected> {
+    match model_type {
+        "prism_hadamard_qwen35" | "qwen3_5" => {
+            Some(Detected::Multimodal(MultimodalLoaderType::Qwen3_5))
+        }
+        "qwen3_5_moe" | "qwen3_5moe" => {
+            Some(Detected::Multimodal(MultimodalLoaderType::Qwen3_5Moe))
+        }
+        "qwen4_moe" | "zen6" | "zen7" => Some(Detected::Normal(NormalLoaderType::Zen6)),
+        _ => None,
+    }
+}
+
 struct ConfigArtifacts {
     contents: Option<String>,
     sentence_transformers_present: bool,
@@ -401,17 +415,8 @@ impl AutoLoader {
                 .as_deref()
                 .or(cfg.base_model_type.as_deref())
                 .unwrap_or("");
-            match mt {
-                "prism_hadamard_qwen35" | "qwen3_5" => {
-                    return Ok(Detected::Multimodal(MultimodalLoaderType::Qwen3_5));
-                }
-                "qwen3_5_moe" | "qwen3_5moe" => {
-                    return Ok(Detected::Multimodal(MultimodalLoaderType::Qwen3_5Moe));
-                }
-                "qwen4_moe" | "zen6" => {
-                    return Ok(Detected::Normal(NormalLoaderType::Zen6));
-                }
-                _ => {}
+            if let Some(detected) = from_model_type(mt) {
+                return Ok(detected);
             }
         }
         if cfg.architectures.len() != 1 {
@@ -569,5 +574,22 @@ impl Loader for AutoLoader {
             .as_ref()
             .map(|l| l.get_kind())
             .unwrap_or(ModelKind::Normal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zen7_config_without_architectures_loads_natively() {
+        let cfg: AutoConfig = serde_json::from_str(r#"{"model_type":"zen7"}"#).unwrap();
+        assert!(cfg.architectures.is_empty());
+        let detected = from_model_type(cfg.model_type.as_deref().unwrap());
+        assert!(matches!(
+            detected,
+            Some(Detected::Normal(NormalLoaderType::Zen6))
+        ));
+        assert!(from_model_type("unknown").is_none());
     }
 }
