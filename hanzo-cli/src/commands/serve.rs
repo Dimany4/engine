@@ -343,6 +343,9 @@ pub(crate) fn convert_to_model_selected(
             cache: _,
             multimodal,
         } => {
+            if format.num_loops > 1 {
+                hanzo_engine::recurrence::serve_passes(format.num_loops);
+            }
             // If user explicitly specified a quantized format, handle it
             let format_type = format.format.unwrap_or(ModelFormat::Plain);
             let has_lora = adapter.lora.is_some();
