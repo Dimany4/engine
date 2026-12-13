@@ -1,0 +1,112 @@
+name: ZenLM 1-7 Qualification
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'hanzo-engine/src/models/zen*'
+      - 'hanzo-engine/src/models/quantized_zen6*'
+      - 'hanzo-engine/src/pipeline/loaders/**'
+      - 'hanzo-engine/src/gguf/content.rs'
+      - 'hanzo-engine/src/utils/memory_admission.rs'
+      - 'hanzo-engine/src/tools/stream.rs'
+      - '.github/workflows/zenlm-qualify.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'hanzo-engine/src/models/zen*'
+      - 'hanzo-engine/src/models/quantized_zen6*'
+      - 'hanzo-engine/src/pipeline/loaders/**'
+      - 'hanzo-engine/src/gguf/content.rs'
+      - 'hanzo-engine/src/utils/memory_admission.rs'
+      - 'hanzo-engine/src/tools/stream.rs'
+      - '.github/workflows/zenlm-qualify.yml'
+  workflow_dispatch:
+    inputs:
+      checkpoint_id:
+        description: 'Optional Hugging Face checkpoint ID to qualify config.json / hf_quant_config.json (e.g. zenlm/zen7-35b-a3b-nvfp4)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  zenlm-qualify:
+    name: Zen 1-7 Routing, Quant-Config & Adapter-Lineage Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting on Zen family and Zen 7 registry
+        run: |
+          rustfmt --check \
+            hanzo-engine/src/models/zen_family.rs \
+            hanzo-engine/src/models/zen5.rs \
+            hanzo-engine/src/models/zen7.rs
+      - name: Run Zen 1-7 qualification regression suite
+        run: |
+          cargo test --locked -p hanzo-engine --lib -- \
+            zen_family \
+            zen5 \
+            zen7 \
+            memory_admission \
+            qwen4_moe_nvfp4 \
+            hf_quant_config \
+            --nocapture
+      - name: Validate dispatched ZenLM checkpoint config (optional)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.checkpoint_id != '' }}
+        env:
+          CHECKPOINT_ID: ${{ inputs.checkpoint_id }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request
+
+          repo_id = os.environ["CHECKPOINT_ID"].strip()
+          headers = {"User-Agent": "hanzo-engine-zenlm-qualify"}
+          token = os.environ.get("HF_TOKEN", "").strip()
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          def fetch_json(filename):
+              url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode())
+
+          cfg = fetch_json("config.json")
+          archs = cfg.get("architectures") or []
+          if not archs:
+              sys.exit(f"ERROR: {repo_id}/config.json missing architectures field")
+
+          supported = {
+              "Qwen2ForCausalLM", "Zen1ForCausalLM", "Zen2ForCausalLM",
+              "Qwen2VLForConditionalGeneration", "Qwen2_5_VLForConditionalGeneration",
+              "Qwen3ForCausalLM", "Zen3ForCausalLM", "Zen4ForCausalLM",
+              "Qwen3MoeForCausalLM", "Qwen3NextForCausalLM", "Zen4NextForCausalLM",
+              "Qwen3VLForConditionalGeneration", "Qwen3VLMoeForConditionalGeneration",
+              "Glm4MoeForCausalLM", "Glm4MoeLiteForCausalLM", "GlmMoeDsaForCausalLM",
+              "DeepseekV3ForCausalLM", "DeepseekV32ForCausalLM",
+              "DeepseekV4ForCausalLM", "Zen5ForCausalLM", "Zen5ProForCausalLM", "Zen5MaxForCausalLM",
+              "Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration",
+              "Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration",
+              "Zen6ForConditionalGeneration", "Zen7ForCausalLM",
+              "Zen7ForConditionalGeneration", "Zen7MoeForConditionalGeneration",
+          }
+          unknown = [a for a in archs if a not in supported]
+          if unknown:
+              sys.exit(f"ERROR: unsupported architectures {unknown} in {repo_id}/config.json")
+
+          quant_info = cfg.get("quantization_config")
+          if not quant_info:
+              try:
+                  quant_info = fetch_json("hf_quant_config.json")
+              except Exception:
+                  quant_info = None
+          print(f"QUALIFIED {repo_id}: architectures={archs} quant={'present' if quant_info else 'none'}")
+          PY

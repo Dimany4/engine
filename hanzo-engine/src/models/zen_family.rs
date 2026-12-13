@@ -249,4 +249,69 @@ mod tests {
             EmbeddingLoaderType::Qwen3Embedding
         );
     }
+
+    #[test]
+    fn zen1_through_zen7_published_configs_and_quant_formats_qualify() {
+        use crate::models::zen7::{Zen7ActivationPolicy, Zen7ExecutionFormat, Zen7Profile};
+
+        // 1. Hugging Face repo slugs across all 7 generations resolve deterministically.
+        for (repo_id, expected_gen) in [
+            ("zenlm/zen-nano", ZenGeneration::Zen1),
+            ("zenlm/zen1-eco", ZenGeneration::Zen1),
+            ("zenlm/zen2-coder", ZenGeneration::Zen2),
+            ("zenlm/zen3-vl", ZenGeneration::Zen3),
+            ("zenlm/zen4-max", ZenGeneration::Zen4),
+            ("zenlm/zen5-pro", ZenGeneration::Zen5),
+            ("zenlm/zen6-flash", ZenGeneration::Zen6),
+            ("zenlm/zen7-35b-a3b-nvfp4", ZenGeneration::Zen7),
+            ("zenlm/zen7-coder-35b-a3b-mlx-4bit", ZenGeneration::Zen7),
+            ("zenlm/zen7-cyber-35b-a3b-bf16", ZenGeneration::Zen7),
+        ] {
+            let gen = ZenGeneration::from_model_id(repo_id).expect(repo_id);
+            assert_eq!(gen, expected_gen, "repo_id={repo_id}");
+            assert_eq!(
+                resolve_zen_text_loader(gen.as_str()).unwrap(),
+                gen.default_text_loader()
+            );
+            assert_eq!(
+                GGUFArchitecture::from_value(gen.as_str())
+                    .unwrap()
+                    .to_string(),
+                gen.default_gguf_arch().to_string()
+            );
+        }
+
+        // 2. Upstream + ZenLM `config.json` architecture class names resolve to native loaders.
+        for (arch_class, expected_loader) in [
+            ("Qwen2ForCausalLM", NormalLoaderType::Qwen2),
+            ("Qwen3ForCausalLM", NormalLoaderType::Qwen3),
+            ("Qwen3MoeForCausalLM", NormalLoaderType::Qwen3Moe),
+            ("Qwen3NextForCausalLM", NormalLoaderType::Qwen3Next),
+            ("Glm4MoeForCausalLM", NormalLoaderType::GLM4Moe),
+            ("DeepseekV3ForCausalLM", NormalLoaderType::DeepSeekV3),
+            ("DeepseekV4ForCausalLM", NormalLoaderType::DeepSeekV4),
+            ("Qwen4ExpForConditionalGeneration", NormalLoaderType::Zen6),
+            ("Qwen4MoeForConditionalGeneration", NormalLoaderType::Zen6),
+            ("Zen7ForCausalLM", NormalLoaderType::Zen6),
+            ("Zen7MoeForConditionalGeneration", NormalLoaderType::Zen6),
+        ] {
+            assert_eq!(
+                NormalLoaderType::from_causal_lm_name(arch_class).unwrap(),
+                expected_loader,
+                "arch_class={arch_class}"
+            );
+        }
+
+        // 3. Published Zen 7 execution formats retain canonical profile & Cyber safety gate.
+        let nvfp4 = Zen7Profile::resolve_sku("zenlm/zen7-35b-a3b-nvfp4");
+        assert_eq!(nvfp4.profile, Zen7Profile::General);
+        assert_eq!(nvfp4.format, Zen7ExecutionFormat::Nvfp4);
+        assert_eq!(nvfp4.activation, Zen7ActivationPolicy::Candidate);
+
+        let cyber_mlx = Zen7Profile::resolve_sku("zenlm/zen7-cyber-35b-a3b-mlx-4bit");
+        assert_eq!(cyber_mlx.profile, Zen7Profile::Cyber);
+        assert_eq!(cyber_mlx.format, Zen7ExecutionFormat::Mlx);
+        assert!(cyber_mlx.activation.is_restricted());
+        assert!(!cyber_mlx.activation.is_production_routable());
+    }
 }
