@@ -14,12 +14,160 @@
 //!   `zen7-coder`, `zen7-cyber`) with byte-budgeted LRU eviction and RAII [`AdapterPin`] guards
 //!   so in-flight requests are never evicted while sharing one immutable resident backbone + PLE.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::File;
+use std::io::Read;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use hanzo_ml::{DType, Device, Result, Tensor};
+use sha2::{Digest, Sha256};
+
+const STREAM_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const CANONICAL_META_FILES: &[&str] = &["config.json", "tokenizer.json", "tokenizer_config.json"];
+const RELEASE_MANIFEST_FILENAME: &str = "zen_release_manifest.json";
+const ADAPTER_MANIFEST_FILENAME: &str = "zen_adapter_manifest.json";
+const ADAPTER_CONFIG_FILENAME: &str = "adapter_config.json";
+
+/// Fail-closed lineage errors when verifying SwitchLinear adapters against a canonical base checkpoint.
+#[derive(Debug, thiserror::Error)]
+pub enum AdapterLineageError {
+    #[error(
+        "BaseMismatch for adapter '{adapter_name}' (sku='{sku}'): \
+         adapter parent_base_sha256={actual_base_sha256} != loaded canonical_base_sha256={expected_base_sha256}"
+    )]
+    BaseMismatch {
+        sku: String,
+        adapter_name: String,
+        expected_base_sha256: String,
+        actual_base_sha256: String,
+    },
+    #[error(
+        "MissingParentBaseSha256 for adapter '{adapter_name}' (sku='{sku}'): \
+         adapter has no valid 64-hex parent_base_sha256 (fail-closed)"
+    )]
+    MissingParentBaseSha256 { sku: String, adapter_name: String },
+    #[error(
+        "MissingCanonicalBaseSha256 for sku='{sku}': \
+         registry has no canonical_base_sha256 bound (fail-closed)"
+    )]
+    MissingCanonicalBaseSha256 { sku: String },
+    #[error("Invalid lineage manifest at {}: {reason}", path.display())]
+    InvalidManifest { path: PathBuf, reason: String },
+    #[error("I/O error during adapter lineage verification: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn sha256_file_streaming(path: &Path) -> std::result::Result<String, AdapterLineageError> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Computes the deterministic `canonical_base_sha256` over a checkpoint directory's canonical
+/// weight shards (`*.safetensors` excluding `adapters.safetensors`, `*.gguf`), `config.json`,
+/// `tokenizer.json`, `tokenizer_config.json`, and any co-located PLE tables.
+///
+/// Byte-for-byte identical to `zen_release_gate.py::compute_canonical_base_sha256`.
+pub fn compute_canonical_base_sha256(base_dir: &Path) -> std::result::Result<String, AdapterLineageError> {
+    if !base_dir.is_dir() {
+        return Err(AdapterLineageError::InvalidManifest {
+            path: base_dir.to_path_buf(),
+            reason: "checkpoint directory does not exist".to_string(),
+        });
+    }
+
+    let mut selected: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for entry in std::fs::read_dir(base_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name.contains(".bak") {
+            continue;
+        }
+        let include = CANONICAL_META_FILES.contains(&name)
+            || (name.ends_with(".safetensors") && name != "adapters.safetensors")
+            || name.ends_with(".gguf");
+        if include {
+            selected.insert(name.to_string(), path);
+        }
+    }
+
+    if selected.is_empty() {
+        return Err(AdapterLineageError::InvalidManifest {
+            path: base_dir.to_path_buf(),
+            reason: "no canonical checkpoint files (*.safetensors, *.gguf, config.json) found"
+                .to_string(),
+        });
+    }
+
+    let mut outer = Sha256::new();
+    for (name, path) in &selected {
+        let digest = sha256_file_streaming(path)?;
+        outer.update(name.as_bytes());
+        outer.update(b"\0");
+        outer.update(digest.as_bytes());
+        outer.update(b"\n");
+    }
+    Ok(hex::encode(outer.finalize()))
+}
+
+/// Reads `parent_base_sha256` from `zen_adapter_manifest.json` and/or `adapter_config.json`,
+/// rejecting fail-closed if both exist and disagree.
+pub fn read_adapter_parent_base_sha256(
+    adapter_dir: &Path,
+) -> std::result::Result<Option<String>, AdapterLineageError> {
+    let read_field = |path: &Path| -> std::result::Result<Option<String>, AdapterLineageError> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(path)?;
+        let val: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| AdapterLineageError::InvalidManifest {
+                path: path.to_path_buf(),
+                reason: format!("invalid JSON: {e}"),
+            })?;
+        Ok(val
+            .get("parent_base_sha256")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()))
+    };
+
+    let am_path = adapter_dir.join(ADAPTER_MANIFEST_FILENAME);
+    let cfg_path = adapter_dir.join(ADAPTER_CONFIG_FILENAME);
+    let am_sha = read_field(&am_path)?;
+    let cfg_sha = read_field(&cfg_path)?;
+
+    if let (Some(a), Some(c)) = (&am_sha, &cfg_sha) {
+        if a != c {
+            return Err(AdapterLineageError::InvalidManifest {
+                path: am_path,
+                reason: format!(
+                    "conflicting parent_base_sha256: {ADAPTER_MANIFEST_FILENAME}={a} vs {ADAPTER_CONFIG_FILENAME}={c}"
+                ),
+            });
+        }
+    }
+    Ok(am_sha.or(cfg_sha))
+}
 
 /// Canonical routed-expert projection targeted by Zen 7 SwitchLinear QLoRA adapters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,6 +197,8 @@ pub struct SwitchLinearAdapterSpec {
     pub scale: f32,
     pub layers: RangeInclusive<usize>,
     pub num_experts: usize,
+    /// Required canonical SHA-256 of the base checkpoint this adapter was trained/verified against.
+    pub parent_base_sha256: Option<String>,
 }
 
 impl SwitchLinearAdapterSpec {
@@ -62,6 +212,7 @@ impl SwitchLinearAdapterSpec {
             scale: 2.0,
             layers: 24..=39,
             num_experts: 256,
+            parent_base_sha256: None,
         }
     }
 
@@ -75,7 +226,23 @@ impl SwitchLinearAdapterSpec {
             scale: 4.0,
             layers: 24..=39,
             num_experts: 256,
+            parent_base_sha256: None,
         }
+    }
+
+    /// Binds an explicit `parent_base_sha256` to this adapter spec.
+    pub fn with_parent_base_sha256(mut self, sha: impl Into<String>) -> Self {
+        self.parent_base_sha256 = Some(sha.into());
+        self
+    }
+
+    /// Loads `parent_base_sha256` from `zen_adapter_manifest.json` or `adapter_config.json` in `adapter_dir`.
+    pub fn with_parent_base_from_dir(
+        mut self,
+        adapter_dir: &Path,
+    ) -> std::result::Result<Self, AdapterLineageError> {
+        self.parent_base_sha256 = read_adapter_parent_base_sha256(adapter_dir)?;
+        Ok(self)
     }
 }
 
@@ -226,15 +393,121 @@ impl LoadedSwitchLinearAdapter {
     }
 }
 
-/// SKU-to-adapter registry mapping `zen7`, `zen7-coder`, `zen7-cyber` onto one shared base model.
+/// SKU-to-adapter registry mapping `zen7`, `zen7-coder`, `zen7-cyber` onto one shared base model,
+/// with fail-closed `parent_base_sha256 == canonical_base_sha256` lineage enforcement.
 #[derive(Clone, Debug, Default)]
 pub struct SwitchLinearAdapterRegistry {
     specs: HashMap<String, SwitchLinearAdapterSpec>,
+    canonical_base_sha256: Option<String>,
+    allow_unverified: bool,
 }
 
 impl SwitchLinearAdapterRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a fail-closed registry bound to an explicit `canonical_base_sha256`.
+    pub fn with_canonical_base_sha256(sha: impl Into<String>) -> Self {
+        Self {
+            specs: HashMap::new(),
+            canonical_base_sha256: Some(sha.into()),
+            allow_unverified: false,
+        }
+    }
+
+    /// Computes live `canonical_base_sha256` from `base_dir` (and checks `zen_release_manifest.json`
+    /// if present for tampering) to construct a fail-closed registry.
+    pub fn from_base_dir(base_dir: &Path) -> std::result::Result<Self, AdapterLineageError> {
+        let live_sha = compute_canonical_base_sha256(base_dir)?;
+        let manifest_path = base_dir.join(RELEASE_MANIFEST_FILENAME);
+        if manifest_path.is_file() {
+            let raw = std::fs::read_to_string(&manifest_path)?;
+            let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+                AdapterLineageError::InvalidManifest {
+                    path: manifest_path.clone(),
+                    reason: format!("invalid JSON: {e}"),
+                }
+            })?;
+            if let Some(stamped) = val.get("canonical_base_sha256").and_then(|v| v.as_str()) {
+                if stamped != live_sha {
+                    return Err(AdapterLineageError::InvalidManifest {
+                        path: manifest_path,
+                        reason: format!(
+                            "stale base manifest: stamped={stamped} != live={live_sha}"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(Self::with_canonical_base_sha256(live_sha))
+    }
+
+    /// DEBUG ONLY: permits bypassing fail-closed `parent_base_sha256` checks.
+    pub fn with_allow_unverified(mut self, allow: bool) -> Self {
+        self.allow_unverified = allow;
+        self
+    }
+
+    pub fn set_canonical_base_sha256(&mut self, sha: impl Into<String>) {
+        self.canonical_base_sha256 = Some(sha.into());
+    }
+
+    pub fn canonical_base_sha256(&self) -> Option<&str> {
+        self.canonical_base_sha256.as_deref()
+    }
+
+    /// Verifies `spec.parent_base_sha256 == canonical_base_sha256` fail-closed.
+    pub fn verify_spec(
+        &self,
+        spec: &SwitchLinearAdapterSpec,
+    ) -> std::result::Result<(), AdapterLineageError> {
+        if self.allow_unverified {
+            return Ok(());
+        }
+        let expected = self
+            .canonical_base_sha256
+            .as_deref()
+            .filter(|s| is_valid_sha256_hex(s))
+            .ok_or_else(|| AdapterLineageError::MissingCanonicalBaseSha256 {
+                sku: spec.sku.clone(),
+            })?;
+
+        let actual = match spec.parent_base_sha256.as_deref() {
+            Some(s) => Some(s.to_string()),
+            None => match spec.safetensors_path.parent() {
+                Some(dir) if dir.is_dir() => read_adapter_parent_base_sha256(dir)?,
+                _ => None,
+            },
+        };
+
+        let Some(actual_sha) = actual.filter(|s| is_valid_sha256_hex(s)) else {
+            return Err(AdapterLineageError::MissingParentBaseSha256 {
+                sku: spec.sku.clone(),
+                adapter_name: spec.name.clone(),
+            });
+        };
+
+        if actual_sha != expected {
+            return Err(AdapterLineageError::BaseMismatch {
+                sku: spec.sku.clone(),
+                adapter_name: spec.name.clone(),
+                expected_base_sha256: expected.to_string(),
+                actual_base_sha256: actual_sha,
+            });
+        }
+        Ok(())
+    }
+
+    /// Registers an adapter spec only after fail-closed `parent_base_sha256` verification succeeds.
+    pub fn register_verified(
+        &mut self,
+        spec: SwitchLinearAdapterSpec,
+    ) -> std::result::Result<(), AdapterLineageError> {
+        self.verify_spec(&spec)?;
+        let key = normalize_sku(&spec.sku);
+        self.specs.insert(key, spec);
+        Ok(())
     }
 
     pub fn register(&mut self, spec: SwitchLinearAdapterSpec) {
@@ -316,8 +589,19 @@ impl LazyAdapterPool {
         }
     }
 
-    /// Acquires and pins the adapter for `sku`, loading lazily via `loader` if not resident and
-    /// evicting unpinned LRU adapters to stay within `max_resident_bytes`.
+    /// Verifies that the adapter registered for `sku` matches the pool's `canonical_base_sha256`.
+    /// Returns `Ok(())` for base SKUs (e.g. `zen7`) with no registered adapter.
+    pub fn verify_adapter(&self, sku: &str) -> std::result::Result<(), AdapterLineageError> {
+        let key = normalize_sku(sku);
+        let Some(spec) = self.registry.resolve(&key) else {
+            return Ok(());
+        };
+        self.registry.verify_spec(spec)
+    }
+
+    /// Acquires and pins the adapter for `sku`, enforcing fail-closed `parent_base_sha256`
+    /// verification before loading lazily via `loader` and evicting unpinned LRU adapters to stay
+    /// within `max_resident_bytes`.
     /// Returns `Ok(None)` for base SKUs (e.g. `zen7`) with no registered SwitchLinear adapter.
     pub fn acquire_with<F>(&self, sku: &str, loader: F) -> Result<Option<AdapterPin>>
     where
@@ -327,6 +611,9 @@ impl LazyAdapterPool {
         let Some(spec) = self.registry.resolve(&key) else {
             return Ok(None);
         };
+        self.registry
+            .verify_spec(spec)
+            .map_err(|e| hanzo_ml::Error::Msg(e.to_string()))?;
 
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -494,13 +781,18 @@ mod tests {
 
     #[test]
     fn lazy_adapter_pool_shares_base_and_evicts_unpinned_lru() -> Result<()> {
-        let mut reg = SwitchLinearAdapterRegistry::new();
-        reg.register(SwitchLinearAdapterSpec::zen7_coder(
-            "/tmp/coder.safetensors",
-        ));
-        reg.register(SwitchLinearAdapterSpec::zen7_cyber(
-            "/tmp/cyber.safetensors",
-        ));
+        let base_sha = "a".repeat(64);
+        let mut reg = SwitchLinearAdapterRegistry::with_canonical_base_sha256(base_sha.clone());
+        reg.register_verified(
+            SwitchLinearAdapterSpec::zen7_coder("/tmp/coder.safetensors")
+                .with_parent_base_sha256(base_sha.clone()),
+        )
+        .map_err(|e| hanzo_ml::Error::Msg(e.to_string()))?;
+        reg.register_verified(
+            SwitchLinearAdapterSpec::zen7_cyber("/tmp/cyber.safetensors")
+                .with_parent_base_sha256(base_sha),
+        )
+        .map_err(|e| hanzo_ml::Error::Msg(e.to_string()))?;
 
         // Budget holds one adapter at a time (each synthetic adapter is 4*4*8 + 4*8*4 = 256 elems = 1024 B).
         let pool = LazyAdapterPool::new(reg, 1200);
@@ -545,5 +837,140 @@ mod tests {
         drop(cyber_pin);
         drop(coder_pin);
         Ok(())
+    }
+
+    #[test]
+    fn single_byte_base_mutation_invalidates_adapter_with_base_mismatch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base_dir = tmp.path().join("base");
+        let adapter_dir = tmp.path().join("adapter_coder");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        std::fs::create_dir_all(&adapter_dir).unwrap();
+
+        std::fs::write(base_dir.join("config.json"), b"{\"model_type\":\"zen7\"}").unwrap();
+        std::fs::write(base_dir.join("tokenizer.json"), b"{\"version\":\"1.0\"}").unwrap();
+        std::fs::write(
+            base_dir.join("model-00001-of-00001.safetensors"),
+            b"ZEN7_WEIGHT_SHARD_V1",
+        )
+        .unwrap();
+        std::fs::write(
+            base_dir.join("ple_overlay.safetensors"),
+            b"ZEN7_PLE_TABLE_V1",
+        )
+        .unwrap();
+
+        let sha_v1 = compute_canonical_base_sha256(&base_dir).expect("hash v1");
+        assert_eq!(
+            sha_v1,
+            "f46f04ea934316133c8f1695270f1c9d77a0fa39f5b70fee7f8b212e9aef43d7",
+            "Rust canonical_base_sha256 must match Python zen_release_gate.py byte-for-byte"
+        );
+
+        // Stamp adapter against base v1
+        std::fs::write(
+            adapter_dir.join("adapter_config.json"),
+            serde_json::json!({
+                "parent_base_sha256": sha_v1,
+                "lora_parameters": {"rank": 16, "scale": 2.0}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(adapter_dir.join("adapters.safetensors"), b"LORA_V1").unwrap();
+
+        let spec_v1 = SwitchLinearAdapterSpec::zen7_coder(adapter_dir.join("adapters.safetensors"))
+            .with_parent_base_from_dir(&adapter_dir)
+            .expect("read parent_base_sha256");
+
+        // Against base v1: accepted!
+        let mut reg_v1 = SwitchLinearAdapterRegistry::from_base_dir(&base_dir).expect("reg v1");
+        reg_v1
+            .register_verified(spec_v1.clone())
+            .expect("v1 adapter must verify against v1 base");
+
+        // Mutate 1 single byte in the weight shard -> base v2!
+        std::fs::write(
+            base_dir.join("model-00001-of-00001.safetensors"),
+            b"ZEN7_WEIGHT_SHARD_V2",
+        )
+        .unwrap();
+        let sha_v2 = compute_canonical_base_sha256(&base_dir).expect("hash v2");
+        assert_eq!(
+            sha_v2,
+            "0235e3bbd25603d9da8d4739e64e3fded013d7afbd25734505d275a94fe0cb86",
+            "Rust v2 canonical_base_sha256 must match Python zen_release_gate.py byte-for-byte"
+        );
+        assert_ne!(sha_v1, sha_v2, "1-byte mutation must change canonical_base_sha256");
+
+        // Registry against base v2 MUST reject stale v1 adapter with BaseMismatch!
+        let mut reg_v2 = SwitchLinearAdapterRegistry::from_base_dir(&base_dir).expect("reg v2");
+        let err = reg_v2
+            .register_verified(spec_v1.clone())
+            .expect_err("stale adapter must be rejected");
+        match err {
+            AdapterLineageError::BaseMismatch {
+                sku,
+                expected_base_sha256,
+                actual_base_sha256,
+                ..
+            } => {
+                assert_eq!(sku, "zen7-coder");
+                assert_eq!(expected_base_sha256, sha_v2);
+                assert_eq!(actual_base_sha256, sha_v1);
+            }
+            other => panic!("expected BaseMismatch, got {other:?}"),
+        }
+
+        // Even if forced into registry via `register`, LazyAdapterPool MUST hard-refuse at acquire time!
+        reg_v2.register(spec_v1);
+        let pool_v2 = LazyAdapterPool::new(reg_v2, 4096);
+        assert!(matches!(
+            pool_v2.verify_adapter("zen7-coder"),
+            Err(AdapterLineageError::BaseMismatch { .. })
+        ));
+        let load_err = match pool_v2.acquire_with("zen7-coder", |_| {
+            unreachable!("stale adapter must NEVER reach loader")
+        }) {
+            Err(e) => e,
+            Ok(_) => panic!("pool acquire must fail closed"),
+        };
+        assert!(
+            load_err.to_string().contains("BaseMismatch"),
+            "error should mention BaseMismatch, got: {load_err}"
+        );
+    }
+
+    #[test]
+    fn missing_parent_base_sha256_and_conflicting_manifests_fail_closed() {
+        let base_sha = "b".repeat(64);
+        let mut reg = SwitchLinearAdapterRegistry::with_canonical_base_sha256(base_sha);
+        let unstamped = SwitchLinearAdapterSpec::zen7_cyber("/nonexistent/adapters.safetensors");
+        let err = reg
+            .register_verified(unstamped)
+            .expect_err("unstamped adapter must fail closed");
+        assert!(matches!(
+            err,
+            AdapterLineageError::MissingParentBaseSha256 { .. }
+        ));
+
+        // Conflicting zen_adapter_manifest.json vs adapter_config.json must fail closed
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("zen_adapter_manifest.json"),
+            serde_json::json!({"parent_base_sha256": "1".repeat(64)}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("adapter_config.json"),
+            serde_json::json!({"parent_base_sha256": "2".repeat(64)}).to_string(),
+        )
+        .unwrap();
+        let conflict = read_adapter_parent_base_sha256(tmp.path())
+            .expect_err("conflicting adapter manifests must error");
+        assert!(matches!(
+            conflict,
+            AdapterLineageError::InvalidManifest { .. }
+        ));
     }
 }

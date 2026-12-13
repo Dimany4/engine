@@ -20,6 +20,7 @@ pub use crate::models::quantized_zen6::ModelWeights as Zen7ModelWeights;
 #[allow(unused_imports)]
 pub(crate) use crate::models::zen6::{Config as Zen7Config, TextConfig as Zen7TextConfig};
 pub use crate::models::zen7_adapters::{
+    compute_canonical_base_sha256, read_adapter_parent_base_sha256, AdapterLineageError,
     AdapterPin, LazyAdapterPool, LoadedSwitchLinearAdapter, SwitchLinearAdapterRegistry,
     SwitchLinearAdapterSpec, SwitchLinearExpertDelta, SwitchLinearProjection,
 };
