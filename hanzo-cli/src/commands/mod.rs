@@ -3,6 +3,7 @@
 pub(crate) mod advertise;
 mod bench;
 mod board;
+mod calibrate;
 mod cache;
 mod config;
 mod distill;
@@ -19,6 +20,7 @@ mod zen;
 
 pub use bench::{run_bench, BenchArgs};
 pub use board::run_board;
+pub use calibrate::{run_calibrate, CalibrateArgs};
 pub use cache::{run_cache_delete, run_cache_list};
 pub use config::run_from_config;
 pub use distill::{run_distill_cmd, DistillRunConfig};

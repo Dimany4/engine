@@ -40,6 +40,7 @@ pub mod lowbit_residual;
 #[cfg(all(feature = "cuda", feature = "cutile"))]
 pub mod moe;
 mod mxfp4;
+pub mod modelopt;
 pub mod nvfp4;
 mod pending_layer;
 mod pertensor_fp8;

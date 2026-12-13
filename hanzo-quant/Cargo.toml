@@ -32,6 +32,8 @@ hanzo-metal-kernels = { workspace = true, optional = true }
 thiserror.workspace = true
 yoke.workspace = true
 memmap2.workspace = true
+clap.workspace = true
+anyhow.workspace = true
 safetensors.workspace = true
 regex.workspace = true
 hf-hub.workspace = true
@@ -42,6 +44,10 @@ cutile-ir = { workspace = true, optional = true }
 cuda-core = { workspace = true, optional = true }
 cuda-async = { workspace = true, optional = true }
 cuda-bindings = { workspace = true, optional = true }
+
+[[bin]]
+name = "hanzo-nvfp4"
+path = "src/bin/nvfp4.rs"
 
 [features]
 cuda = [

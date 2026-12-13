@@ -1607,3 +1607,32 @@ Every response strictly separates `inference`, advisory `recommendation`
   when a pin changes. CPU prefill is ~4-5 tokens/s on a 4-core Xeon, so long-prompt runs take minutes.
 - **Testing pull needs no network**: `hanzo-engine/tests/zen_pull.rs` runs a local fake hub (tampered
   bytes, oversized bodies, resume, a hub that ignores Range, bad partials, links pointing outside).
+
+## Native NVFP4 checkpoints (`hanzo-quant::modelopt`, `hanzo-nvfp4`)
+
+A Zen 7 NVFP4 is built from BF16 by our own code, CPU only, one tensor at a time (bounded memory,
+one source shard on disk at a time). The layout is the ModelOpt one the loader already reads.
+
+- **Recipe** (what RadixArk's ModelOpt 0.48.0 `MIXED_PRECISION` PTQ of the Qwen4 MoE contains):
+  routed experts only, per expert `{gate,up,down}_proj.{weight U8 [n,k/2], weight_scale E4M3
+  [n,k/16], weight_scale_2 F32, input_scale F32}`; the layer-1 n-gram table per-tensor E4M3 under
+  one F32 `weight_scale[1]`; everything else (attention, GDN, shared experts, routers, hyper-
+  connections, embeddings, lm_head, vision, MTP) stays BF16.
+- **`weight_scale_2`** is `amax(expert) / 2688`, shared by gate and up (amax over both). **`weight_scale`
+  for the table** is `amax(table) / 448` over all 128 shards. Both reproduce RadixArk's bytes exactly
+  (table: 100% of bytes, `weight_scale_2`: every expert checked).
+- **Block scales are a sweep, not amax/6**: the E4M3 value minimizing the round-trip squared error
+  over the 126 positive finite values. RadixArk's differ from the plain sweep in about half the
+  blocks, and the disagreement depends on the column block, not the row: their sweep is weighted
+  by calibration activations (ModelOpt's local-Hessian weight calibration). We run the data-free
+  sweep, so bytes differ and the weight error is lower, not higher, than theirs.
+- **`input_scale`** is one scalar per layer for gate/up (the expert input) and one for down (the
+  SwiGLU output), `amax / 2688` over a calibration corpus: `hanzo-engine calibrate` runs the model's
+  GGUF over the corpus with `modelopt::tap` on and writes them; `hanzo-nvfp4 finish` stores them in
+  `model-input-scales.safetensors`.
+- **Commands**: `hanzo-nvfp4 amax SHARDS` (table range), `shard SRC DST --table-amax A` (one shard,
+  resumable), `finish DIR --scales S --config C` (scales, index, `hf_quant_config.json`,
+  `config.json`'s `quantization_config`), `parity SHARD TENSOR REFERENCE` and `table-parity` (byte
+  agreement with another ModelOpt checkpoint). Source shards are never needed together.
+- Tests: `cargo test -p hanzo-quant --lib -- modelopt::block modelopt::tests` (block math, a mini
+  MoE through convert, index, `NVFP4Layer::experts` and back).
