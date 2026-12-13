@@ -1371,6 +1371,11 @@ impl FusedMoe {
     }
 
     pub(crate) fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        self.forward_biased(xs, None)
+    }
+
+    /// [`Self::forward`] with `bias` `[experts]` f32 added to the router logits before the top k.
+    pub(crate) fn forward_biased(&self, xs: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
         let (batch, seq_len, hidden_dim) = xs.dims3()?;
         let xs = xs.reshape(((), hidden_dim))?;
         let original_dtype = xs.dtype();
@@ -1384,7 +1389,11 @@ impl FusedMoe {
             Some(had) => Some(had.forward(&xs)?),
             None => None,
         };
-        let (ids, weights) = self.route(&self.logits(&xs)?)?;
+        let logits = self.logits(&xs)?;
+        let (ids, weights) = match bias {
+            None => self.route(&logits)?,
+            Some(b) => self.route(&logits.to_dtype(DType::F32)?.broadcast_add(b)?)?,
+        };
 
         // Metal fused AFQ MoE decode fast path (M <= 8, no Hadamard):
         // 1) moe_qmv_fast_gate_up_silu (routed: reads xs once for gate+up+SiLU)

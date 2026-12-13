@@ -1170,6 +1170,7 @@ pub async fn parse_request(
             truncate_sequence: oairequest.truncate_sequence.unwrap_or(false),
             cache_salt: None,
             memory_namespaces: None,
+            passes: oairequest.passes,
         })),
         is_streaming,
     ))

@@ -2762,6 +2762,7 @@ impl Pipeline for GGUFPipeline {
             flash_meta_full,
             memory_snapshots,
             memory_scopes,
+            passes: _,
         } = *inputs.downcast().expect("Downcast failed.");
         #[cfg(any(feature = "cuda", feature = "rocm"))]
         let graph_pinned_snapshot = if memory_snapshots.len() == 1 {
@@ -2969,6 +2970,7 @@ impl Pipeline for GGUFPipeline {
                 paged_attn_meta,
                 &memory_scopes,
                 &memory_snapshots,
+                &[],
             )?,
             Model::Qwen3Next(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
@@ -3382,6 +3384,7 @@ impl crate::speculative::driver::SpeculativePipelineExt for GGUFPipeline {
             flash_meta_full: None,
             memory_snapshots: vec![snap],
             memory_scopes: vec![crate::memory::RequestMemoryScope::none()],
+            passes: Vec::new(),
         }))
     }
 }

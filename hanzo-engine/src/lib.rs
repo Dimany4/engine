@@ -47,6 +47,7 @@ pub mod poi;
 pub mod poi_forward;
 pub mod poi_graph;
 pub mod poi_transcript;
+pub mod recurrence;
 mod video_input;
 mod vulkan;
 pub use model_loader::{
@@ -1305,6 +1306,7 @@ impl Hanzo {
                     files: None,
                     cache_salt: None,
                     memory_namespaces: None,
+                    passes: None,
                 }));
                 debug!("Beginning dummy run.");
                 let start = Instant::now();

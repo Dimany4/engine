@@ -1101,6 +1101,7 @@ impl AnthropicMessagesRequest {
             chat_template_kwargs: None,
             max_tool_rounds: self.max_tool_rounds,
             truncate_sequence: self.truncate_sequence,
+            passes: None,
         })
     }
 }

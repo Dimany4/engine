@@ -159,6 +159,7 @@ impl Model {
             files: request.take_files(),
             cache_salt: None,
             memory_namespaces: None,
+            passes: None,
         }));
 
         self.runner.get_sender(model_id)?.send(request).await?;
@@ -222,6 +223,7 @@ impl Model {
             files: request.take_files(),
             cache_salt: None,
             memory_namespaces: None,
+            passes: None,
         }));
 
         self.runner.get_sender(model_id)?.send(request).await?;
@@ -302,6 +304,7 @@ impl Model {
             files: request.take_files(),
             cache_salt: None,
             memory_namespaces: None,
+            passes: None,
         }));
 
         self.runner.get_sender(model_id)?.send(request).await?;
@@ -474,6 +477,7 @@ impl Model {
             files: None,
             cache_salt: None,
             memory_namespaces: None,
+            passes: None,
         }));
 
         self.runner.get_sender(model_id)?.send(request).await?;
@@ -547,6 +551,7 @@ impl Model {
             files: None,
             cache_salt: None,
             memory_namespaces: None,
+            passes: None,
         }));
 
         self.runner.get_sender(model_id)?.send(request).await?;
@@ -633,6 +638,7 @@ impl Model {
                     files: None,
                     cache_salt: None,
                     memory_namespaces: None,
+                    passes: None,
                 }));
 
                 runner

@@ -180,6 +180,18 @@ impl Engine {
             return;
         }
 
+        let passes = match resolve_passes(get_mut_arcmutex!(self.pipeline).recurrence(), request.passes) {
+            Ok(n) => n,
+            Err(refusal) => {
+                request
+                    .response
+                    .send(Response::ValidationError(refusal.into()))
+                    .await
+                    .unwrap_or_else(|_| warn!("Receiver disconnected"));
+                return;
+            }
+        };
+
         let images = match request.messages {
             RequestMessage::MultimodalChat { ref images, .. } => Some(images.clone()),
             RequestMessage::Animation { ref frames, .. } => Some(frames.clone()),
@@ -757,10 +769,17 @@ impl Engine {
                 .as_ref()
                 .and_then(|snap| snap.cache_salt_tag(seq.memory_scope()));
             seq.set_memory_snapshot(pinned_memory_snapshot);
-            seq.set_cache_salt(crate::memory::combine_cache_salt(
+            seq.set_passes(passes);
+            // A prefix block holds the KV of the passes that wrote it, so only equal pass counts share.
+            let salt = crate::memory::combine_cache_salt(
                 request.cache_salt.clone(),
                 memory_salt_tag,
-            ));
+            );
+            seq.set_cache_salt(if passes > 1 {
+                crate::memory::combine_cache_salt(salt, Some(format!("passes:{passes}")))
+            } else {
+                salt
+            });
             if let Some(params) = animation_params {
                 seq.set_animation_params(params);
             }
@@ -1070,6 +1089,19 @@ impl Engine {
 
 /// The refusal for an input the model has no encoder for. An image sent to a text embedder would
 /// otherwise run as its one placeholder token and answer a vector of zeros.
+/// The pass count of a request against what the model holds; the refusal when it asks for more.
+fn resolve_passes(
+    limits: Option<crate::recurrence::Limits>,
+    request: Option<crate::recurrence::Passes>,
+) -> Result<usize, String> {
+    match limits {
+        Some(l) => l.resolve(request),
+        None => crate::recurrence::Limits { default: 1, max: 1 }
+            .resolve(request)
+            .map_err(|e| format!("{e}; this model has no loop")),
+    }
+}
+
 fn unreadable_input(
     messages: &RequestMessage,
     input: &[SupportedModality],

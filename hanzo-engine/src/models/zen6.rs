@@ -103,6 +103,9 @@ pub(crate) struct Config {
     pub(crate) quantization_config: Option<serde_json::Value>,
     #[serde(default)]
     pub(crate) quantization: Option<serde_json::Value>,
+    /// The loop of zen7: present when the checkpoint ships `zen7_loop_weights.safetensors`.
+    #[serde(default)]
+    pub(crate) zen7_loop: Option<crate::models::zen7_loop::LoopConfig>,
 }
 
 impl Config {
@@ -851,6 +854,7 @@ pub(crate) mod tests {
                 "quantized_layers": {}
             })),
             quantization: None,
+            zen7_loop: None,
         }
     }
 

@@ -364,6 +364,8 @@ pub(crate) struct ModelForwardContext<'a> {
     memory_snapshots: &'a [Option<Arc<crate::memory::OverlaySnapshot>>],
     /// Per-sequence authorized tenant namespace scopes for programmable memory banks.
     memory_scopes: &'a [crate::memory::RequestMemoryScope],
+    /// Per-sequence pass counts of a looped model; empty means the model's default.
+    passes: &'a [usize],
 }
 
 #[allow(dead_code)]
@@ -385,6 +387,7 @@ impl<'a> ModelForwardContext<'a> {
             prior: &[],
             memory_snapshots: &[],
             memory_scopes: &[],
+            passes: &[],
         }
     }
 
@@ -405,6 +408,7 @@ impl<'a> ModelForwardContext<'a> {
             prior: &[],
             memory_snapshots: &[],
             memory_scopes: &[],
+            passes: &[],
         }
     }
 
@@ -424,6 +428,15 @@ impl<'a> ModelForwardContext<'a> {
             memory_scopes,
             ..self
         }
+    }
+
+    /// The same context carrying each sequence's pass count.
+    pub(crate) fn with_passes(self, passes: &'a [usize]) -> Self {
+        Self { passes, ..self }
+    }
+
+    pub(crate) fn passes(&self) -> &[usize] {
+        self.passes
     }
 
     pub(crate) fn prior(&self) -> &[Vec<u32>] {
@@ -1154,6 +1167,11 @@ pub trait Pipeline:
 
     /// The sparse-attention indexer's key budget per query, for a model that carries one.
     fn indexer_budget(&self) -> Option<usize> {
+        None
+    }
+
+    /// The pass counts of a looped model; `None` when it runs once.
+    fn recurrence(&self) -> Option<crate::recurrence::Limits> {
         None
     }
 

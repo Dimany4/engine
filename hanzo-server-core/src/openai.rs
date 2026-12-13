@@ -703,6 +703,10 @@ pub struct ChatCompletionRequest {
     #[schema(example = json!(Option::None::<bool>))]
     #[serde(default)]
     pub truncate_sequence: Option<bool>,
+    /// Passes of a looped model's span: 1, 2, 3 or `auto` (not yet available). Defaults to the server's.
+    #[schema(value_type = Option<Object>, example = json!(Option::None::<u8>))]
+    #[serde(default)]
+    pub passes: Option<hanzo_engine::recurrence::Passes>,
     /// Prefix-cache partition within the caller's org: only requests with the same salt reuse
     /// each other's cached prompt.
     #[schema(example = json!(Option::None::<String>))]

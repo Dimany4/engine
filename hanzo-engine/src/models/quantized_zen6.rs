@@ -36,6 +36,8 @@ use crate::models::quantized_qwen3_5_moe::{
 use crate::paged_attention::{AttentionImplementation, PagedAttention};
 use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
 use crate::pipeline::{extract_logits, EitherCache};
+use crate::recurrence::{self, Limits, Unroll};
+use crate::models::zen7_loop::{Shape as LoopShape, Zen7Loop};
 use crate::utils::gguf_metadata::ContentMetadata;
 use crate::utils::model_config as ModelConfig;
 use crate::utils::progress::{new_multi_progress, NiceProgressBar};
@@ -74,6 +76,8 @@ struct Step<'a> {
     capture_attn_in: Option<Option<Tensor>>,
     /// Request-pinned shared MoDE selection used by both sparse rows and low-rank `ple_value`.
     overlay_selection: Option<&'a crate::memory::OverlaySelection>,
+    /// The loop's bias on the router logits of the layer being run.
+    router_bias: Option<Tensor>,
 }
 
 /// A QSA forward: its sequences, the eager index caches from `eager` on in the hybrid cache, and
@@ -309,9 +313,10 @@ impl Layer {
             }
         };
         let t_ffn = qwen4_prof::begin(prof, x.device())?;
+        let bias = step.router_bias.clone();
         let out = self.ffn.apply(&x, |v| {
             let t_moe = qwen4_prof::begin(prof, v.device())?;
-            let r = self.moe.forward(v)?;
+            let r = self.moe.forward_biased(v, bias.as_ref())?;
             qwen4_prof::end(t_moe, r.device(), &qwen4_prof::MOE_NS)?;
             Ok(r)
         })?;
@@ -343,8 +348,44 @@ pub struct ModelWeights {
     pub(crate) mtp: crate::models::quantized_zen6_mtp::Slot,
     /// Hidden-state capture for a parallel-block draft (DFlash 2). Off until a draft names layers.
     pub(crate) spec_capture: crate::speculative::HiddenPrefixCapture,
+    /// The loop weights and the cache layout of its passes, when the checkpoint ships them and the
+    /// server holds cache for more than one pass.
+    looped: Option<Looped>,
+    /// Cache layers: the decoder's, plus one bank of the span per extra pass.
+    cache_layers: usize,
     /// The attention layers' shape and the layers that hold paged K/V (safetensors path).
     meta: Option<crate::paged_attention::KvLayers<crate::paged_attention::ModelConfigMetadata>>,
+}
+
+/// The loop of a loaded model: its weights, the cache layout of its passes, and the pass counts a
+/// request may name.
+struct Looped {
+    mixer: Zen7Loop,
+    unroll: Unroll,
+    limits: Limits,
+}
+
+/// Server default and most passes a request may ask for, from the environment. One pass (the
+/// default) holds no extra cache and never touches the loop.
+fn pass_limits() -> Result<Limits> {
+    let read = |name: &str, legacy: &str| -> Result<Option<usize>> {
+        match crate::utils::engine_env_var(name, legacy) {
+            Ok(v) => v
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n >= 1)
+                .map(Some)
+                .ok_or_else(|| hanzo_ml::Error::Msg(format!("{name}={v} is not a pass count"))),
+            Err(_) => Ok(None),
+        }
+    };
+    let default = read("ENGINE_ZEN7_PASSES", "HANZO_ZEN7_PASSES")?.unwrap_or(1);
+    let max = read("ENGINE_ZEN7_MAX_PASSES", "HANZO_ZEN7_MAX_PASSES")?.unwrap_or(default);
+    if default > max {
+        hanzo_ml::bail!("ENGINE_ZEN7_PASSES={default} exceeds ENGINE_ZEN7_MAX_PASSES={max}");
+    }
+    Ok(Limits { default, max })
 }
 
 /// The hybrid cache: one pool per gated delta-net layer (f32 state, conv history in `dtype`),
@@ -352,13 +393,14 @@ pub struct ModelWeights {
 /// layer when the layers carry indexers.
 fn hybrid_cache(
     props: &PropsGGUF,
+    layers: usize,
     attention: &dyn Fn(usize) -> bool,
     ngram: &Ngram,
     index: usize,
     dtype: DType,
     device: &Device,
 ) -> Result<EitherCache> {
-    let layer_types: Vec<HybridLayerType> = (0..props.block_count)
+    let layer_types: Vec<HybridLayerType> = (0..layers)
         .map(|i| {
             if attention(i) {
                 HybridLayerType::Attention
@@ -405,6 +447,27 @@ impl ModelWeights {
         mapper: Box<dyn DeviceMapper + Send + Sync>,
         attention_mechanism: AttentionImplementation,
         dtype: DType,
+    ) -> Result<Self> {
+        Self::with_limits(
+            cfg,
+            vb,
+            weights,
+            mapper,
+            attention_mechanism,
+            dtype,
+            pass_limits()?,
+        )
+    }
+
+    /// [`Self::new`] holding cache for `limits.max` passes of the checkpoint's loop.
+    pub fn with_limits(
+        cfg: &crate::models::zen6::Config,
+        vb: ShardedVarBuilder,
+        weights: &[std::path::PathBuf],
+        mapper: Box<dyn DeviceMapper + Send + Sync>,
+        attention_mechanism: AttentionImplementation,
+        dtype: DType,
+        limits: Limits,
     ) -> Result<Self> {
         let text = cfg.text();
         let props = cfg.props()?;
@@ -495,11 +558,62 @@ impl ModelWeights {
         let Some(ngram) = layers[ngram_layer].ngram.as_ref() else {
             hanzo_ml::bail!("layer {ngram_layer} has no n-gram block");
         };
-        let attention_layers: Vec<usize> =
-            (0..props.block_count).filter(|&i| attention(i)).collect();
+        let looped = match (&cfg.zen7_loop, limits.max) {
+            (_, 1) => None,
+            (None, max) => hanzo_ml::bail!(
+                "ENGINE_ZEN7_MAX_PASSES={max} but the checkpoint has no zen7_loop block"
+            ),
+            (Some(lc), max) if max > lc.num_passes => hanzo_ml::bail!(
+                "ENGINE_ZEN7_MAX_PASSES={max} exceeds the {} passes the loop weights hold",
+                lc.num_passes
+            ),
+            (Some(lc), _) if (lc.core_start..lc.core_end).contains(&ngram_layer) => {
+                hanzo_ml::bail!("the loop span contains the n-gram layer {ngram_layer}")
+            }
+            (Some(lc), max) => {
+                let dir = weights
+                    .first()
+                    .and_then(|w| w.parent())
+                    .ok_or_else(|| hanzo_ml::Error::msg("no weights to find the loop beside"))?;
+                let path = dir.join(&lc.weights_file);
+                let shape = LoopShape {
+                    streams,
+                    hidden: text.hidden_size,
+                    layers: props.block_count,
+                    experts: text.num_experts,
+                };
+                let mixer = Zen7Loop::load(&path, lc, shape, &device)?;
+                tracing::info!(
+                    "zen7 loop: {} passes held of {}, span {}..{}, weights {} sha256 {}",
+                    max,
+                    lc.num_passes,
+                    lc.core_start,
+                    lc.core_end,
+                    path.display(),
+                    mixer.sha256()
+                );
+                Some(Looped {
+                    mixer,
+                    unroll: Unroll::new(props.block_count, lc.core_start, lc.core_end, max)?,
+                    limits,
+                })
+            }
+        };
+        let unroll = looped.as_ref().map(|l| l.unroll);
+        let cache_layers = unroll.map_or(props.block_count, |u| u.total());
+        let physical = |c: usize| match unroll {
+            Some(u) if c >= u.layers => u.start + (c - u.layers) % u.width(),
+            _ => c,
+        };
+        let attention_cache = |c: usize| attention(physical(c));
+        let attention_layers: Vec<usize> = match unroll {
+            Some(u) => u.expand(&attention),
+            None => (0..props.block_count).filter(|&i| attention(i)).collect(),
+        };
         let cache = hybrid_cache(
             &props,
-            &attention,
+            cache_layers,
+            &attention_cache,
             ngram,
             attention_layers.len(),
             dtype,
@@ -522,10 +636,12 @@ impl ModelWeights {
             dtype,
             mtp: Default::default(),
             spec_capture: crate::speculative::HiddenPrefixCapture::default(),
+            looped,
+            cache_layers,
             meta: Some(crate::paged_attention::KvLayers::indexed(
                 crate::paged_attention::ModelConfigMetadata {
                     max_seq_len: props.max_seq_len,
-                    num_layers: props.block_count,
+                    num_layers: cache_layers,
                     hidden_size: text.hidden_size,
                     num_kv_heads: props.head_count_kv,
                     num_attn_heads: props.head_count,
@@ -536,7 +652,7 @@ impl ModelWeights {
                 },
                 &attention_layers,
                 crate::paged_attention::IndexEntries {
-                    num_layers: props.block_count,
+                    num_layers: cache_layers,
                     width: text.indexer_head_dim,
                 },
             )),
@@ -675,7 +791,15 @@ impl ModelConfig::FromGGUF for ModelWeights {
         let qsa = shape.ok_or_else(|| hanzo_ml::Error::msg("zen6 without attention"))?;
         let attention_layers = layers.iter().filter(|l| l.index.is_some()).count();
         let t_kv = std::time::Instant::now();
-        let cache = hybrid_cache(&props, &attention, ngram, attention_layers, dtype, device)?;
+        let cache = hybrid_cache(
+            &props,
+            props.block_count,
+            &attention,
+            ngram,
+            attention_layers,
+            dtype,
+            device,
+        )?;
         let kv_ms = t_kv.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
         tracing::info!(
@@ -705,6 +829,8 @@ impl ModelConfig::FromGGUF for ModelWeights {
             dtype,
             mtp: Default::default(),
             spec_capture: crate::speculative::HiddenPrefixCapture::default(),
+            looped: None,
+            cache_layers: props.block_count,
             meta: None,
         })
     }
@@ -1119,7 +1245,7 @@ impl ModelWeights {
             DeviceMappedMask::from_single(mask)
         };
         let cos_sin = text_mrope(&self.rotary, &self.device, &[0], seq_len, e.dtype(), None)?;
-        let side = self.layers.len();
+        let side = self.cache_layers;
         let mut step = Step {
             cache: &mut *hybrid_cache,
             slots: &slots,
@@ -1133,6 +1259,7 @@ impl ModelWeights {
             index: None,
             capture_attn_in: None,
             overlay_selection: None,
+            router_bias: None,
         };
         for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
             if let Some(ref mapper) = self.mapper {
@@ -1188,6 +1315,7 @@ impl ModelWeights {
             true,
             &[],
             &[],
+            &[],
         )
     }
 
@@ -1211,6 +1339,7 @@ impl ModelWeights {
             metadata,
             false,
             &all,
+            &[],
             &[],
         )
     }
@@ -1240,6 +1369,7 @@ impl ModelWeights {
             false,
             &scopes,
             &snaps,
+            &[],
         )
     }
 
@@ -1255,6 +1385,7 @@ impl ModelWeights {
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
         scopes: &[crate::memory::RequestMemoryScope],
         pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        passes: &[usize],
     ) -> Result<Tensor> {
         self.forward_inner(
             input_ids,
@@ -1266,6 +1397,7 @@ impl ModelWeights {
             false,
             scopes,
             pinned_snapshots,
+            passes,
         )
     }
 
@@ -1292,7 +1424,93 @@ impl ModelWeights {
             false,
             &all,
             &[],
+            &[],
         )
+    }
+
+    /// Passes each of `b` rows runs: the request's, else the server default.
+    fn row_passes(&self, passes: &[usize], b: usize) -> Result<Vec<usize>> {
+        let default = self.looped.as_ref().map_or(1, |l| l.limits.default);
+        let rows = if passes.is_empty() {
+            vec![default; b]
+        } else if passes.len() == b {
+            passes.to_vec()
+        } else {
+            hanzo_ml::bail!("{} pass counts for {b} sequences", passes.len());
+        };
+        let held = self.looped.as_ref().map_or(1, |l| l.unroll.passes);
+        if let Some(p) = rows.iter().find(|&&p| p == 0 || p > held) {
+            hanzo_ml::bail!("{p} passes requested; this model holds cache for {held}");
+        }
+        Ok(rows)
+    }
+
+    fn kind(&self, l: usize) -> recurrence::Kind {
+        match self.layers[l].mix {
+            LayerImpl::FullAttention(_) => recurrence::Kind::Attention,
+            LayerImpl::LinearAttention(_) => recurrence::Kind::Recurrent,
+        }
+    }
+
+    /// Attention layers with a QSA index, in cache order.
+    fn indexed_layers(&self) -> usize {
+        let has = |l: usize| self.layers[l].index.is_some();
+        match &self.looped {
+            Some(lp) => lp.unroll.expand(&has).len(),
+            None => (0..self.layers.len()).filter(|&l| has(l)).count(),
+        }
+    }
+
+    /// The looped span over `anchor`: every pass the batch's most demanding row asks for, each in its
+    /// own cache bank, then each row's own pass's exit state.
+    fn run_span(
+        &self,
+        lp: &Looped,
+        anchor: Tensor,
+        rows: &[usize],
+        step: &mut Step<'_>,
+    ) -> Result<Tensor> {
+        let u = &lp.unroll;
+        let is_attention = |l: usize| matches!(self.layers[l].mix, LayerImpl::FullAttention(_));
+        let order = u.expand(&is_attention);
+        let first = (u.start..u.end).find(|&l| is_attention(l));
+        let in_span = (u.start..u.end).filter(|&l| is_attention(l)).count();
+        let resume = step.kv_layer;
+        let tokens = (anchor.dim(0)? * anchor.dim(1)?) as u64;
+        let top = rows.iter().copied().max().unwrap_or(1);
+        let states = recurrence::run(Some(&lp.mixer), u, top, anchor, |call, mut h| {
+            if call.first && call.pass > 0 {
+                if let Some(f) = first {
+                    let c = u.cache(f, call.pass);
+                    step.kv_layer = order
+                        .iter()
+                        .position(|&o| o == c)
+                        .ok_or_else(|| hanzo_ml::Error::msg("looped attention layer has no cache"))?;
+                }
+            }
+            recurrence::WORK.add(
+                if call.pass == 0 {
+                    recurrence::Where::Stock
+                } else {
+                    recurrence::Where::Extra
+                },
+                self.kind(call.layer),
+                tokens,
+            );
+            if let Some(ref mapper) = self.mapper {
+                h = mapper.map(h, call.layer)?;
+            }
+            let h = {
+                let layer = &self.layers[call.layer];
+                step.router_bias = call.bias.cloned();
+                let out = layer.forward(call.cache, h, step);
+                step.router_bias = None;
+                out?
+            };
+            Ok(h)
+        })?;
+        step.kv_layer = resume + in_span;
+        recurrence::select(&states, rows)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1307,8 +1525,14 @@ impl ModelWeights {
         graph_decode: bool,
         scopes: &[crate::memory::RequestMemoryScope],
         pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        passes: &[usize],
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
+        let rows = self.row_passes(passes, b_sz)?;
+        let looping = self
+            .looped
+            .as_ref()
+            .filter(|_| rows.iter().any(|&p| p > 1));
         let qprof = qwen4_prof::enabled() && seq_len == 1;
         let t_total = qwen4_prof::begin(qprof, &self.device)?;
         let e = self.tok_embeddings.forward(input_ids)?;
@@ -1429,11 +1653,11 @@ impl ModelWeights {
             .transpose()?;
         // The eager index caches follow the n-gram pool; the paged index entries follow the
         // attention layers' K/V.
-        let side = self.layers.len();
+        let side = self.cache_layers;
         let index = batch.as_ref().map(|batch| Index {
             batch,
             eager: side + 1,
-            paged: self.layers.iter().filter(|l| l.index.is_some()).count(),
+            paged: self.indexed_layers(),
         });
         let mut step = Step {
             cache: &mut *hybrid_cache,
@@ -1448,6 +1672,7 @@ impl ModelWeights {
             index,
             capture_attn_in: None,
             overlay_selection: overlay_selection.as_ref(),
+            router_bias: None,
         };
         let capture_layers = self.spec_capture.layers_for(b_sz);
         let mut captured: Vec<Option<Tensor>> = vec![None; capture_layers.len()];
@@ -1464,7 +1689,23 @@ impl ModelWeights {
         } else {
             None
         };
+        if looping.is_some() && !capture_layers.is_empty() {
+            hanzo_ml::bail!("hidden-state capture for a draft is unavailable with passes > 1");
+        }
         for (i, layer) in self.layers.iter().enumerate() {
+            if let Some(lp) = looping {
+                if i == lp.unroll.start {
+                    x = self.run_span(lp, x, &rows, &mut step)?;
+                }
+                if (lp.unroll.start..lp.unroll.end).contains(&i) {
+                    continue;
+                }
+            }
+            recurrence::WORK.add(
+                recurrence::Where::Stock,
+                self.kind(i),
+                (b_sz * seq_len) as u64,
+            );
             if let Some(ref mapper) = self.mapper {
                 x = mapper.map(x, i)?;
             }
@@ -1609,6 +1850,9 @@ impl crate::speculative::SpeculativeTargetMixin for ModelWeights {
 }
 
 impl crate::pipeline::NormalModel for ModelWeights {
+    fn recurrence(&self) -> Option<Limits> {
+        self.looped.as_ref().map(|l| l.limits)
+    }
     fn forward(
         &self,
         input_ids: &Tensor,
@@ -1623,6 +1867,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
             metadata,
             ctx.memory_scopes(),
             ctx.memory_snapshots(),
+            ctx.passes(),
         )
     }
     fn memory_overlay_snapshot(
@@ -2217,6 +2462,157 @@ pub(crate) mod tests {
                 "chunks {chunks:?}: worst relative error {worst:e}"
             );
         }
+        Ok(())
+    }
+
+    use crate::models::zen7_loop::tests as loop_fixture;
+
+    /// The tiny checkpoint with a loop over layers 2..4 (a delta-net, then attention) and mixers at
+    /// layer 3, holding cache for `limits.max` of its 3 passes.
+    fn looped_model(
+        dtype: DType,
+        limits: Limits,
+        zero: bool,
+    ) -> Result<(ModelWeights, tempfile::TempDir)> {
+        let dev = Device::Cpu;
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let files = tiny_checkpoint(dir.path())?;
+        let mut cfg = tiny_config();
+        let mut lc = loop_fixture::cfg(3, (2, 4), &[3]);
+        lc.pass_bias_shape = vec![2, 2, 8];
+        let shape = LoopShape {
+            streams: 4,
+            hidden: 256,
+            layers: 4,
+            experts: 8,
+        };
+        std::fs::write(
+            dir.path().join(&lc.weights_file),
+            loop_fixture::file(&lc, &shape, zero),
+        )
+        .map_err(hanzo_ml::Error::msg)?;
+        cfg.zen7_loop = Some(lc);
+        let (vb, _) = Recorder::over(&files, dtype, &dev)?;
+        let model = ModelWeights::with_limits(
+            &cfg,
+            vb,
+            &files,
+            Box::new(DummyDeviceMapper {
+                nm_device: dev.clone(),
+            }),
+            AttentionImplementation::Eager,
+            dtype,
+            limits,
+        )?;
+        {
+            let mut cache = model.cache.hybrid();
+            let slot = cache.allocate_seq().expect("a free recurrent slot") as u32;
+            cache.set_state_indices(Some(Tensor::new(&[slot], &dev)?));
+            cache.set_state_indices_host(Some(vec![slot]));
+        }
+        Ok((model, dir))
+    }
+
+    fn passes_logits(
+        model: &ModelWeights,
+        toks: &[u32],
+        chunks: &[usize],
+        passes: &[usize],
+    ) -> Result<Vec<f32>> {
+        let (mut at, mut logits) = (0, None);
+        for &len in chunks {
+            let ids = Tensor::new(&toks[at..at + len], &Device::Cpu)?.unsqueeze(0)?;
+            let prior = vec![toks[at.saturating_sub(2)..at].to_vec()];
+            logits = Some(model.forward_with_batch_memory(
+                &ids,
+                &prior,
+                &[at],
+                vec![(len - 1, 1)],
+                None,
+                &[crate::memory::RequestMemoryScope::all()],
+                &[],
+                passes,
+            )?);
+            at += len;
+        }
+        logits
+            .expect("a chunk")
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()
+    }
+
+    const LOOP_TOKS: [u32; 7] = [1, 5, 9, 3, 7, 2, 11];
+
+    fn worst(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| (a - b).abs() / (1.0 + b.abs()))
+            .fold(0f32, f32::max)
+    }
+
+    /// One pass never touches the loop: bit-identical to a model without it, whether the pass
+    /// count is named or left to the default.
+    #[test]
+    fn loop_one_pass_is_bit_exact_with_no_loop() -> Result<()> {
+        let stock = tiny_last_logits(&LOOP_TOKS, &[7], DType::F32)?;
+        let (m, _d) = looped_model(DType::F32, Limits { default: 1, max: 3 }, false)?;
+        assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[1])?, stock);
+        let (m, _d) = looped_model(DType::F32, Limits { default: 1, max: 3 }, false)?;
+        assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[])?, stock);
+        let (m, _d) = looped_model(DType::F32, Limits { default: 1, max: 3 }, false)?;
+        assert_eq!(passes_logits(&m, &LOOP_TOKS, &[3, 4], &[1])?.len(), stock.len());
+        Ok(())
+    }
+
+    /// Zero loop weights re-enter the span from the anchor with the stock weights, so any pass count
+    /// is the stock network: each pass has its own caches, and nothing is inserted twice into one.
+    #[test]
+    fn loop_zero_weights_are_the_stock_network() -> Result<()> {
+        let stock = tiny_last_logits(&LOOP_TOKS, &[7], DType::F32)?;
+        for t in [2usize, 3] {
+            let (m, _d) = looped_model(DType::F32, Limits { default: 1, max: 3 }, true)?;
+            assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[t])?, stock, "T={t}");
+            let (m, _d) = looped_model(DType::F32, Limits { default: 1, max: 3 }, true)?;
+            let got = passes_logits(&m, &LOOP_TOKS, &[3, 4], &[t])?;
+            assert!(worst(&got, &stock) <= 1e-5, "T={t} chunked");
+            let (m, _d) = looped_model(DType::F32, Limits { default: 1, max: 3 }, true)?;
+            let got = passes_logits(&m, &LOOP_TOKS, &[1; 7], &[t])?;
+            assert!(worst(&got, &stock) <= 2e-3, "T={t} stepped");
+        }
+        Ok(())
+    }
+
+    /// With live weights chunks and single steps carry every pass's KV and recurrent state as one
+    /// pass over the whole prompt does, and each pass count is its own function.
+    #[test]
+    fn loop_chunked_matches_one_pass() -> Result<()> {
+        let mut by_t = Vec::new();
+        for t in [1usize, 2, 3] {
+            let (m, _d) = looped_model(DType::F32, Limits { default: 1, max: 3 }, false)?;
+            let whole = passes_logits(&m, &LOOP_TOKS, &[7], &[t])?;
+            assert!(whole.iter().all(|v| v.is_finite()), "T={t}");
+            for (chunks, bound) in [(&[3usize, 4][..], 1e-5f32), (&[2, 2, 3][..], 1e-5), (&[1; 7][..], if t > 1 { 1e-2 } else { 2e-3 })] {
+                let (m, _d) = looped_model(DType::F32, Limits { default: 1, max: 3 }, false)?;
+                let got = passes_logits(&m, &LOOP_TOKS, chunks, &[t])?;
+                let w = worst(&got, &whole);
+                assert!(w <= bound, "T={t} chunks {chunks:?}: {w:e}");
+            }
+            by_t.push(whole);
+        }
+        assert!(worst(&by_t[1], &by_t[0]) > 1e-4, "T=2 is T=1");
+        assert!(worst(&by_t[2], &by_t[1]) > 1e-4, "T=3 is T=2");
+        Ok(())
+    }
+
+    /// A request cannot name more passes than the server holds cache for.
+    #[test]
+    fn loop_refuses_what_the_cache_cannot_hold() -> Result<()> {
+        let (m, _d) = looped_model(DType::F32, Limits { default: 1, max: 2 }, false)?;
+        let err = passes_logits(&m, &LOOP_TOKS, &[7], &[3]).err().unwrap().to_string();
+        assert!(err.contains("holds cache for 2"), "{err}");
+        let (m, _, _d) = tiny_model(&Device::Cpu, DType::F32)?;
+        assert!(crate::pipeline::NormalModel::recurrence(&m).is_none());
         Ok(())
     }
 
@@ -3007,6 +3403,7 @@ pub(crate) mod tests {
                     index: None,
                     capture_attn_in: None,
                     overlay_selection: None,
+                    router_bias: None,
                 };
                 outs.push(layer.forward(i, xi, &mut step)?);
                 at += len;
@@ -4584,6 +4981,7 @@ pub(crate) mod tests {
                     None,
                     &scopes,
                     &snaps,
+                    &[],
                 )?
                 .to_dtype(DType::F32)?;
             let l0: Vec<f32> = logits.narrow(0, 0, 1)?.flatten_all()?.to_vec1()?;
