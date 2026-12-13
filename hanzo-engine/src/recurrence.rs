@@ -19,7 +19,19 @@
 use hanzo_ml::{DType, Device, Result, Tensor, D};
 use serde::{Deserialize, Serialize};
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+static SERVED: AtomicUsize = AtomicUsize::new(0);
+
+/// The pass count a server serves by default and at most (`--num-loops`); 0 leaves it to the
+/// environment.
+pub fn serve_passes(n: usize) {
+    SERVED.store(n, Ordering::Relaxed);
+}
+
+pub(crate) fn served_passes() -> Option<usize> {
+    Some(SERVED.load(Ordering::Relaxed)).filter(|n| *n > 0)
+}
 
 /// Decoder-layer executions, in layer-tokens (one layer over one token), by where they ran and what
 /// the layer is. Counted where the layers run, so a pass a batch's other row asked for is counted.
@@ -42,7 +54,12 @@ pub enum Kind {
 }
 
 pub static WORK: Work = Work {
-    counts: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+    counts: [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ],
 };
 
 impl Work {
@@ -310,7 +327,8 @@ pub fn select(states: &[Tensor], passes: &[usize]) -> Result<Tensor> {
 
 /// `src` scaled so its RMS over the last axis equals `reference`'s, in f32.
 pub fn rms_match(src: &Tensor, reference: &Tensor) -> Result<Tensor> {
-    let rms = |t: &Tensor| -> Result<Tensor> { (t.sqr()?.mean_keepdim(D::Minus1)? + RMS_EPS)?.sqrt() };
+    let rms =
+        |t: &Tensor| -> Result<Tensor> { (t.sqr()?.mean_keepdim(D::Minus1)? + RMS_EPS)?.sqrt() };
     let src = src.to_dtype(DType::F32)?;
     let reference = reference.to_dtype(DType::F32)?;
     let scale = rms(&reference)?.broadcast_div(&rms(&src)?)?;
@@ -408,7 +426,10 @@ mod tests {
         assert_eq!("2".parse(), Ok(Passes::Count(2)));
         assert_eq!("auto".parse(), Ok(Passes::Auto));
         assert!("two".parse::<Passes>().is_err());
-        assert_eq!(serde_json::from_str::<Passes>("3").unwrap(), Passes::Count(3));
+        assert_eq!(
+            serde_json::from_str::<Passes>("3").unwrap(),
+            Passes::Count(3)
+        );
         assert_eq!(
             serde_json::from_str::<Passes>("\"auto\"").unwrap(),
             Passes::Auto
@@ -432,7 +453,10 @@ mod tests {
         assert_eq!(u.cache(5, 1), 11);
         assert_eq!(u.cache(2, 2), 12);
         // attention at 1, 3, 7: stock layers first, then each pass's copy of layer 3
-        assert_eq!(u.expand(&|l| l == 1 || l == 3 || l == 7), vec![1, 3, 7, 9, 13]);
+        assert_eq!(
+            u.expand(&|l| l == 1 || l == 3 || l == 7),
+            vec![1, 3, 7, 9, 13]
+        );
         assert!(Unroll::new(8, 6, 6, 1).is_err());
     }
 
@@ -462,16 +486,10 @@ mod tests {
         }
         let u = Unroll::new(4, 1, 3, 3).unwrap();
         let mut seen = vec![];
-        let out = run(
-            Some(&Boom),
-            &u,
-            1,
-            t(&[1.0], &[1]),
-            |c, h| {
-                seen.push((c.layer, c.pass, c.cache));
-                h + 1.0
-            },
-        )
+        let out = run(Some(&Boom), &u, 1, t(&[1.0], &[1]), |c, h| {
+            seen.push((c.layer, c.pass, c.cache));
+            h + 1.0
+        })
         .unwrap();
         assert_eq!(seen, vec![(1, 0, 1), (2, 0, 2)]);
         assert_eq!(out.len(), 1);
@@ -482,32 +500,43 @@ mod tests {
     fn passes_chain_through_the_mixer_and_banks() {
         let u = Unroll::new(4, 1, 3, 3).unwrap();
         let mut seen = vec![];
-        let states = run(
-            Some(&Add),
-            &u,
-            3,
-            t(&[1.0], &[1]),
-            |c, h| {
-                seen.push((c.layer, c.pass, c.cache));
-                h * 2.0
-            },
-        )
+        let states = run(Some(&Add), &u, 3, t(&[1.0], &[1]), |c, h| {
+            seen.push((c.layer, c.pass, c.cache));
+            h * 2.0
+        })
         .unwrap();
         // pass 0: 1 -> 4; pass 1: (1 + 4) -> 20; pass 2: (1 + 20) -> 84
-        let v: Vec<f32> = states.iter().map(|s| s.to_vec1::<f32>().unwrap()[0]).collect();
+        let v: Vec<f32> = states
+            .iter()
+            .map(|s| s.to_vec1::<f32>().unwrap()[0])
+            .collect();
         assert_eq!(v, vec![4.0, 20.0, 84.0]);
         assert_eq!(
             seen,
-            vec![(1, 0, 1), (2, 0, 2), (1, 1, 4), (2, 1, 5), (1, 2, 6), (2, 2, 7)]
+            vec![
+                (1, 0, 1),
+                (2, 0, 2),
+                (1, 1, 4),
+                (2, 1, 5),
+                (1, 2, 6),
+                (2, 2, 7)
+            ]
         );
         assert!(run(Some(&Add), &u, 4, t(&[1.0], &[1]), |_, h| Ok(h)).is_err());
     }
 
     #[test]
     fn select_takes_each_rows_own_pass() {
-        let s = vec![t(&[1.0, 2.0, 3.0], &[3, 1]), t(&[10.0, 20.0, 30.0], &[3, 1]), t(&[100.0, 200.0, 300.0], &[3, 1])];
+        let s = vec![
+            t(&[1.0, 2.0, 3.0], &[3, 1]),
+            t(&[10.0, 20.0, 30.0], &[3, 1]),
+            t(&[100.0, 200.0, 300.0], &[3, 1]),
+        ];
         let out = select(&s, &[1, 3, 2]).unwrap();
-        assert_eq!(out.flatten_all().unwrap().to_vec1::<f32>().unwrap(), vec![1.0, 200.0, 30.0]);
+        assert_eq!(
+            out.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            vec![1.0, 200.0, 30.0]
+        );
         assert!(select(&s, &[0, 1, 1]).is_err());
         assert!(select(&s, &[1, 4, 1]).is_err());
     }
@@ -520,7 +549,13 @@ mod tests {
         let g = t(&[0.5, 0.5], &[2]);
         let m = LowRank::new(vec![a], vec![b], vec![g]).unwrap();
         let prev = t(&[3.0, 4.0], &[1, 1, 2]);
-        let out = m.enter(&prev, &prev, 1).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let out = m
+            .enter(&prev, &prev, 1)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
         // B A h = [7, 0]; h + g * that = [6.5, 4]; rescaled to h's rms
         let (x, y) = (6.5f64, 4.0f64);
         let want = ((25.0f64 / 2.0 + 1e-6) / ((x * x + y * y) / 2.0 + 1e-6)).sqrt();
@@ -534,9 +569,34 @@ mod tests {
         assert_eq!(m.passes(), 3);
         let prev = Tensor::randn(0f32, 1.0, (1, 4, 8), &Device::Cpu).unwrap();
         let out = m.enter(&prev, &prev, 1).unwrap();
-        let diff = (out - &prev).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
+        let diff = (out - &prev)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
         assert!(diff < 1e-5, "{diff}");
-        assert!(m.a[0].abs().unwrap().sum_all().unwrap().to_scalar::<f32>().unwrap() > 0.0);
-        assert_eq!(m.b[0].abs().unwrap().sum_all().unwrap().to_scalar::<f32>().unwrap(), 0.0);
+        assert!(
+            m.a[0]
+                .abs()
+                .unwrap()
+                .sum_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap()
+                > 0.0
+        );
+        assert_eq!(
+            m.b[0]
+                .abs()
+                .unwrap()
+                .sum_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap(),
+            0.0
+        );
     }
 }

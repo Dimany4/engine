@@ -1,0 +1,97 @@
+{
+ "adapters": [],
+ "base": {
+  "id": "Qwen/Qwen4-35B-A3B",
+  "license": "apache-2.0",
+  "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "role": "base model"
+ },
+ "digests": {},
+ "engine": {
+  "commit": null,
+  "commit_note": "No receipt or binary records the engine commit. Observed on 2026-12-12: a build named for hanzoai/engine#248 reports 1.7.109, sha256 28bdd30a3f67ee5f0bdc61e4d2e9d3440d653f4860f46c507ea3cbc200e00397; #248 is merged (head d1e86949); the link from build to PR is inferred from the build's name.",
+  "serving_engine": "hanzo-engine"
+ },
+ "files": [
+  {
+   "path": ".gitattributes",
+   "sha256": "60029524f8a7203b1224549025c9e871dded2ef4814adb046f669016c1edad72",
+   "size": 1881
+  },
+  {
+   "path": "README.md",
+   "sha256": "b27d83db5fa159a6f33ad04602ec6dfe1cbc824d71b8470f0218ef36d06f069a",
+   "size": 3597
+  },
+  {
+   "path": "Zen7-35B-A3B-PLE-Q8_0.gguf",
+   "sha256": "c7311d67a179235ac5aea7062c72fe51a4ce5bc298b79ad4857698505e2827e5",
+   "size": 21760490368
+  },
+  {
+   "path": "Zen7-35B-A3B-Q2_K.gguf",
+   "sha256": "66d41fa013c1adaa1838f7e068db5b419b01df6cc9192a92e08d5ea9d5f6c682",
+   "size": 13456001664
+  },
+  {
+   "path": "Zen7-35B-A3B-Q3_K_M.gguf",
+   "sha256": "386abdfb8d0647a7ffc8fd154910bf6f9b50d38b318278c41f98f45625def855",
+   "size": 17393463424
+  },
+  {
+   "path": "Zen7-35B-A3B-Q4_K_M.gguf",
+   "sha256": "d2eb29f141b2672d2093f8d17eedaf2d90c25871cd60cc09557eaf051cc87d94",
+   "size": 21984360064
+  },
+  {
+   "path": "Zen7-35B-A3B-Q6_K.gguf",
+   "sha256": "2fc829577d56d0cbc5f3f1df3a21d7a51d6ea1256e589bf3ac55c0c5081d7ebe",
+   "size": 29534751616
+  },
+  {
+   "path": "Zen7-35B-A3B-Q8_0.gguf",
+   "sha256": "fa8f867b1755e8b6eacdff6395de8ece8a99ae9be94740a3b9406a9ba78a2f03",
+   "size": 38219227840
+  },
+  {
+   "path": "zen7_loop_weights.safetensors",
+   "sha256": "6b0c781f14e2d46658061a84cedcd3a2ef895e33b41470a882a92eff08a6011d",
+   "size": 24549787
+  }
+ ],
+ "id": "zen7-35b-a3b-gguf",
+ "lineage": [
+  {
+   "of": "zen7-35b-a3b-bf16",
+   "step": "Zen 7 BF16 (Dec 7 build)"
+  },
+  {
+   "step": "GGUF conversion and K-quants; PLE table split into its own Q8_0 file"
+  }
+ ],
+ "local_verification": "a local copy holds Zen7-35B-A3B-PLE-Q8_0.gguf and Zen7-35B-A3B-Q4_K_M.gguf with the same sha256 as this repository; Q2_K, Q3_K_M, Q6_K and Q8_0 were not available to hash locally",
+ "loop": {
+  "file": "zen7_loop_weights.safetensors",
+  "sha256": "6b0c781f14e2d46658061a84cedcd3a2ef895e33b41470a882a92eff08a6011d"
+ },
+ "manifest_sha256": "99d4b59b9c8496ce73b7e2265cf3f85d532e61f01d9845e96e2d5da85b868b5d",
+ "quant": {
+  "formats": [
+   "Q2_K",
+   "Q3_K_M",
+   "Q4_K_M",
+   "Q6_K",
+   "Q8_0"
+  ],
+  "ple": "Q8_0, separate file"
+ },
+ "role": "zenlm/zen7-35b-a3b-GGUF (rev 4a0f2ae5)",
+ "schema": "zen7-model-manifest/1",
+ "source": {
+  "hf": {
+   "repo": "zenlm/zen7-35b-a3b-GGUF",
+   "revision": "4a0f2ae5058f065bf720ec2dc3fabf08610274f0"
+  }
+ },
+ "visibility": "public"
+}

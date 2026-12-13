@@ -33,11 +33,11 @@ use crate::models::quantized_qwen3_5_moe::{
     gguf_qmm, text_mrope, verify_arch, FusedMoe, GatedFullAttention, LayerImpl, PropsGGUF,
     QGatedDeltaNet,
 };
+use crate::models::zen7_loop::{Shape as LoopShape, Zen7Loop};
 use crate::paged_attention::{AttentionImplementation, PagedAttention};
 use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
 use crate::pipeline::{extract_logits, EitherCache};
 use crate::recurrence::{self, Limits, Unroll};
-use crate::models::zen7_loop::{Shape as LoopShape, Zen7Loop};
 use crate::utils::gguf_metadata::ContentMetadata;
 use crate::utils::model_config as ModelConfig;
 use crate::utils::progress::{new_multi_progress, NiceProgressBar};
@@ -380,8 +380,13 @@ fn pass_limits() -> Result<Limits> {
             Err(_) => Ok(None),
         }
     };
-    let default = read("ENGINE_ZEN7_PASSES", "HANZO_ZEN7_PASSES")?.unwrap_or(1);
-    let max = read("ENGINE_ZEN7_MAX_PASSES", "HANZO_ZEN7_MAX_PASSES")?.unwrap_or(default);
+    let served = recurrence::served_passes();
+    let default = served
+        .or(read("ENGINE_ZEN7_PASSES", "HANZO_ZEN7_PASSES")?)
+        .unwrap_or(1);
+    let max = served
+        .or(read("ENGINE_ZEN7_MAX_PASSES", "HANZO_ZEN7_MAX_PASSES")?)
+        .unwrap_or(default);
     if default > max {
         hanzo_ml::bail!("ENGINE_ZEN7_PASSES={default} exceeds ENGINE_ZEN7_MAX_PASSES={max}");
     }
@@ -1008,6 +1013,9 @@ impl ModelWeights {
     ///   `ratio - 1` raw keys and write the compressed group key cleanly).
     #[allow(dead_code)]
     pub(crate) fn can_use_decode_graph(&self, seqlen_offsets: &[usize]) -> bool {
+        if self.looped.is_some() {
+            return false;
+        }
         let [offset] = *seqlen_offsets else {
             return false;
         };
@@ -1482,10 +1490,9 @@ impl ModelWeights {
             if call.first && call.pass > 0 {
                 if let Some(f) = first {
                     let c = u.cache(f, call.pass);
-                    step.kv_layer = order
-                        .iter()
-                        .position(|&o| o == c)
-                        .ok_or_else(|| hanzo_ml::Error::msg("looped attention layer has no cache"))?;
+                    step.kv_layer = order.iter().position(|&o| o == c).ok_or_else(|| {
+                        hanzo_ml::Error::msg("looped attention layer has no cache")
+                    })?;
                 }
             }
             recurrence::WORK.add(
@@ -1529,10 +1536,7 @@ impl ModelWeights {
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
         let rows = self.row_passes(passes, b_sz)?;
-        let looping = self
-            .looped
-            .as_ref()
-            .filter(|_| rows.iter().any(|&p| p > 1));
+        let looping = self.looped.as_ref().filter(|_| rows.iter().any(|&p| p > 1));
         let qprof = qwen4_prof::enabled() && seq_len == 1;
         let t_total = qwen4_prof::begin(qprof, &self.device)?;
         let e = self.tok_embeddings.forward(input_ids)?;
@@ -1932,18 +1936,15 @@ impl crate::pipeline::NormalModel for ModelWeights {
         self.active_recurrent_slot()
     }
     #[cfg(feature = "cuda")]
-    fn memory_overlay_snapshot(&self) -> Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
-        self.memory_overlay_snapshot()
-    }
-    #[cfg(feature = "cuda")]
     fn compute_decode_ngram_embed(
         &self,
         prior: &[Vec<u32>],
         input_ids: &Tensor,
         snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
+        scope: &crate::memory::RequestMemoryScope,
     ) -> Result<Option<Tensor>> {
         Ok(Some(self.compute_decode_ngram_embed_pinned(
-            prior, input_ids, snapshot,
+            prior, input_ids, snapshot, scope,
         )?))
     }
     #[cfg(feature = "cuda")]
@@ -2561,7 +2562,10 @@ pub(crate) mod tests {
         let (m, _d) = looped_model(DType::F32, Limits { default: 1, max: 3 }, false)?;
         assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[])?, stock);
         let (m, _d) = looped_model(DType::F32, Limits { default: 1, max: 3 }, false)?;
-        assert_eq!(passes_logits(&m, &LOOP_TOKS, &[3, 4], &[1])?.len(), stock.len());
+        assert_eq!(
+            passes_logits(&m, &LOOP_TOKS, &[3, 4], &[1])?.len(),
+            stock.len()
+        );
         Ok(())
     }
 
@@ -2592,7 +2596,11 @@ pub(crate) mod tests {
             let (m, _d) = looped_model(DType::F32, Limits { default: 1, max: 3 }, false)?;
             let whole = passes_logits(&m, &LOOP_TOKS, &[7], &[t])?;
             assert!(whole.iter().all(|v| v.is_finite()), "T={t}");
-            for (chunks, bound) in [(&[3usize, 4][..], 1e-5f32), (&[2, 2, 3][..], 1e-5), (&[1; 7][..], if t > 1 { 1e-2 } else { 2e-3 })] {
+            for (chunks, bound) in [
+                (&[3usize, 4][..], 1e-5f32),
+                (&[2, 2, 3][..], 1e-5),
+                (&[1; 7][..], if t > 1 { 1e-2 } else { 2e-3 }),
+            ] {
                 let (m, _d) = looped_model(DType::F32, Limits { default: 1, max: 3 }, false)?;
                 let got = passes_logits(&m, &LOOP_TOKS, chunks, &[t])?;
                 let w = worst(&got, &whole);
@@ -2609,7 +2617,10 @@ pub(crate) mod tests {
     #[test]
     fn loop_refuses_what_the_cache_cannot_hold() -> Result<()> {
         let (m, _d) = looped_model(DType::F32, Limits { default: 1, max: 2 }, false)?;
-        let err = passes_logits(&m, &LOOP_TOKS, &[7], &[3]).err().unwrap().to_string();
+        let err = passes_logits(&m, &LOOP_TOKS, &[7], &[3])
+            .err()
+            .unwrap()
+            .to_string();
         assert!(err.contains("holds cache for 2"), "{err}");
         let (m, _, _d) = tiny_model(&Device::Cpu, DType::F32)?;
         assert!(crate::pipeline::NormalModel::recurrence(&m).is_none());

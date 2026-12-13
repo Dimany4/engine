@@ -1,0 +1,15 @@
+[package]
+name = "zprov"
+version = "0.1.0"
+edition = "2021"
+description = "Content-addressed provenance: file and per-tensor sha256, and tensor diffs between checkpoints."
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+sha2 = "0.10"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3

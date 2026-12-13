@@ -521,6 +521,9 @@ fn convert_text_model(
     matformer: &MatformerSelection,
 ) -> Result<ModelSelected> {
     let format_type = format_opts.format.unwrap_or(ModelFormat::Plain);
+    if format_opts.num_loops > 1 {
+        hanzo_engine::recurrence::serve_passes(format_opts.num_loops);
+    }
     let has_lora = adapter.lora.is_some();
     let has_xlora = adapter.xlora.is_some();
 

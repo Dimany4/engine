@@ -52,6 +52,12 @@ pub struct FormatOptions {
     #[arg(long, default_value_t = 1)]
     #[serde(default = "default_gqa")]
     pub gqa: usize,
+
+    /// Zen 7 loop passes served by default and at most (`1` = no loop, bit-exact; `> 1` needs the
+    /// checkpoint's `zen7_loop` block, e.g. `--num-loops 3`). Requests may ask for fewer with `passes`.
+    #[arg(long = "num-loops", default_value_t = 1)]
+    #[serde(default = "default_num_loops")]
+    pub num_loops: usize,
 }
 
 /// Model format type
@@ -180,6 +186,10 @@ fn parse_dtype(s: &str) -> Result<ModelDType, String> {
 }
 
 fn default_gqa() -> usize {
+    1
+}
+
+fn default_num_loops() -> usize {
     1
 }
 

@@ -1370,6 +1370,7 @@ impl NormalPipeline {
         position_ids: &[usize],
         paged_attn_meta: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
         flash_meta: &FlashParams,
+        memory_scope: &crate::memory::RequestMemoryScope,
     ) -> hanzo_ml::Result<Option<Tensor>> {
         if !cuda_decode_graphs_enabled() || !self.model.supports_cuda_decode_graphs() {
             return Ok(None);
@@ -1415,9 +1416,12 @@ impl NormalPipeline {
             return Ok(None);
         }
 
-        let ngram_embed =
-            self.model
-                .compute_decode_ngram_embed(prior, input_ids, overlay_snap.as_ref())?;
+        let ngram_embed = self.model.compute_decode_ngram_embed(
+            prior,
+            input_ids,
+            overlay_snap.as_ref(),
+            memory_scope,
+        )?;
 
         if let Some(pos) = state.entries.iter().position(|entry| entry.key == key) {
             let mut entry = state.entries.remove(pos);
@@ -1734,6 +1738,10 @@ impl Pipeline for NormalPipeline {
 
                 #[cfg(feature = "cuda")]
                 if !return_raw_logits && !overlay_active {
+                    let decode_scope = memory_scopes
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(crate::memory::RequestMemoryScope::public_only);
                     match self.try_cuda_decode_graph_forward(
                         &input_ids,
                         &prior,
@@ -1742,6 +1750,7 @@ impl Pipeline for NormalPipeline {
                         &position_ids,
                         paged_attn_meta.as_ref().map(|(a, b)| (a.clone(), b)),
                         &flash_meta,
+                        &decode_scope,
                     ) {
                         Ok(Some(logits)) => {
                             return Ok(ForwardInputsResult::CausalGeneration { logits })

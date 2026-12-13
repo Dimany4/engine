@@ -48,6 +48,7 @@ pub mod poi_forward;
 pub mod poi_graph;
 pub mod poi_transcript;
 pub mod recurrence;
+pub mod resident_registry;
 mod video_input;
 mod vulkan;
 pub use model_loader::{

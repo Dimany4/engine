@@ -18,7 +18,9 @@ const EXPERTS: usize = 256;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        return Err("usage: zen7_loop_bundle <adapter dir> <out dir> [pass_bias.safetensors]".into());
+        return Err(
+            "usage: zen7_loop_bundle <adapter dir> <out dir> [pass_bias.safetensors]".into(),
+        );
     }
     let (dir, out) = (Path::new(&args[1]), Path::new(&args[2]));
     let meta: serde_json::Value =
@@ -50,12 +52,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     tensors.insert(
         "zen7_loop.pass_bias".into(),
-        TensorView::new(Dtype::F32, vec![passes - 1, PASS_BIAS_LAYERS, EXPERTS], &bias_bytes)?,
+        TensorView::new(
+            Dtype::F32,
+            vec![passes - 1, PASS_BIAS_LAYERS, EXPERTS],
+            &bias_bytes,
+        )?,
     );
     let bytes = safetensors::serialize(tensors, None)?;
     std::fs::create_dir_all(out)?;
     std::fs::write(out.join("zen7_loop_weights.safetensors"), &bytes)?;
-    let sha: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let sha: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     let block = serde_json::json!({
         "weights_file": "zen7_loop_weights.safetensors",
         "num_passes": passes,
