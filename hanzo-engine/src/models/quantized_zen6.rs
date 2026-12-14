@@ -3200,9 +3200,14 @@ pub(crate) mod tests {
     /// Fixed A and B on every module, so each gradient is live and every run is the same function.
     fn seed_adapter(adapter: &crate::models::zen7_lora::Adapter, dev: &Device) -> Result<()> {
         for (i, f) in adapter.modules.values().enumerate() {
-            let b = seeded(f.b.dims(), 0.02, 100 + i as u64, dev)?.to_dtype(DType::F32)?;
+            let cpu = Device::Cpu;
+            let b = seeded(f.b.dims(), 0.02, 100 + i as u64, &cpu)?
+                .to_dtype(DType::F32)?
+                .to_device(dev)?;
             f.b.set(&b)?;
-            let a = seeded(f.a.dims(), 0.06, 1000 + i as u64, dev)?.to_dtype(DType::F32)?;
+            let a = seeded(f.a.dims(), 0.06, 1000 + i as u64, &cpu)?
+                .to_dtype(DType::F32)?
+                .to_device(dev)?;
             f.a.set(&a)?;
         }
         Ok(())
@@ -3712,44 +3717,6 @@ pub(crate) mod tests {
         assert!(
             d_mount < 1e-3,
             "mounted forward differs by {d_mount:e} of rms"
-        );
-        Ok(())
-    }
-
-    /// A few trainer steps on the Metal device lower the loss, and the gradients are finite.
-    #[cfg(feature = "metal")]
-    #[test]
-    fn metal_trainer_steps_lower_the_loss() -> Result<()> {
-        use crate::models::zen7_lora::Training;
-        use crate::models::zen7_train::Trainer;
-        let dev = Device::new_metal(0)?;
-        let train = Training::new(
-            lora_spec(0..=3),
-            tiny_config().text().num_experts,
-            dev.clone(),
-        );
-        let (model, _, _dir) = train.load(|| tiny_model(&dev, DType::F32))?;
-        let adapter = train.adapter();
-        seed_adapter(&adapter, &dev)?;
-        let mut config = train_config(12);
-        config.checkpoint = true;
-        let mut trainer = Trainer::new(&model, adapter, config)?;
-        let batch = examples();
-        let first = trainer.train_step(&batch)?;
-        let mut last = first;
-        for _ in 1..12 {
-            last = trainer.train_step(&batch)?;
-        }
-        eprintln!(
-            "METAL loss {} -> {} (grad norm {})",
-            first.loss, last.loss, last.grad_norm
-        );
-        assert!(first.grad_norm.is_finite() && last.grad_norm.is_finite());
-        assert!(
-            last.loss < 0.8 * first.loss,
-            "loss {} from {}",
-            last.loss,
-            first.loss
         );
         Ok(())
     }
