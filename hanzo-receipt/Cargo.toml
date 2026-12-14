@@ -1,0 +1,13 @@
+[package]
+name = "hanzo-receipt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Engine verification receipt: the one evidence contract, its emitter and its reader."
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+sha2.workspace = true

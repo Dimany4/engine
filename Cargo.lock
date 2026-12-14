@@ -3713,6 +3713,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hanzo-receipt"
+version = "1.7.110"
+dependencies = [
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "hanzo-research"
 version = "0.2.5"
 source = "git+https://github.com/hanzoai/ml?branch=feat%2Funified-research-protocol#13bb939941da0bba70f2f020c024c59f8972e3de"
