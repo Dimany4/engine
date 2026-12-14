@@ -2845,73 +2845,248 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// d(loss)/d(factors) through the whole serving forward against central differences.
-    #[test]
-    fn lora_gradients_match_finite_differences_through_the_model() -> Result<()> {
+    /// The worst error between `loss`'s gradient and central differences, probing three entries of
+    /// each variable, relative to that variable's RMS gradient.
+    fn fd_worst(
+        loss: &dyn Fn() -> Result<Tensor>,
+        vars: &[(String, &hanzo_ml::Var)],
+        eps: f32,
+    ) -> Result<f64> {
+        let grads = loss()?.backward()?;
+        let mut worst = 0f64;
+        for (key, var) in vars {
+            let g = grads
+                .get(var.as_tensor())
+                .ok_or_else(|| hanzo_ml::Error::msg(format!("{key} has no gradient")))?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let vals = var.as_tensor().flatten_all()?.to_vec1::<f32>()?;
+            let scale =
+                (g.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / g.len() as f64).sqrt();
+            assert!(scale > 0.0, "{key} has an all-zero gradient");
+            for i in [0, vals.len() / 2, vals.len() - 1] {
+                let set = |d: f32| -> Result<()> {
+                    let mut v = vals.clone();
+                    v[i] += d;
+                    var.set(&Tensor::from_vec(
+                        v,
+                        var.shape().clone(),
+                        var.as_tensor().device(),
+                    )?)
+                };
+                set(eps)?;
+                let up = loss()?.to_scalar::<f64>()?;
+                set(-eps)?;
+                let down = loss()?.to_scalar::<f64>()?;
+                set(0.0)?;
+                let fd = (up - down) / (2.0 * f64::from(eps));
+                let g = f64::from(g[i]);
+                let err = (g - fd).abs() / (scale + fd.abs());
+                eprintln!("FD {key}[{i}] analytic {g} fd {fd} err {err:e}");
+                worst = worst.max(err);
+            }
+        }
+        Ok(worst)
+    }
+
+    /// The worst error between each variable's gradient norm and the central difference of `loss`
+    /// along the gradient's own direction, relative to that norm. One step moves the whole
+    /// variable, so the signal clears F32 rounding that single entries cannot.
+    fn fd_along_gradient(
+        loss: &dyn Fn() -> Result<Tensor>,
+        vars: &[(String, &hanzo_ml::Var)],
+    ) -> Result<f64> {
+        let grads = loss()?.backward()?;
+        let mut worst = 0f64;
+        for (key, var) in vars {
+            let g = grads
+                .get(var.as_tensor())
+                .ok_or_else(|| hanzo_ml::Error::msg(format!("{key} has no gradient")))?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let norm = g.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+            assert!(norm > 0.0, "{key} has an all-zero gradient");
+            let vals = var.as_tensor().flatten_all()?.to_vec1::<f32>()?;
+            let size = vals
+                .iter()
+                .map(|x| f64::from(*x).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let step = (0.004 * size).max(1e-3);
+            let at = |sign: f64| -> Result<f64> {
+                let v: Vec<f32> = vals
+                    .iter()
+                    .zip(&g)
+                    .map(|(v, g)| v + (sign * step * f64::from(*g) / norm) as f32)
+                    .collect();
+                var.set(&Tensor::from_vec(
+                    v,
+                    var.shape().clone(),
+                    var.as_tensor().device(),
+                )?)?;
+                loss()?.to_scalar::<f64>()
+            };
+            let (up, down) = (at(1.0)?, at(-1.0)?);
+            var.set(&Tensor::from_vec(
+                vals,
+                var.shape().clone(),
+                var.as_tensor().device(),
+            )?)?;
+            let fd = (up - down) / (2.0 * step);
+            let err = (norm - fd).abs() / norm;
+            eprintln!("DIR {key} analytic {norm} fd {fd} err {err:e}");
+            worst = worst.max(err);
+        }
+        Ok(worst)
+    }
+
+    /// `sum(out * r)` for a fixed random `r`: a loss whose gradient is O(1) everywhere, so central
+    /// differences in F32 stay well above rounding noise.
+    fn probe_loss(out: &Tensor, r: &Tensor) -> Result<Tensor> {
+        out.to_dtype(DType::F64)?.mul(r)?.sum_all()
+    }
+
+    fn probe_vector(like: &Tensor) -> Result<Tensor> {
+        seeded(like.dims(), 1.0, 7, like.device())
+    }
+
+    /// Normal values from a fixed seed, so every run differentiates the same function.
+    fn seeded(shape: &[usize], std: f64, seed: u64, dev: &Device) -> Result<Tensor> {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(seed);
+        let n: usize = shape.iter().product();
+        // Box-Muller from two uniforms
+        let v: Vec<f64> = (0..n)
+            .map(|_| {
+                let (u, w): (f64, f64) = (rng.random_range(1e-12..1.0), rng.random_range(0.0..1.0));
+                std * (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * w).cos()
+            })
+            .collect();
+        Tensor::from_vec(v, shape, dev)
+    }
+
+    const FD_TOLERANCE: f64 = 2e-2;
+
+    /// Adapters over `layers` of the tiny model, B randomised so every gradient is live, and the
+    /// worst finite-difference error of the mean squared logits.
+    fn adapter_fd(layers: std::ops::RangeInclusive<usize>) -> Result<f64> {
         use crate::models::zen7_lora::{LoraSpec, Training};
         let dev = Device::Cpu;
         let spec = LoraSpec {
             rank: 2,
             alpha: 4.0,
-            layers: 0..=3,
+            layers,
             attention: true,
             shared: true,
             routed: true,
         };
-        let train = Training::new(spec, tiny_config().text().num_experts, dev.clone());
+        let train = Training::new(spec, tiny_config().text().num_experts, dev.clone()).exact();
         let (model, _, _dir) = train.load(|| tiny_model(&dev, DType::F32))?;
         let adapter = train.adapter();
         assert!(!adapter.modules.is_empty());
-        // B starts at zero; give every B and A a value so each gradient is live.
-        for f in adapter.modules.values() {
-            f.b.set(&(f.b.as_tensor().randn_like(0.0, 0.02))?)?;
+        for (i, f) in adapter.modules.values().enumerate() {
+            let b = seeded(f.b.dims(), 0.02, 100 + i as u64, &dev)?.to_dtype(DType::F32)?;
+            f.b.set(&b)?;
+            let a = seeded(f.a.dims(), 0.06, 1000 + i as u64, &dev)?.to_dtype(DType::F32)?;
+            f.a.set(&a)?;
         }
         let toks = [1u32, 5, 9, 3, 7, 2, 11];
         let ids = Tensor::new(&toks[..], &dev)?.unsqueeze(0)?;
-        let loss = || -> Result<Tensor> {
-            model
-                .forward_train(&ids)?
-                .to_dtype(DType::F64)?
-                .sqr()?
-                .mean_all()
-        };
+        let r = probe_vector(&model.forward_train(&ids)?)?;
+        let loss = || -> Result<Tensor> { probe_loss(&model.forward_train(&ids)?, &r) };
         let (l0, l1) = (loss()?.to_scalar::<f64>()?, loss()?.to_scalar::<f64>()?);
         assert!(
             (l0 - l1).abs() <= 1e-4 * l0.abs(),
             "forward is not repeatable: {l0} then {l1}"
         );
-        eprintln!("loss {l0}");
-        let grads = loss()?.backward()?;
-        let mut worst = 0f64;
+        let mut vars = Vec::new();
         for (key, f) in &adapter.modules {
-            for (name, var) in [("a", &f.a), ("b", &f.b)] {
-                let g = grads
-                    .get(var.as_tensor())
-                    .ok_or_else(|| hanzo_ml::Error::msg(format!("{key}.{name} has no gradient")))?
-                    .flatten_all()?
-                    .to_vec1::<f32>()?;
-                let vals = var.as_tensor().flatten_all()?.to_vec1::<f32>()?;
-                for i in [0, vals.len() / 2, vals.len() - 1] {
-                    let eps = 1e-2f32;
-                    let set = |d: f32| -> Result<()> {
-                        let mut v = vals.clone();
-                        v[i] += d;
-                        var.set(&Tensor::from_vec(v, var.shape().clone(), &dev)?)
-                    };
-                    set(eps)?;
-                    let up = loss()?.to_scalar::<f64>()?;
-                    set(-eps)?;
-                    let down = loss()?.to_scalar::<f64>()?;
-                    set(0.0)?;
-                    let fd = (up - down) / (2.0 * f64::from(eps));
-                    let g = f64::from(g[i]);
-                    let err = (g - fd).abs() / (1.0 + fd.abs());
-                    eprintln!("FD {key}.{name}[{i}] analytic {g} fd {fd} err {err:e}");
-                    worst = worst.max(err);
-                }
-            }
+            vars.push((format!("{key}.a"), &f.a));
+            vars.push((format!("{key}.b"), &f.b));
         }
-        assert!(worst < 5e-2, "worst relative error {worst:e}");
+        fd_along_gradient(&loss, &vars)
+    }
+
+    /// d(loss)/d(factors) through the whole serving forward against central differences.
+    #[test]
+    fn lora_gradients_match_finite_differences_through_the_model() -> Result<()> {
+        let worst = adapter_fd(0..=3)?;
+        assert!(worst < FD_TOLERANCE, "worst relative error {worst:e}");
+        Ok(())
+    }
+
+    /// One layer's adapters at a time, so a wrong backward names the layer (and block) that owns it.
+    #[test]
+    fn lora_gradients_match_finite_differences_per_layer() -> Result<()> {
+        for layer in 0..=3 {
+            let worst = adapter_fd(layer..=layer)?;
+            eprintln!("layer {layer} worst {worst:e}");
+            assert!(worst < FD_TOLERANCE, "layer {layer}: worst {worst:e}");
+        }
+        Ok(())
+    }
+
+    /// The tiny model built under a training scope that adapts nothing: frozen bases that still
+    /// pass gradients to their inputs.
+    fn frozen_model(dev: &Device) -> Result<(ModelWeights, tempfile::TempDir)> {
+        use crate::models::zen7_lora::{LoraSpec, Training};
+        let spec = LoraSpec {
+            rank: 1,
+            alpha: 1.0,
+            layers: 99..=99,
+            attention: false,
+            shared: false,
+            routed: false,
+        };
+        let train = Training::new(spec, tiny_config().text().num_experts, dev.clone()).exact();
+        let (model, _, dir) = train.load(|| tiny_model(dev, DType::F32))?;
+        Ok((model, dir))
+    }
+
+    fn block_input(dev: &Device, seq: usize) -> Result<hanzo_ml::Var> {
+        hanzo_ml::Var::from_tensor(&seeded(&[1, seq, 256], 0.5, 3, dev)?.to_dtype(DType::F32)?)
+    }
+
+    /// The delta-net block's gradient to its input, over a sequence long enough for the chunked
+    /// scan, and a carried state equal to one pass.
+    #[test]
+    fn gdn_block_gradient_and_state_across_chunks() -> Result<()> {
+        let dev = Device::Cpu;
+        let (model, _dir) = frozen_model(&dev)?;
+        let LayerImpl::LinearAttention(gdn) = &model.layers[0].mix else {
+            hanzo_ml::bail!("layer 0 is not a delta-net");
+        };
+        let seq = 70;
+        let x = block_input(&dev, seq)?;
+        let run = |x: &Tensor| -> Result<Tensor> { gdn.forward(x, &mut gdn.fresh_cache(&dev)?) };
+        let whole = run(x.as_tensor())?;
+        let mut cache = gdn.fresh_cache(&dev)?;
+        let head = gdn.forward(&x.as_tensor().narrow(1, 0, 40)?.contiguous()?, &mut cache)?;
+        let tail = gdn.forward(&x.as_tensor().narrow(1, 40, 30)?.contiguous()?, &mut cache)?;
+        let split = Tensor::cat(&[head, tail], 1)?;
+        let drift = (&whole - split)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            drift < 1e-4,
+            "carried state drifts from one pass by {drift}"
+        );
+        let r = probe_vector(&whole)?;
+        let loss = || -> Result<Tensor> { probe_loss(&run(x.as_tensor())?, &r) };
+        let worst = fd_worst(&loss, &[("gdn.x".into(), &x)], 1e-2)?;
+        assert!(worst < FD_TOLERANCE, "worst relative error {worst:e}");
+        Ok(())
+    }
+
+    /// The routed and shared experts' gradient to their input and the router's top-k selection.
+    #[test]
+    fn moe_block_gradient_to_input() -> Result<()> {
+        let dev = Device::Cpu;
+        let (model, _dir) = frozen_model(&dev)?;
+        let x = block_input(&dev, 7)?;
+        let moe = &model.layers[0].moe;
+        let r = probe_vector(&moe.forward(x.as_tensor())?)?;
+        let loss = || -> Result<Tensor> { probe_loss(&moe.forward(x.as_tensor())?, &r) };
+        let worst = fd_worst(&loss, &[("moe.x".into(), &x)], 1e-2)?;
+        assert!(worst < FD_TOLERANCE, "worst relative error {worst:e}");
         Ok(())
     }
 

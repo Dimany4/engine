@@ -2590,11 +2590,18 @@ impl QGatedDeltaNet {
                 )?))
             }
         };
-        let _ = h;
+        let held = |name: &str, i: usize, o: usize, layer: Arc<dyn QuantMethod>| {
+            hanzo_quant::projection::wrap(&vb.pp(name).prefix(), i, o, layer)
+        };
         let (in_proj_qkv, in_proj_z, out_proj) = (
-            proj("in_proj_qkv", 0, 2 * key_dim)?,
-            proj("in_proj_z", 0, 0)?,
-            proj("out_proj", 1, 0)?,
+            held(
+                "in_proj_qkv",
+                h,
+                2 * key_dim + value_dim,
+                proj("in_proj_qkv", 0, 2 * key_dim)?,
+            ),
+            held("in_proj_z", h, value_dim, proj("in_proj_z", 0, 0)?),
+            held("out_proj", value_dim, h, proj("out_proj", 1, 0)?),
         );
         // in_proj_a / in_proj_b run on the f32-lifted input: f32 weights holding the bf16 values,
         // or AFQ layers when quantized (AfqLayer preserves caller's f32 output dtype).
@@ -2690,6 +2697,21 @@ impl QGatedDeltaNet {
             a_had: None,
             out_had: None,
             out_v_grouped: false,
+        })
+    }
+
+    /// A zeroed conv and recurrent state for one sequence.
+    pub(crate) fn fresh_cache(&self, device: &Device) -> Result<GdnLayerCache> {
+        let conv_dim = 2 * self.key_dim + self.value_dim;
+        Ok(GdnLayerCache {
+            conv_state: Tensor::zeros((1, conv_dim, self.conv_kernel_size), DType::F32, device)?,
+            recurrent_state: Tensor::zeros(
+                (1, self.num_v_heads, self.head_k_dim, self.head_v_dim),
+                DType::F32,
+                device,
+            )?,
+            seqlen_offset: 0,
+            trail: None,
         })
     }
 

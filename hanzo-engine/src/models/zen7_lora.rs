@@ -3,14 +3,16 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::rc::Rc;
 use std::ops::RangeInclusive;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use hanzo_ml::{CpuStorage, CustomOp1, DType, Device, Layout, Result, Shape, Tensor, Var};
 use hanzo_quant::projection::{self, Hook};
-use hanzo_quant::{IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedSerde};
+use hanzo_quant::{
+    IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedSerde, UnquantLinear,
+};
 use serde_json::json;
 
 pub const ADAPTER_FILE: &str = "adapters.safetensors";
@@ -293,6 +295,7 @@ pub struct Training {
     spec: LoraSpec,
     experts: usize,
     device: Device,
+    exact: bool,
     modules: Rc<RefCell<BTreeMap<String, Factors>>>,
 }
 
@@ -302,21 +305,44 @@ impl Training {
             spec,
             experts,
             device,
+            exact: false,
             modules: Rc::default(),
         }
+    }
+
+    /// Dequantizes every frozen base once to dense F32, so the forward is smooth and carries no
+    /// activation quantization: the model a finite-difference check can differentiate.
+    pub fn exact(mut self) -> Self {
+        self.exact = true;
+        self
     }
 
     /// Runs `load` with every projection wrapped: adapted ones get factors, the rest pass gradients.
     pub fn load<R>(&self, load: impl FnOnce() -> R) -> R {
         let (spec, experts, device) = (self.spec.clone(), self.experts, self.device.clone());
-        let modules = self.modules.clone();
+        let (modules, exact) = (self.modules.clone(), self.exact);
         let hook: Hook = Rc::new(move |prefix, in_dim, out_dim, base| {
+            let base = if exact && base.unquant_weight_bias().is_none() {
+                let w = base
+                    .dequantize_w()
+                    .and_then(|w| w.to_dtype(DType::F32))
+                    .expect("a frozen base dequantizes");
+                UnquantLinear::new(QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(
+                    w, None,
+                )))
+                .map(|l| Arc::new(l) as Arc<dyn QuantMethod>)
+                .expect("a dense base builds")
+            } else {
+                base
+            };
             let adapted = prefix.split_once("layers.").and_then(|(_, rest)| {
                 let (l, module) = rest.split_once('.')?;
                 let l: usize = l.parse().ok()?;
                 let switch = module.starts_with("mlp.switch_mlp.");
                 let on = spec.covers(l)
-                    && ((spec.attention && module.starts_with("self_attn.") && module.ends_with("_proj"))
+                    && ((spec.attention
+                        && module.starts_with("self_attn.")
+                        && module.ends_with("_proj"))
                         || (spec.shared && module.starts_with("mlp.shared_expert."))
                         || (spec.routed && switch));
                 on.then(|| (format!("layers.{l}.{module}"), switch))
@@ -332,7 +358,10 @@ impl Training {
                     )
                     .expect("LoRA factors allocate");
                     let first = modules.borrow_mut().insert(key.clone(), f.clone());
-                    assert!(first.is_none(), "{key} was built twice under one training scope");
+                    assert!(
+                        first.is_none(),
+                        "{key} was built twice under one training scope"
+                    );
                     LoraQuant::new(base, f, spec.scale())
                 }
                 None if base.unquant_weight_bias().is_some() => base,
