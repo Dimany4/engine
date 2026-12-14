@@ -87,6 +87,8 @@ pub struct Config {
     pub schedule: Schedule,
     pub clip: f64,
     pub weight_decay: f64,
+    /// Recompute each layer in the backward pass instead of keeping its graph.
+    pub checkpoint: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -138,12 +140,23 @@ impl<'a> Trainer<'a> {
         let mut sums: Vec<Option<Tensor>> = vec![None; self.vars.len()];
         for example in batch {
             let ids = Tensor::new(example.ids.as_slice(), self.device())?.unsqueeze(0)?;
-            let loss = sft_loss(&self.model.forward_train(&ids)?, example)?;
+            let (loss, found): (Tensor, Vec<Option<Tensor>>) = if self.config.checkpoint {
+                self.model
+                    .checkpointed_grads(&ids, &self.vars, |l| sft_loss(l, example))?
+            } else {
+                let loss = sft_loss(&self.model.forward_train(&ids)?, example)?;
+                let grads = loss.backward()?;
+                let found = self
+                    .vars
+                    .iter()
+                    .map(|v| grads.get(v.as_tensor()).cloned())
+                    .collect();
+                (loss, found)
+            };
             total += loss.to_scalar::<f32>()? as f64;
-            let grads = loss.backward()?;
-            for (sum, var) in sums.iter_mut().zip(&self.vars) {
-                let g = grads
-                    .get(var.as_tensor())
+            for ((sum, var), g) in sums.iter_mut().zip(&self.vars).zip(found) {
+                let _ = var;
+                let g = g
                     .ok_or_else(|| hanzo_ml::Error::msg("an adapter factor has no gradient"))?
                     .to_dtype(DType::F32)?;
                 *sum = Some(match sum.take() {

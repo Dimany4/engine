@@ -12,6 +12,16 @@ use hanzo_quant::nvfp4::ops::nvfp4_dequantize;
 use crate::models::zen6::PREFIX;
 use crate::models::zen7_lora::{merged_delta, Adapter};
 
+/// How the merged routed experts are written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Experts {
+    /// Dense BF16, like every other merged weight.
+    Bf16,
+    /// Re-quantized to NVFP4 (ModelOpt layout: packed codes, E4M3 block scales, one F32 global
+    /// per projection, gate and up sharing theirs), keeping each expert's `input_scale`.
+    Nvfp4,
+}
+
 #[derive(Debug, Default)]
 pub struct Report {
     pub shards: Vec<PathBuf>,
@@ -20,6 +30,7 @@ pub struct Report {
     pub copied: usize,
     /// Adapter modules that matched no checkpoint tensor.
     pub unmatched: Vec<String>,
+    pub requantized: usize,
 }
 
 const FP8_BLOCK: usize = 128;
@@ -78,6 +89,7 @@ pub fn merge_out(
     shards: &[PathBuf],
     adapter: &Adapter,
     out_dir: &Path,
+    experts: Experts,
 ) -> Result<Report> {
     std::fs::create_dir_all(out_dir).map_err(hanzo_ml::Error::msg)?;
     let scale = adapter.spec.scale();
@@ -87,6 +99,7 @@ pub fn merge_out(
     for src in shards {
         let shard = hanzo_ml::safetensors::load(src, &Device::Cpu)?;
         let mut out: HashMap<String, Tensor> = HashMap::new();
+        let mut pending: BTreeMap<String, Tensor> = BTreeMap::new();
         for (name, t) in &shard {
             let companion = COMPANIONS
                 .iter()
@@ -96,7 +109,15 @@ pub fn merge_out(
                         .get(&format!("{p}.weight"))
                         .is_some_and(|w| dequantize_possible(w, p, &shard))
                 });
-            if companion {
+            let keep_input_scale = experts == Experts::Nvfp4
+                && name.contains(".experts.")
+                && name.ends_with(".input_scale");
+            if companion && !keep_input_scale {
+                continue;
+            }
+            if keep_input_scale {
+                out.insert(name.clone(), t.clone());
+                report.copied += 1;
                 continue;
             }
             let dense = dequantize(name, &shard)?;
@@ -130,7 +151,12 @@ pub fn merge_out(
                     if quantized {
                         report.dequantized += 1;
                     }
-                    out.insert(name.clone(), w.to_dtype(DType::BF16)?);
+                    if experts == Experts::Nvfp4 && quantized && name.contains(".experts.") {
+                        pending
+                            .insert(name.clone(), w.to_dtype(DType::BF16)?.to_dtype(DType::F32)?);
+                    } else {
+                        out.insert(name.clone(), w.to_dtype(DType::BF16)?);
+                    }
                 }
                 None => {
                     report.copied += 1;
@@ -138,6 +164,7 @@ pub fn merge_out(
                 }
             }
         }
+        report.requantized += requantize(&pending, &mut out)?;
         let file = src
             .file_name()
             .ok_or_else(|| hanzo_ml::Error::msg("shard has no file name"))?;
@@ -197,4 +224,52 @@ fn dequantize_possible(w: &Tensor, prefix: &str, shard: &HashMap<String, Tensor>
         DType::U8 => shard.contains_key(&format!("{prefix}.weight_scale")),
         _ => false,
     }
+}
+
+/// ModelOpt's global scale: the largest block scale (E4M3 max 448) times the largest code (6).
+const NVFP4_GLOBAL_DIVISOR: f32 = 6.0 * 448.0;
+
+/// Quantizes each expert's merged projections into `out`; gate and up of one expert share a global.
+fn requantize(
+    pending: &BTreeMap<String, Tensor>,
+    out: &mut HashMap<String, Tensor>,
+) -> Result<usize> {
+    use hanzo_quant::modelopt::block::quantize_nvfp4;
+    let mut amax: BTreeMap<String, f32> = BTreeMap::new();
+    let group = |name: &str| -> String {
+        let p = name.strip_suffix(".weight").unwrap_or(name);
+        let (head, proj) = p.rsplit_once('.').unwrap_or((p, ""));
+        match proj {
+            "gate_proj" | "up_proj" => format!("{head}.gate_up"),
+            _ => p.to_string(),
+        }
+    };
+    for (name, w) in pending {
+        let m = w.abs()?.max_all()?.to_scalar::<f32>()?;
+        let e = amax.entry(group(name)).or_insert(0.0);
+        *e = e.max(m);
+    }
+    for (name, w) in pending {
+        let (n, k) = w.dims2()?;
+        let global = (amax[&group(name)] / NVFP4_GLOBAL_DIVISOR).max(f32::MIN_POSITIVE);
+        let values = w.flatten_all()?.to_vec1::<f32>()?;
+        let (mut codes, mut scales) = (Vec::new(), Vec::new());
+        quantize_nvfp4(&values, global, &mut codes, &mut scales);
+        let prefix = name.strip_suffix(".weight").unwrap_or(name);
+        let dev = w.device();
+        out.insert(name.clone(), Tensor::from_vec(codes, (n, k / 2), dev)?);
+        let decoded: Vec<f32> = scales
+            .iter()
+            .map(|b| float8::F8E4M3::from_bits(*b).to_f32())
+            .collect();
+        out.insert(
+            format!("{prefix}.weight_scale"),
+            Tensor::from_vec(decoded, (n, k / 16), dev)?.to_dtype(DType::F8E4M3)?,
+        );
+        out.insert(
+            format!("{prefix}.weight_scale_2"),
+            Tensor::new(global, dev)?,
+        );
+    }
+    Ok(pending.len())
 }
