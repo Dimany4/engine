@@ -1173,6 +1173,7 @@ pub(crate) struct Store<'a> {
 
 /// One QSA attention layer on `u` `[B, S, hidden]`: `attn`'s projections and output around
 /// attention restricted to `indexer`'s selections, as `attn.forward` returns it.
+#[allow(dead_code)]
 pub(crate) fn forward(
     attn: &GatedFullAttention,
     indexer: &Indexer,
@@ -1182,12 +1183,29 @@ pub(crate) fn forward(
     batch: &Batch,
     store: Store<'_>,
 ) -> Result<Tensor> {
+    forward_with_deltas(attn, indexer, u, mask, cos_sin, batch, store, 0, &[])
+}
+
+/// [`forward`] with optional per-batch-row [`hanzo_quant::CompressedDeltaBundle`] residuals on
+/// `self_attn.{q_proj, k_proj, v_proj, o_proj}` (zero overhead when inactive).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_with_deltas(
+    attn: &GatedFullAttention,
+    indexer: &Indexer,
+    u: &Tensor,
+    mask: &AttentionMask,
+    cos_sin: &(Tensor, Tensor),
+    batch: &Batch,
+    store: Store<'_>,
+    layer_idx: usize,
+    deltas: &[Option<std::sync::Arc<hanzo_quant::CompressedDeltaBundle>>],
+) -> Result<Tensor> {
     let (b_sz, seq, _) = u.dims3()?;
     let cfg = indexer.cfg;
     if cfg != batch.cfg || batch.spans.len() != b_sz {
         hanzo_ml::bail!("QSA: a forward of {b_sz} rows read with another batch");
     }
-    let (q, k, v, gate) = attn.project(u, cos_sin)?;
+    let (q, k, v, gate) = attn.project_with_deltas(u, cos_sin, layer_idx, deltas)?;
     // When `batch.ends.is_none()` (context <= indexer_budget), QSA takes the dense attention arm
     // and never reads `iq`; skip `indexer.q` projection, q_norm, and RoPE (10 layers/token).
     let (iq_opt, raw) = if batch.ends.is_some() {
@@ -1247,7 +1265,7 @@ pub(crate) fn forward(
     let Some(ends) = batch.ends.as_ref() else {
         let paged = main_paged.zip(meta).map(|(c, m)| (c.clone(), m));
         let y = attn.attend(&q, &k, &v, mask, store.kv, paged)?;
-        return attn.output(&y, &gate, u.dtype());
+        return attn.output_with_deltas(&y, &gate, u.dtype(), layer_idx, deltas);
     };
 
     let (heads, kv_heads, head_dim) = attn.heads();
@@ -1291,7 +1309,7 @@ pub(crate) fn forward(
         )?;
         ys.push(y.transpose(0, 1)?.reshape((seq, heads * head_dim))?);
     }
-    attn.output(&Tensor::stack(&ys, 0)?, &gate, u.dtype())
+    attn.output_with_deltas(&Tensor::stack(&ys, 0)?, &gate, u.dtype(), layer_idx, deltas)
 }
 
 #[cfg(test)]

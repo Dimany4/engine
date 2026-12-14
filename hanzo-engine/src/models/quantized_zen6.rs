@@ -47,6 +47,7 @@ pub(crate) const ARCH: &str = "zen6";
 /// One decoder layer: a mixing block (attention or gated delta-net) and the MoE, each behind its
 /// own hyper-connection branch, and on one layer the n-gram block in front of them.
 struct Layer {
+    phys_layer: usize,
     mix: LayerImpl,
     /// An attention layer's sparse-attention indexer.
     index: Option<qsa::Indexer>,
@@ -80,6 +81,8 @@ struct Step<'a> {
     router_bias: Option<Tensor>,
     /// Per-batch-row pinned SwitchLinear MoE LoRA adapters (empty when no adapter is active).
     adapters: &'a [Option<Arc<crate::models::zen7_adapters::LoadedSwitchLinearAdapter>>],
+    /// Per-batch-row pinned CompressedDeltaBundle dense residuals (empty when inactive).
+    deltas: &'a [Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
 }
 
 /// A QSA forward: its sequences, the eager index caches from `eager` on in the hybrid cache, and
@@ -188,6 +191,7 @@ impl Layer {
             None
         };
         Ok(Self {
+            phys_layer: i,
             mix,
             index,
             attn: Branch::new_with_quant(
@@ -218,6 +222,8 @@ impl Layer {
     /// This layer over the streams `x` `[b, s, n, h]`.
     fn forward(&self, i: usize, x: Tensor, step: &mut Step<'_>) -> Result<Tensor> {
         let prof = zen7_prof::enabled() && x.dim(1)? == 1;
+        let phys = self.phys_layer;
+        let deltas = step.deltas;
         let mut x = x;
         if let Some(ngram) = &self.ngram {
             let t0 = zen7_prof::begin(prof, x.device())?;
@@ -273,7 +279,9 @@ impl Layer {
                             *slot = Some(u.clone());
                         }
                         let t_att = zen7_prof::begin(prof, u.device())?;
-                        let r = qsa::forward(attn, indexer, u, &mask, cos_sin, batch, store)?;
+                        let r = qsa::forward_with_deltas(
+                            attn, indexer, u, &mask, cos_sin, batch, store, phys, deltas,
+                        )?;
                         zen7_prof::end(t_att, r.device(), &zen7_prof::ATTN_NS)?;
                         Ok(r)
                     })?;
@@ -295,7 +303,7 @@ impl Layer {
                         if let Some(slot) = capture_slot {
                             *slot = Some(u.clone());
                         }
-                        attn.forward(u, &mask, cos_sin, kv_cache, paged)
+                        attn.forward_with_deltas(u, &mask, cos_sin, kv_cache, paged, phys, deltas)
                     })?
                 }
                 (Some(_), None) => hanzo_ml::bail!("layer {i}'s indexer outside a QSA forward"),
@@ -313,7 +321,9 @@ impl Layer {
                         *slot = Some(u.clone());
                     }
                     let t_gdn = zen7_prof::begin(prof, u.device())?;
-                    let r = forward_pooled(pool, slots, i, trail, |cache| gdn.forward(u, cache))?;
+                    let r = forward_pooled(pool, slots, i, trail, |cache| {
+                        gdn.forward_with_deltas(u, cache, phys, deltas)
+                    })?;
                     zen7_prof::end(t_gdn, r.device(), &zen7_prof::GDN_NS)?;
                     Ok(r)
                 })?;
@@ -328,7 +338,7 @@ impl Layer {
             let t_moe = zen7_prof::begin(prof, v.device())?;
             let r = self
                 .moe
-                .forward_biased_with_adapters(v, bias.as_ref(), i, adapters)?;
+                .forward_biased_with_adapters_and_deltas(v, bias.as_ref(), phys, adapters, deltas)?;
             zen7_prof::end(t_moe, r.device(), &zen7_prof::MOE_NS)?;
             Ok(r)
         })?;
@@ -373,11 +383,15 @@ pub struct ModelWeights {
     gguf_props: Option<PropsGGUF>,
     /// Lazy LRU pool of per-expert SwitchLinear MoE LoRA adapters (`zen7-coder`, `zen7-cyber`, ...).
     switch_adapters: Option<Arc<crate::models::zen7_adapters::LazyAdapterPool>>,
+    /// Lazy LRU pool of compact dense behavioral / null-space residual bundles (`CompressedDeltaBundle`).
+    compressed_deltas: Option<Arc<crate::models::zen7_adapters::CompressedDeltaPool>>,
     /// Base checkpoint directory used for fail-closed `parent_base_sha256` verification.
     base_dir: Option<std::path::PathBuf>,
     /// Default SwitchLinear adapter SKU activated when a request specifies no explicit adapter SKU
     /// (used for standalone `--lora` / `LoraGGUF` single-model serving).
     default_adapter_sku: Option<String>,
+    /// Default CompressedDeltaBundle SKU activated when a request specifies no explicit SKU.
+    default_delta_sku: Option<String>,
 }
 
 /// The loop of a loaded model: its weights, the cache layout of its passes, and the pass counts a
@@ -735,11 +749,13 @@ impl ModelWeights {
             )),
             gguf_props: None,
             switch_adapters: None,
+            compressed_deltas: None,
             base_dir: weights
                 .first()
                 .and_then(|p| p.parent())
                 .map(std::path::Path::to_path_buf),
             default_adapter_sku: None,
+            default_delta_sku: None,
         })
     }
 }
@@ -859,6 +875,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 )
             };
             layers.push(Layer {
+                phys_layer: i,
                 mix,
                 index,
                 attn: Branch::from_gguf(&mut ct, &format!("{prefix}.hc_attn"), streams, eps, dev)?,
@@ -918,8 +935,10 @@ impl ModelConfig::FromGGUF for ModelWeights {
             meta: None,
             gguf_props: Some(props),
             switch_adapters: None,
+            compressed_deltas: None,
             base_dir: None,
             default_adapter_sku: None,
+            default_delta_sku: None,
         })
     }
 }
@@ -1150,6 +1169,111 @@ impl ModelWeights {
         self.default_adapter_sku.is_some()
     }
 
+    /// Registers a compact dense behavioral / null-space residual bundle
+    /// ([`hanzo_quant::CompressedDeltaBundle`]) under `spec.sku` with fail-closed lineage
+    /// enforcement when `parent_base_sha256` or `zen_release_manifest.json` is present.
+    pub fn register_compressed_delta_bundle(
+        &mut self,
+        spec: crate::models::zen7_adapters::CompressedDeltaSpec,
+    ) -> anyhow::Result<()> {
+        use crate::models::zen7_adapters::{compute_canonical_base_sha256, CompressedDeltaPool};
+
+        let enforce_lineage = spec.parent_base_sha256.is_some()
+            || self
+                .base_dir
+                .as_ref()
+                .is_some_and(|d| d.join("zen_release_manifest.json").is_file());
+
+        if self.compressed_deltas.is_none() {
+            let max_bytes = std::env::var("HANZO_DELTA_POOL_MIB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|mib| mib.saturating_mul(1024 * 1024))
+                .unwrap_or(2 * 1024 * 1024 * 1024);
+            let pool = if enforce_lineage {
+                let dir = self.base_dir.as_deref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "CompressedDeltaBundle '{}' requires lineage verification but base_dir is unset",
+                        spec.sku
+                    )
+                })?;
+                let base_sha = compute_canonical_base_sha256(dir)?;
+                CompressedDeltaPool::new(Some(base_sha), false, max_bytes)
+            } else {
+                tracing::warn!(
+                    sku = %spec.sku,
+                    path = %spec.safetensors_path.display(),
+                    "Registering unstamped CompressedDeltaBundle without zen_release_manifest.json / parent_base_sha256"
+                );
+                CompressedDeltaPool::new(None, true, max_bytes)
+            };
+            self.compressed_deltas = Some(Arc::new(pool));
+        }
+
+        let pool = self.compressed_deltas.as_ref().expect("initialized above");
+        pool.register_verified(spec)?;
+        Ok(())
+    }
+
+    /// Mounts an already-loaded [`hanzo_quant::CompressedDeltaBundle`] directly in memory under
+    /// `sku` (for zero-copy programmatic / runtime mounting). Returns its `content_sha256`.
+    pub fn mount_compressed_delta_bundle(
+        &mut self,
+        sku: impl Into<String>,
+        bundle: Arc<hanzo_quant::CompressedDeltaBundle>,
+    ) -> String {
+        use crate::models::zen7_adapters::CompressedDeltaPool;
+        let sku = sku.into();
+        let pool = self.compressed_deltas.get_or_insert_with(|| {
+            Arc::new(CompressedDeltaPool::new(None, true, 2 * 1024 * 1024 * 1024))
+        });
+        pool.mount_in_memory(&sku, bundle, None)
+    }
+
+    /// Unmounts a compressed delta bundle for `sku`, restoring exact zero-delta base execution
+    /// (and clearing `default_delta_sku` if it matched `sku`).
+    pub fn unmount_compressed_delta_bundle(&mut self, sku: &str) -> bool {
+        if self.default_delta_sku.as_deref().is_some_and(|d| {
+            crate::models::zen7_adapters::normalize_adapter_sku(d)
+                == crate::models::zen7_adapters::normalize_adapter_sku(sku)
+        }) {
+            self.default_delta_sku = None;
+        }
+        self.compressed_deltas
+            .as_ref()
+            .is_some_and(|pool| pool.unmount(sku))
+    }
+
+    pub fn set_default_compressed_delta_bundle(&mut self, sku: Option<String>) {
+        self.default_delta_sku = sku;
+    }
+
+    pub fn has_compressed_delta_bundle(&self, sku: &str) -> bool {
+        self.compressed_deltas
+            .as_ref()
+            .is_some_and(|pool| pool.has_bundle(sku))
+    }
+
+    pub fn has_default_compressed_delta_bundle(&self) -> bool {
+        self.default_delta_sku.is_some()
+    }
+
+    /// Returns the domain-separated cryptographic cache-salt tag (`delta_bundle:<sha256>`) for the
+    /// active compressed delta bundle resolved for `sku` (falling back to `default_delta_sku`), or
+    /// `None` when no compressed delta bundle applies.
+    pub fn compressed_delta_cache_tag(&self, sku: Option<&str>) -> Option<String> {
+        let resolved = sku.or(self.default_delta_sku.as_deref())?;
+        self.compressed_deltas
+            .as_ref()
+            .and_then(|pool| pool.cache_salt_tag(resolved))
+    }
+
+    pub fn compressed_delta_resident_bytes(&self) -> usize {
+        self.compressed_deltas
+            .as_ref()
+            .map_or(0, |pool| pool.resident_bytes())
+    }
+
     /// Pass-count limits of the attached loop, or `None` when running single-pass.
     pub(crate) fn recurrence_limits(&self) -> Option<Limits> {
         self.looped.as_ref().map(|l| l.limits)
@@ -1303,7 +1427,7 @@ impl ModelWeights {
     ///   `ratio - 1` raw keys and write the compressed group key cleanly).
     #[allow(dead_code)]
     pub(crate) fn can_use_decode_graph(&self, seqlen_offsets: &[usize]) -> bool {
-        if self.looped.is_some() {
+        if self.looped.is_some() || self.default_delta_sku.is_some() {
             return false;
         }
         let [offset] = *seqlen_offsets else {
@@ -1576,6 +1700,7 @@ impl ModelWeights {
             overlay_selection: None,
             router_bias: None,
             adapters: &[],
+            deltas: &[],
         };
         for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
             if let Some(ref mapper) = self.mapper {
@@ -1902,6 +2027,29 @@ impl ModelWeights {
                 }
             }
         }
+        // Pin any CompressedDeltaBundle dense behavioral / null-space residuals for the full
+        // forward pass using the same per-sequence SKU routing (or default_delta_sku).
+        let mut _delta_pins: Vec<crate::models::zen7_adapters::CompressedDeltaPin> = Vec::new();
+        let mut row_deltas: Vec<Option<Arc<hanzo_quant::CompressedDeltaBundle>>> = Vec::new();
+        if let Some(pool) = self.compressed_deltas.as_ref() {
+            row_deltas.reserve(b_sz);
+            for b in 0..b_sz {
+                let sku = adapter_skus
+                    .get(b)
+                    .and_then(|s| s.as_deref())
+                    .or(self.default_delta_sku.as_deref());
+                match sku {
+                    Some(s) => match pool.acquire(s, &self.device)? {
+                        Some(pin) => {
+                            row_deltas.push(Some(pin.bundle_arc()));
+                            _delta_pins.push(pin);
+                        }
+                        None => row_deltas.push(None),
+                    },
+                    None => row_deltas.push(None),
+                }
+            }
+        }
         let rows = self.row_passes(passes, b_sz)?;
         let looping = self.looped.as_ref().filter(|_| rows.iter().any(|&p| p > 1));
         let qprof = zen7_prof::enabled() && seq_len == 1;
@@ -2045,6 +2193,7 @@ impl ModelWeights {
             overlay_selection: overlay_selection.as_ref(),
             router_bias: None,
             adapters: &row_adapters,
+            deltas: &row_deltas,
         };
         let capture_layers = self.spec_capture.layers_for(b_sz);
         let mut captured: Vec<Option<Tensor>> = vec![None; capture_layers.len()];
@@ -2257,6 +2406,24 @@ impl crate::pipeline::NormalModel for ModelWeights {
     }
     fn has_default_switch_linear_adapter(&self) -> bool {
         ModelWeights::has_default_switch_linear_adapter(self)
+    }
+    fn register_compressed_delta_bundle(
+        &mut self,
+        spec: crate::models::zen7_adapters::CompressedDeltaSpec,
+    ) -> anyhow::Result<()> {
+        ModelWeights::register_compressed_delta_bundle(self, spec)
+    }
+    fn set_default_compressed_delta_bundle(&mut self, sku: Option<String>) {
+        ModelWeights::set_default_compressed_delta_bundle(self, sku);
+    }
+    fn has_compressed_delta_bundle(&self, sku: &str) -> bool {
+        ModelWeights::has_compressed_delta_bundle(self, sku)
+    }
+    fn has_default_compressed_delta_bundle(&self) -> bool {
+        ModelWeights::has_default_compressed_delta_bundle(self)
+    }
+    fn compressed_delta_cache_tag(&self, sku: Option<&str>) -> Option<String> {
+        ModelWeights::compressed_delta_cache_tag(self, sku)
     }
     fn memory_overlay_snapshot(
         &self,
@@ -3940,6 +4107,7 @@ pub(crate) mod tests {
                     overlay_selection: None,
                     router_bias: None,
                     adapters: &[],
+                    deltas: &[],
                 };
                 outs.push(layer.forward(i, xi, &mut step)?);
                 at += len;
@@ -5743,6 +5911,332 @@ pub(crate) mod tests {
             max_diff(&row1, &baseline_p1) > 1e-3,
             "mixed batch row 1 must not collapse to base logits"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_delta_live_mixed_batch_isolation_composition_and_unmount() -> Result<()> {
+        use crate::models::zen7_adapters::{
+            is_compressed_delta_adapter_path, CompressedDeltaSpec, SwitchLinearAdapterSpec,
+        };
+        use crate::pipeline::{
+            text_models_inputs_processor::FlashParams, ModelForwardContext, NormalModel,
+        };
+
+        let bytes = gguf(91)?;
+        let mut m = model(&bytes)?;
+        let tmp = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+
+        // Serialize a real compact BF16 + CSR CompressedDeltaBundle .safetensors covering ALL 8
+        // Zen 7 dense projection targets across GDN (layer 2) and FullAttention (layer 3).
+        let delta_path = tmp.path().join("zen7_nullspace_compact.safetensors");
+        {
+            use half::bf16;
+            use ::safetensors::tensor::{Dtype as StDtype, TensorView};
+            let specs: &[(&str, usize, usize, usize, usize)] = &[
+                (
+                    "model.layers.2.linear_attn.out_proj.delta",
+                    HIDDEN,
+                    GDN_V_HEADS * GDN_DIM,
+                    2,
+                    11,
+                ),
+                (
+                    "model.layers.2.mlp.shared_expert.gate_proj.delta",
+                    FFN,
+                    HIDDEN,
+                    2,
+                    13,
+                ),
+                (
+                    "model.layers.2.mlp.shared_expert.up_proj.delta",
+                    FFN,
+                    HIDDEN,
+                    2,
+                    17,
+                ),
+                (
+                    "model.layers.2.mlp.shared_expert.down_proj.delta",
+                    HIDDEN,
+                    FFN,
+                    2,
+                    19,
+                ),
+                (
+                    "model.layers.3.self_attn.q_proj.delta",
+                    2 * HEADS * HEAD_DIM,
+                    HIDDEN,
+                    2,
+                    23,
+                ),
+                (
+                    "model.layers.3.self_attn.k_proj.delta",
+                    HEAD_DIM,
+                    HIDDEN,
+                    2,
+                    29,
+                ),
+                (
+                    "model.layers.3.self_attn.v_proj.delta",
+                    HEAD_DIM,
+                    HIDDEN,
+                    2,
+                    31,
+                ),
+                (
+                    "model.layers.3.self_attn.o_proj.delta",
+                    HIDDEN,
+                    HEADS * HEAD_DIM,
+                    2,
+                    37,
+                ),
+                (
+                    "model.layers.3.mlp.shared_expert.down_proj.delta",
+                    HIDDEN,
+                    FFN,
+                    2,
+                    41,
+                ),
+            ];
+            let mut owned: Vec<(String, StDtype, Vec<usize>, Vec<u8>)> = Vec::new();
+            let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+                let mut out = Vec::with_capacity(vals.len() * 2);
+                for &v in vals {
+                    out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+                }
+                out
+            };
+            for &(name, n_out, k_in, r, seed) in specs {
+                let u_vals: Vec<f32> = (0..n_out * r)
+                    .map(|i| (((i * 7 + seed) % 19) as f32 - 9.0) * 0.05)
+                    .collect();
+                let v_vals: Vec<f32> = (0..r * k_in)
+                    .map(|i| (((i * 11 + seed) % 23) as f32 - 11.0) * 0.05)
+                    .collect();
+                owned.push((
+                    format!("{name}.u.data"),
+                    StDtype::BF16,
+                    vec![n_out, r],
+                    bf16_bytes(&u_vals),
+                ));
+                owned.push((
+                    format!("{name}.v.data"),
+                    StDtype::BF16,
+                    vec![r, k_in],
+                    bf16_bytes(&v_vals),
+                ));
+                let mut rp_bytes = Vec::with_capacity((n_out + 1) * 4);
+                rp_bytes.extend_from_slice(&0i32.to_le_bytes());
+                for _ in 1..n_out {
+                    rp_bytes.extend_from_slice(&1i32.to_le_bytes());
+                }
+                rp_bytes.extend_from_slice(&2i32.to_le_bytes());
+                owned.push((
+                    format!("{name}.s.row_ptr"),
+                    StDtype::I32,
+                    vec![n_out + 1],
+                    rp_bytes,
+                ));
+                let mut cd_bytes = Vec::with_capacity(4);
+                cd_bytes.extend_from_slice(&0u16.to_le_bytes());
+                cd_bytes.extend_from_slice(&((k_in - 1) as u16).to_le_bytes());
+                owned.push((
+                    format!("{name}.s.col_delta"),
+                    StDtype::U16,
+                    vec![2],
+                    cd_bytes,
+                ));
+                owned.push((
+                    format!("{name}.s.vals"),
+                    StDtype::BF16,
+                    vec![2],
+                    bf16_bytes(&[0.125, -0.25]),
+                ));
+            }
+            let views: Vec<(&str, TensorView<'_>)> = owned
+                .iter()
+                .map(|(k, dt, sh, data)| {
+                    (
+                        k.as_str(),
+                        TensorView::new(*dt, sh.clone(), data).expect("view"),
+                    )
+                })
+                .collect();
+            let serialized = ::safetensors::serialize(views, None).map_err(hanzo_ml::Error::msg)?;
+            std::fs::write(&delta_path, serialized).map_err(hanzo_ml::Error::msg)?;
+        }
+        assert!(is_compressed_delta_adapter_path(&delta_path));
+
+        // Also create a SwitchLinear adapter on layers 2..=3 for composition testing.
+        let sw_dir = tmp.path().join("zen7-composed-sw");
+        std::fs::create_dir_all(&sw_dir).map_err(hanzo_ml::Error::msg)?;
+        std::fs::write(
+            sw_dir.join("adapter_config.json"),
+            serde_json::json!({"num_layers": 2, "lora_parameters": {"rank": 2, "scale": 2.0}})
+                .to_string(),
+        )
+        .map_err(hanzo_ml::Error::msg)?;
+        {
+            let mut tensors: HashMap<String, Tensor> = HashMap::new();
+            for layer in 2..=3usize {
+                for (proj, in_dim, out_dim) in [
+                    ("gate_proj", HIDDEN, FFN),
+                    ("up_proj", HIDDEN, FFN),
+                    ("down_proj", FFN, HIDDEN),
+                ] {
+                    let a_vals: Vec<f32> = (0..(EXPERTS * in_dim * 2))
+                        .map(|i| (((i * 5 + layer * 13) % 17) as f32 - 8.0) * 0.06)
+                        .collect();
+                    let b_vals: Vec<f32> = (0..(EXPERTS * 2 * out_dim))
+                        .map(|i| (((i * 9 + layer * 19) % 21) as f32 - 10.0) * 0.06)
+                        .collect();
+                    tensors.insert(
+                        format!("language_model.model.layers.{layer}.mlp.switch_mlp.{proj}.lora_a"),
+                        Tensor::from_vec(a_vals, (EXPERTS, in_dim, 2), &Device::Cpu)?
+                            .to_dtype(DType::BF16)?,
+                    );
+                    tensors.insert(
+                        format!("language_model.model.layers.{layer}.mlp.switch_mlp.{proj}.lora_b"),
+                        Tensor::from_vec(b_vals, (EXPERTS, 2, out_dim), &Device::Cpu)?
+                            .to_dtype(DType::BF16)?,
+                    );
+                }
+            }
+            hanzo_ml::safetensors::save(&tensors, sw_dir.join("adapters.safetensors"))?;
+        }
+
+        let p0 = [3u32, 7, 2, 12];
+        let p1 = [6u32, 1, 14, 5];
+        let p2 = [4u32, 10, 3, 8];
+
+        let run_single =
+            |m: &ModelWeights, prompt: &[u32], sku: Option<&str>| -> Result<Vec<f32>> {
+                m.cache.hybrid().reset();
+                let ids = Tensor::from_vec(prompt.to_vec(), (1, prompt.len()), &Device::Cpu)?;
+                let offsets = [0usize];
+                let ctx_lens = [(prompt.len() - 1, 1)];
+                let pos_ids = [prompt.len()];
+                let flash = FlashParams::empty(false);
+                let prior = vec![Vec::new()];
+                let adapters = [sku.map(str::to_string)];
+                let mut ctx = ModelForwardContext::new(&offsets, &ctx_lens, &pos_ids, None, &flash)
+                    .with_prior(&prior)
+                    .with_adapter_skus(&adapters);
+                let logits = NormalModel::forward(m, &ids, &mut ctx)?;
+                logits.to_dtype(DType::F32)?.flatten_all()?.to_vec1()
+            };
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+
+        let base_p0 = run_single(&m, &p0, None)?;
+        let base_p1 = run_single(&m, &p1, None)?;
+        let base_p2 = run_single(&m, &p2, None)?;
+
+        // Register CompressedDeltaBundle under "zen7-nullspace" AND composed with SwitchLinear
+        // under "zen7-composed".
+        let delta_spec = CompressedDeltaSpec::from_path("zen7-nullspace", &delta_path)
+            .map_err(hanzo_ml::Error::msg)?;
+        let expected_tag = delta_spec.cache_salt_tag();
+        assert!(expected_tag.starts_with("delta_bundle:"));
+        assert_eq!(expected_tag.len(), "delta_bundle:".len() + 64);
+        m.register_compressed_delta_bundle(delta_spec)
+            .map_err(hanzo_ml::Error::msg)?;
+
+        let composed_delta = CompressedDeltaSpec::from_path("zen7-composed", &delta_path)
+            .map_err(hanzo_ml::Error::msg)?;
+        let composed_sw = SwitchLinearAdapterSpec::from_path("zen7-composed", &sw_dir)
+            .map_err(hanzo_ml::Error::msg)?;
+        m.register_compressed_delta_bundle(composed_delta)
+            .map_err(hanzo_ml::Error::msg)?;
+        m.register_switch_linear_adapter(composed_sw)
+            .map_err(hanzo_ml::Error::msg)?;
+
+        assert!(m.has_compressed_delta_bundle("zen7-nullspace"));
+        assert!(!m.has_compressed_delta_bundle("zen7"));
+        assert_eq!(
+            m.compressed_delta_cache_tag(Some("zen7-nullspace")).as_deref(),
+            Some(expected_tag.as_str())
+        );
+        assert_eq!(m.compressed_delta_cache_tag(None), None);
+
+        // Base stays bit-exact; delta and composed diverge cleanly.
+        assert_eq!(run_single(&m, &p0, None)?, base_p0);
+        assert_eq!(run_single(&m, &p0, Some("zen7"))?, base_p0);
+        let delta_p1 = run_single(&m, &p1, Some("zen7-nullspace"))?;
+        let composed_p2 = run_single(&m, &p2, Some("zen7-composed"))?;
+        let delta_p2 = run_single(&m, &p2, Some("zen7-nullspace"))?;
+        assert!(
+            max_diff(&delta_p1, &base_p1) > 1e-3,
+            "CompressedDeltaBundle must alter Zen 7 logits"
+        );
+        assert!(
+            max_diff(&composed_p2, &delta_p2) > 1e-3,
+            "Composed SwitchLinear + CompressedDeltaBundle must differ from delta-only"
+        );
+        assert!(
+            max_diff(&composed_p2, &base_p2) > 1e-3,
+            "Composed SKU must differ from base"
+        );
+        assert!(m.compressed_delta_resident_bytes() > 0);
+
+        // Mixed 3-row batch: [None (base), Some("zen7-nullspace"), Some("zen7-composed")].
+        {
+            let mut cache = m.cache.hybrid();
+            cache.reset();
+            let s0 = cache.allocate_seq().expect("slot 0") as u32;
+            let s1 = cache.allocate_seq().expect("slot 1") as u32;
+            let s2 = cache.allocate_seq().expect("slot 2") as u32;
+            cache.set_state_indices(Some(Tensor::new(&[s0, s1, s2], &Device::Cpu)?));
+            cache.set_state_indices_host(Some(vec![s0, s1, s2]));
+        }
+        let mut flat = Vec::with_capacity(p0.len() * 3);
+        flat.extend_from_slice(&p0);
+        flat.extend_from_slice(&p1);
+        flat.extend_from_slice(&p2);
+        let ids = Tensor::from_vec(flat, (3, p0.len()), &Device::Cpu)?;
+        let offsets = [0usize, 0, 0];
+        let ctx_lens = [(p0.len() - 1, 1), (p1.len() - 1, 1), (p2.len() - 1, 1)];
+        let pos_ids = [p0.len(), p1.len(), p2.len()];
+        let flash = FlashParams::empty(false);
+        let prior = vec![Vec::new(), Vec::new(), Vec::new()];
+        let adapters = [
+            None,
+            Some("zen7-nullspace".to_string()),
+            Some("zen7-composed".to_string()),
+        ];
+        let mut ctx = ModelForwardContext::new(&offsets, &ctx_lens, &pos_ids, None, &flash)
+            .with_prior(&prior)
+            .with_adapter_skus(&adapters);
+        let batch_logits = NormalModel::forward(&m, &ids, &mut ctx)?.to_dtype(DType::F32)?;
+        let r0: Vec<f32> = batch_logits.narrow(0, 0, 1)?.flatten_all()?.to_vec1()?;
+        let r1: Vec<f32> = batch_logits.narrow(0, 1, 1)?.flatten_all()?.to_vec1()?;
+        let r2: Vec<f32> = batch_logits.narrow(0, 2, 1)?.flatten_all()?.to_vec1()?;
+        assert!(
+            max_diff(&r0, &base_p0) < 1e-4,
+            "mixed batch row 0 (base) leaked: {}",
+            max_diff(&r0, &base_p0)
+        );
+        assert!(
+            max_diff(&r1, &delta_p1) < 1e-4,
+            "mixed batch row 1 (zen7-nullspace) mismatch: {}",
+            max_diff(&r1, &delta_p1)
+        );
+        assert!(
+            max_diff(&r2, &composed_p2) < 1e-4,
+            "mixed batch row 2 (zen7-composed) mismatch: {}",
+            max_diff(&r2, &composed_p2)
+        );
+
+        // Unmount "zen7-nullspace" and verify bit-exact rollback to base logits + cache salt cleared.
+        assert!(m.unmount_compressed_delta_bundle("zen7-nullspace"));
+        assert!(!m.has_compressed_delta_bundle("zen7-nullspace"));
+        assert_eq!(m.compressed_delta_cache_tag(Some("zen7-nullspace")), None);
+        assert_eq!(run_single(&m, &p1, Some("zen7-nullspace"))?, base_p1);
         Ok(())
     }
 }

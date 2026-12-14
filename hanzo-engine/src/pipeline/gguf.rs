@@ -627,6 +627,8 @@ pub struct GGUFLoader {
     /// Optional SwitchLinear MoE LoRA adapter path (`adapters.safetensors` or directory) attached
     /// as the default adapter when loading standalone `ModelSelected::LoraGGUF` without `xlora_order`.
     switch_linear_adapter: Option<String>,
+    /// Optional CompressedDeltaBundle `.safetensors` path attached as the default dense residual.
+    compressed_delta_bundle: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -653,6 +655,7 @@ pub struct GGUFLoaderBuilder {
     config: GGUFSpecificConfig,
     jinja_explicit: Option<String>,
     switch_linear_adapter: Option<String>,
+    compressed_delta_bundle: Option<String>,
 }
 
 impl GGUFLoaderBuilder {
@@ -738,6 +741,13 @@ impl GGUFLoaderBuilder {
         self
     }
 
+    /// Attaches a compact dense behavioral / null-space residual bundle (`CompressedDeltaBundle`
+    /// `.safetensors` file or directory) onto the loaded Zen 7 model without dense materialization.
+    pub fn with_compressed_delta_bundle(mut self, bundle_path: String) -> Self {
+        self.compressed_delta_bundle = Some(bundle_path);
+        self
+    }
+
     pub fn build(self) -> Box<dyn Loader> {
         Box::new(GGUFLoader {
             model_id: self.model_id,
@@ -753,6 +763,7 @@ impl GGUFLoaderBuilder {
             jinja_explicit: self.jinja_explicit,
             lora_adapter_ids: None,
             switch_linear_adapter: self.switch_linear_adapter,
+            compressed_delta_bundle: self.compressed_delta_bundle,
         })
     }
 }
@@ -797,6 +808,7 @@ impl GGUFLoader {
             jinja_explicit,
             lora_adapter_ids: None,
             switch_linear_adapter: None,
+            compressed_delta_bundle: None,
         }
     }
 }
@@ -1119,6 +1131,15 @@ impl Loader for GGUFLoader {
                         let sku = spec.sku.clone();
                         m.register_switch_linear_adapter(spec)?;
                         m.set_default_switch_linear_adapter(sku);
+                    }
+                    if let Some(ref bundle_path) = self.compressed_delta_bundle {
+                        let spec = crate::models::zen7_adapters::CompressedDeltaSpec::from_path(
+                            &model_name_for_admission,
+                            bundle_path,
+                        )?;
+                        let sku = spec.sku.clone();
+                        m.register_compressed_delta_bundle(spec)?;
+                        m.set_default_compressed_delta_bundle(Some(sku));
                     }
                     Model::Zen6(m)
                 }
@@ -2806,9 +2827,11 @@ impl Pipeline for GGUFPipeline {
         let adapter_active = match &self.model {
             Model::Zen6(m) => {
                 m.has_default_switch_linear_adapter()
+                    || m.has_default_compressed_delta_bundle()
                     || adapter_skus.iter().any(|s| {
-                        s.as_deref()
-                            .is_some_and(|sku| m.has_switch_linear_adapter(sku))
+                        s.as_deref().is_some_and(|sku| {
+                            m.has_switch_linear_adapter(sku) || m.has_compressed_delta_bundle(sku)
+                        })
                     })
             }
             _ => false,
@@ -3074,6 +3097,30 @@ impl Pipeline for GGUFPipeline {
         match self.model {
             Model::Zen6(ref model) => model.has_switch_linear_adapter(sku),
             _ => false,
+        }
+    }
+    fn register_compressed_delta_bundle(
+        &mut self,
+        spec: crate::models::zen7_adapters::CompressedDeltaSpec,
+    ) -> anyhow::Result<()> {
+        match self.model {
+            Model::Zen6(ref mut model) => model.register_compressed_delta_bundle(spec),
+            _ => anyhow::bail!(
+                "GGUF model `{}` does not support CompressedDeltaBundle dense residuals",
+                self.name()
+            ),
+        }
+    }
+    fn has_compressed_delta_bundle(&self, sku: &str) -> bool {
+        match self.model {
+            Model::Zen6(ref model) => model.has_compressed_delta_bundle(sku),
+            _ => false,
+        }
+    }
+    fn compressed_delta_cache_tag(&self, sku: Option<&str>) -> Option<String> {
+        match self.model {
+            Model::Zen6(ref model) => model.compressed_delta_cache_tag(sku),
+            _ => None,
         }
     }
     fn has_active_speculative_proposer(&self) -> bool {

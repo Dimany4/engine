@@ -1059,6 +1059,550 @@ fn touch_lru(lru: &mut VecDeque<String>, key: &str) {
     lru.push_back(key.to_string());
 }
 
+// ---------------------------------------------------------------------------
+// Compressed dense behavioral / null-space residual bundles (PR #277)
+// ---------------------------------------------------------------------------
+
+/// Resolves a direct `.safetensors` file or directory (containing `compressed_delta.safetensors`
+/// or a single `*.safetensors` compressed delta file) to a [`hanzo_quant::CompressedDeltaBundle`]
+/// file path.
+pub fn resolve_compressed_delta_safetensors_file(path: &Path) -> Option<PathBuf> {
+    if path.is_file() && hanzo_quant::is_compressed_delta_safetensors(path) {
+        return Some(path.to_path_buf());
+    }
+    if path.is_dir() {
+        let preferred = path.join("compressed_delta.safetensors");
+        if hanzo_quant::is_compressed_delta_safetensors(&preferred) {
+            return Some(preferred);
+        }
+        if let Ok(entries) = std::fs::read_dir(path) {
+            let mut candidates: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| hanzo_quant::is_compressed_delta_safetensors(p))
+                .collect();
+            candidates.sort();
+            if candidates.len() == 1 {
+                return candidates.into_iter().next();
+            }
+        }
+    }
+    None
+}
+
+/// Fast header-only check returning `true` when `path` is a [`hanzo_quant::CompressedDeltaBundle`]
+/// `.safetensors` file or directory (zero tensor payload reads).
+pub fn is_compressed_delta_adapter_path(path: &Path) -> bool {
+    resolve_compressed_delta_safetensors_file(path).is_some()
+}
+
+/// Declarative descriptor for a named dense behavioral / null-space residual bundle
+/// (`ΔW_i = U_{r_i} V_{r_i}^T + S_i` over `self_attn`, `linear_attn.out_proj`, and
+/// `mlp.shared_expert`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompressedDeltaSpec {
+    pub name: String,
+    pub sku: String,
+    pub safetensors_path: PathBuf,
+    /// Full 64-hex SHA-256 of `safetensors_path` (used for fail-closed prefix/KV/GDN cache salt).
+    pub content_sha256: String,
+    /// Optional required canonical SHA-256 of the base checkpoint this bundle was compiled against.
+    pub parent_base_sha256: Option<String>,
+}
+
+impl CompressedDeltaSpec {
+    /// Inspects a compressed delta `.safetensors` file (or directory), computing its streaming
+    /// SHA-256 content digest and optional sibling `parent_base_sha256` lineage metadata.
+    pub fn from_path(sku: impl Into<String>, path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let sku = sku.into();
+        let path = path.as_ref();
+        let safetensors_path = resolve_compressed_delta_safetensors_file(path).ok_or_else(|| {
+            anyhow::anyhow!(
+                "CompressedDeltaBundle path '{}' does not contain a valid compact .safetensors bundle",
+                path.display()
+            )
+        })?;
+        let content_sha256 = sha256_file_streaming(&safetensors_path)?;
+        let parent_base_sha256 = safetensors_path
+            .parent()
+            .filter(|d| d.is_dir())
+            .map(read_adapter_parent_base_sha256)
+            .transpose()?
+            .flatten();
+        let name = safetensors_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&sku)
+            .to_string();
+        Ok(Self {
+            name,
+            sku,
+            safetensors_path,
+            content_sha256,
+            parent_base_sha256,
+        })
+    }
+
+    pub fn with_parent_base_sha256(mut self, sha: impl Into<String>) -> Self {
+        self.parent_base_sha256 = Some(sha.into());
+        self
+    }
+
+    /// Domain-separated cryptographic cache-salt tag isolating prefix/KV/recurrent cache entries
+    /// produced with this compressed delta bundle from base and other bundles.
+    pub fn cache_salt_tag(&self) -> String {
+        format!("delta_bundle:{}", self.content_sha256)
+    }
+}
+
+struct ResidentDeltaEntry {
+    bundle: Arc<hanzo_quant::CompressedDeltaBundle>,
+    content_sha256: String,
+    pins: usize,
+    pinned_in_memory: bool,
+}
+
+struct DeltaPoolState {
+    resident: HashMap<String, ResidentDeltaEntry>,
+    lru: VecDeque<String>,
+    resident_bytes: usize,
+    evictions: usize,
+}
+
+/// RAII pin keeping a loaded [`hanzo_quant::CompressedDeltaBundle`] resident for the duration of
+/// an in-flight forward pass.
+pub struct CompressedDeltaPin {
+    key: String,
+    bundle: Arc<hanzo_quant::CompressedDeltaBundle>,
+    pool: Arc<Mutex<DeltaPoolState>>,
+}
+
+impl CompressedDeltaPin {
+    pub fn bundle(&self) -> &hanzo_quant::CompressedDeltaBundle {
+        &self.bundle
+    }
+
+    pub fn bundle_arc(&self) -> Arc<hanzo_quant::CompressedDeltaBundle> {
+        Arc::clone(&self.bundle)
+    }
+}
+
+impl Drop for CompressedDeltaPin {
+    fn drop(&mut self) {
+        let mut st = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = st.resident.get_mut(&self.key) {
+            entry.pins = entry.pins.saturating_sub(1);
+        }
+    }
+}
+
+/// Byte-budgeted lazy LRU pool for [`hanzo_quant::CompressedDeltaBundle`] dense residuals over a
+/// shared Zen 7 backbone, sharing the same fail-closed lineage verification and SKU routing as
+/// [`LazyAdapterPool`].
+pub struct CompressedDeltaPool {
+    specs: RwLock<HashMap<String, CompressedDeltaSpec>>,
+    canonical_base_sha256: Option<String>,
+    allow_unverified: bool,
+    max_resident_bytes: usize,
+    state: Arc<Mutex<DeltaPoolState>>,
+}
+
+impl CompressedDeltaPool {
+    pub fn new(
+        canonical_base_sha256: Option<String>,
+        allow_unverified: bool,
+        max_resident_bytes: usize,
+    ) -> Self {
+        Self {
+            specs: RwLock::new(HashMap::new()),
+            canonical_base_sha256,
+            allow_unverified,
+            max_resident_bytes,
+            state: Arc::new(Mutex::new(DeltaPoolState {
+                resident: HashMap::new(),
+                lru: VecDeque::new(),
+                resident_bytes: 0,
+                evictions: 0,
+            })),
+        }
+    }
+
+    fn verify_spec(&self, spec: &CompressedDeltaSpec) -> std::result::Result<(), AdapterLineageError> {
+        if self.allow_unverified {
+            return Ok(());
+        }
+        let expected = self
+            .canonical_base_sha256
+            .as_deref()
+            .filter(|s| is_valid_sha256_hex(s))
+            .ok_or_else(|| AdapterLineageError::MissingCanonicalBaseSha256 {
+                sku: spec.sku.clone(),
+            })?;
+        let Some(actual) = spec
+            .parent_base_sha256
+            .as_deref()
+            .filter(|s| is_valid_sha256_hex(s))
+        else {
+            return Err(AdapterLineageError::MissingParentBaseSha256 {
+                sku: spec.sku.clone(),
+                adapter_name: spec.name.clone(),
+            });
+        };
+        if actual != expected {
+            return Err(AdapterLineageError::BaseMismatch {
+                sku: spec.sku.clone(),
+                adapter_name: spec.name.clone(),
+                expected_base_sha256: expected.to_string(),
+                actual_base_sha256: actual.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Registers a file-backed [`CompressedDeltaSpec`] with fail-closed lineage enforcement.
+    pub fn register_verified(
+        &self,
+        spec: CompressedDeltaSpec,
+    ) -> std::result::Result<(), AdapterLineageError> {
+        self.verify_spec(&spec)?;
+        let key = normalize_sku(&spec.sku);
+        let mut specs = self.specs.write().unwrap_or_else(|e| e.into_inner());
+        specs.insert(key, spec);
+        Ok(())
+    }
+
+    /// Mounts an already-loaded [`hanzo_quant::CompressedDeltaBundle`] directly in memory under
+    /// `sku` (replacing any prior bundle under `sku`). Returns the bundle's `content_sha256`.
+    pub fn mount_in_memory(
+        &self,
+        sku: &str,
+        bundle: Arc<hanzo_quant::CompressedDeltaBundle>,
+        content_sha256: Option<String>,
+    ) -> String {
+        let key = normalize_sku(sku);
+        let digest = content_sha256.unwrap_or_else(|| compute_in_memory_bundle_digest(&bundle));
+        let bytes = bundle.resident_bytes();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = st.resident.remove(&key) {
+            st.resident_bytes = st
+                .resident_bytes
+                .saturating_sub(prev.bundle.resident_bytes());
+        }
+        st.resident_bytes = st.resident_bytes.saturating_add(bytes);
+        st.resident.insert(
+            key.clone(),
+            ResidentDeltaEntry {
+                bundle,
+                content_sha256: digest.clone(),
+                pins: 0,
+                pinned_in_memory: true,
+            },
+        );
+        touch_lru(&mut st.lru, &key);
+        digest
+    }
+
+    /// Unmounts `sku` (removing both spec registration and resident buffers), restoring exact
+    /// zero-delta base execution for future requests.
+    pub fn unmount(&self, sku: &str) -> bool {
+        let key = normalize_sku(sku);
+        let removed_spec = self
+            .specs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
+            .is_some();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.lru.retain(|k| k != &key);
+        let removed_res = if let Some(prev) = st.resident.remove(&key) {
+            st.resident_bytes = st
+                .resident_bytes
+                .saturating_sub(prev.bundle.resident_bytes());
+            true
+        } else {
+            false
+        };
+        removed_spec || removed_res
+    }
+
+    pub fn has_bundle(&self, sku: &str) -> bool {
+        let key = normalize_sku(sku);
+        if self
+            .specs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key)
+        {
+            return true;
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resident
+            .contains_key(&key)
+    }
+
+    pub fn list_skus(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .specs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        for k in self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resident
+            .keys()
+        {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+        keys.sort();
+        keys
+    }
+
+    /// Domain-separated cryptographic cache-salt tag (`delta_bundle:<sha256>`) for `sku`, if
+    /// registered or mounted in memory.
+    pub fn cache_salt_tag(&self, sku: &str) -> Option<String> {
+        let key = normalize_sku(sku);
+        if let Some(spec) = self
+            .specs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return Some(spec.cache_salt_tag());
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resident
+            .get(&key)
+            .map(|e| format!("delta_bundle:{}", e.content_sha256))
+    }
+
+    /// Acquires and pins the [`hanzo_quant::CompressedDeltaBundle`] for `sku` onto `device`.
+    /// Returns `Ok(None)` for base SKUs with no registered/mounted bundle.
+    pub fn acquire(&self, sku: &str, device: &Device) -> Result<Option<CompressedDeltaPin>> {
+        let key = normalize_sku(sku);
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = st.resident.get_mut(&key) {
+                entry.pins += 1;
+                let bundle = Arc::clone(&entry.bundle);
+                touch_lru(&mut st.lru, &key);
+                return Ok(Some(CompressedDeltaPin {
+                    key,
+                    bundle,
+                    pool: Arc::clone(&self.state),
+                }));
+            }
+        }
+
+        let spec = {
+            let specs = self.specs.read().unwrap_or_else(|e| e.into_inner());
+            let Some(spec) = specs.get(&key).cloned() else {
+                return Ok(None);
+            };
+            self.verify_spec(&spec)
+                .map_err(|e| hanzo_ml::Error::Msg(e.to_string()))?;
+            spec
+        };
+
+        let loaded = Arc::new(hanzo_quant::CompressedDeltaBundle::load(
+            &spec.safetensors_path,
+            device,
+        )?);
+        let need_bytes = loaded.resident_bytes();
+
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = st.resident.get_mut(&key) {
+            entry.pins += 1;
+            let bundle = Arc::clone(&entry.bundle);
+            touch_lru(&mut st.lru, &key);
+            return Ok(Some(CompressedDeltaPin {
+                key,
+                bundle,
+                pool: Arc::clone(&self.state),
+            }));
+        }
+
+        while st.resident_bytes.saturating_add(need_bytes) > self.max_resident_bytes {
+            let victim = st
+                .lru
+                .iter()
+                .find(|k| {
+                    st.resident
+                        .get(*k)
+                        .is_some_and(|e| e.pins == 0 && !e.pinned_in_memory)
+                })
+                .cloned();
+            let Some(victim_key) = victim else {
+                break;
+            };
+            st.lru.retain(|k| k != &victim_key);
+            if let Some(removed) = st.resident.remove(&victim_key) {
+                st.resident_bytes = st
+                    .resident_bytes
+                    .saturating_sub(removed.bundle.resident_bytes());
+                st.evictions += 1;
+            }
+        }
+
+        st.resident_bytes = st.resident_bytes.saturating_add(need_bytes);
+        st.resident.insert(
+            key.clone(),
+            ResidentDeltaEntry {
+                bundle: Arc::clone(&loaded),
+                content_sha256: spec.content_sha256,
+                pins: 1,
+                pinned_in_memory: false,
+            },
+        );
+        touch_lru(&mut st.lru, &key);
+
+        Ok(Some(CompressedDeltaPin {
+            key,
+            bundle: loaded,
+            pool: Arc::clone(&self.state),
+        }))
+    }
+
+    pub fn resident_bytes(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resident_bytes
+    }
+
+    pub fn eviction_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evictions
+    }
+}
+
+fn compute_in_memory_bundle_digest(bundle: &hanzo_quant::CompressedDeltaBundle) -> String {
+    let mut h = Sha256::new();
+    h.update(b"hanzo-compressed-delta-v1\0");
+    h.update((bundle.len() as u64).to_le_bytes());
+    for name in bundle.module_names() {
+        if let Some(m) = bundle.get(name) {
+            h.update(name.as_bytes());
+            h.update(b"\0");
+            h.update((m.n_out as u64).to_le_bytes());
+            h.update((m.k_in as u64).to_le_bytes());
+            h.update((m.rank as u64).to_le_bytes());
+            h.update((m.nnz as u64).to_le_bytes());
+            if let Ok(u_vals) = m
+                .low_rank
+                .u_t
+                .to_device(&Device::Cpu)
+                .and_then(|t| t.flatten_all()?.to_vec1::<f32>())
+            {
+                for v in u_vals {
+                    h.update(v.to_le_bytes());
+                }
+            }
+            if let Ok(v_vals) = m
+                .low_rank
+                .v
+                .to_device(&Device::Cpu)
+                .and_then(|t| t.flatten_all()?.to_vec1::<f32>())
+            {
+                for v in v_vals {
+                    h.update(v.to_le_bytes());
+                }
+            }
+            if let Some(sp) = &m.sparse {
+                for &rp in &sp.row_ptr {
+                    h.update(rp.to_le_bytes());
+                }
+                for &ci in &sp.col_idx {
+                    h.update(ci.to_le_bytes());
+                }
+                for &val in &sp.values {
+                    h.update(val.to_le_bytes());
+                }
+            }
+        }
+    }
+    hex::encode(h.finalize())
+}
+
+/// Returns `true` if any batch row carries a [`hanzo_quant::CompressedDeltaBundle`] with a module
+/// targeting `(layer_idx, target)`.
+#[inline]
+pub(crate) fn any_compressed_delta_target(
+    deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    layer_idx: usize,
+    target: hanzo_quant::CompressedDeltaTarget,
+) -> bool {
+    deltas.iter().any(|d| {
+        d.as_ref()
+            .is_some_and(|b| b.get_target(layer_idx, target).is_some())
+    })
+}
+
+/// Applies per-batch-row [`hanzo_quant::CompressedDeltaBundle`] residuals for `(layer_idx, target)`
+/// onto `y_base` (`[batch, ..., n_out]`) using unrotated input `x` (`[batch, ..., k_in]`).
+///
+/// Zero overhead when `deltas` is empty or has no module for `(layer_idx, target)`.
+/// Supports both uniform batches (single fused GPU call) and mixed-SKU batches (preserving bit-exact
+/// base output on rows where `deltas[b]` is `None` or lacks `target`).
+pub(crate) fn apply_batch_compressed_delta(
+    x: &Tensor,
+    y_base: Tensor,
+    layer_idx: usize,
+    target: hanzo_quant::CompressedDeltaTarget,
+    deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+) -> Result<Tensor> {
+    if !any_compressed_delta_target(deltas, layer_idx, target) {
+        return Ok(y_base);
+    }
+    let batch = x.dim(0)?;
+    if deltas.len() == 1
+        || deltas.windows(2).all(|w| match (&w[0], &w[1]) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        })
+    {
+        if let Some(m) = deltas[0]
+            .as_deref()
+            .and_then(|b| b.get_target(layer_idx, target))
+        {
+            return m.apply_residual_into(x, &y_base);
+        }
+        return Ok(y_base);
+    }
+    if deltas.len() != batch {
+        hanzo_ml::bail!(
+            "CompressedDeltaBundle batch mismatch: {} bundles for batch size {batch}",
+            deltas.len()
+        );
+    }
+    let mut rows = Vec::with_capacity(batch);
+    for (b, entry) in deltas.iter().enumerate() {
+        let y_row = y_base.narrow(0, b, 1)?;
+        if let Some(m) = entry
+            .as_deref()
+            .and_then(|bundle| bundle.get_target(layer_idx, target))
+        {
+            let x_row = x.narrow(0, b, 1)?;
+            rows.push(m.apply_residual_into(&x_row, &y_row)?);
+        } else {
+            rows.push(y_row);
+        }
+    }
+    Tensor::cat(&rows, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -19,13 +19,15 @@
 //! execute `y = Q(W)x + U_r(V_r^T x) + S x` without ever materializing a dense `[N, K]` delta
 //! tensor. Unmounting (`unmount_from`) restores exact zero-delta base execution.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use ::safetensors::tensor::TensorView;
 use ::safetensors::{Dtype as StDtype, SafeTensors};
 use half::{bf16, f16};
-use hanzo_ml::{bail, Device, Result};
+use hanzo_ml::{bail, DType, Device, Result, Tensor};
 
 use crate::lowbit_residual::{LowBitResidualLinear, LowRankResidual, SparseCsrResidual};
 
@@ -35,6 +37,65 @@ pub enum FactorEncoding {
     Bf16,
     Int8PerRow,
     Fp8E4M3PerRow,
+}
+
+/// Canonical dense projection slot inside a Zen 7 / Qwen3.5 decoder layer targeted by a
+/// [`CompressedDeltaBundle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CompressedDeltaTarget {
+    AttnQ,
+    AttnK,
+    AttnV,
+    AttnO,
+    LinearAttnOut,
+    SharedExpertGate,
+    SharedExpertUp,
+    SharedExpertDown,
+    MoeGate,
+}
+
+impl CompressedDeltaTarget {
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::AttnQ => "self_attn.q_proj",
+            Self::AttnK => "self_attn.k_proj",
+            Self::AttnV => "self_attn.v_proj",
+            Self::AttnO => "self_attn.o_proj",
+            Self::LinearAttnOut => "linear_attn.out_proj",
+            Self::SharedExpertGate => "mlp.shared_expert.gate_proj",
+            Self::SharedExpertUp => "mlp.shared_expert.up_proj",
+            Self::SharedExpertDown => "mlp.shared_expert.down_proj",
+            Self::MoeGate => "mlp.gate",
+        }
+    }
+
+    /// Parses a normalized module name (e.g. `model.layers.24.linear_attn.out_proj.delta`,
+    /// `layers.27.self_attn.q_proj`, `model.language_model.layers.24.mlp.shared_expert.down_proj.delta`,
+    /// `model.language_model.layers.24.mlp.gate.delta`) into `(layer_idx, CompressedDeltaTarget)`.
+    pub fn parse_module_name(name: &str) -> Option<(usize, Self)> {
+        let stripped = name
+            .strip_suffix(".delta")
+            .or_else(|| name.strip_suffix(".weight"))
+            .unwrap_or(name);
+        let after_layers = stripped
+            .strip_prefix("layers.")
+            .or_else(|| stripped.split_once(".layers.").map(|(_, tail)| tail))?;
+        let (layer_str, rest) = after_layers.split_once('.')?;
+        let layer_idx = layer_str.parse::<usize>().ok()?;
+        let target = match rest {
+            "self_attn.q_proj" => Self::AttnQ,
+            "self_attn.k_proj" => Self::AttnK,
+            "self_attn.v_proj" => Self::AttnV,
+            "self_attn.o_proj" => Self::AttnO,
+            "linear_attn.out_proj" => Self::LinearAttnOut,
+            "mlp.shared_expert.gate_proj" => Self::SharedExpertGate,
+            "mlp.shared_expert.up_proj" => Self::SharedExpertUp,
+            "mlp.shared_expert.down_proj" => Self::SharedExpertDown,
+            "mlp.gate" => Self::MoeGate,
+            _ => return None,
+        };
+        Some((layer_idx, target))
+    }
 }
 
 /// One decoded compact correction module ready for zero-materialization execution.
@@ -50,14 +111,130 @@ pub struct CompressedDeltaModule {
     pub sparse: Option<SparseCsrResidual>,
 }
 
+impl CompressedDeltaModule {
+    /// Exact device-resident byte footprint of this module's low-rank `(U^T, V)` and optional
+    /// CSR sparse buffers (never materializing dense `[N, K]`).
+    pub fn resident_bytes(&self) -> usize {
+        let lr = self.low_rank.param_count().saturating_mul(4); // F32 U^T + V
+        let sp = self.sparse.as_ref().map_or(0, |s| {
+            // row_ptr (u32 [N+1]) + col_idx (u32 [nnz]) + values (f32 [nnz]) + row_idx (u32 [nnz])
+            (s.n_out + 1)
+                .saturating_mul(4)
+                .saturating_add(s.nnz().saturating_mul(12))
+        });
+        lr.saturating_add(sp)
+    }
+
+    /// Evaluates `(x @ V) @ U^T + x @ S^T` in F32 without materializing dense `[N, K]`, returning
+    /// a tensor matching `x`'s leading shape `[..., n_out]` in `out_dtype` on `x.device()`.
+    pub fn apply_residual(&self, x: &Tensor, out_dtype: DType) -> Result<Tensor> {
+        let dims = x.dims();
+        if dims.len() < 2 {
+            bail!(
+                "CompressedDeltaModule '{}' expected rank >= 2 input, got shape {:?}",
+                self.module_name,
+                dims
+            );
+        }
+        let k_in = *dims.last().unwrap();
+        if k_in != self.k_in {
+            bail!(
+                "CompressedDeltaModule '{}' input dim mismatch: x has K={k_in}, module expects K={}",
+                self.module_name,
+                self.k_in
+            );
+        }
+        let leading = &dims[..dims.len() - 1];
+        let m_rows: usize = leading.iter().product();
+        let mut out_shape = leading.to_vec();
+        out_shape.push(self.n_out);
+        if m_rows == 0 {
+            return Tensor::zeros(out_shape.as_slice(), out_dtype, x.device());
+        }
+
+        let x_dev = x.device();
+        let w_dev = self.low_rank.v.device();
+        let x_2d = x.contiguous()?.reshape((m_rows, k_in))?;
+        let x_2d = if x_2d.device().same_device(w_dev) {
+            x_2d
+        } else {
+            x_2d.to_device(w_dev)?
+        };
+
+        let mut delta = self.low_rank.forward_2d(&x_2d, DType::F32)?;
+        if let Some(sp) = &self.sparse {
+            delta = sp.add_to_output_2d(&x_2d, &delta)?;
+        }
+        let delta = if delta.device().same_device(x_dev) {
+            delta
+        } else {
+            delta.to_device(x_dev)?
+        };
+        let delta = if delta.dtype() != out_dtype {
+            delta.to_dtype(out_dtype)?
+        } else {
+            delta
+        };
+        delta.reshape(out_shape.as_slice())
+    }
+
+    /// Computes `y_base + (x @ V) @ U^T + x @ S^T` accumulating in F32 and rounding once back to
+    /// `y_base.dtype()`, without materializing a dense `[N, K]` matrix.
+    pub fn apply_residual_into(&self, x: &Tensor, y_base: &Tensor) -> Result<Tensor> {
+        let out_dtype = y_base.dtype();
+        let delta_f32 = self.apply_residual(x, DType::F32)?;
+        let y_f32 = if out_dtype == DType::F32 {
+            y_base.clone()
+        } else {
+            y_base.to_dtype(DType::F32)?
+        };
+        let sum = (y_f32 + delta_f32)?;
+        if out_dtype == DType::F32 {
+            Ok(sum)
+        } else {
+            sum.to_dtype(out_dtype)
+        }
+    }
+}
+
 /// Multi-module compact behavioral correction bundle (`ΔW_i = U_{r_i} V_{r_i}^T + S_i`).
 #[derive(Clone, Debug)]
 pub struct CompressedDeltaBundle {
     modules: BTreeMap<String, CompressedDeltaModule>,
+    /// Precomputed O(1) `(layer_idx, target) -> module_name` lookup table (zero hot-path allocs).
+    target_index: HashMap<(usize, CompressedDeltaTarget), String>,
+    /// Layers carrying at least one indexed projection delta.
+    covered_layers: BTreeSet<usize>,
     source_bytes: usize,
+    resident_bytes: usize,
 }
 
 impl CompressedDeltaBundle {
+    /// Construct a bundle directly from decoded modules (useful for unit tests and in-memory
+    /// compilation).
+    pub fn from_modules(
+        modules: BTreeMap<String, CompressedDeltaModule>,
+        source_bytes: usize,
+    ) -> Self {
+        let mut target_index = HashMap::with_capacity(modules.len());
+        let mut covered_layers = BTreeSet::new();
+        let mut resident_bytes = 0usize;
+        for (name, m) in &modules {
+            resident_bytes = resident_bytes.saturating_add(m.resident_bytes());
+            if let Some((layer_idx, target)) = CompressedDeltaTarget::parse_module_name(name) {
+                covered_layers.insert(layer_idx);
+                target_index.insert((layer_idx, target), name.clone());
+            }
+        }
+        Self {
+            modules,
+            target_index,
+            covered_layers,
+            source_bytes,
+            resident_bytes,
+        }
+    }
+
     /// Load a compact correction `.safetensors` file directly into device-ready residuals
     /// without materializing dense `[N, K]` delta matrices.
     pub fn load(path: impl AsRef<Path>, dev: &Device) -> Result<Self> {
@@ -129,10 +306,7 @@ impl CompressedDeltaBundle {
             );
         }
 
-        Ok(Self {
-            modules,
-            source_bytes: bytes.len(),
-        })
+        Ok(Self::from_modules(modules, bytes.len()))
     }
 
     pub fn len(&self) -> usize {
@@ -147,12 +321,40 @@ impl CompressedDeltaBundle {
         self.source_bytes
     }
 
+    /// Total device-resident bytes across all low-rank and CSR sparse buffers in this bundle.
+    pub fn resident_bytes(&self) -> usize {
+        self.resident_bytes
+    }
+
     pub fn module_names(&self) -> impl Iterator<Item = &str> {
         self.modules.keys().map(String::as_str)
     }
 
     pub fn get(&self, module_name: &str) -> Option<&CompressedDeltaModule> {
         self.modules.get(module_name)
+    }
+
+    /// O(1) check whether `layer_idx` has any dense projection deltas in this bundle.
+    #[inline]
+    pub fn has_layer(&self, layer_idx: usize) -> bool {
+        self.covered_layers.contains(&layer_idx)
+    }
+
+    /// Sorted list of decoder layer indices covered by this bundle.
+    pub fn covered_layers(&self) -> Vec<usize> {
+        self.covered_layers.iter().copied().collect()
+    }
+
+    /// O(1) zero-allocation lookup for `(layer_idx, target)` across all supported module name
+    /// prefixes (`model.layers.{L}.{suffix}[.delta]`, `layers.{L}.{suffix}[.delta]`, etc.).
+    #[inline]
+    pub fn get_target(
+        &self,
+        layer_idx: usize,
+        target: CompressedDeltaTarget,
+    ) -> Option<&CompressedDeltaModule> {
+        let name = self.target_index.get(&(layer_idx, target))?;
+        self.modules.get(name)
     }
 
     /// Mount this bundle's low-rank and sparse residuals for `module_name` onto `linear`
@@ -171,6 +373,51 @@ impl CompressedDeltaBundle {
     pub fn unmount_from(linear: &LowBitResidualLinear) -> Result<()> {
         linear.clear_residuals()
     }
+}
+
+/// Fast header-only check returning `true` when `path` is a `.safetensors` compressed delta bundle
+/// carrying `<module>.u.{data,q}` and `<module>.v.{data,q}` factors (zero tensor payload reads).
+pub fn is_compressed_delta_safetensors(path: &Path) -> bool {
+    if !path.is_file()
+        || !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+    {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut len_buf = [0u8; 8];
+    if file.read_exact(&mut len_buf).is_err() {
+        return false;
+    }
+    let header_len = u64::from_le_bytes(len_buf) as usize;
+    if header_len == 0 || header_len > 64 * 1024 * 1024 {
+        return false;
+    }
+    let mut header = vec![0u8; header_len];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    let Ok(root) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&header)
+    else {
+        return false;
+    };
+    let mut has_u = false;
+    let mut has_v = false;
+    for k in root.keys() {
+        if k.ends_with(".u.data") || k.ends_with(".u.q") {
+            has_u = true;
+        } else if k.ends_with(".v.data") || k.ends_with(".v.q") {
+            has_v = true;
+        }
+        if has_u && has_v {
+            return true;
+        }
+    }
+    false
 }
 
 /// Decode a 2D factor matrix (`BF16`, `INT8` per-row, or `FP8 E4M3FN` per-row) into row-major `Vec<f32>`.
@@ -662,6 +909,22 @@ mod tests {
             let bundle = CompressedDeltaBundle::load(&p, &dev)?;
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             assert_eq!(bundle.len(), 57, "{fname} must contain 57 L24-35 modules");
+            assert!(is_compressed_delta_safetensors(&p));
+            assert_eq!(bundle.covered_layers(), (24..=35).collect::<Vec<_>>());
+            assert!(bundle.has_layer(24));
+            assert!(!bundle.has_layer(23));
+            assert!(bundle
+                .get_target(24, CompressedDeltaTarget::LinearAttnOut)
+                .is_some());
+            assert!(bundle
+                .get_target(24, CompressedDeltaTarget::SharedExpertGate)
+                .is_some());
+            assert!(bundle
+                .get_target(27, CompressedDeltaTarget::AttnQ)
+                .is_some());
+            assert!(bundle
+                .get_target(27, CompressedDeltaTarget::AttnO)
+                .is_some());
             let first = bundle
                 .module_names()
                 .next()
@@ -669,16 +932,14 @@ mod tests {
                 .unwrap();
             assert_eq!(first.factor_encoding, expected_enc);
             // Smoke zero-materialization forward on the first module (decode M=1)
-            let x = Tensor::ones((1, first.k_in), hanzo_ml::DType::F32, &dev)?;
-            let y_lr = first.low_rank.forward_2d(&x, hanzo_ml::DType::F32)?;
-            let y_tot = match &first.sparse {
-                Some(sp) => sp.add_to_output_2d(&x, &y_lr)?,
-                None => y_lr,
-            };
-            assert_eq!(y_tot.dims2()?, (1, first.n_out));
+            let x = Tensor::ones((1, 1, first.k_in), hanzo_ml::DType::F32, &dev)?;
+            let y_base = Tensor::zeros((1, 1, first.n_out), hanzo_ml::DType::F32, &dev)?;
+            let y_tot = first.apply_residual_into(&x, &y_base)?;
+            assert_eq!(y_tot.dims3()?, (1, 1, first.n_out));
             eprintln!(
-                "[real_bundle] {fname}: 57 modules ({:.2} MiB) loaded in {:.1} ms (first mod {}x{} r={} nnz={})",
+                "[real_bundle] {fname}: 57 modules ({:.2} MiB file, {:.2} MiB resident) loaded in {:.1} ms (first mod {}x{} r={} nnz={})",
                 bundle.source_bytes() as f64 / (1024.0 * 1024.0),
+                bundle.resident_bytes() as f64 / (1024.0 * 1024.0),
                 elapsed_ms,
                 first.n_out,
                 first.k_in,
@@ -686,6 +947,99 @@ mod tests {
                 first.nnz
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_delta_target_parse_and_3d_residual_parity() -> Result<()> {
+        assert_eq!(
+            CompressedDeltaTarget::parse_module_name("model.layers.24.linear_attn.out_proj.delta"),
+            Some((24, CompressedDeltaTarget::LinearAttnOut))
+        );
+        assert_eq!(
+            CompressedDeltaTarget::parse_module_name("layers.27.self_attn.q_proj"),
+            Some((27, CompressedDeltaTarget::AttnQ))
+        );
+        assert_eq!(
+            CompressedDeltaTarget::parse_module_name(
+                "model.language_model.layers.35.mlp.shared_expert.down_proj.delta"
+            ),
+            Some((35, CompressedDeltaTarget::SharedExpertDown))
+        );
+        assert_eq!(
+            CompressedDeltaTarget::parse_module_name("model.layers.24.mlp.experts.gate_proj"),
+            None
+        );
+
+        let dev = Device::Cpu;
+        let (n_out, k_in, rank) = (6usize, 8usize, 2usize);
+        let u: Vec<f32> = (0..n_out * rank)
+            .map(|i| ((i as f32) * 0.17 - 0.5).sin() * 0.4)
+            .collect();
+        let v_kr: Vec<f32> = (0..k_in * rank)
+            .map(|i| ((i as f32) * 0.23 - 0.3).cos() * 0.35)
+            .collect();
+        let low_rank = LowRankResidual::from_slices(&u, &v_kr, n_out, k_in, rank, 1.0, &dev)?;
+        let sparse = SparseCsrResidual::new(
+            n_out,
+            k_in,
+            vec![0, 1, 1, 2, 2, 3, 3],
+            vec![1, 4, 7],
+            vec![0.75, -1.25, 0.5],
+            1.0,
+            &dev,
+        )?;
+        let module = CompressedDeltaModule {
+            module_name: "model.layers.27.self_attn.o_proj.delta".to_string(),
+            n_out,
+            k_in,
+            rank,
+            nnz: sparse.nnz(),
+            factor_encoding: FactorEncoding::Bf16,
+            low_rank,
+            sparse: Some(sparse),
+        };
+        let mut map = BTreeMap::new();
+        map.insert(module.module_name.clone(), module);
+        let bundle = CompressedDeltaBundle::from_modules(map, 0);
+        assert!(bundle.has_layer(27));
+        assert!(!bundle.has_layer(26));
+        let m = bundle
+            .get_target(27, CompressedDeltaTarget::AttnO)
+            .expect("indexed AttnO");
+
+        // Build exact dense reference W_delta = U V^T + S
+        let mut dense = vec![0.0f32; n_out * k_in];
+        for n in 0..n_out {
+            for k in 0..k_in {
+                let mut s = 0.0f32;
+                for r in 0..rank {
+                    s += u[n * rank + r] * v_kr[k * rank + r];
+                }
+                dense[n * k_in + k] = s;
+            }
+        }
+        dense[0 * k_in + 1] += 0.75;
+        dense[2 * k_in + 4] += -1.25;
+        dense[4 * k_in + 7] += 0.5;
+        let w_delta = Tensor::from_vec(dense, (n_out, k_in), &dev)?;
+
+        let x_vec: Vec<f32> = (0..2 * 3 * k_in)
+            .map(|i| ((i as f32) * 0.13).sin())
+            .collect();
+        let x = Tensor::from_vec(x_vec, (2, 3, k_in), &dev)?;
+        let y_base_vec: Vec<f32> = (0..2 * 3 * n_out)
+            .map(|i| ((i as f32) * 0.09).cos())
+            .collect();
+        let y_base = Tensor::from_vec(y_base_vec, (2, 3, n_out), &dev)?;
+
+        let got = m.apply_residual_into(&x, &y_base)?;
+        let expected = (y_base.clone()
+            + x.reshape((6, k_in))?
+                .matmul(&w_delta.t()?)?
+                .reshape((2, 3, n_out))?)?;
+        let max_err: f32 = (got - expected)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+        assert!(max_err < 1e-5, "3D residual parity max_err={max_err}");
         Ok(())
     }
 }

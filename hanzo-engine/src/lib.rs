@@ -1793,6 +1793,67 @@ impl Hanzo {
             .map_err(|e| e.to_string())
     }
 
+    /// Register a lightweight compact dense behavioral / null-space residual bundle
+    /// ([`crate::models::zen7_adapters::CompressedDeltaSpec`]) onto an already-loaded base model
+    /// engine (`"zen7"`), sharing ONE copy of the base weights, PLE table, and KV cache.
+    ///
+    /// Supports both registering a new virtual SKU (e.g. `"zen7-nullspace"`) AND composing a
+    /// compressed delta bundle onto an already-registered SwitchLinear adapter SKU (e.g.
+    /// `"zen7-coder"`) on the same shared base.
+    pub async fn register_compressed_delta_model(
+        &self,
+        sku: impl Into<String>,
+        base_model_id: &str,
+        spec: crate::models::zen7_adapters::CompressedDeltaSpec,
+    ) -> Result<(), String> {
+        let sku = sku.into();
+        let resolved_base = self
+            .resolve_alias(base_model_id)
+            .map_err(|e| e.to_string())?;
+        let pipeline = {
+            let engines = self
+                .engines
+                .read()
+                .map_err(|_| "Failed to acquire read lock on engines")?;
+            if engines.contains_key(&sku) && sku != resolved_base {
+                return Err(format!(
+                    "CompressedDelta SKU '{sku}' conflicts with a different loaded model ID"
+                ));
+            }
+            let inst = engines
+                .get(&resolved_base)
+                .ok_or_else(|| format!("Base model '{resolved_base}' not found"))?;
+            inst.reboot_state.pipeline.clone()
+        };
+
+        pipeline
+            .lock()
+            .await
+            .register_compressed_delta_bundle(spec)
+            .map_err(|e| {
+                format!(
+                    "Failed to attach CompressedDeltaBundle '{sku}' onto '{resolved_base}': {e}"
+                )
+            })?;
+
+        if sku != resolved_base {
+            let mut adapters = self
+                .adapter_models
+                .write()
+                .map_err(|_| "Failed to acquire write lock on adapter_models")?;
+            if let Some(existing_base) = adapters.get(&sku) {
+                if existing_base != &resolved_base {
+                    return Err(format!(
+                        "CompressedDelta SKU '{sku}' is already bound to base '{existing_base}'"
+                    ));
+                }
+            } else {
+                adapters.insert(sku, resolved_base);
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_alias_or_default(&self, model_id: Option<&str>) -> Result<String, Error> {
         match model_id {
             Some(id) => self.resolve_alias(id),

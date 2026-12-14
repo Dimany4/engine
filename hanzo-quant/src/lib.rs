@@ -109,7 +109,10 @@ pub use lora::{
     clear_applied_loras, get_applied_loras, linear_no_bias_static_lora, push_applied_lora,
     LoraAdapter, LoraConfig, StaticLoraConfig, MULTI_LORA_DELIMITER,
 };
-pub use compressed_delta::{CompressedDeltaBundle, CompressedDeltaModule, FactorEncoding};
+pub use compressed_delta::{
+    is_compressed_delta_safetensors, CompressedDeltaBundle, CompressedDeltaModule,
+    CompressedDeltaTarget, FactorEncoding,
+};
 pub use lowbit_residual::{
     HadamardRotation, LowBitCompressionReport, LowBitResidualLinear, LowRankResidual,
     SparseCsrResidual,

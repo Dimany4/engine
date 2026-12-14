@@ -1219,28 +1219,59 @@ impl ServerBuilder {
                             model_config.model_id
                         );
                     }
-                    let spec = hanzo_engine::zen7::SwitchLinearAdapterSpec::from_path(
-                        primary_id.clone(),
+                    if hanzo_engine::zen7::is_compressed_delta_adapter_path(std::path::Path::new(
                         adapter_path,
-                    )?;
-                    let adapter_bytes = std::fs::metadata(&spec.safetensors_path)
-                        .map(|m| m.len() as usize)
-                        .unwrap_or(0);
-                    let _adapter_guard = hanzo_engine::memory_admission::admit_adapter_bytes(
-                        &device,
-                        &primary_id,
-                        adapter_bytes,
-                    )?;
-                    hanzo
-                        .register_adapter_model(primary_id.clone(), base_primary_id, spec)
-                        .await
-                        .map_err(|e| anyhow::anyhow!(e))?;
-                    info!(
-                        "SwitchLinear adapter `{}` attached onto shared base `{}` ({:.2} MiB; 0 duplicate base/PLE/KV bytes)",
-                        primary_id,
-                        base_primary_id,
-                        adapter_bytes as f64 / (1024.0 * 1024.0),
-                    );
+                    )) {
+                        let spec = hanzo_engine::zen7::CompressedDeltaSpec::from_path(
+                            primary_id.clone(),
+                            adapter_path,
+                        )?;
+                        let bundle_bytes = std::fs::metadata(&spec.safetensors_path)
+                            .map(|m| m.len() as usize)
+                            .unwrap_or(0);
+                        let _adapter_guard = hanzo_engine::memory_admission::admit_adapter_bytes(
+                            &device,
+                            &primary_id,
+                            bundle_bytes,
+                        )?;
+                        hanzo
+                            .register_compressed_delta_model(
+                                primary_id.clone(),
+                                base_primary_id,
+                                spec,
+                            )
+                            .await
+                            .map_err(|e| anyhow::anyhow!(e))?;
+                        info!(
+                            "CompressedDeltaBundle `{}` attached onto shared base `{}` ({:.2} MiB; 0 duplicate base/PLE/KV bytes)",
+                            primary_id,
+                            base_primary_id,
+                            bundle_bytes as f64 / (1024.0 * 1024.0),
+                        );
+                    } else {
+                        let spec = hanzo_engine::zen7::SwitchLinearAdapterSpec::from_path(
+                            primary_id.clone(),
+                            adapter_path,
+                        )?;
+                        let adapter_bytes = std::fs::metadata(&spec.safetensors_path)
+                            .map(|m| m.len() as usize)
+                            .unwrap_or(0);
+                        let _adapter_guard = hanzo_engine::memory_admission::admit_adapter_bytes(
+                            &device,
+                            &primary_id,
+                            adapter_bytes,
+                        )?;
+                        hanzo
+                            .register_adapter_model(primary_id.clone(), base_primary_id, spec)
+                            .await
+                            .map_err(|e| anyhow::anyhow!(e))?;
+                        info!(
+                            "SwitchLinear adapter `{}` attached onto shared base `{}` ({:.2} MiB; 0 duplicate base/PLE/KV bytes)",
+                            primary_id,
+                            base_primary_id,
+                            adapter_bytes as f64 / (1024.0 * 1024.0),
+                        );
+                    }
                     loaded_model_ids.push(primary_id);
                     continue;
                 }
@@ -1864,6 +1895,8 @@ fn base_model_key(model: &ModelSelected) -> Option<BaseModelKey> {
             ..
         } if hanzo_engine::zen7::is_switch_linear_adapter_path(std::path::Path::new(
             adapter_model_id,
+        )) || hanzo_engine::zen7::is_compressed_delta_adapter_path(std::path::Path::new(
+            adapter_model_id,
         )) =>
         {
             Some(BaseModelKey::Normal {
@@ -1886,6 +1919,8 @@ fn switch_linear_adapter_path(model: &ModelSelected) -> Option<&str> {
         ModelSelected::Lora {
             adapter_model_id, ..
         } if hanzo_engine::zen7::is_switch_linear_adapter_path(std::path::Path::new(
+            adapter_model_id,
+        )) || hanzo_engine::zen7::is_compressed_delta_adapter_path(std::path::Path::new(
             adapter_model_id,
         )) =>
         {

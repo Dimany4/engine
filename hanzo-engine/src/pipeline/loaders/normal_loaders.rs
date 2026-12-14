@@ -108,6 +108,25 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn has_default_switch_linear_adapter(&self) -> bool {
         false
     }
+    /// Registers a compact dense behavioral / null-space residual bundle (`CompressedDeltaBundle`)
+    /// on this model.
+    fn register_compressed_delta_bundle(
+        &mut self,
+        _spec: crate::models::zen7_adapters::CompressedDeltaSpec,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("This model does not support CompressedDeltaBundle dense residuals")
+    }
+    fn set_default_compressed_delta_bundle(&mut self, _sku: Option<String>) {}
+    fn has_compressed_delta_bundle(&self, _sku: &str) -> bool {
+        false
+    }
+    #[allow(dead_code)]
+    fn has_default_compressed_delta_bundle(&self) -> bool {
+        false
+    }
+    fn compressed_delta_cache_tag(&self, _sku: Option<&str>) -> Option<String> {
+        None
+    }
     /// Dynamic per-step eligibility check for CUDA decode graphs (e.g. hybrid recurrent/QSA
     /// models such as Zen 7 NVFP4 skip group-close boundary steps).
     #[cfg(feature = "cuda")]

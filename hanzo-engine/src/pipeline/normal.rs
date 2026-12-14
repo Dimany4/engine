@@ -166,6 +166,7 @@ pub struct NormalLoader {
     hf_cache_path: Option<PathBuf>,
     switch_linear_adapter: Option<String>,
     switch_linear_adapter_layers: Vec<std::ops::RangeInclusive<usize>>,
+    compressed_delta_bundle: Option<String>,
 }
 
 #[derive(Default)]
@@ -185,6 +186,7 @@ pub struct NormalLoaderBuilder {
     hf_cache_path: Option<PathBuf>,
     switch_linear_adapter: Option<String>,
     switch_linear_adapter_layers: Vec<std::ops::RangeInclusive<usize>>,
+    compressed_delta_bundle: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -289,6 +291,11 @@ impl NormalLoaderBuilder {
         self
     }
 
+    pub fn with_compressed_delta_bundle(mut self, bundle_path: String) -> Self {
+        self.compressed_delta_bundle = Some(bundle_path);
+        self
+    }
+
     /// If the loader type is not specified, loader type is automatically determined from the
     /// `architectures` array in the config.
     pub fn build(self, loader_tp: Option<NormalLoaderType>) -> anyhow::Result<Box<dyn Loader>> {
@@ -348,6 +355,7 @@ impl NormalLoaderBuilder {
             hf_cache_path: self.hf_cache_path,
             switch_linear_adapter: self.switch_linear_adapter,
             switch_linear_adapter_layers: self.switch_linear_adapter_layers,
+            compressed_delta_bundle: self.compressed_delta_bundle,
         }))
     }
 }
@@ -880,6 +888,15 @@ impl Loader for NormalLoader {
             let sku = spec.sku.clone();
             model.register_switch_linear_adapter(spec)?;
             model.set_default_switch_linear_adapter(sku);
+        }
+        if let Some(ref bundle_path) = self.compressed_delta_bundle {
+            let spec = crate::models::zen7_adapters::CompressedDeltaSpec::from_path(
+                &self.model_id,
+                bundle_path,
+            )?;
+            let sku = spec.sku.clone();
+            model.register_compressed_delta_bundle(spec)?;
+            model.set_default_compressed_delta_bundle(Some(sku));
         }
 
         let tokenizer = get_tokenizer(paths.get_tokenizer_filename(), None)?;
@@ -1723,6 +1740,21 @@ impl Pipeline for NormalPipeline {
         self.model.has_switch_linear_adapter(sku)
     }
 
+    fn register_compressed_delta_bundle(
+        &mut self,
+        spec: crate::models::zen7_adapters::CompressedDeltaSpec,
+    ) -> anyhow::Result<()> {
+        self.model.register_compressed_delta_bundle(spec)
+    }
+
+    fn has_compressed_delta_bundle(&self, sku: &str) -> bool {
+        self.model.has_compressed_delta_bundle(sku)
+    }
+
+    fn compressed_delta_cache_tag(&self, sku: Option<&str>) -> Option<String> {
+        self.model.compressed_delta_cache_tag(sku)
+    }
+
     fn has_active_speculative_proposer(&self) -> bool {
         // Gates the step-start staged-token clear (pipeline/mod.rs): without this
         // override the default `false` wipes every staged DSpark/draft proposal
@@ -1754,9 +1786,12 @@ impl Pipeline for NormalPipeline {
         } = *inputs.downcast().expect("Downcast failed.");
         #[cfg(any(feature = "cuda", feature = "metal"))]
         let adapter_active = self.model.has_default_switch_linear_adapter()
+            || self.model.has_default_compressed_delta_bundle()
             || adapter_skus.iter().any(|s| {
-                s.as_deref()
-                    .is_some_and(|sku| self.model.has_switch_linear_adapter(sku))
+                s.as_deref().is_some_and(|sku| {
+                    self.model.has_switch_linear_adapter(sku)
+                        || self.model.has_compressed_delta_bundle(sku)
+                })
             });
         #[cfg(any(feature = "cuda", feature = "metal"))]
         let overlay_active = adapter_active

@@ -764,15 +764,19 @@ impl Engine {
             };
             seq.set_memory_scope(memory_scope);
 
-            let (pinned_memory_snapshot, active_adapter_sku) = {
+            let (pinned_memory_snapshot, active_adapter_sku, has_switch_adapter, delta_salt_tag) = {
                 let pipeline = get_mut_arcmutex!(self.pipeline);
                 let snap = pipeline.memory_overlay_snapshot().ok().flatten();
-                let sku = request
-                    .model_id
-                    .as_deref()
-                    .filter(|id| pipeline.has_switch_linear_adapter(id))
-                    .map(str::to_string);
-                (snap, sku)
+                let req_id = request.model_id.as_deref();
+                let has_sw = req_id.is_some_and(|id| pipeline.has_switch_linear_adapter(id));
+                let has_dl = req_id.is_some_and(|id| pipeline.has_compressed_delta_bundle(id));
+                let sku = if has_sw || has_dl {
+                    req_id.map(str::to_string)
+                } else {
+                    None
+                };
+                let delta_tag = pipeline.compressed_delta_cache_tag(sku.as_deref());
+                (snap, sku, has_sw, delta_tag)
             };
             let memory_salt_tag = pinned_memory_snapshot
                 .as_ref()
@@ -780,8 +784,9 @@ impl Engine {
             seq.set_memory_snapshot(pinned_memory_snapshot);
             seq.set_passes(passes);
             seq.set_adapter_sku(active_adapter_sku.clone());
-            // A prefix block holds the KV of the passes and SwitchLinear adapter that wrote it,
-            // so only equal pass counts and equal adapter SKUs share prefix/KV/recurrent cache.
+            // A prefix block holds the KV of the passes, SwitchLinear adapter, and
+            // CompressedDeltaBundle that wrote it, so only equal pass counts, equal adapter SKUs,
+            // and equal content-addressed delta bundles share prefix/KV/recurrent cache.
             let salt =
                 crate::memory::combine_cache_salt(request.cache_salt.clone(), memory_salt_tag);
             let salt = if passes > 1 {
@@ -789,12 +794,17 @@ impl Engine {
             } else {
                 salt
             };
-            let salt = if let Some(ref sku) = active_adapter_sku {
-                let norm = crate::models::zen7_adapters::normalize_adapter_sku(sku);
-                crate::memory::combine_cache_salt(salt, Some(format!("switch_adapter:{norm}")))
+            let salt = if has_switch_adapter {
+                if let Some(ref sku) = active_adapter_sku {
+                    let norm = crate::models::zen7_adapters::normalize_adapter_sku(sku);
+                    crate::memory::combine_cache_salt(salt, Some(format!("switch_adapter:{norm}")))
+                } else {
+                    salt
+                }
             } else {
                 salt
             };
+            let salt = crate::memory::combine_cache_salt(salt, delta_salt_tag);
             seq.set_cache_salt(salt);
             if let Some(params) = animation_params {
                 seq.set_animation_params(params);

@@ -1405,10 +1405,17 @@ impl FusedMoe {
             Some(had) => Some(had.forward(xs)?),
             None => None,
         };
-        self.shared_with_rot(xs, xs_rot.as_ref())
+        self.shared_with_rot(xs, xs_rot.as_ref(), None)
     }
 
-    fn shared_with_rot(&self, xs: &Tensor, xs_rot: Option<&Tensor>) -> Result<Tensor> {
+    fn shared_with_rot(
+        &self,
+        xs: &Tensor,
+        xs_rot: Option<&Tensor>,
+        delta: Option<(usize, &hanzo_quant::CompressedDeltaBundle)>,
+    ) -> Result<Tensor> {
+        use hanzo_quant::CompressedDeltaTarget;
+
         let gate_in = if self.shexp_gate_had.is_some() {
             xs_rot.unwrap()
         } else {
@@ -1419,16 +1426,31 @@ impl FusedMoe {
         } else {
             xs
         };
-        let g = self.shared_gate_proj.forward(gate_in)?;
-        let u = self.shared_up_proj.forward(up_in)?;
+        let mut g = self.shared_gate_proj.forward(gate_in)?;
+        let mut u = self.shared_up_proj.forward(up_in)?;
+        if let Some((layer_idx, bundle)) = delta {
+            if let Some(m) = bundle.get_target(layer_idx, CompressedDeltaTarget::SharedExpertGate) {
+                g = m.apply_residual_into(xs, &g)?;
+            }
+            if let Some(m) = bundle.get_target(layer_idx, CompressedDeltaTarget::SharedExpertUp) {
+                u = m.apply_residual_into(xs, &u)?;
+            }
+        }
         if self.router_dtype == DType::F32 {
             // GGUF: matching qwen3_next SparseMoeBlock.
-            let act = crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?;
+            let act_unrot = crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?;
             let act = match &self.shexp_down_had {
-                Some(had) => had.forward(&act)?,
-                None => act,
+                Some(had) => had.forward(&act_unrot)?,
+                None => act_unrot.clone(),
             };
-            let out = self.shared_down_proj.forward(&act)?;
+            let mut out = self.shared_down_proj.forward(&act)?;
+            if let Some((layer_idx, bundle)) = delta {
+                if let Some(m) =
+                    bundle.get_target(layer_idx, CompressedDeltaTarget::SharedExpertDown)
+                {
+                    out = m.apply_residual_into(&act_unrot, &out)?;
+                }
+            }
             let gate = sigmoid(&self.shared_gate.forward(&xs.to_dtype(DType::F32)?)?)?
                 .to_dtype(out.dtype())?;
             return out.broadcast_mul(&gate);
@@ -1436,7 +1458,7 @@ impl FusedMoe {
         // Served: SiluAndMul in f32 with one rounding; `sigmoid(gate)` and its product with the
         // expert each rounded, as the eager module inside moe_forward_shared computes them.
         let dtype = xs.dtype();
-        let act = if xs.device().is_metal() {
+        let act_unrot = if xs.device().is_metal() {
             crate::ops::mul_and_act(
                 &g.to_dtype(dtype)?,
                 &u.to_dtype(dtype)?,
@@ -1446,10 +1468,15 @@ impl FusedMoe {
             swiglu_rounded(&g.to_dtype(dtype)?, &u.to_dtype(dtype)?, dtype)?
         };
         let act = match &self.shexp_down_had {
-            Some(had) => had.forward(&act)?,
-            None => act,
+            Some(had) => had.forward(&act_unrot)?,
+            None => act_unrot.clone(),
         };
-        let out = self.shared_down_proj.forward(&act)?.to_dtype(dtype)?;
+        let mut out = self.shared_down_proj.forward(&act)?.to_dtype(dtype)?;
+        if let Some((layer_idx, bundle)) = delta {
+            if let Some(m) = bundle.get_target(layer_idx, CompressedDeltaTarget::SharedExpertDown) {
+                out = m.apply_residual_into(&act_unrot, &out)?;
+            }
+        }
         let gate =
             sigmoid(&self.shared_gate.forward(xs)?.to_dtype(DType::F32)?)?.to_dtype(dtype)?;
         out.broadcast_mul(&gate)
@@ -1461,11 +1488,12 @@ impl FusedMoe {
 
     /// [`Self::forward`] with `bias` `[experts]` f32 added to the router logits before the top k.
     pub(crate) fn forward_biased(&self, xs: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
-        self.forward_biased_with_single_adapter(xs, bias, None)
+        self.forward_biased_with_single_adapter(xs, bias, None, None)
     }
 
     /// [`Self::forward_biased`] with optional per-batch-row SwitchLinear MoE LoRA adapters
     /// (zero overhead when `adapters` is empty or has no deltas on `layer_idx`).
+    #[allow(dead_code)]
     pub(crate) fn forward_biased_with_adapters(
         &self,
         xs: &Tensor,
@@ -1473,34 +1501,92 @@ impl FusedMoe {
         layer_idx: usize,
         adapters: &[Option<Arc<crate::models::zen7_adapters::LoadedSwitchLinearAdapter>>],
     ) -> Result<Tensor> {
-        let any_active = adapters
+        self.forward_biased_with_adapters_and_deltas(xs, bias, layer_idx, adapters, &[])
+    }
+
+    /// [`Self::forward_biased`] with optional per-batch-row SwitchLinear MoE LoRA adapters AND
+    /// [`hanzo_quant::CompressedDeltaBundle`] shared-expert dense residuals (zero overhead when
+    /// inactive on `layer_idx`, full per-row isolation on mixed-SKU batches).
+    pub(crate) fn forward_biased_with_adapters_and_deltas(
+        &self,
+        xs: &Tensor,
+        bias: Option<&Tensor>,
+        layer_idx: usize,
+        adapters: &[Option<Arc<crate::models::zen7_adapters::LoadedSwitchLinearAdapter>>],
+        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    ) -> Result<Tensor> {
+        use hanzo_quant::CompressedDeltaTarget;
+
+        let any_adapter = adapters
             .iter()
             .any(|a| a.as_ref().is_some_and(|ad| ad.has_layer(layer_idx)));
-        if !any_active {
+        let any_delta = deltas.iter().any(|d| {
+            d.as_ref().is_some_and(|b| {
+                b.get_target(layer_idx, CompressedDeltaTarget::SharedExpertGate)
+                    .is_some()
+                    || b.get_target(layer_idx, CompressedDeltaTarget::SharedExpertUp)
+                        .is_some()
+                    || b.get_target(layer_idx, CompressedDeltaTarget::SharedExpertDown)
+                        .is_some()
+                    || b.get_target(layer_idx, CompressedDeltaTarget::MoeGate)
+                        .is_some()
+            })
+        });
+        if !any_adapter && !any_delta {
             return self.forward_biased(xs, bias);
         }
         let batch = xs.dim(0)?;
-        if adapters.len() == 1
+        let adapters_uniform = adapters.is_empty()
+            || adapters.len() == 1
             || adapters.windows(2).all(|w| match (&w[0], &w[1]) {
                 (None, None) => true,
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 _ => false,
-            })
-        {
-            let single = adapters[0].as_deref().map(|ad| (layer_idx, ad));
-            return self.forward_biased_with_single_adapter(xs, bias, single);
+            });
+        let deltas_uniform = deltas.is_empty()
+            || deltas.len() == 1
+            || deltas.windows(2).all(|w| match (&w[0], &w[1]) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            });
+        if adapters_uniform && deltas_uniform {
+            let single_ad = adapters
+                .first()
+                .and_then(|o| o.as_deref())
+                .map(|ad| (layer_idx, ad));
+            let single_dl = deltas
+                .first()
+                .and_then(|o| o.as_deref())
+                .map(|dl| (layer_idx, dl));
+            return self.forward_biased_with_single_adapter(xs, bias, single_ad, single_dl);
         }
-        if adapters.len() != batch {
+        if !adapters.is_empty() && adapters.len() != batch {
             hanzo_ml::bail!(
                 "SwitchLinear adapter batch mismatch: {} adapters for batch size {batch}",
                 adapters.len()
             );
         }
+        if !deltas.is_empty() && deltas.len() != batch {
+            hanzo_ml::bail!(
+                "CompressedDeltaBundle batch mismatch: {} bundles for batch size {batch}",
+                deltas.len()
+            );
+        }
         let mut rows = Vec::with_capacity(batch);
-        for (b, ad) in adapters.iter().enumerate() {
+        for b in 0..batch {
             let x_row = xs.narrow(0, b, 1)?;
-            let single = ad.as_deref().map(|a| (layer_idx, a));
-            rows.push(self.forward_biased_with_single_adapter(&x_row, bias, single)?);
+            let single_ad = adapters
+                .get(b)
+                .and_then(|o| o.as_deref())
+                .map(|a| (layer_idx, a));
+            let single_dl = deltas
+                .get(b)
+                .and_then(|o| o.as_deref())
+                .map(|d| (layer_idx, d));
+            rows.push(self.forward_biased_with_single_adapter(
+                &x_row, bias, single_ad, single_dl,
+            )?);
         }
         Tensor::cat(&rows, 0)
     }
@@ -1513,9 +1599,20 @@ impl FusedMoe {
             usize,
             &crate::models::zen7_adapters::LoadedSwitchLinearAdapter,
         )>,
+        delta: Option<(usize, &hanzo_quant::CompressedDeltaBundle)>,
     ) -> Result<Tensor> {
         #[cfg(feature = "metal")]
-        let has_adapter = adapter.is_some_and(|(l, ad)| ad.has_layer(l));
+        let has_adapter = adapter.is_some_and(|(l, ad)| ad.has_layer(l))
+            || delta.is_some_and(|(l, b)| {
+                b.get_target(l, hanzo_quant::CompressedDeltaTarget::SharedExpertGate)
+                    .is_some()
+                    || b.get_target(l, hanzo_quant::CompressedDeltaTarget::SharedExpertUp)
+                        .is_some()
+                    || b.get_target(l, hanzo_quant::CompressedDeltaTarget::SharedExpertDown)
+                        .is_some()
+                    || b.get_target(l, hanzo_quant::CompressedDeltaTarget::MoeGate)
+                        .is_some()
+            });
         let (batch, seq_len, hidden_dim) = xs.dims3()?;
         let xs = xs.reshape(((), hidden_dim))?;
         let original_dtype = xs.dtype();
@@ -1529,7 +1626,13 @@ impl FusedMoe {
             Some(had) => Some(had.forward(&xs)?),
             None => None,
         };
-        let logits = self.logits(&xs)?;
+        let mut logits = self.logits(&xs)?;
+        if let Some((layer_idx, bundle)) = delta {
+            if let Some(m) = bundle.get_target(layer_idx, hanzo_quant::CompressedDeltaTarget::MoeGate)
+            {
+                logits = m.apply_residual_into(&xs, &logits)?;
+            }
+        }
         let (ids, weights) = match bias {
             None => self.route(&logits)?,
             Some(b) => self.route(&logits.to_dtype(DType::F32)?.broadcast_add(b)?)?,
@@ -1650,7 +1753,7 @@ impl FusedMoe {
                                 di.group_size,
                                 di.bits,
                             )?;
-                            let shared = self.shared_with_rot(&xs, None)?;
+                            let shared = self.shared_with_rot(&xs, None, None)?;
                             let dt = routed.dtype();
                             let out = (routed + shared.to_dtype(dt)?)?;
                             return out
@@ -1662,7 +1765,7 @@ impl FusedMoe {
             }
         }
 
-        let shared = self.shared_with_rot(&xs, xs_rot.as_ref())?;
+        let shared = self.shared_with_rot(&xs, xs_rot.as_ref(), delta)?;
         let out =
             self.experts_with_rot(&xs, xs_rot.as_ref(), &ids, &weights, Some(&shared), adapter)?;
         out.reshape((batch, seq_len, hidden_dim))?
@@ -2058,11 +2161,27 @@ impl GatedFullAttention {
         kv_cache: &mut KvCache,
         paged: Option<((Tensor, Tensor), &PagedAttentionInputMetadata)>,
     ) -> Result<Tensor> {
-        let (q, k, v, gate) = self.project(x, cos_sin)?;
+        self.forward_with_deltas(x, mask, cos_sin, kv_cache, paged, 0, &[])
+    }
+
+    /// [`Self::forward`] with optional per-batch-row [`hanzo_quant::CompressedDeltaBundle`]
+    /// residuals on `self_attn.{q_proj, k_proj, v_proj, o_proj}` (zero overhead when inactive).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_with_deltas(
+        &self,
+        x: &Tensor,
+        mask: &AttentionMask,
+        cos_sin: &(Tensor, Tensor),
+        kv_cache: &mut KvCache,
+        paged: Option<((Tensor, Tensor), &PagedAttentionInputMetadata)>,
+        layer_idx: usize,
+        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    ) -> Result<Tensor> {
+        let (q, k, v, gate) = self.project_with_deltas(x, cos_sin, layer_idx, deltas)?;
         let y = prof::timed(x.device(), &prof::FULL_ATTN_NS, || {
             self.attend(&q, &k, &v, mask, kv_cache, paged)
         })?;
-        self.output(&y, &gate, x.dtype())
+        self.output_with_deltas(&y, &gate, x.dtype(), layer_idx, deltas)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2145,14 +2264,30 @@ impl GatedFullAttention {
 
     /// `(q, k, v, gate)`: q, k and v as `[batch, heads, seq, head_dim]` in the compute dtype, with
     /// q and k normed and roped, and the pre-sigmoid output gate as `[batch, seq, heads·head_dim]`.
+    #[allow(dead_code)]
     pub(crate) fn project(
         &self,
         x: &Tensor,
         cos_sin: &(Tensor, Tensor),
     ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        self.project_with_deltas(x, cos_sin, 0, &[])
+    }
+
+    /// [`Self::project`] with optional per-batch-row [`hanzo_quant::CompressedDeltaBundle`]
+    /// residuals on `self_attn.{q_proj, k_proj, v_proj}` (applied on unrotated `x`).
+    pub(crate) fn project_with_deltas(
+        &self,
+        x: &Tensor,
+        cos_sin: &(Tensor, Tensor),
+        layer_idx: usize,
+        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        use crate::models::zen7_adapters::apply_batch_compressed_delta;
+        use hanzo_quant::CompressedDeltaTarget;
+
         let (b_sz, seq_len, _) = x.dims3()?;
 
-        if let (Some(ref q_had), true, true) = (
+        let (q_gate, k, v) = if let (Some(ref q_had), true, true) = (
             &self.q_had,
             self.k_had.is_some() && self.v_had.is_some(),
             self.attn_q.supports_shared_iq_q8()
@@ -2162,16 +2297,50 @@ impl GatedFullAttention {
             if can_fuse_single_row_iq_q8(x, q_had.block_size()) {
                 let q8 = q_had.forward_iq_q8(x, self.presigned_input)?;
                 let out_dtype = x.dtype();
-                let (q_gate, k, v) = prof::timed(x.device(), &prof::QPROJ_ATTN_NS, || {
+                prof::timed(x.device(), &prof::QPROJ_ATTN_NS, || {
                     let q_gate = self.attn_q.forward_iq_q8_dtype(&q8, out_dtype)?;
                     let k = self.attn_k.forward_iq_q8_dtype(&q8, out_dtype)?;
                     let v = self.attn_v.forward_iq_q8_dtype(&q8, out_dtype)?;
                     Ok((q_gate, k, v))
-                })?;
-                return self.split_norm_rope_qkv(q_gate, k, v, b_sz, seq_len, x.device(), cos_sin);
+                })?
+            } else {
+                self.project_qkv_standard(x)?
             }
-        }
+        } else {
+            self.project_qkv_standard(x)?
+        };
 
+        let (q_gate, k, v) = if deltas.is_empty() {
+            (q_gate, k, v)
+        } else {
+            let q_gate = apply_batch_compressed_delta(
+                x,
+                q_gate,
+                layer_idx,
+                CompressedDeltaTarget::AttnQ,
+                deltas,
+            )?;
+            let k = apply_batch_compressed_delta(
+                x,
+                k,
+                layer_idx,
+                CompressedDeltaTarget::AttnK,
+                deltas,
+            )?;
+            let v = apply_batch_compressed_delta(
+                x,
+                v,
+                layer_idx,
+                CompressedDeltaTarget::AttnV,
+                deltas,
+            )?;
+            (q_gate, k, v)
+        };
+
+        self.split_norm_rope_qkv(q_gate, k, v, b_sz, seq_len, x.device(), cos_sin)
+    }
+
+    fn project_qkv_standard(&self, x: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
         let x_rot = match self
             .q_had
             .as_ref()
@@ -2198,14 +2367,12 @@ impl GatedFullAttention {
             x
         };
 
-        let (q_gate, k, v) = prof::timed(x.device(), &prof::QPROJ_ATTN_NS, || {
+        prof::timed(x.device(), &prof::QPROJ_ATTN_NS, || {
             let q_gate = self.attn_q.forward(q_in)?;
             let k = self.attn_k.forward(k_in)?;
             let v = self.attn_v.forward(v_in)?;
             Ok((q_gate, k, v))
-        })?;
-
-        self.split_norm_rope_qkv(q_gate, k, v, b_sz, seq_len, x.device(), cos_sin)
+        })
     }
 
     /// `project`'s q attended over this block's cache once k and v are written to it, as
@@ -2284,6 +2451,22 @@ impl GatedFullAttention {
     /// and handed over unrounded: the served graph fuses it into o_proj's activation quantizer
     /// (`…mul_permute_sigmoid…`), which reads it from registers.
     pub(crate) fn output(&self, y: &Tensor, gate: &Tensor, dtype: DType) -> Result<Tensor> {
+        self.output_with_deltas(y, gate, dtype, 0, &[])
+    }
+
+    /// [`Self::output`] with optional per-batch-row [`hanzo_quant::CompressedDeltaBundle`]
+    /// residual on `self_attn.o_proj` (applied on unrotated gated `y`).
+    pub(crate) fn output_with_deltas(
+        &self,
+        y: &Tensor,
+        gate: &Tensor,
+        dtype: DType,
+        layer_idx: usize,
+        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    ) -> Result<Tensor> {
+        use crate::models::zen7_adapters::apply_batch_compressed_delta;
+        use hanzo_quant::CompressedDeltaTarget;
+
         let y = prof::timed(y.device(), &prof::FULL_ATTN_NS, || {
             if self.o_had.is_none() {
                 if let Some(out) = hanzo_ml::zen6::try_mul_sigmoid(y, gate)? {
@@ -2293,23 +2476,26 @@ impl GatedFullAttention {
             let gate = sigmoid(&gate.to_dtype(DType::F32)?)?;
             y.to_dtype(DType::F32)?.broadcast_mul(&gate)
         })?;
-        if let Some(ref had) = self.o_had {
+        let base_out = if let Some(ref had) = self.o_had {
             if self.attn_o.supports_shared_iq_q8()
                 && can_fuse_single_row_iq_q8(&y, had.block_size())
             {
                 let q8 = had.forward_iq_q8(&y, false)?;
-                return prof::timed(y.device(), &prof::QPROJ_ATTN_NS, || {
+                prof::timed(y.device(), &prof::QPROJ_ATTN_NS, || {
                     self.attn_o.forward_iq_q8_dtype(&q8, dtype)
-                });
+                })?
+            } else {
+                let y_rot = had.forward(&y)?;
+                prof::timed(y.device(), &prof::QPROJ_ATTN_NS, || {
+                    self.attn_o.forward(&y_rot)?.to_dtype(dtype)
+                })?
             }
-            let y_rot = had.forward(&y)?;
-            return prof::timed(y.device(), &prof::QPROJ_ATTN_NS, || {
-                self.attn_o.forward(&y_rot)?.to_dtype(dtype)
-            });
-        }
-        prof::timed(y.device(), &prof::QPROJ_ATTN_NS, || {
-            self.attn_o.forward(&y)?.to_dtype(dtype)
-        })
+        } else {
+            prof::timed(y.device(), &prof::QPROJ_ATTN_NS, || {
+                self.attn_o.forward(&y)?.to_dtype(dtype)
+            })?
+        };
+        apply_batch_compressed_delta(&y, base_out, layer_idx, CompressedDeltaTarget::AttnO, deltas)
     }
 }
 
@@ -2689,7 +2875,20 @@ impl QGatedDeltaNet {
     /// the causal conv + silu, the l2-normed q and k (and v), the recurrence output, and the gated
     /// norm. g, beta and the state stay f32. With f32 input every rounding is a no-op.
     pub(crate) fn forward(&self, x: &Tensor, cache: &mut GdnLayerCache) -> Result<Tensor> {
-        self.forward_probed(x, cache, None)
+        self.forward_probed_with_deltas(x, cache, None, 0, &[])
+    }
+
+    /// [`Self::forward`] with optional per-batch-row [`hanzo_quant::CompressedDeltaBundle`]
+    /// residual on `linear_attn.out_proj` (applying HF grouped V-head order when required,
+    /// zero overhead when inactive).
+    pub(crate) fn forward_with_deltas(
+        &self,
+        x: &Tensor,
+        cache: &mut GdnLayerCache,
+        layer_idx: usize,
+        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    ) -> Result<Tensor> {
+        self.forward_probed_with_deltas(x, cache, None, layer_idx, deltas)
     }
 
     /// [`Self::forward`], noting each stored stage in `probe` when given (for the goldens).
@@ -2697,7 +2896,18 @@ impl QGatedDeltaNet {
         &self,
         x: &Tensor,
         cache: &mut GdnLayerCache,
+        probe: Option<&mut Vec<(&'static str, Tensor)>>,
+    ) -> Result<Tensor> {
+        self.forward_probed_with_deltas(x, cache, probe, 0, &[])
+    }
+
+    fn forward_probed_with_deltas(
+        &self,
+        x: &Tensor,
+        cache: &mut GdnLayerCache,
         mut probe: Option<&mut Vec<(&'static str, Tensor)>>,
+        layer_idx: usize,
+        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
     ) -> Result<Tensor> {
         let is_probed = probe.is_some();
         let mut note = |name: &'static str, t: &Tensor| {
@@ -3151,31 +3361,66 @@ impl QGatedDeltaNet {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
-        if let Some(ref had) = self.out_had {
+        let base_out = if let Some(ref had) = self.out_had {
             if self.out_proj.supports_shared_iq_q8()
                 && can_fuse_single_row_iq_q8(&y, had.block_size())
             {
                 let q8 = had.forward_iq_q8(&y, false)?;
-                return prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
+                prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
                     self.out_proj.forward_iq_q8_dtype(&q8, rd)
-                });
+                })?
+            } else {
+                let y_rot = had.forward(&y)?;
+                prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
+                    self.out_proj.forward(&y_rot)?.to_dtype(rd)
+                })?
             }
-            let y_rot = had.forward(&y)?;
-            return prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
-                self.out_proj.forward(&y_rot)?.to_dtype(rd)
-            });
+        } else {
+            let y_cast;
+            let y_in = if self.out_proj.quantized_act_type().is_none() && y.dtype() != rd {
+                y_cast = y.to_dtype(rd)?;
+                &y_cast
+            } else {
+                &y
+            };
+            prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
+                self.out_proj.forward(y_in)?.to_dtype(rd)
+            })?
+        };
+
+        if !crate::models::zen7_adapters::any_compressed_delta_target(
+            deltas,
+            layer_idx,
+            hanzo_quant::CompressedDeltaTarget::LinearAttnOut,
+        ) {
+            return Ok(base_out);
         }
 
-        let y_cast;
-        let y_in = if self.out_proj.quantized_act_type().is_none() && y.dtype() != rd {
-            y_cast = y.to_dtype(rd)?;
-            &y_cast
+        // CompressedDeltaBundle `linear_attn.out_proj` columns follow HuggingFace grouped V-head
+        // order `[num_k_heads, v_per_group, head_v_dim]`. When `self.out_v_grouped` is false, `y`
+        // is still in tiled `[v_per_group, num_k_heads, head_v_dim]` order — transpose back so
+        // every column aligns identically across GGUF, Safetensors/NVFP4, and Hadamard checkpoints.
+        let y_delta_in = if !self.out_v_grouped && v_per_group > 1 {
+            y.reshape((
+                batch_size,
+                seq_len,
+                v_per_group,
+                self.num_k_heads,
+                self.head_v_dim,
+            ))?
+            .transpose(2, 3)?
+            .contiguous()?
+            .reshape((batch_size, seq_len, self.value_dim))?
         } else {
-            &y
+            y
         };
-        prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
-            self.out_proj.forward(y_in)?.to_dtype(rd)
-        })
+        crate::models::zen7_adapters::apply_batch_compressed_delta(
+            &y_delta_in,
+            base_out,
+            layer_idx,
+            hanzo_quant::CompressedDeltaTarget::LinearAttnOut,
+            deltas,
+        )
     }
 
     /// The served causal conv: each tap's product rounded to `rd` (the

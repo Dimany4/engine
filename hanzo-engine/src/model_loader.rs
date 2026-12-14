@@ -548,6 +548,10 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
                 builder = builder
                     .with_switch_linear_adapter(adapter_model_id)
                     .with_switch_linear_adapter_layers(layers);
+            } else if !adapter_model_id.contains(MULTI_LORA_DELIMITER)
+                && crate::models::zen7_adapters::is_compressed_delta_adapter_path(adapter_path)
+            {
+                builder = builder.with_compressed_delta_bundle(adapter_model_id);
             } else {
                 builder = builder.with_lora(
                     adapter_model_id
@@ -640,11 +644,19 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
                 args.jinja_explicit,
             );
             if order.trim().is_empty() {
-                // Per-expert BF16 SwitchLinear MoE LoRA (`adapters.safetensors`): no legacy
-                // `xlora_order` JSON required; routes through `SwitchLinearAdapterRegistry`.
-                builder
-                    .with_switch_linear_adapter(adapters_model_id)
-                    .build()
+                if crate::models::zen7_adapters::is_compressed_delta_adapter_path(
+                    std::path::Path::new(&adapters_model_id),
+                ) {
+                    builder
+                        .with_compressed_delta_bundle(adapters_model_id)
+                        .build()
+                } else {
+                    // Per-expert BF16 SwitchLinear MoE LoRA (`adapters.safetensors`): no legacy
+                    // `xlora_order` JSON required; routes through `SwitchLinearAdapterRegistry`.
+                    builder
+                        .with_switch_linear_adapter(adapters_model_id)
+                        .build()
+                }
             } else {
                 builder
                     .with_lora(

@@ -1220,6 +1220,27 @@ pub trait Pipeline:
         false
     }
 
+    /// Registers a compact dense behavioral / null-space residual bundle (`CompressedDeltaBundle`)
+    /// on this pipeline so requests targeting `spec.sku` share the resident base weights and PLE.
+    fn register_compressed_delta_bundle(
+        &mut self,
+        _spec: crate::models::zen7_adapters::CompressedDeltaSpec,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("This pipeline does not support CompressedDeltaBundle dense residuals")
+    }
+
+    /// Returns `true` when `sku` resolves to a registered/mounted CompressedDeltaBundle on this
+    /// pipeline.
+    fn has_compressed_delta_bundle(&self, _sku: &str) -> bool {
+        false
+    }
+
+    /// Returns the domain-separated cryptographic cache-salt tag (`delta_bundle:<sha256>`) for
+    /// `sku` (falling back to the pipeline's default compressed delta bundle, if any).
+    fn compressed_delta_cache_tag(&self, _sku: Option<&str>) -> Option<String> {
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn try_sample_speculative_causal_gen(
         &mut self,
