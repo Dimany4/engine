@@ -94,6 +94,7 @@ pub(crate) struct CudaDecodeGraphKey {
     full_max_context_len: Option<usize>,
     recurrent_slot: Option<usize>,
     overlay_rev: u32,
+    passes: usize,
     tensors: Vec<CudaGraphTensorKey>,
 }
 
@@ -251,6 +252,7 @@ impl CudaDecodeGraphKey {
             ),
             recurrent_slot: None,
             overlay_rev: 0,
+            passes: 1,
             tensors,
         })
     }
@@ -262,6 +264,11 @@ impl CudaDecodeGraphKey {
 
     pub(crate) fn with_overlay_rev(mut self, overlay_rev: u32) -> Self {
         self.overlay_rev = overlay_rev;
+        self
+    }
+
+    pub(crate) fn with_passes(mut self, passes: usize) -> Self {
+        self.passes = passes;
         self
     }
 }
@@ -530,14 +537,19 @@ pub(crate) fn cuda_decode_graphs_enabled() -> bool {
     crate::perf_flags::cuda_graphs_enabled()
 }
 
-/// Explicit opt-in gate for `Model::Zen6` (Zen 7) GGUF CUDA decode graphs.
-/// Kept off by default (`ENGINE_ZEN6_CUDA_GRAPHS=1`) until hardware qualification passes.
+/// Gate for `Zen6` / Zen 7 CUDA decode graphs (both NVFP4 safetensors and GGUF).
+/// Default-on after SM121a hardware qualification; set `ENGINE_ZEN6_CUDA_GRAPHS=0`
+/// (or `HANZO_ZEN6_CUDA_GRAPHS=0` / `ENGINE_CUDA_GRAPHS=0`) to force eager decode.
 pub(crate) fn zen6_cuda_decode_graphs_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        crate::engine_env_var("ENGINE_ZEN6_CUDA_GRAPHS", "HANZO_ZEN6_CUDA_GRAPHS")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        match crate::engine_env_var("ENGINE_ZEN6_CUDA_GRAPHS", "HANZO_ZEN6_CUDA_GRAPHS") {
+            Ok(v) => !matches!(
+                v.trim(),
+                "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
+            ),
+            Err(_) => true,
+        }
     })
 }
 

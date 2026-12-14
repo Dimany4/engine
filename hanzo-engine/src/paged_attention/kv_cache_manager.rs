@@ -103,6 +103,11 @@ impl KVCacheManager {
         self.block_pool.num_free_blocks()
     }
 
+    /// Total usable blocks in the pool (excluding the reserved null block).
+    pub fn num_usable_blocks(&self) -> usize {
+        self.block_pool.num_gpu_blocks().saturating_sub(1)
+    }
+
     /// Token positions held by live requests, and the pool's size in positions. The null block
     /// is not counted; a freed block that keeps its hash for the prefix cache is free.
     pub fn occupancy(&self) -> (usize, usize) {

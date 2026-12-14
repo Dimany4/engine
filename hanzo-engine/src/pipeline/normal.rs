@@ -116,6 +116,10 @@ pub struct NormalPipeline {
 struct CudaDecodeGraphState {
     entries: Vec<CudaDecodeGraphEntry>,
     disabled: bool,
+    captures: u64,
+    replays: u64,
+    evictions: u64,
+    eager_steps: u64,
 }
 
 #[cfg(feature = "cuda")]
@@ -1147,6 +1151,14 @@ impl Loader for NormalLoader {
         let eos = calculate_eos_tokens(&chat_template, gen_conf.as_ref(), &tokenizer);
         let llg_factory = build_llg_factory(tokenizer.clone(), eos.first().copied())?;
         let sliding_window = model.config().sliding_window;
+        #[cfg(feature = "cuda")]
+        info!(
+            "cuda_decode_graph eligibility: model={} eligible={} enabled={} single_seq_only={}",
+            self.model_id,
+            model.supports_cuda_decode_graphs(),
+            cuda_decode_graphs_enabled(),
+            model.cuda_decode_graph_single_seq_only(),
+        );
         admission_lease.commit();
         Ok(Arc::new(Mutex::new(NormalPipeline {
             model,
@@ -1312,11 +1324,23 @@ impl MetadataMixin for NormalPipeline {
     fn cleanup_cuda_graphs(&self) {
         #[cfg(feature = "cuda")]
         {
-            self.cuda_decode_graph
+            let mut state = self
+                .cuda_decode_graph
                 .lock()
-                .expect("CUDA graph mutex poisoned")
-                .entries
-                .clear();
+                .expect("CUDA graph mutex poisoned");
+            info!(
+                "cuda_decode_graph summary: model={} eligible={} enabled={} single_seq_only={} captures={} replays={} evictions={} eager_steps={} disabled={}",
+                self.model_id,
+                self.model.supports_cuda_decode_graphs(),
+                cuda_decode_graphs_enabled(),
+                self.model.cuda_decode_graph_single_seq_only(),
+                state.captures,
+                state.replays,
+                state.evictions,
+                state.eager_steps,
+                state.disabled,
+            );
+            state.entries.clear();
         }
         #[cfg(feature = "metal")]
         {
@@ -1417,6 +1441,7 @@ impl NormalPipeline {
         paged_attn_meta: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
         flash_meta: &FlashParams,
         memory_scope: &crate::memory::RequestMemoryScope,
+        passes: &[usize],
     ) -> hanzo_ml::Result<Option<Tensor>> {
         if !cuda_decode_graphs_enabled() || !self.model.supports_cuda_decode_graphs() {
             return Ok(None);
@@ -1450,15 +1475,30 @@ impl NormalPipeline {
         };
         let overlay_snap = self.model.memory_overlay_snapshot()?;
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
+        let effective_passes = self.model.effective_decode_passes(passes);
         let key = CudaDecodeGraphKey::new(input_ids, metadata, cache_config.block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
-            .with_overlay_rev(overlay_rev);
+            .with_overlay_rev(overlay_rev)
+            .with_passes(effective_passes);
 
         let mut state = self
             .cuda_decode_graph
             .lock()
             .expect("CUDA graph mutex poisoned");
         if state.disabled {
+            return Ok(None);
+        }
+
+        // Defer CUDA graph capture while FP8 (`F8E4M3`) KV scale calibration is still active
+        // so `kv_scale_update` is never baked into the captured graph.
+        let is_fp8_kv = kv_cache
+            .first()
+            .is_some_and(|(k, _)| k.dtype() == hanzo_ml::DType::F8E4M3);
+        if is_fp8_kv
+            && state.eager_steps
+                < crate::paged_attention::layers::paged_attention::KV_SCALE_UPDATE_ITERATION as u64
+        {
+            state.eager_steps += 1;
             return Ok(None);
         }
 
@@ -1482,6 +1522,7 @@ impl NormalPipeline {
                 .map_err(|err| hanzo_ml::Error::msg(err.to_string()))?;
             self.model.advance_hybrid_seqlen_offset(seqlen_offsets);
             self.forward_telemetry.record_decode_replay();
+            state.replays += 1;
             let logits = entry.logits.clone();
             state.entries.push(entry);
             return Ok(Some(logits));
@@ -1499,13 +1540,14 @@ impl NormalPipeline {
             Some((kv_cache.as_slice(), metadata)),
             flash_meta,
         )
-        .with_prior(prior);
+        .with_prior(prior)
+        .with_passes(passes);
         let warmup_logits =
             self.model
                 .forward_decode_graph(input_ids, ngram_embed.as_ref(), &mut ctx)?;
         input_ids.device().synchronize()?;
 
-        let entry = self.capture_cuda_decode_graph(
+        match self.capture_cuda_decode_graph(
             key,
             input_ids,
             ngram_embed.as_ref(),
@@ -1517,12 +1559,26 @@ impl NormalPipeline {
             metadata,
             flash_meta,
             cache_config.block_size,
-        )?;
-        if state.entries.len() >= CUDA_DECODE_GRAPH_CACHE_CAPACITY {
-            state.entries.remove(0);
+            passes,
+        ) {
+            Ok(entry) => {
+                if state.entries.len() >= CUDA_DECODE_GRAPH_CACHE_CAPACITY {
+                    state.entries.remove(0);
+                    state.evictions += 1;
+                }
+                state.entries.push(entry);
+                state.captures += 1;
+                state.eager_steps += 1;
+                self.forward_telemetry.record_decode_capture();
+            }
+            Err(err) => {
+                if !state.disabled {
+                    warn!("CUDA decode graph capture failed; falling back to eager decode: {err}");
+                }
+                state.disabled = true;
+                state.entries.clear();
+            }
         }
-        state.entries.push(entry);
-        self.forward_telemetry.record_decode_capture();
         Ok(Some(warmup_logits))
     }
 
@@ -1540,6 +1596,7 @@ impl NormalPipeline {
         metadata: &PagedAttentionInputMetadata,
         flash_meta: &FlashParams,
         block_size: usize,
+        passes: &[usize],
     ) -> hanzo_ml::Result<CudaDecodeGraphEntry> {
         let input_ids = Var::from_tensor(input_ids)?;
         let ngram_embed = ngram_embed.map(Var::from_tensor).transpose()?;
@@ -1556,7 +1613,8 @@ impl NormalPipeline {
                     position_ids,
                     Some((kv_cache.as_slice(), &metadata)),
                     flash_meta,
-                );
+                )
+                .with_passes(passes);
                 self.model.forward_decode_graph(
                     &graph_input_ids,
                     graph_ngram_embed.as_ref(),
@@ -1838,12 +1896,20 @@ impl Pipeline for NormalPipeline {
                         paged_attn_meta.as_ref().map(|(a, b)| (a.clone(), b)),
                         &flash_meta,
                         &decode_scope,
+                        &passes,
                     ) {
                         Ok(Some(logits)) => {
                             return Ok(ForwardInputsResult::CausalGeneration { logits })
                         }
                         Ok(None) => {}
                         Err(err) => self.disable_cuda_decode_graph(&err),
+                    }
+                }
+
+                #[cfg(feature = "cuda")]
+                if input_ids.dims().len() == 2 && input_ids.dims()[1] == 1 {
+                    if let Ok(mut state) = self.cuda_decode_graph.lock() {
+                        state.eager_steps += 1;
                     }
                 }
 

@@ -1427,7 +1427,7 @@ impl ModelWeights {
     ///   `ratio - 1` raw keys and write the compressed group key cleanly).
     #[allow(dead_code)]
     pub(crate) fn can_use_decode_graph(&self, seqlen_offsets: &[usize]) -> bool {
-        if self.looped.is_some() || self.default_delta_sku.is_some() {
+        if self.default_adapter_sku.is_some() || self.default_delta_sku.is_some() {
             return false;
         }
         let [offset] = *seqlen_offsets else {
@@ -1735,6 +1735,15 @@ impl ModelWeights {
         self.embed_ngram_with_snapshot(prior, input_ids, snapshot, scope)
     }
 
+    /// Effective recurrence pass count for single-sequence decode graph keying.
+    #[allow(dead_code)]
+    pub(crate) fn effective_decode_passes(&self, passes: &[usize]) -> usize {
+        passes
+            .first()
+            .copied()
+            .unwrap_or_else(|| self.looped.as_ref().map_or(1, |l| l.limits.default))
+    }
+
     /// Single-token decode forward for CUDA/ROCm graph capture, taking precomputed `ngram_embed`
     /// from a stable device buffer and skipping host-side `slot_mappings` DtoH syncs.
     #[allow(dead_code)]
@@ -1746,6 +1755,28 @@ impl ModelWeights {
         context_lens: Vec<(usize, usize)>,
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
     ) -> Result<Tensor> {
+        self.forward_decode_graph_with_passes(
+            input_ids,
+            ngram_embed,
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            &[],
+        )
+    }
+
+    /// Same as [`Self::forward_decode_graph`], forwarding explicit per-sequence recurrence pass
+    /// counts (`--num-loops 1..=3`) so looped Zen 7 models capture one CUDA graph per pass count.
+    #[allow(dead_code)]
+    pub fn forward_decode_graph_with_passes(
+        &self,
+        input_ids: &Tensor,
+        ngram_embed: &Tensor,
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        passes: &[usize],
+    ) -> Result<Tensor> {
         self.forward_inner(
             input_ids,
             &[],
@@ -1756,7 +1787,7 @@ impl ModelWeights {
             true,
             &[],
             &[],
-            &[],
+            passes,
             &[],
         )
     }
@@ -2490,6 +2521,10 @@ impl crate::pipeline::NormalModel for ModelWeights {
         self.active_recurrent_slot()
     }
     #[cfg(feature = "cuda")]
+    fn effective_decode_passes(&self, passes: &[usize]) -> usize {
+        self.effective_decode_passes(passes)
+    }
+    #[cfg(feature = "cuda")]
     fn compute_decode_ngram_embed(
         &self,
         prior: &[Vec<u32>],
@@ -2509,20 +2544,25 @@ impl crate::pipeline::NormalModel for ModelWeights {
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         if let Some(embed) = ngram_embed {
-            self.forward_decode_graph(
+            self.forward_decode_graph_with_passes(
                 input_ids,
                 embed,
                 ctx.seqlen_offsets(),
                 ctx.context_lens_vec(),
                 ctx.paged_metadata(),
+                ctx.passes(),
             )
         } else {
-            self.forward(
+            self.forward_with_batch_memory_and_adapters(
                 input_ids,
                 ctx.prior(),
                 ctx.seqlen_offsets(),
                 ctx.context_lens_vec(),
                 ctx.paged_metadata(),
+                ctx.memory_scopes(),
+                ctx.memory_snapshots(),
+                ctx.passes(),
+                ctx.adapter_skus(),
             )
         }
     }
@@ -3218,7 +3258,9 @@ pub(crate) mod tests {
         let mut m = model(&bytes)?;
         assert!(m.attach_loop_from_dir_with_limits(dir.path(), Limits { default: 1, max: 3 })?);
         assert_eq!(m.recurrence_limits(), Some(Limits { default: 1, max: 3 }));
-        assert!(!m.can_use_decode_graph(&[1]));
+        assert!(m.can_use_decode_graph(&[1]));
+        assert_eq!(m.effective_decode_passes(&[]), 1);
+        assert_eq!(m.effective_decode_passes(&[3]), 3);
         // 3 passes over 1 attention layer in core (layer 3) -> 3 main KV + 3 QSA index = 6 paged entries.
         let meta = m.paged_meta().expect("looped GGUF expands paged_meta");
         assert_eq!(

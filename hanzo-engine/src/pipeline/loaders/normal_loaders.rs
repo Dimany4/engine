@@ -143,6 +143,11 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn active_recurrent_slot(&self) -> Option<usize> {
         None
     }
+    /// Effective recurrence pass count for single-sequence decode graph keying.
+    #[cfg(feature = "cuda")]
+    fn effective_decode_passes(&self, _passes: &[usize]) -> usize {
+        1
+    }
     /// Optional host-computed PLE n-gram embedding staged outside CUDA graph capture/replay.
     #[cfg(feature = "cuda")]
     fn compute_decode_ngram_embed(
