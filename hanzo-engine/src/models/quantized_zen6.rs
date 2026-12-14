@@ -1300,6 +1300,21 @@ impl ModelWeights {
         out
     }
 
+    /// SHA-256 hex digest of the attached Zen 7 loop weights, or `None` when single-pass.
+    pub fn loop_sha256(&self) -> Option<&str> {
+        self.looped.as_ref().map(|l| l.mixer.sha256())
+    }
+
+    /// Core recurrent layer span `(core_start, core_end)` when loop weights are attached.
+    pub fn loop_span(&self) -> Option<(usize, usize)> {
+        self.looped.as_ref().map(|l| l.mixer.span())
+    }
+
+    /// Active recurrence pass limits when loop weights are attached.
+    pub fn loop_limits(&self) -> Option<Limits> {
+        self.looped.as_ref().map(|l| l.limits)
+    }
+
     /// Discover and attach a sibling `zen7_loop_weights.safetensors` sidecar from `dir` using the
     /// active server/env pass limits (`pass_limits()`).
     ///
@@ -1312,7 +1327,7 @@ impl ModelWeights {
     }
 
     /// [`Self::attach_loop_from_dir`] with explicit `limits`.
-    pub(crate) fn attach_loop_from_dir_with_limits(
+    pub fn attach_loop_from_dir_with_limits(
         &mut self,
         dir: &std::path::Path,
         limits: Limits,
@@ -1320,18 +1335,7 @@ impl ModelWeights {
         if limits.max <= 1 {
             return Ok(false);
         }
-        let Some(props) = self.gguf_props.as_ref() else {
-            hanzo_ml::bail!("attach_loop_from_dir is only for GGUF-loaded zen6/zen7 models");
-        };
-        let experts = props.num_experts.ok_or_else(|| {
-            hanzo_ml::Error::msg("zen7 loop requires an MoE model with expert_count")
-        })?;
-        let shape = LoopShape {
-            streams: self.streams,
-            hidden: props.embedding_length,
-            layers: props.block_count,
-            experts,
-        };
+        let shape = self.gguf_loop_shape()?;
         let Some(lc) = crate::models::zen7_loop::discover_in_dir(dir, &shape)? else {
             hanzo_ml::bail!(
                 "ENGINE_ZEN7_MAX_PASSES={} but no zen7_loop config found in {}",
@@ -1339,6 +1343,70 @@ impl ModelWeights {
                 dir.display()
             );
         };
+        let path = dir.join(&lc.weights_file);
+        self.attach_loop_with_config(&path, &lc, shape, limits)
+    }
+
+    /// Attach an explicit Zen 7 loop weights `.safetensors` file (or a directory containing one)
+    /// onto a GGUF-loaded model with explicit [`Limits`].
+    ///
+    /// Preserves single-slot eager cache state if a single slot was already initialized (for
+    /// example after [`crate::load_zen7_gguf_for_compile`]).
+    pub fn attach_loop_from_file(
+        &mut self,
+        weights_path: &std::path::Path,
+        limits: Limits,
+    ) -> Result<bool> {
+        if weights_path.is_dir() {
+            return self.attach_loop_from_dir_with_limits(weights_path, limits);
+        }
+        if limits.max <= 1 {
+            return Ok(false);
+        }
+        let shape = self.gguf_loop_shape()?;
+        let Some(lc) = crate::models::zen7_loop::discover_for_weights_file(weights_path, &shape)?
+        else {
+            hanzo_ml::bail!(
+                "ENGINE_ZEN7_MAX_PASSES={} but no zen7_loop config found for {}",
+                limits.max,
+                weights_path.display()
+            );
+        };
+        self.attach_loop_with_config(weights_path, &lc, shape, limits)
+    }
+
+    fn gguf_loop_shape(&self) -> Result<LoopShape> {
+        let Some(props) = self.gguf_props.as_ref() else {
+            hanzo_ml::bail!("attach_loop_from_dir is only for GGUF-loaded Zen 7 models");
+        };
+        let experts = props.num_experts.ok_or_else(|| {
+            hanzo_ml::Error::msg("zen7 loop requires an MoE model with expert_count")
+        })?;
+        Ok(LoopShape {
+            streams: self.streams,
+            hidden: props.embedding_length,
+            layers: props.block_count,
+            experts,
+        })
+    }
+
+    fn attach_loop_with_config(
+        &mut self,
+        path: &std::path::Path,
+        lc: &crate::models::zen7_loop::LoopConfig,
+        shape: LoopShape,
+        limits: Limits,
+    ) -> Result<bool> {
+        let Some(props) = self.gguf_props.as_ref() else {
+            hanzo_ml::bail!("attach_loop_from_dir is only for GGUF-loaded Zen 7 models");
+        };
+        if limits.default == 0 || limits.default > limits.max {
+            hanzo_ml::bail!(
+                "invalid zen7 loop limits: default={} exceeds max={}",
+                limits.default,
+                limits.max
+            );
+        }
         if limits.max > lc.num_passes {
             hanzo_ml::bail!(
                 "ENGINE_ZEN7_MAX_PASSES={} exceeds the {} passes the loop weights hold",
@@ -1352,8 +1420,7 @@ impl ModelWeights {
                 self.ngram_layer
             );
         }
-        let path = dir.join(&lc.weights_file);
-        let mixer = Zen7Loop::load(&path, &lc, shape, &self.device)?;
+        let mixer = Zen7Loop::load(path, lc, shape, &self.device)?;
         let unroll = Unroll::new(props.block_count, lc.core_start, lc.core_end, limits.max)?;
         let cache_layers = unroll.total();
         let attention = |i: usize| matches!(self.layers[i].mix, LayerImpl::FullAttention(_));
@@ -1369,6 +1436,11 @@ impl ModelWeights {
         let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
             hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
         };
+        let had_single_slot = self
+            .cache
+            .hybrid()
+            .state_indices_host()
+            .is_some_and(|s| s.len() == 1);
         self.cache = hybrid_cache(
             props,
             cache_layers,
@@ -1413,6 +1485,9 @@ impl ModelWeights {
             unroll,
             limits,
         });
+        if had_single_slot {
+            self.reset_single_slot_cache()?;
+        }
         Ok(true)
     }
 
@@ -3336,6 +3411,52 @@ pub(crate) mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("non-finite"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_loop_attach_from_explicit_file_preserves_single_slot_cache() -> Result<()> {
+        let bytes = gguf(79)?;
+        let stock_m = model(&bytes)?;
+        stock_m.reset_single_slot_cache()?;
+        let stock = passes_logits(&stock_m, &LOOP_TOKS, &[7], &[])?;
+
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let mut lc = loop_fixture::cfg(3, (2, 4), &[3]);
+        lc.pass_bias_shape = vec![2, 2, EXPERTS];
+        let shape = LoopShape {
+            streams: STREAMS,
+            hidden: HIDDEN,
+            layers: 4,
+            experts: EXPERTS,
+        };
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({ "zen7_loop": lc }).to_string(),
+        )
+        .map_err(hanzo_ml::Error::msg)?;
+        let clean_weights = loop_fixture::file(&lc, &shape, false);
+        let custom_path = dir.path().join("explicit_loop_weights.safetensors");
+        std::fs::write(&custom_path, &clean_weights).map_err(hanzo_ml::Error::msg)?;
+
+        // Simulate `load_zen7_gguf_for_compile`: initialize single-slot cache BEFORE attaching loop.
+        let mut m = model(&bytes)?;
+        m.reset_single_slot_cache()?;
+        assert!(m.attach_loop_from_file(&custom_path, Limits { default: 1, max: 3 })?);
+        assert_eq!(m.loop_span(), Some((2, 4)));
+        assert_eq!(m.loop_limits(), Some(Limits { default: 1, max: 3 }));
+        assert_eq!(m.loop_sha256().map(str::len), Some(64));
+
+        // Forward immediately WITHOUT another reset_single_slot_cache(): single slot was preserved!
+        let p1 = passes_logits(&m, &LOOP_TOKS, &[7], &[1])?;
+        assert_eq!(p1, stock);
+
+        m.reset_single_slot_cache()?;
+        let p2 = passes_logits(&m, &LOOP_TOKS, &[7], &[2])?;
+        m.reset_single_slot_cache()?;
+        let p3 = passes_logits(&m, &LOOP_TOKS, &[7], &[3])?;
+        assert!(worst(&p2, &p1) > 1e-4, "explicit file T=2 must diverge from T=1");
+        assert!(worst(&p3, &p2) > 1e-4, "explicit file T=3 must diverge from T=2");
         Ok(())
     }
 

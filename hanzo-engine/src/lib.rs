@@ -143,6 +143,9 @@ pub fn load_zen6_gguf_for_compile(
     model.reset_single_slot_cache()?;
     Ok(model)
 }
+
+/// Preferred Zen 7 alias for [`load_zen6_gguf_for_compile`].
+pub use load_zen6_gguf_for_compile as load_zen7_gguf_for_compile;
 mod paged_attention;
 mod perf_flags;
 mod pipeline;

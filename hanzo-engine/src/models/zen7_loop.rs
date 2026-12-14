@@ -278,11 +278,27 @@ pub(crate) fn hex(digest: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Default Zen 7 35B-A3B loop schema (40 layers, 256 experts, 3 passes over core `12..28`).
+pub(crate) fn default_zen7_35b_config(weights_file: String) -> LoopConfig {
+    LoopConfig {
+        weights_file,
+        num_passes: 3,
+        core_start: 12,
+        core_end: 28,
+        mixer_layers: vec![15, 19, 23, 27],
+        s_hat_mode: rms_match_mode(),
+        delta_rms_match: true,
+        pass_bias_shape: vec![2, 16, 256],
+        sha256: None,
+        loop_cd_omega: 0.0,
+    }
+}
+
 /// Discover a sibling `zen7_loop` config in `dir` for checkpoints without an embedded config
 /// (e.g., GGUF):
 /// 1. `dir/config.json["zen7_loop"]`,
 /// 2. `dir/zen7_loop.json`,
-/// 3. Zen7-35B default schema when `dir/zen7_loop_weights.safetensors` sits beside a 40-layer,
+/// 3. Zen 7 35B default schema when `dir/zen7_loop_weights.safetensors` sits beside a 40-layer,
 ///    256-expert model.
 pub(crate) fn discover_in_dir(dir: &Path, shape: &Shape) -> Result<Option<LoopConfig>> {
     let config_json = dir.join("config.json");
@@ -321,20 +337,50 @@ pub(crate) fn discover_in_dir(dir: &Path, shape: &Shape) -> Result<Option<LoopCo
         && shape.layers == 40
         && shape.experts == 256
     {
-        return Ok(Some(LoopConfig {
-            weights_file: "zen7_loop_weights.safetensors".into(),
-            num_passes: 3,
-            core_start: 12,
-            core_end: 28,
-            mixer_layers: vec![15, 19, 23, 27],
-            s_hat_mode: rms_match_mode(),
-            delta_rms_match: true,
-            pass_bias_shape: vec![2, 16, 256],
-            sha256: None,
-            loop_cd_omega: 0.0,
-        }));
+        return Ok(Some(default_zen7_35b_config(
+            "zen7_loop_weights.safetensors".into(),
+        )));
     }
 
+    Ok(None)
+}
+
+/// Discover a [`LoopConfig`] matching an explicit loop weights safetensors file path.
+///
+/// Checks sibling `config.json["zen7_loop"]` / `zen7_loop.json` in `weights_path`'s parent
+/// directory first; when an explicit override filename differs from `cfg.weights_file`, keeps the
+/// schema while clearing any hash pinned to a different filename. Falls back to the Zen 7 35B
+/// default schema for 40-layer, 256-expert models when no sidecar JSON is present.
+pub(crate) fn discover_for_weights_file(
+    weights_path: &Path,
+    shape: &Shape,
+) -> Result<Option<LoopConfig>> {
+    if weights_path.is_dir() {
+        return discover_in_dir(weights_path, shape);
+    }
+    if !weights_path.is_file() {
+        hanzo_ml::bail!(
+            "zen7 loop weights file does not exist: {}",
+            weights_path.display()
+        );
+    }
+    let file_name = weights_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("zen7_loop_weights.safetensors")
+        .to_string();
+    if let Some(parent) = weights_path.parent() {
+        if let Some(mut cfg) = discover_in_dir(parent, shape)? {
+            if cfg.weights_file != file_name {
+                cfg.weights_file = file_name;
+                cfg.sha256 = None;
+            }
+            return Ok(Some(cfg));
+        }
+    }
+    if shape.layers == 40 && shape.experts == 256 {
+        return Ok(Some(default_zen7_35b_config(file_name)));
+    }
     Ok(None)
 }
 
@@ -886,5 +932,48 @@ pub(crate) mod tests {
                 "unexpected error for {tensor}={bad}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn discover_for_weights_file_handles_custom_path_and_default_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let shape_small = small();
+        let c = cfg(3, (4, 10), &[5]);
+        let bytes = file(&c, &shape_small, false);
+        let custom_file = dir.path().join("custom_loop_weights.safetensors");
+        std::fs::write(&custom_file, &bytes).unwrap();
+        // Sibling config.json with recorded hash for zen7_loop_weights.safetensors.
+        let mut with_hash = c.clone();
+        with_hash.sha256 = Some("00".repeat(32));
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({ "zen7_loop": with_hash }).to_string(),
+        )
+        .unwrap();
+
+        // Explicit alternate file inherits schema and clears stale hash for another filename.
+        let found = discover_for_weights_file(&custom_file, &shape_small)
+            .unwrap()
+            .expect("custom file config");
+        assert_eq!(found.weights_file, "custom_loop_weights.safetensors");
+        assert!(found.sha256.is_none());
+
+        // Without config.json, a 40-layer 256-expert Zen 7 35B model falls back to default schema.
+        let bare_dir = tempfile::tempdir().unwrap();
+        let bare_file = bare_dir.path().join("override.safetensors");
+        std::fs::write(&bare_file, b"placeholder").unwrap();
+        let shape_35b = Shape {
+            streams: 4,
+            hidden: 2048,
+            layers: 40,
+            experts: 256,
+        };
+        let def = discover_for_weights_file(&bare_file, &shape_35b)
+            .unwrap()
+            .expect("default 35B schema");
+        assert_eq!(def.weights_file, "override.safetensors");
+        assert_eq!(def.num_passes, 3);
+        assert_eq!((def.core_start, def.core_end), (12, 28));
+        assert_eq!(def.mixer_layers, vec![15, 19, 23, 27]);
     }
 }
