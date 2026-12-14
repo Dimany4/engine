@@ -56,6 +56,52 @@ struct Layer {
     ngram: Option<Ngram>,
 }
 
+/// A mixing block's input (carrying a zero probe whose gradient is the input's) and output.
+#[derive(Default)]
+struct BlockTap {
+    input: Option<Tensor>,
+    output: Option<Tensor>,
+    probe: Option<hanzo_ml::Var>,
+    out_probe: Option<hanzo_ml::Var>,
+}
+
+impl BlockTap {
+    /// `u` with this tap's probe added.
+    fn enter(tap: Option<&mut Self>, u: &Tensor) -> Result<Tensor> {
+        let Some(tap) = tap else {
+            return Ok(u.clone());
+        };
+        let probe = hanzo_ml::Var::zeros(u.shape(), u.dtype(), u.device())?;
+        let v = (u + probe.as_tensor())?;
+        tap.input = Some(v.clone());
+        tap.probe = Some(probe);
+        Ok(v)
+    }
+
+    /// `r` with this tap's output probe added.
+    fn leave(tap: Option<&mut Self>, r: Tensor) -> Result<Tensor> {
+        let Some(tap) = tap else {
+            return Ok(r);
+        };
+        let probe = hanzo_ml::Var::zeros(r.shape(), r.dtype(), r.device())?;
+        let v = (&r + probe.as_tensor())?;
+        tap.output = Some(v.clone());
+        tap.out_probe = Some(probe);
+        Ok(v)
+    }
+}
+
+/// What [`ModelWeights::forward_taps`] saw.
+#[derive(Default)]
+pub struct Taps {
+    pub layers: Vec<(Tensor, hanzo_ml::Var)>,
+    /// Each layer's streams after its mixing block.
+    pub mids: Vec<Tensor>,
+    /// Each layer's mixing block: its input (after the hyper-connection mix) and its output.
+    pub blocks: Vec<(Tensor, Tensor, hanzo_ml::Var, hanzo_ml::Var)>,
+    pub head: Option<Tensor>,
+}
+
 /// What one forward hands every layer.
 struct Step<'a> {
     cache: &'a mut HybridCache,
@@ -74,6 +120,10 @@ struct Step<'a> {
     /// When `Some`, captures the pre-attention hyper-connection block input `u` (`[B, S, H]`)
     /// for DFlash2 speculative decoding without any extra projection.
     capture_attn_in: Option<Option<Tensor>>,
+    /// When `Some`, captures the streams after the mixing block, before the MoE branch.
+    tap_mid: Option<Option<Tensor>>,
+    /// When `Some`, captures the mixing block's input and output.
+    tap_block: Option<BlockTap>,
     /// Request-pinned shared MoDE selection used by both sparse rows and low-rank `ple_value`.
     overlay_selection: Option<&'a crate::memory::OverlaySelection>,
     /// The loop's bias on the router logits of the layer being run.
@@ -268,14 +318,16 @@ impl Layer {
                     };
                     let t_hc = zen7_prof::begin(prof, x.device())?;
                     let capture_slot = step.capture_attn_in.as_mut();
+                    let mut tap_block = step.tap_block.as_mut();
                     let out = self.attn.apply(&x, |u| {
                         if let Some(slot) = capture_slot {
                             *slot = Some(u.clone());
                         }
+                        let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
                         let t_att = zen7_prof::begin(prof, u.device())?;
                         let r = qsa::forward(attn, indexer, u, &mask, cos_sin, batch, store)?;
                         zen7_prof::end(t_att, r.device(), &zen7_prof::ATTN_NS)?;
-                        Ok(r)
+                        BlockTap::leave(tap_block.as_deref_mut(), r)
                     })?;
                     zen7_prof::end(t_hc, out.device(), &zen7_prof::ATTN_BRANCH_NS)?;
                     out
@@ -291,11 +343,14 @@ impl Layer {
                     let mask = step.mask.get(x.device());
                     let cos_sin = step.cos_sin;
                     let capture_slot = step.capture_attn_in.as_mut();
+                    let mut tap_block = step.tap_block.as_mut();
                     self.attn.apply(&x, |u| {
                         if let Some(slot) = capture_slot {
                             *slot = Some(u.clone());
                         }
-                        attn.forward(u, &mask, cos_sin, kv_cache, paged)
+                        let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
+                        let r = attn.forward(u, &mask, cos_sin, kv_cache, paged)?;
+                        BlockTap::leave(tap_block.as_deref_mut(), r)
                     })?
                 }
                 (Some(_), None) => hanzo_ml::bail!("layer {i}'s indexer outside a QSA forward"),
@@ -308,19 +363,32 @@ impl Layer {
                 let trail = step.trail;
                 let t_hc = zen7_prof::begin(prof, x.device())?;
                 let capture_slot = step.capture_attn_in.as_mut();
+                let mut tap_block = step.tap_block.as_mut();
                 let out = self.attn.apply(&x, |u| {
                     if let Some(slot) = capture_slot {
                         *slot = Some(u.clone());
                     }
+                    let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
                     let t_gdn = zen7_prof::begin(prof, u.device())?;
-                    let r = forward_pooled(pool, slots, i, trail, |cache| gdn.forward(u, cache))?;
+                    let r = forward_pooled(pool, slots, i, trail, |cache| {
+                        if u.track_op() {
+                            // The pool takes the final state in place after this forward; a view
+                            // of it saved for the backward pass would be read overwritten.
+                            cache.conv_state = cache.conv_state.copy()?;
+                            cache.recurrent_state = cache.recurrent_state.copy()?;
+                        }
+                        gdn.forward(u, cache)
+                    })?;
                     zen7_prof::end(t_gdn, r.device(), &zen7_prof::GDN_NS)?;
-                    Ok(r)
+                    BlockTap::leave(tap_block.as_deref_mut(), r)
                 })?;
                 zen7_prof::end(t_hc, out.device(), &zen7_prof::GDN_BRANCH_NS)?;
                 out
             }
         };
+        if let Some(slot) = step.tap_mid.as_mut() {
+            *slot = Some(x.clone());
+        }
         let t_ffn = zen7_prof::begin(prof, x.device())?;
         let bias = step.router_bias.clone();
         let adapters = step.adapters;
@@ -360,6 +428,9 @@ pub struct ModelWeights {
     pub(crate) mtp: crate::models::quantized_zen6_mtp::Slot,
     /// Hidden-state capture for a parallel-block draft (DFlash 2). Off until a draft names layers.
     pub(crate) spec_capture: crate::speculative::HiddenPrefixCapture,
+    /// Each layer's output with its zero probe, and the head's input, while a
+    /// [`Self::forward_taps`] runs.
+    taps: std::sync::Mutex<Option<Taps>>,
     /// The loop weights and the cache layout of its passes, when the checkpoint ships them and the
     /// server holds cache for more than one pass.
     looped: Option<Looped>,
@@ -713,6 +784,7 @@ impl ModelWeights {
             dtype,
             mtp: Default::default(),
             spec_capture: crate::speculative::HiddenPrefixCapture::default(),
+            taps: std::sync::Mutex::new(None),
             looped,
             cache_layers,
             meta: Some(crate::paged_attention::KvLayers::indexed(
@@ -913,6 +985,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             dtype,
             mtp: Default::default(),
             spec_capture: crate::speculative::HiddenPrefixCapture::default(),
+            taps: std::sync::Mutex::new(None),
             looped: None,
             cache_layers: props.block_count,
             meta: None,
@@ -1493,6 +1566,16 @@ impl ModelWeights {
         self.forward(input_ids, &[vec![]], &[0], vec![(0, seq)], None)
     }
 
+    /// [`Self::forward_train`], also returning every layer's output `[1, seq, streams, hidden]`
+    /// with a zero [`hanzo_ml::Var`] added to it (its gradient is that output's), and the head's
+    /// input, all attached to the graph.
+    pub fn forward_taps(&self, input_ids: &Tensor) -> Result<(Taps, Tensor)> {
+        *self.taps.lock().expect("taps") = Some(Taps::default());
+        let logits = self.forward_train(input_ids);
+        let taps = self.taps.lock().expect("taps").take().unwrap_or_default();
+        Ok((taps, logits?))
+    }
+
     /// Gather immutable base PLE embeddings `e_0` (`[seq, embed_dim]`, F32 CPU) and base
     /// `ple_value(e_0)` (`[seq, hidden]`, F32 CPU) without mounted overlays.
     pub fn ple_base_embed_and_value(
@@ -1568,6 +1651,8 @@ impl ModelWeights {
             side,
             index: None,
             capture_attn_in: None,
+            tap_mid: None,
+            tap_block: None,
             overlay_selection: None,
             router_bias: None,
             adapters: &[],
@@ -2037,6 +2122,8 @@ impl ModelWeights {
             side,
             index,
             capture_attn_in: None,
+            tap_mid: None,
+            tap_block: None,
             overlay_selection: overlay_selection.as_ref(),
             router_bias: None,
             adapters: &row_adapters,
@@ -2080,6 +2167,9 @@ impl ModelWeights {
             // (`target_layer_ids = [19, 23, 27, 31, 35]` -> layers 20, 24, 28, 32, 36).
             let want_u = !capture_layers.is_empty() && i > 0 && capture_layers.contains(&(i - 1));
             step.capture_attn_in = if want_u { Some(None) } else { None };
+            let tapping = self.taps.lock().expect("taps").is_some();
+            step.tap_mid = tapping.then_some(None);
+            step.tap_block = tapping.then(BlockTap::default);
             if prof {
                 let is_attn = matches!(layer.mix, LayerImpl::FullAttention(_));
                 let has_ng = layer.ngram.is_some();
@@ -2109,6 +2199,22 @@ impl ModelWeights {
                 }
             }
             trace("layer", i, &x)?;
+            let mid = step.tap_mid.take().flatten();
+            let block = step.tap_block.take();
+            if let Some(taps) = self.taps.lock().expect("taps").as_mut() {
+                taps.mids.extend(mid);
+                taps.blocks.extend(block.map(|b| {
+                    (
+                        b.input.expect("block input"),
+                        b.output.expect("block output"),
+                        b.probe.expect("block probe"),
+                        b.out_probe.expect("block output probe"),
+                    )
+                }));
+                let probe = hanzo_ml::Var::zeros(x.shape(), x.dtype(), x.device())?;
+                x = (&x + probe.as_tensor())?;
+                taps.layers.push((x.clone(), probe));
+            }
             // Metal recycles pooled buffers without a completion check; drain large prefill
             // chunks (`seq_len >= 64`) while keeping small speculative verification blocks
             // (`seq_len = 2..16`) pipelined without 40 host sync bubbles.
@@ -2150,6 +2256,9 @@ impl ModelWeights {
             self.spec_capture.fold(start_pos, captured_tensors)?;
         }
         trace("head", 0, &h)?;
+        if let Some(taps) = self.taps.lock().expect("taps").as_mut() {
+            taps.head = Some(h.clone());
+        }
         let h = extract_logits(&h, context_lens)?;
         let logits = self.output.forward(&h.contiguous()?)?;
         zen7_prof::end(t_qprof_head, &self.device, &zen7_prof::HEAD_NS)?;
@@ -2965,6 +3074,17 @@ pub(crate) mod tests {
         Tensor::from_vec(v, shape, dev)
     }
 
+    /// Fixed A and B on every module, so each gradient is live and every run is the same function.
+    fn seed_adapter(adapter: &crate::models::zen7_lora::Adapter, dev: &Device) -> Result<()> {
+        for (i, f) in adapter.modules.values().enumerate() {
+            let b = seeded(f.b.dims(), 0.02, 100 + i as u64, dev)?.to_dtype(DType::F32)?;
+            f.b.set(&b)?;
+            let a = seeded(f.a.dims(), 0.06, 1000 + i as u64, dev)?.to_dtype(DType::F32)?;
+            f.a.set(&a)?;
+        }
+        Ok(())
+    }
+
     const FD_TOLERANCE: f64 = 2e-2;
 
     /// Adapters over `layers` of the tiny model, B randomised so every gradient is live, and the
@@ -2984,12 +3104,7 @@ pub(crate) mod tests {
         let (model, _, _dir) = train.load(|| tiny_model(&dev, DType::F32))?;
         let adapter = train.adapter();
         assert!(!adapter.modules.is_empty());
-        for (i, f) in adapter.modules.values().enumerate() {
-            let b = seeded(f.b.dims(), 0.02, 100 + i as u64, &dev)?.to_dtype(DType::F32)?;
-            f.b.set(&b)?;
-            let a = seeded(f.a.dims(), 0.06, 1000 + i as u64, &dev)?.to_dtype(DType::F32)?;
-            f.a.set(&a)?;
-        }
+        seed_adapter(&adapter, &dev)?;
         let toks = [1u32, 5, 9, 3, 7, 2, 11];
         let ids = Tensor::new(&toks[..], &dev)?.unsqueeze(0)?;
         let r = probe_vector(&model.forward_train(&ids)?)?;
@@ -3087,6 +3202,151 @@ pub(crate) mod tests {
         let loss = || -> Result<Tensor> { probe_loss(&moe.forward(x.as_tensor())?, &r) };
         let worst = fd_worst(&loss, &[("moe.x".into(), &x)], 1e-2)?;
         assert!(worst < FD_TOLERANCE, "worst relative error {worst:e}");
+        Ok(())
+    }
+
+    /// A delta-net block inside the model has the gradient it has alone: the state pool takes the
+    /// final state in place, and must not rewrite the initial state the backward pass reads.
+    #[test]
+    fn pooled_delta_net_gradient_equals_the_block_alone() -> Result<()> {
+        let dev = Device::Cpu;
+        let (model, _dir) = frozen_model(&dev)?;
+        let ids = Tensor::new(&[1u32, 5, 9, 3, 7, 2, 11], &dev)?.unsqueeze(0)?;
+        let (taps, _) = model.forward_taps(&ids)?;
+        let head = taps.head.as_ref().expect("a head tap");
+        let r = seeded(head.dims(), 1.0, 7, &dev)?;
+        let grads = probe_loss(head, &r)?.backward()?;
+        let LayerImpl::LinearAttention(gdn) = &model.layers[0].mix else {
+            hanzo_ml::bail!("layer 0 is not a delta-net");
+        };
+        let (input, _, in_probe, out_probe) = &taps.blocks[0];
+        let cotangent = grads.get(out_probe.as_tensor()).expect("output gradient");
+        let u = hanzo_ml::Var::from_tensor(&input.detach())?;
+        let out = gdn.forward(u.as_tensor(), &mut gdn.fresh_cache(&dev)?)?;
+        let alone = probe_loss(&out, &cotangent.to_dtype(DType::F64)?)?.backward()?;
+        let alone = alone.get(u.as_tensor()).expect("block gradient");
+        let inside = grads.get(in_probe.as_tensor()).expect("input gradient");
+        let rms = inside.sqr()?.mean_all()?.sqrt()?.to_scalar::<f32>()?;
+        let worst = (alone - inside)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            worst / rms < 1e-4,
+            "gradient differs by {:e} of its rms",
+            worst / rms
+        );
+        Ok(())
+    }
+
+    /// Every layer's output and gradient, the head, the logits and each adapter gradient against the
+    /// reference decoder in float64 (scripts/zen7_oracle), over the same checkpoint.
+    #[test]
+    #[ignore = "runs the pinned reference through uv"]
+    fn parity_with_the_reference_decoder() -> Result<()> {
+        use crate::models::zen7_lora::{LoraSpec, Training};
+        use std::collections::HashMap;
+        let dev = Device::Cpu;
+        let spec = LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers: 0..=3,
+            attention: true,
+            shared: true,
+            routed: true,
+        };
+        let scale = spec.scale();
+        let train = Training::new(spec, tiny_config().text().num_experts, dev.clone()).exact();
+        let (model, _, ckpt) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+        seed_adapter(&adapter, &dev)?;
+        let ids = Tensor::new(&[1i64, 5, 9, 3, 7, 2, 11], &dev)?.unsqueeze(0)?;
+        let (taps, logits) = model.forward_taps(&ids.to_dtype(DType::U32)?)?;
+        let head = taps.head.as_ref().expect("a head tap");
+        let r = seeded(head.dims(), 1.0, 7, &dev)?;
+        let loss = probe_loss(head, &r)?;
+        let grads = loss.backward()?;
+        let grad = |t: &Tensor| -> Result<Tensor> {
+            grads.get(t).cloned().ok_or_else(|| {
+                hanzo_ml::Error::msg(format!(
+                    "{:?} {:?} (tracked {}) has no gradient",
+                    t.dims(),
+                    t.dtype(),
+                    t.track_op()
+                ))
+            })
+        };
+        let mut dump: HashMap<String, Tensor> = HashMap::new();
+        // The first delta-net block alone: input, probe, output and the gradient to the input.
+        if let LayerImpl::LinearAttention(gdn) = &model.layers[0].mix {
+            let u = hanzo_ml::Var::from_tensor(&taps.blocks[0].0.detach())?;
+            let mut cache = gdn.fresh_cache(&dev)?;
+            let out = gdn.forward(u.as_tensor(), &mut cache)?;
+            let probe = seeded(out.dims(), 1.0, 11, &dev)?;
+            let g = probe_loss(&out, &probe)?.backward()?;
+            dump.insert("gdn.in".into(), u.as_tensor().clone());
+            dump.insert("gdn.r".into(), probe.to_dtype(DType::F32)?);
+            dump.insert("gdn.out".into(), out.clone());
+            dump.insert(
+                "gdn.grad".into(),
+                g.get(u.as_tensor()).expect("gdn grad").clone(),
+            );
+        }
+        dump.insert("ids".into(), ids);
+        dump.insert("h".into(), head.clone());
+        dump.insert("logits".into(), logits);
+        dump.insert("r".into(), r.to_dtype(DType::F32)?);
+        for (i, (out, probe)) in taps.layers.iter().enumerate() {
+            dump.insert(format!("layer.{i}.out"), out.clone());
+            dump.insert(format!("layer.{i}.grad"), grad(probe.as_tensor())?);
+        }
+        for (i, t) in taps.mids.iter().enumerate() {
+            dump.insert(format!("layer.{i}.mid"), t.clone());
+        }
+        for (i, (u, r, probe, out_probe)) in taps.blocks.iter().enumerate() {
+            dump.insert(format!("layer.{i}.block_in"), u.clone());
+            dump.insert(format!("layer.{i}.block_out"), r.clone());
+            dump.insert(format!("layer.{i}.block_grad"), grad(probe.as_tensor())?);
+            dump.insert(
+                format!("layer.{i}.block_out_grad"),
+                grad(out_probe.as_tensor())?,
+            );
+        }
+        for (key, f) in &adapter.modules {
+            dump.insert(format!("adapter.{key}.a"), f.a.as_tensor().clone());
+            dump.insert(format!("adapter.{key}.b"), f.b.as_tensor().clone());
+            dump.insert(format!("adapter.{key}.ga"), grad(f.a.as_tensor())?);
+            dump.insert(format!("adapter.{key}.gb"), grad(f.b.as_tensor())?);
+        }
+        for (key, w) in train.bases() {
+            dump.insert(format!("base.{key}"), w);
+        }
+        let out = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        hanzo_ml::safetensors::save(&dump, out.path().join("engine.safetensors"))?;
+        let meta = serde_json::json!({
+            "config": serde_json::to_value(&tiny_config().text_config).map_err(hanzo_ml::Error::wrap)?,
+            "scale": scale,
+            "modules": adapter.modules.keys().collect::<Vec<_>>(),
+        });
+        std::fs::write(out.path().join("spec.json"), meta.to_string())
+            .map_err(hanzo_ml::Error::msg)?;
+        let oracle = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join("scripts/zen7_oracle");
+        let run = std::process::Command::new("uv")
+            .arg("run")
+            .arg("--project")
+            .arg(&oracle)
+            .arg("python")
+            .arg(oracle.join("parity.py"))
+            .arg(ckpt.path())
+            .arg(out.path())
+            .output()
+            .map_err(hanzo_ml::Error::msg)?;
+        eprintln!("{}", String::from_utf8_lossy(&run.stdout));
+        eprintln!("{}", String::from_utf8_lossy(&run.stderr));
+        assert!(
+            run.status.success(),
+            "the reference disagrees with the engine"
+        );
         Ok(())
     }
 
@@ -4177,6 +4437,8 @@ pub(crate) mod tests {
                     side: layers,
                     index: None,
                     capture_attn_in: None,
+                    tap_mid: None,
+                    tap_block: None,
                     overlay_selection: None,
                     router_bias: None,
                     adapters: &[],

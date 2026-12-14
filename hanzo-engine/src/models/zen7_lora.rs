@@ -297,6 +297,7 @@ pub struct Training {
     device: Device,
     exact: bool,
     modules: Rc<RefCell<BTreeMap<String, Factors>>>,
+    bases: Rc<RefCell<BTreeMap<String, Tensor>>>,
 }
 
 impl Training {
@@ -307,6 +308,7 @@ impl Training {
             device,
             exact: false,
             modules: Rc::default(),
+            bases: Rc::default(),
         }
     }
 
@@ -320,13 +322,18 @@ impl Training {
     /// Runs `load` with every projection wrapped: adapted ones get factors, the rest pass gradients.
     pub fn load<R>(&self, load: impl FnOnce() -> R) -> R {
         let (spec, experts, device) = (self.spec.clone(), self.experts, self.device.clone());
-        let (modules, exact) = (self.modules.clone(), self.exact);
+        let (modules, exact, bases) = (self.modules.clone(), self.exact, self.bases.clone());
         let hook: Hook = Rc::new(move |prefix, in_dim, out_dim, base| {
             let base = if exact && base.unquant_weight_bias().is_none() {
                 let w = base
                     .dequantize_w()
                     .and_then(|w| w.to_dtype(DType::F32))
                     .expect("a frozen base dequantizes");
+                if let Some((_, rest)) = prefix.split_once("layers.") {
+                    bases
+                        .borrow_mut()
+                        .insert(format!("layers.{rest}"), w.clone());
+                }
                 UnquantLinear::new(QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(
                     w, None,
                 )))
@@ -369,6 +376,11 @@ impl Training {
             }
         });
         projection::scope(hook, load)
+    }
+
+    /// The dense F32 bases an [`Self::exact`] load built, keyed `layers.{L}.{module}`.
+    pub fn bases(&self) -> BTreeMap<String, Tensor> {
+        self.bases.borrow().clone()
     }
 
     pub fn adapter(&self) -> Adapter {
