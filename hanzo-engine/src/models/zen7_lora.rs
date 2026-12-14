@@ -203,7 +203,10 @@ impl QuantMethod for LoraQuant {
             self.base.forward(x)?
         };
         match &self.factors {
-            Some(f) => y + self.delta(f, x)?,
+            Some(f) => {
+                let d = self.delta(f, x)?.to_dtype(y.dtype())?;
+                y + d
+            }
             None => Ok(y),
         }
     }
@@ -244,7 +247,7 @@ impl QuantMethod for LoraQuant {
             let d = rows.matmul(&a.get(e)?.t()?)?.matmul(&b.get(e)?.t()?)?;
             delta = delta.index_add(&pos, &d, 0)?;
         }
-        y + (delta.reshape((t, k, out_dim))? * self.scale)?
+        y.clone() + (delta.reshape((t, k, out_dim))? * self.scale)?.to_dtype(y.dtype())?
     }
 
     fn quantized_act_type(&self) -> Option<DType> {

@@ -3205,6 +3205,479 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The router's top-k selection and the gradient through the renormalized weights, against a
+    /// float64 softmax/top-k over the same logits.
+    #[test]
+    fn router_selection_and_gradient_match_float64() -> Result<()> {
+        let dev = Device::Cpu;
+        let (model, _dir) = frozen_model(&dev)?;
+        let moe = &model.layers[0].moe;
+        let (t, e, k) = (9usize, 8usize, 2usize);
+        let z = seeded(&[t, e], 1.5, 5, &dev)?;
+        let rows: Vec<Vec<f64>> = z.to_vec2::<f64>()?;
+        let r = seeded(&[t, k], 1.0, 9, &dev)?;
+        let rr: Vec<Vec<f64>> = r.to_vec2::<f64>()?;
+
+        // Reference: softmax, top k by probability (ties to the lower index), renormalize.
+        let weights = |row: &[f64], pick: &[usize]| -> Vec<f64> {
+            let m = row.iter().cloned().fold(f64::MIN, f64::max);
+            let p: Vec<f64> = row.iter().map(|v| (v - m).exp()).collect();
+            let sum: f64 = p.iter().sum();
+            let top: Vec<f64> = pick.iter().map(|&i| p[i] / sum).collect();
+            let norm: f64 = top.iter().sum();
+            top.iter().map(|v| v / norm).collect()
+        };
+        let select = |row: &[f64]| -> Vec<usize> {
+            let mut order: Vec<usize> = (0..row.len()).collect();
+            order.sort_by(|&a, &b| row[b].partial_cmp(&row[a]).unwrap().then(a.cmp(&b)));
+            order.truncate(k);
+            order
+        };
+
+        let zv = hanzo_ml::Var::from_tensor(&z.to_dtype(DType::F32)?)?;
+        let (ids, w) = moe.route(zv.as_tensor())?;
+        let ids = ids.to_vec2::<u32>()?;
+        let wv = w.to_vec2::<f32>()?;
+        let mut picks = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            let pick = select(row);
+            let got: Vec<usize> = ids[i].iter().map(|&v| v as usize).collect();
+            assert_eq!(got, pick, "row {i} selects {got:?}, expected {pick:?}");
+            let want = weights(row, &pick);
+            for (a, b) in wv[i].iter().zip(&want) {
+                assert!((*a as f64 - b).abs() < 1e-6, "row {i} weight {a} vs {b}");
+            }
+            picks.push(pick);
+        }
+
+        let grads = probe_loss(&w, &r)?.backward()?;
+        let got = grads
+            .get(zv.as_tensor())
+            .expect("router gradient")
+            .to_vec2::<f32>()?;
+        // Float64 central differences with the selection held fixed.
+        let mut worst = 0f64;
+        let mut rms = 0f64;
+        for i in 0..t {
+            for j in 0..e {
+                let f = |d: f64| -> f64 {
+                    let mut row = rows[i].clone();
+                    row[j] += d;
+                    weights(&row, &picks[i])
+                        .iter()
+                        .zip(&rr[i])
+                        .map(|(a, b)| a * b)
+                        .sum()
+                };
+                let h = 1e-6;
+                let fd = (f(h) - f(-h)) / (2.0 * h);
+                worst = worst.max((got[i][j] as f64 - fd).abs());
+                rms += fd * fd;
+            }
+        }
+        let rms = (rms / (t * e) as f64).sqrt();
+        assert!(
+            worst / rms < 1e-5,
+            "router gradient differs by {:e} of its rms",
+            worst / rms
+        );
+        Ok(())
+    }
+
+    /// Adapter gradients with the base quantized (activations quantized in the forward, the
+    /// backward reading the dequantized weight) against the same adapters over the dense
+    /// dequantized base. Returns each module's cosine and relative difference.
+    fn straight_through_vs_dense() -> Result<Vec<(String, f64, f64)>> {
+        use crate::models::zen7_lora::{LoraSpec, Training};
+        let dev = Device::Cpu;
+        let spec = || LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers: 0..=3,
+            attention: true,
+            shared: true,
+            routed: true,
+        };
+        let experts = tiny_config().text().num_experts;
+        let ids = Tensor::new(&[1u32, 5, 9, 3, 7, 2, 11], &dev)?.unsqueeze(0)?;
+        let mut out = Vec::new();
+        let mut grads_of = Vec::new();
+        let mut probe = None;
+        for exact in [true, false] {
+            let train = Training::new(spec(), experts, dev.clone());
+            let train = if exact { train.exact() } else { train };
+            let (model, _, _dir) = train.load(|| tiny_model(&dev, DType::F32))?;
+            let adapter = train.adapter();
+            seed_adapter(&adapter, &dev)?;
+            let logits = model.forward_train(&ids)?;
+            let r = probe.get_or_insert_with(|| probe_vector(&logits).expect("probe"));
+            let g = probe_loss(&logits, r)?.backward()?;
+            let mut v = Vec::new();
+            for (key, f) in &adapter.modules {
+                for (n, var) in [("a", &f.a), ("b", &f.b)] {
+                    let t = g.get(var.as_tensor()).expect("adapter gradient");
+                    v.push((format!("{key}.{n}"), t.flatten_all()?.to_vec1::<f32>()?));
+                }
+            }
+            grads_of.push(v);
+        }
+        for ((name, d), (_, q)) in grads_of[0].iter().zip(&grads_of[1]) {
+            let dot: f64 = d
+                .iter()
+                .zip(q)
+                .map(|(a, b)| (*a as f64) * (*b as f64))
+                .sum();
+            let nd: f64 = d.iter().map(|a| (*a as f64).powi(2)).sum::<f64>().sqrt();
+            let nq: f64 = q.iter().map(|a| (*a as f64).powi(2)).sum::<f64>().sqrt();
+            let diff: f64 = d
+                .iter()
+                .zip(q)
+                .map(|(a, b)| ((*a - *b) as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            out.push((name.clone(), dot / (nd * nq), diff / nd));
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn straight_through_gradient_follows_the_dense_base() -> Result<()> {
+        let rows = straight_through_vs_dense()?;
+        assert!(!rows.is_empty());
+        // The forward quantizes activations, so the gradient is an estimate of the dense one:
+        // its direction must hold (measured: worst cosine 0.926, mean 0.977, noisiest at layer 0
+        // where error has crossed every later layer).
+        let worst = rows.iter().map(|r| r.1).fold(1.0, f64::min);
+        let mean = rows.iter().map(|r| r.1).sum::<f64>() / rows.len() as f64;
+        assert!(worst > 0.9, "worst cosine {worst}");
+        assert!(mean > 0.96, "mean cosine {mean}");
+        Ok(())
+    }
+
+    fn train_config(total: usize) -> crate::models::zen7_train::Config {
+        use crate::models::zen7_train::{Config, Schedule};
+        Config {
+            schedule: Schedule {
+                peak: 5e-3,
+                floor: 5e-4,
+                warmup: 2,
+                total,
+            },
+            clip: 1.0,
+            weight_decay: 0.0,
+        }
+    }
+
+    fn examples() -> Vec<crate::models::zen7_train::Example> {
+        use crate::models::zen7_train::Example;
+        vec![
+            Example::from_turns(&[(vec![1, 5, 9], false), (vec![3, 7, 2], true)]),
+            Example::from_turns(&[(vec![4, 8], false), (vec![6, 10, 12, 14], true)]),
+            Example::from_turns(&[(vec![2, 3, 5, 7], false), (vec![11], true)]),
+        ]
+    }
+
+    fn lora_spec(layers: std::ops::RangeInclusive<usize>) -> crate::models::zen7_lora::LoraSpec {
+        crate::models::zen7_lora::LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers,
+            attention: true,
+            shared: true,
+            routed: true,
+        }
+    }
+
+    fn flat(v: &[hanzo_ml::Var]) -> Result<Vec<Vec<f32>>> {
+        v.iter()
+            .map(|v| v.flatten_all()?.to_vec1::<f32>())
+            .collect()
+    }
+
+    /// Accumulating one example at a time is the gradient of the summed loss.
+    #[test]
+    fn accumulation_equals_the_gradient_of_the_summed_loss() -> Result<()> {
+        use crate::models::zen7_lora::Training;
+        use crate::models::zen7_train::{sft_loss, Trainer};
+        let dev = Device::Cpu;
+        let train = Training::new(
+            lora_spec(0..=3),
+            tiny_config().text().num_experts,
+            dev.clone(),
+        )
+        .exact();
+        let (model, _, _dir) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+        seed_adapter(&adapter, &dev)?;
+        let trainer = Trainer::new(&model, adapter.clone(), train_config(10))?;
+        let batch = examples();
+        let (loss, accumulated) = trainer.accumulate(&batch)?;
+
+        let mut whole: Option<Tensor> = None;
+        for ex in &batch {
+            let ids = Tensor::new(ex.ids.as_slice(), &dev)?.unsqueeze(0)?;
+            let l = sft_loss(&model.forward_train(&ids)?, ex)?;
+            whole = Some(match whole {
+                Some(w) => (w + l)?,
+                None => l,
+            });
+        }
+        let whole = whole.expect("a loss");
+        assert!((whole.to_scalar::<f32>()? as f64 - loss).abs() < 1e-3 * loss.abs());
+        let grads = whole.backward()?;
+        let mut worst = 0f32;
+        for (var, got) in adapter.params().iter().zip(&accumulated) {
+            let want = grads.get(var.as_tensor()).expect("a gradient");
+            let rms = want
+                .sqr()?
+                .mean_all()?
+                .sqrt()?
+                .to_scalar::<f32>()?
+                .max(1e-12);
+            worst = worst.max((want - got)?.abs()?.max_all()?.to_scalar::<f32>()? / rms);
+        }
+        assert!(
+            worst < 1e-4,
+            "accumulated gradient differs by {worst:e} of its rms"
+        );
+        Ok(())
+    }
+
+    /// Loss falls, and only the adapted modules (inside the layer mask) hold factors that move.
+    #[test]
+    fn training_lowers_the_loss_inside_the_layer_mask() -> Result<()> {
+        use crate::models::zen7_lora::Training;
+        use crate::models::zen7_train::Trainer;
+        let dev = Device::Cpu;
+        let train = Training::new(
+            lora_spec(1..=2),
+            tiny_config().text().num_experts,
+            dev.clone(),
+        );
+        let (model, _, _dir) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+        assert!(!adapter.modules.is_empty());
+        for key in adapter.modules.keys() {
+            let layer: usize = key.split('.').nth(1).unwrap().parse().unwrap();
+            assert!((1..=2).contains(&layer), "{key} is outside the mask");
+        }
+        seed_adapter(&adapter, &dev)?;
+        let before = flat(&adapter.params())?;
+        let mut trainer = Trainer::new(&model, adapter.clone(), train_config(40))?;
+        let batch = examples();
+        let first = trainer.train_step(&batch)?;
+        let mut last = first;
+        for _ in 1..40 {
+            last = trainer.train_step(&batch)?;
+        }
+        eprintln!("TRAIN loss {} -> {}", first.loss, last.loss);
+        assert!(
+            last.loss < 0.5 * first.loss,
+            "loss {} did not fall from {}",
+            last.loss,
+            first.loss
+        );
+        let after = flat(&adapter.params())?;
+        let moved = before.iter().zip(&after).filter(|(b, a)| b != a).count();
+        assert_eq!(moved, after.len(), "every masked factor moves");
+        Ok(())
+    }
+
+    /// A checkpoint restores the master factors and the step exactly.
+    #[test]
+    fn checkpoint_restores_the_master_factors() -> Result<()> {
+        use crate::models::zen7_lora::Training;
+        use crate::models::zen7_train::Trainer;
+        let dev = Device::Cpu;
+        let train = Training::new(
+            lora_spec(0..=3),
+            tiny_config().text().num_experts,
+            dev.clone(),
+        );
+        let (model, _, _dir) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+        seed_adapter(&adapter, &dev)?;
+        let mut trainer = Trainer::new(&model, adapter.clone(), train_config(10))?;
+        trainer.train_step(&examples())?;
+        trainer.train_step(&examples())?;
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        trainer.checkpoint(dir.path())?;
+        let saved = flat(&adapter.params())?;
+        trainer.train_step(&examples())?;
+        assert_eq!(trainer.step_count(), 3);
+        trainer.resume(dir.path())?;
+        assert_eq!(trainer.step_count(), 2);
+        assert_eq!(saved, flat(&adapter.params())?);
+        Ok(())
+    }
+
+    /// Adapter gradients with the base computing in BF16 against F32, factors F32 in both.
+    #[test]
+    fn bf16_compute_gradients_track_f32() -> Result<()> {
+        use crate::models::zen7_lora::Training;
+        use crate::models::zen7_train::Trainer;
+        let dev = Device::Cpu;
+        let mut grads = Vec::new();
+        for dtype in [DType::F32, DType::BF16] {
+            let train = Training::new(
+                lora_spec(0..=3),
+                tiny_config().text().num_experts,
+                dev.clone(),
+            );
+            let (model, _, _dir) = train.load(|| tiny_model(&dev, dtype))?;
+            let adapter = train.adapter();
+            seed_adapter(&adapter, &dev)?;
+            let trainer = Trainer::new(&model, adapter, train_config(10))?;
+            let (loss, g) = trainer.accumulate(&examples())?;
+            let flat: Vec<Vec<f32>> = g
+                .iter()
+                .map(|t| t.flatten_all()?.to_vec1::<f32>())
+                .collect::<Result<_>>()?;
+            grads.push((loss, flat));
+        }
+        let (l32, g32) = &grads[0];
+        let (l16, g16) = &grads[1];
+        assert!((l32 - l16).abs() < 0.05 * l32.abs(), "loss {l32} vs {l16}");
+        let mut worst = 1f64;
+        let mut sum = 0f64;
+        for (a, b) in g32.iter().zip(g16) {
+            let dot: f64 = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| (*x as f64) * (*y as f64))
+                .sum();
+            let na: f64 = a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+            let c = dot / (na * nb);
+            worst = worst.min(c);
+            sum += c;
+        }
+        let mean = sum / g32.len() as f64;
+        eprintln!("BF16 cosine worst {worst:.4} mean {mean:.4} loss {l32} vs {l16}");
+        assert!(worst > 0.9 && mean > 0.97, "worst {worst} mean {mean}");
+        Ok(())
+    }
+
+    /// The merged BF16 shards hold, for every adapted weight, the engine's own dequantized base
+    /// plus the adapter's delta (to BF16 rounding), no scale tensors of a dequantized weight, and
+    /// every unadapted tensor of its own dtype unchanged. The adapter is the one read back from disk.
+    #[test]
+    fn merged_checkpoint_holds_base_plus_adapter() -> Result<()> {
+        use crate::models::zen6::PREFIX;
+        use crate::models::zen7_lora::{merged_delta, Adapter, Training};
+        use crate::models::zen7_merge::merge_out;
+        let dev = Device::Cpu;
+        let train = Training::new(
+            lora_spec(0..=3),
+            tiny_config().text().num_experts,
+            dev.clone(),
+        )
+        .exact();
+        let (_model, _, src) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+        seed_adapter(&adapter, &dev)?;
+        let saved = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        adapter.save(saved.path(), "tiny")?;
+        let reloaded = Adapter::load(saved.path(), &dev)?;
+        let bases = train.bases();
+        let files = weights_in(src.path());
+
+        let out = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let report = merge_out(src.path(), &files, &reloaded, out.path())?;
+        assert!(
+            report.unmatched.is_empty(),
+            "unmatched {:?}",
+            report.unmatched
+        );
+        let mut merged = std::collections::HashMap::new();
+        for f in weights_in(out.path()) {
+            merged.extend(hanzo_ml::safetensors::load(&f, &dev)?);
+        }
+        let mut source = std::collections::HashMap::new();
+        for f in &files {
+            source.extend(hanzo_ml::safetensors::load(f, &dev)?);
+        }
+        assert!(!merged.keys().any(|n| n.ends_with(".weight_scale_inv")
+            || n.ends_with(".weight_scale_2")
+            || n.ends_with(".input_scale")));
+        let expected: usize = reloaded
+            .modules
+            .values()
+            .map(|f| f.experts().unwrap_or(1))
+            .sum();
+        assert_eq!(report.merged, expected);
+
+        let scale = reloaded.spec.scale();
+        let mut worst = 0f32;
+        let mut adapted = std::collections::HashSet::new();
+        for (key, f) in &reloaded.modules {
+            let base = &bases[key];
+            let delta = merged_delta(f, scale)?;
+            let (layer, rest) = key
+                .strip_prefix("layers.")
+                .unwrap()
+                .split_once('.')
+                .unwrap();
+            let pairs: Vec<(String, Tensor)> = match f.experts() {
+                None => vec![(
+                    format!("{PREFIX}layers.{layer}.{rest}.weight"),
+                    (base + &delta)?,
+                )],
+                Some(e) => {
+                    let proj = rest.rsplit('.').next().unwrap();
+                    (0..e)
+                        .map(|i| {
+                            Ok((
+                                format!("{PREFIX}layers.{layer}.mlp.experts.{i}.{proj}.weight"),
+                                (base.get(i)? + delta.get(i)?)?,
+                            ))
+                        })
+                        .collect::<Result<_>>()?
+                }
+            };
+            for (name, want) in pairs {
+                assert_eq!(merged[&name].dtype(), DType::BF16);
+                let got = merged[&name].to_dtype(DType::F32)?;
+                let rms = want.sqr()?.mean_all()?.sqrt()?.to_scalar::<f32>()?;
+                // BF16 rounds to nearest: each element is within 2^-8 of itself; anything beyond is error.
+                let excess = ((&got - &want)?.abs()? - want.abs()?.affine(1.0 / 256.0, 0.0)?)?;
+                worst = worst.max(excess.max_all()?.to_scalar::<f32>()? / rms);
+                adapted.insert(name);
+            }
+        }
+        eprintln!("MERGE worst {worst:e} of rms");
+        assert!(
+            worst < 1e-2,
+            "merged weight differs by {worst:e} of its rms"
+        );
+
+        let mut identical = 0;
+        for (name, t) in &source {
+            let Some(m) = merged.get(name) else { continue };
+            if adapted.contains(name) || m.dtype() != t.dtype() || m.dims() != t.dims() {
+                continue;
+            }
+            let (a, b) = (
+                m.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+                t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+            );
+            assert!(a == b, "{name} changed");
+            identical += 1;
+        }
+        assert!(identical > 0);
+        Ok(())
+    }
+
+    fn weights_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut v: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
+            .collect();
+        v.sort();
+        v
+    }
+
     /// A delta-net block inside the model has the gradient it has alone: the state pool takes the
     /// final state in place, and must not rewrite the initial state the backward pass reads.
     #[test]
