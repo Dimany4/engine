@@ -1140,7 +1140,9 @@ pub fn sum_weight_file_bytes(paths: &[PathBuf]) -> usize {
 }
 
 /// Returns `true` for host-resident `MAP_SHARED`-mmapped PLE shards (`*-ple-*.gguf`,
-/// `*_ple_*.gguf`, `ple-*.safetensors`, `ple_*.safetensors`, `*_ple.safetensors`) whose pages are
+/// `*_ple_*.gguf`, `ple-*.safetensors`, `ple_*.safetensors`, `*_ple.safetensors`) OR any
+/// `.safetensors` shard whose header declares `ngram_embedding` (such as NVFP4's
+/// `model-00001-of-00011.safetensors` 20.48 GiB FP8 PLE table) whose pages are
 /// demand-paged from SSD and deduplicated by `(dev, ino)` across co-resident models/processes.
 pub(crate) fn is_shared_ple_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -1156,9 +1158,35 @@ pub(crate) fn is_shared_ple_file(path: &Path) -> bool {
             || lower.contains("_ple_")
             || lower.ends_with("_ple.safetensors")
             || lower.ends_with("-ple.safetensors")
+            || safetensors_header_is_ple(path)
     } else {
         false
     }
+}
+
+/// Inspects a `.safetensors` file's JSON header (8-byte LE length prefix) for
+/// `"ngram_embedding"` (the FP8 PLE table in `model-00001-of-00011.safetensors`).
+fn safetensors_header_is_ple(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut len_buf = [0u8; 8];
+    if f.read_exact(&mut len_buf).is_err() {
+        return false;
+    }
+    let header_len = u64::from_le_bytes(len_buf);
+    if header_len == 0 || header_len > 16 * 1024 * 1024 {
+        return false;
+    }
+    let to_read = (header_len as usize).min(512 * 1024);
+    let mut buf = vec![0u8; to_read];
+    if f.read_exact(&mut buf).is_err() {
+        return false;
+    }
+    std::str::from_utf8(&buf)
+        .map(|s| s.contains("ngram_embedding"))
+        .unwrap_or(false)
 }
 
 /// Splits model weight files into private wired bytes vs. inode-deduplicated shared weight files:
@@ -2087,6 +2115,37 @@ drm-memory-gtt:\t29410208 KiB
             rec_b.weights_bytes,
             2 * GIB,
             "hardlinked 10 GiB shard and shared PLE must charge 0 duplicate bytes"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fp8_ple_safetensors_shard_detected_by_header_and_capped() {
+        let dir = std::env::temp_dir().join(format!(
+            "hanzo_fp8_ple_header_test_{}_{}",
+            std::process::id(),
+            next_lease_seq()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let shard = dir.join("model-00001-of-00011.safetensors");
+        let hdr = br#"{"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight":{"dtype":"F8_E4M3","shape":[1000,128],"data_offsets":[0,128000]}}"#;
+        let mut f = fs::File::create(&shard).expect("create temp safetensors");
+        use std::io::Write;
+        f.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(hdr).unwrap();
+        f.set_len(2 * GIB as u64).unwrap();
+        drop(f);
+
+        assert!(
+            is_shared_ple_file(&shard),
+            "model-00001 with ngram_embedding header must be recognized as shared PLE"
+        );
+        let fp = classify_weight_files(&[shard]);
+        assert_eq!(fp.shared_inodes.len(), 1);
+        assert_eq!(
+            fp.shared_inodes[0].bytes, PLE_MMAP_RESIDENT_ESTIMATE_BYTES,
+            "FP8 PLE safetensors shard must be capped at PLE_MMAP_RESIDENT_ESTIMATE_BYTES"
         );
 
         let _ = fs::remove_dir_all(&dir);
