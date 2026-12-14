@@ -3421,7 +3421,10 @@ pub fn mul_and_act(a: &Tensor, b: &Tensor, act: Activation) -> Result<Tensor> {
         return hanzo_nn::ops::silu_mul(a, b);
     }
     // Check if we can use the fused kernel (works on CUDA, Metal, and CPU)
-    if matches!(a.dtype(), DType::F16 | DType::BF16 | DType::F32) && a.dtype() == b.dtype() {
+    if matches!(a.dtype(), DType::F16 | DType::BF16 | DType::F32)
+        && a.dtype() == b.dtype()
+        && !hanzo_ml::autograd_live::blocked(&[a, b])
+    {
         if let Some(activation_type) = glu_activation_type(act) {
             return hanzo_quant::fused_glu(a, b, activation_type);
         }
@@ -3448,7 +3451,10 @@ pub fn swiglu_clamp(gate: &Tensor, up: &Tensor, limit: Option<f32>) -> Result<(T
 
 pub fn mul_and_nn_act(a: &Tensor, b: &Tensor, act: hanzo_nn::Activation) -> Result<Tensor> {
     // Check if we can use the fused kernel (works on CUDA, Metal, and CPU)
-    if matches!(a.dtype(), DType::F16 | DType::BF16 | DType::F32) && a.dtype() == b.dtype() {
+    if matches!(a.dtype(), DType::F16 | DType::BF16 | DType::F32)
+        && a.dtype() == b.dtype()
+        && !hanzo_ml::autograd_live::blocked(&[a, b])
+    {
         if let Some(activation_type) = nn_glu_activation_type(act) {
             return hanzo_quant::fused_glu(a, b, activation_type);
         }

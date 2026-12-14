@@ -6,13 +6,14 @@
 use std::path::Path;
 use std::process::Command;
 
-const ALLOWED: [&str; 8] = [
+const ALLOWED: [&str; 9] = [
     "LICENSE",
     "LICENSE-APACHE",
     "NOTICE",
     "models/manifests/",
     "hanzo-engine/src/legacy.rs",
     "scripts/zen7_convert.py",
+    "scripts/zen7_oracle/",
     ".github/workflows/zenlm-qualify.yml",
     "hanzo-engine/tests/zen7_names.rs",
 ];

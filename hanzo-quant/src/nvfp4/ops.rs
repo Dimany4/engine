@@ -44,9 +44,18 @@ pub fn nvfp4_dequantize(
     let num_blocks = k / NVFP4_BLOCK_SIZE;
 
     // Convert w_s to F32
-    let s_f32 = w_s.to_dtype(DType::F32)?;
+    // Metal has no E4M3 cast kernel: read its scales on the host. Every other device keeps the
+    // cast where the tensor lives.
+    let scales = |t: &Tensor| -> Result<Tensor> {
+        if t.device().is_metal() {
+            t.to_device(&Device::Cpu)?.to_dtype(DType::F32)
+        } else {
+            t.to_dtype(DType::F32)
+        }
+    };
+    let s_f32 = scales(w_s)?;
     let scale_f32 = if let Some(s2) = w_s2 {
-        let s2_f32 = s2.to_dtype(DType::F32)?;
+        let s2_f32 = scales(s2)?;
         s_f32.broadcast_mul(&s2_f32)?
     } else {
         s_f32
@@ -441,6 +450,8 @@ pub fn nvfp4_moe_reference(
 mod tests {
     use super::*;
 
+    const GOLDEN: (u64, u64) = (0xa44b_3af1_01ef_ec25, 0x502d_7ad8_80cc_2b25);
+
     #[test]
     fn test_nvfp4_dequantize_basic() {
         let weight = Tensor::new(
@@ -467,6 +478,40 @@ mod tests {
                 vals[i]
             );
         }
+    }
+
+    /// FNV-1a over the little-endian bytes of the dequantized weights.
+    fn fingerprint(t: &Tensor) -> Result<u64> {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for v in t.flatten_all()?.to_vec1::<f32>()? {
+            for b in v.to_le_bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        Ok(h)
+    }
+
+    /// The CPU dequantization is bit-for-bit what it was before the Metal scale read was added:
+    /// the digests below were taken from the code at that commit.
+    #[test]
+    fn dequantize_is_bitwise_stable_on_cpu() -> Result<()> {
+        let (n, k) = (48usize, 256usize);
+        let blocks = k / NVFP4_BLOCK_SIZE;
+        let packed: Vec<u8> = (0..n * k / 2)
+            .map(|i| ((i * 37 + 11) % 256) as u8)
+            .collect();
+        let scales: Vec<f32> = (0..n * blocks)
+            .map(|i| [0.5f32, 1.0, 2.0, 0.25, 3.0, 0.125][i % 6])
+            .collect();
+        let q = Tensor::from_vec(packed, (n, k / 2), &Device::Cpu)?;
+        let s = Tensor::from_vec(scales, (n, blocks), &Device::Cpu)?.to_dtype(DType::F8E4M3)?;
+        let s2 = Tensor::new(0.75f32, &Device::Cpu)?;
+        let with_global = nvfp4_dequantize(&q, &s, Some(&s2), DType::F32)?;
+        let without = nvfp4_dequantize(&q, &s, None, DType::F32)?;
+        let got = (fingerprint(&with_global)?, fingerprint(&without)?);
+        eprintln!("DIGESTS {got:x?}");
+        assert_eq!(got, GOLDEN, "dequantization changed");
+        Ok(())
     }
 
     /// The packed kernel must agree with dequantize-then-matmul, which is the path it replaces.

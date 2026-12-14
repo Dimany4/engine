@@ -1177,7 +1177,7 @@ impl Ngram {
             // bf16, as the served dequant kernel stores f32(fp8) · f32(scale).
             Table::Fp8(table) => {
                 let bytes = table.bytes(&rows)?;
-                Tensor::from_raw_buffer(
+                let raw = Tensor::from_raw_buffer(
                     &bytes,
                     DType::F8E4M3,
                     &[
@@ -1186,11 +1186,16 @@ impl Ngram {
                         rows.len() / ids.len().max(1) / seq.max(1) * table.width,
                     ],
                     &Device::Cpu,
-                )?
-                .to_device(dev)?
-                .to_dtype(DType::F32)?
-                .affine(f64::from(table.scale), 0.0)?
-                .to_dtype(DType::BF16)?
+                )?;
+                // Metal has no E4M3 cast kernel: widen on the host there. Every other device
+                // casts after the upload.
+                let wide = if dev.is_metal() {
+                    raw.to_dtype(DType::F32)?.to_device(dev)?
+                } else {
+                    raw.to_device(dev)?.to_dtype(DType::F32)?
+                };
+                wide.affine(f64::from(table.scale), 0.0)?
+                    .to_dtype(DType::BF16)?
             }
             Table::Afq(table) => {
                 table.gather_dequant(&rows, &self.hash.offset, ids.len(), seq, dev)?

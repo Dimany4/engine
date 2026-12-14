@@ -57,6 +57,68 @@ struct Layer {
     ngram: Option<Ngram>,
 }
 
+/// A mixing block's input (carrying a zero probe whose gradient is the input's) and output.
+#[derive(Default)]
+struct BlockTap {
+    input: Option<Tensor>,
+    output: Option<Tensor>,
+    probe: Option<hanzo_ml::Var>,
+    out_probe: Option<hanzo_ml::Var>,
+}
+
+impl BlockTap {
+    /// `u` with this tap's probe added.
+    fn enter(tap: Option<&mut Self>, u: &Tensor) -> Result<Tensor> {
+        let Some(tap) = tap else {
+            return Ok(u.clone());
+        };
+        let probe = hanzo_ml::Var::zeros(u.shape(), u.dtype(), u.device())?;
+        let v = (u + probe.as_tensor())?;
+        tap.input = Some(v.clone());
+        tap.probe = Some(probe);
+        Ok(v)
+    }
+
+    /// `r` with this tap's output probe added.
+    fn leave(tap: Option<&mut Self>, r: Tensor) -> Result<Tensor> {
+        let Some(tap) = tap else {
+            return Ok(r);
+        };
+        let probe = hanzo_ml::Var::zeros(r.shape(), r.dtype(), r.device())?;
+        let v = (&r + probe.as_tensor())?;
+        tap.output = Some(v.clone());
+        tap.out_probe = Some(probe);
+        Ok(v)
+    }
+}
+
+/// What [`ModelWeights::forward_taps`] saw.
+#[derive(Default)]
+pub struct Taps {
+    pub layers: Vec<(Tensor, hanzo_ml::Var)>,
+    /// Each layer's streams after its mixing block.
+    pub mids: Vec<Tensor>,
+    /// Each layer's mixing block: its input (after the hyper-connection mix) and its output.
+    pub blocks: Vec<(Tensor, Tensor, hanzo_ml::Var, hanzo_ml::Var)>,
+    pub head: Option<Tensor>,
+}
+
+/// Activation checkpointing. The first forward keeps only each layer's input and drops the layer's
+/// graph; the second recomputes the layers last to first, each under its own graph, and hands
+/// the adapter gradients to `sink`.
+enum Ckpt {
+    Forward {
+        inputs: Vec<Tensor>,
+        last: Option<hanzo_ml::Var>,
+    },
+    Backward {
+        inputs: Vec<Tensor>,
+        cotangent: Tensor,
+        vars: Vec<hanzo_ml::Var>,
+        sink: Vec<Option<Tensor>>,
+    },
+}
+
 /// What one forward hands every layer.
 struct Step<'a> {
     cache: &'a mut HybridCache,
@@ -75,6 +137,10 @@ struct Step<'a> {
     /// When `Some`, captures the pre-attention hyper-connection block input `u` (`[B, S, H]`)
     /// for DFlash2 speculative decoding without any extra projection.
     capture_attn_in: Option<Option<Tensor>>,
+    /// When `Some`, captures the streams after the mixing block, before the MoE branch.
+    tap_mid: Option<Option<Tensor>>,
+    /// When `Some`, captures the mixing block's input and output.
+    tap_block: Option<BlockTap>,
     /// Request-pinned shared MoDE selection used by both sparse rows and low-rank `ple_value`.
     overlay_selection: Option<&'a crate::memory::OverlaySelection>,
     /// The loop's bias on the router logits of the layer being run.
@@ -274,16 +340,18 @@ impl Layer {
                     };
                     let t_hc = zen7_prof::begin(prof, x.device())?;
                     let capture_slot = step.capture_attn_in.as_mut();
+                    let mut tap_block = step.tap_block.as_mut();
                     let out = self.attn.apply(&x, |u| {
                         if let Some(slot) = capture_slot {
                             *slot = Some(u.clone());
                         }
+                        let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
                         let t_att = zen7_prof::begin(prof, u.device())?;
                         let r = qsa::forward_with_deltas(
                             attn, indexer, u, &mask, cos_sin, batch, store, phys, deltas,
                         )?;
                         zen7_prof::end(t_att, r.device(), &zen7_prof::ATTN_NS)?;
-                        Ok(r)
+                        BlockTap::leave(tap_block.as_deref_mut(), r)
                     })?;
                     zen7_prof::end(t_hc, out.device(), &zen7_prof::ATTN_BRANCH_NS)?;
                     out
@@ -299,11 +367,16 @@ impl Layer {
                     let mask = step.mask.get(x.device());
                     let cos_sin = step.cos_sin;
                     let capture_slot = step.capture_attn_in.as_mut();
+                    let mut tap_block = step.tap_block.as_mut();
                     self.attn.apply(&x, |u| {
                         if let Some(slot) = capture_slot {
                             *slot = Some(u.clone());
                         }
-                        attn.forward_with_deltas(u, &mask, cos_sin, kv_cache, paged, phys, deltas)
+                        let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
+                        let r = attn.forward_with_deltas(
+                            u, &mask, cos_sin, kv_cache, paged, phys, deltas,
+                        )?;
+                        BlockTap::leave(tap_block.as_deref_mut(), r)
                     })?
                 }
                 (Some(_), None) => hanzo_ml::bail!("layer {i}'s indexer outside a QSA forward"),
@@ -316,21 +389,32 @@ impl Layer {
                 let trail = step.trail;
                 let t_hc = zen7_prof::begin(prof, x.device())?;
                 let capture_slot = step.capture_attn_in.as_mut();
+                let mut tap_block = step.tap_block.as_mut();
                 let out = self.attn.apply(&x, |u| {
                     if let Some(slot) = capture_slot {
                         *slot = Some(u.clone());
                     }
+                    let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
                     let t_gdn = zen7_prof::begin(prof, u.device())?;
                     let r = forward_pooled(pool, slots, i, trail, |cache| {
+                        if u.track_op() {
+                            // The pool takes the final state in place after this forward; a view
+                            // of it saved for the backward pass would be read overwritten.
+                            cache.conv_state = cache.conv_state.copy()?;
+                            cache.recurrent_state = cache.recurrent_state.copy()?;
+                        }
                         gdn.forward_with_deltas(u, cache, phys, deltas)
                     })?;
                     zen7_prof::end(t_gdn, r.device(), &zen7_prof::GDN_NS)?;
-                    Ok(r)
+                    BlockTap::leave(tap_block.as_deref_mut(), r)
                 })?;
                 zen7_prof::end(t_hc, out.device(), &zen7_prof::GDN_BRANCH_NS)?;
                 out
             }
         };
+        if let Some(slot) = step.tap_mid.as_mut() {
+            *slot = Some(x.clone());
+        }
         let t_ffn = zen7_prof::begin(prof, x.device())?;
         let bias = step.router_bias.clone();
         let adapters = step.adapters;
@@ -370,6 +454,10 @@ pub struct ModelWeights {
     pub(crate) mtp: crate::models::quantized_zen6_mtp::Slot,
     /// Hidden-state capture for a parallel-block draft (DFlash 2). Off until a draft names layers.
     pub(crate) spec_capture: crate::speculative::HiddenPrefixCapture,
+    /// Each layer's output with its zero probe, and the head's input, while a
+    /// [`Self::forward_taps`] runs.
+    taps: std::sync::Mutex<Option<Taps>>,
+    ckpt: std::sync::Mutex<Option<Ckpt>>,
     /// The loop weights and the cache layout of its passes, when the checkpoint ships them and the
     /// server holds cache for more than one pass.
     looped: Option<Looped>,
@@ -727,6 +815,8 @@ impl ModelWeights {
             dtype,
             mtp: Default::default(),
             spec_capture: crate::speculative::HiddenPrefixCapture::default(),
+            taps: std::sync::Mutex::new(None),
+            ckpt: std::sync::Mutex::new(None),
             looped,
             cache_layers,
             meta: Some(crate::paged_attention::KvLayers::indexed(
@@ -930,6 +1020,8 @@ impl ModelConfig::FromGGUF for ModelWeights {
             dtype,
             mtp: Default::default(),
             spec_capture: crate::speculative::HiddenPrefixCapture::default(),
+            taps: std::sync::Mutex::new(None),
+            ckpt: std::sync::Mutex::new(None),
             looped: None,
             cache_layers: props.block_count,
             meta: None,
@@ -1622,6 +1714,73 @@ impl ModelWeights {
         Ok(())
     }
 
+    /// The gradients of `loss(logits)` to `vars` for one sequence, with only each layer's input
+    /// kept: the layers are recomputed last to first. Returns the loss and one gradient per var.
+    pub fn checkpointed_grads(
+        &self,
+        input_ids: &Tensor,
+        vars: &[hanzo_ml::Var],
+        loss: impl Fn(&Tensor) -> Result<Tensor>,
+    ) -> Result<(Tensor, Vec<Option<Tensor>>)> {
+        let seq = input_ids.dim(1)?;
+        let run = || -> Result<Tensor> {
+            self.reset_single_slot_cache()?;
+            self.forward(input_ids, &[vec![]], &[0], vec![(0, seq)], None)
+        };
+        *self.ckpt.lock().expect("ckpt") = Some(Ckpt::Forward {
+            inputs: Vec::new(),
+            last: None,
+        });
+        let logits = run();
+        let held = self.ckpt.lock().expect("ckpt").take();
+        let (
+            logits,
+            Some(Ckpt::Forward {
+                inputs,
+                last: Some(last),
+            }),
+        ) = (logits?, held)
+        else {
+            hanzo_ml::bail!("the checkpointed forward kept nothing");
+        };
+        let value = loss(&logits)?;
+        let grads = value.backward()?;
+        let cotangent = grads
+            .get(last.as_tensor())
+            .ok_or_else(|| hanzo_ml::Error::msg("the head has no gradient to the last layer"))?
+            .clone();
+        *self.ckpt.lock().expect("ckpt") = Some(Ckpt::Backward {
+            inputs,
+            cotangent,
+            vars: vars.to_vec(),
+            sink: vec![None; vars.len()],
+        });
+        let again = run();
+        let held = self.ckpt.lock().expect("ckpt").take();
+        again?;
+        let Some(Ckpt::Backward { sink, .. }) = held else {
+            hanzo_ml::bail!("the recompute pass kept nothing");
+        };
+        Ok((value.detach(), sink))
+    }
+
+    /// Logits `[1, seq, vocab]` for every position of one sequence from a clean state, for training.
+    pub fn forward_train(&self, input_ids: &Tensor) -> Result<Tensor> {
+        let seq = input_ids.dim(1)?;
+        self.reset_single_slot_cache()?;
+        self.forward(input_ids, &[vec![]], &[0], vec![(0, seq)], None)
+    }
+
+    /// [`Self::forward_train`], also returning every layer's output `[1, seq, streams, hidden]`
+    /// with a zero [`hanzo_ml::Var`] added to it (its gradient is that output's), and the head's
+    /// input, all attached to the graph.
+    pub fn forward_taps(&self, input_ids: &Tensor) -> Result<(Taps, Tensor)> {
+        *self.taps.lock().expect("taps") = Some(Taps::default());
+        let logits = self.forward_train(input_ids);
+        let taps = self.taps.lock().expect("taps").take().unwrap_or_default();
+        Ok((taps, logits?))
+    }
+
     /// Gather immutable base PLE embeddings `e_0` (`[seq, embed_dim]`, F32 CPU) and base
     /// `ple_value(e_0)` (`[seq, hidden]`, F32 CPU) without mounted overlays.
     pub fn ple_base_embed_and_value(
@@ -1697,6 +1856,8 @@ impl ModelWeights {
             side,
             index: None,
             capture_attn_in: None,
+            tap_mid: None,
+            tap_block: None,
             overlay_selection: None,
             router_bias: None,
             adapters: &[],
@@ -2190,6 +2351,8 @@ impl ModelWeights {
             side,
             index,
             capture_attn_in: None,
+            tap_mid: None,
+            tap_block: None,
             overlay_selection: overlay_selection.as_ref(),
             router_bias: None,
             adapters: &row_adapters,
@@ -2213,6 +2376,46 @@ impl ModelWeights {
         if looping.is_some() && !capture_layers.is_empty() {
             hanzo_ml::bail!("hidden-state capture for a draft is unavailable with passes > 1");
         }
+        let mut ckpt = self.ckpt.lock().expect("ckpt").take();
+        if ckpt.is_some() && looping.is_some() {
+            hanzo_ml::bail!("activation checkpointing does not cover a looped forward");
+        }
+        if let Some(Ckpt::Backward {
+            inputs,
+            cotangent,
+            vars,
+            sink,
+        }) = ckpt.as_mut()
+        {
+            // Every layer starts from a clean state, so each recomputes from the one the pool
+            // was reset to; attention layers count only their own cache ordinal.
+            let mut g = cotangent.clone();
+            for i in (0..self.layers.len()).rev() {
+                step.kv_layer = self.layers[..i]
+                    .iter()
+                    .filter(|l| matches!(l.mix, LayerImpl::FullAttention(_)))
+                    .count();
+                let xin = hanzo_ml::Var::from_tensor(&inputs[i])?;
+                let y = self.layers[i].forward(i, xin.as_tensor().clone(), &mut step)?;
+                let loss = (y.to_dtype(DType::F64)? * g.to_dtype(DType::F64)?)?.sum_all()?;
+                let grads = loss.backward()?;
+                for (slot, var) in sink.iter_mut().zip(vars.iter()) {
+                    if let Some(gr) = grads.get(var.as_tensor()) {
+                        let gr = gr.to_dtype(DType::F32)?;
+                        *slot = Some(match slot.take() {
+                            Some(s) => (s + gr)?,
+                            None => gr,
+                        });
+                    }
+                }
+                g = grads
+                    .get(xin.as_tensor())
+                    .ok_or_else(|| hanzo_ml::Error::msg("a layer has no gradient to its input"))?
+                    .clone();
+            }
+            *self.ckpt.lock().expect("ckpt") = ckpt;
+            return Tensor::zeros(1, DType::F32, &self.device);
+        }
         for (i, layer) in self.layers.iter().enumerate() {
             if let Some(lp) = looping {
                 if i == lp.unroll.start {
@@ -2234,6 +2437,12 @@ impl ModelWeights {
             // (`target_layer_ids = [19, 23, 27, 31, 35]` -> layers 20, 24, 28, 32, 36).
             let want_u = !capture_layers.is_empty() && i > 0 && capture_layers.contains(&(i - 1));
             step.capture_attn_in = if want_u { Some(None) } else { None };
+            if let Some(Ckpt::Forward { inputs, .. }) = ckpt.as_mut() {
+                inputs.push(x.detach());
+            }
+            let tapping = self.taps.lock().expect("taps").is_some();
+            step.tap_mid = tapping.then_some(None);
+            step.tap_block = tapping.then(BlockTap::default);
             if prof {
                 let is_attn = matches!(layer.mix, LayerImpl::FullAttention(_));
                 let has_ng = layer.ngram.is_some();
@@ -2263,6 +2472,25 @@ impl ModelWeights {
                 }
             }
             trace("layer", i, &x)?;
+            if ckpt.is_some() {
+                x = x.detach();
+            }
+            let mid = step.tap_mid.take().flatten();
+            let block = step.tap_block.take();
+            if let Some(taps) = self.taps.lock().expect("taps").as_mut() {
+                taps.mids.extend(mid);
+                taps.blocks.extend(block.map(|b| {
+                    (
+                        b.input.expect("block input"),
+                        b.output.expect("block output"),
+                        b.probe.expect("block probe"),
+                        b.out_probe.expect("block output probe"),
+                    )
+                }));
+                let probe = hanzo_ml::Var::zeros(x.shape(), x.dtype(), x.device())?;
+                x = (&x + probe.as_tensor())?;
+                taps.layers.push((x.clone(), probe));
+            }
             // Metal recycles pooled buffers without a completion check; drain large prefill
             // chunks (`seq_len >= 64`) while keeping small speculative verification blocks
             // (`seq_len = 2..16`) pipelined without 40 host sync bubbles.
@@ -2271,7 +2499,7 @@ impl ModelWeights {
             }
         }
 
-        let x = x.to_device(&self.device)?;
+        let mut x = x.to_device(&self.device)?;
         self.observe(input_ids, &x, seqlen_offsets, &context_lens)?;
         let t_head0 = if prof {
             let _ = self.device.synchronize();
@@ -2280,6 +2508,14 @@ impl ModelWeights {
             None
         };
         let t_qprof_head = zen7_prof::begin(qprof, &self.device)?;
+        if let Some(Ckpt::Forward { last, .. }) = ckpt.as_mut() {
+            let v = hanzo_ml::Var::from_tensor(&x)?;
+            x = v.as_tensor().clone();
+            *last = Some(v);
+        }
+        if ckpt.is_some() {
+            *self.ckpt.lock().expect("ckpt") = ckpt.take();
+        }
         let h = self.head.mix(&self.head.norm(&x)?)?;
         if !capture_layers.is_empty() {
             let last_layer = self.layers.len().saturating_sub(1);
@@ -2304,6 +2540,9 @@ impl ModelWeights {
             self.spec_capture.fold(start_pos, captured_tensors)?;
         }
         trace("head", 0, &h)?;
+        if let Some(taps) = self.taps.lock().expect("taps").as_mut() {
+            taps.head = Some(h.clone());
+        }
         let h = extract_logits(&h, context_lens)?;
         let logits = self.output.forward(&h.contiguous()?)?;
         zen7_prof::end(t_qprof_head, &self.device, &zen7_prof::HEAD_NS)?;
@@ -3017,6 +3256,1073 @@ pub(crate) mod tests {
                 "chunks {chunks:?}: worst relative error {worst:e}"
             );
         }
+        Ok(())
+    }
+
+    /// The worst error between `loss`'s gradient and central differences, probing three entries of
+    /// each variable, relative to that variable's RMS gradient.
+    fn fd_worst(
+        loss: &dyn Fn() -> Result<Tensor>,
+        vars: &[(String, &hanzo_ml::Var)],
+        eps: f32,
+    ) -> Result<f64> {
+        let grads = loss()?.backward()?;
+        let mut worst = 0f64;
+        for (key, var) in vars {
+            let g = grads
+                .get(var.as_tensor())
+                .ok_or_else(|| hanzo_ml::Error::msg(format!("{key} has no gradient")))?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let vals = var.as_tensor().flatten_all()?.to_vec1::<f32>()?;
+            let scale =
+                (g.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / g.len() as f64).sqrt();
+            assert!(scale > 0.0, "{key} has an all-zero gradient");
+            for i in [0, vals.len() / 2, vals.len() - 1] {
+                let set = |d: f32| -> Result<()> {
+                    let mut v = vals.clone();
+                    v[i] += d;
+                    var.set(&Tensor::from_vec(
+                        v,
+                        var.shape().clone(),
+                        var.as_tensor().device(),
+                    )?)
+                };
+                set(eps)?;
+                let up = loss()?.to_scalar::<f64>()?;
+                set(-eps)?;
+                let down = loss()?.to_scalar::<f64>()?;
+                set(0.0)?;
+                let fd = (up - down) / (2.0 * f64::from(eps));
+                let g = f64::from(g[i]);
+                let err = (g - fd).abs() / (scale + fd.abs());
+                eprintln!("FD {key}[{i}] analytic {g} fd {fd} err {err:e}");
+                worst = worst.max(err);
+            }
+        }
+        Ok(worst)
+    }
+
+    /// The worst error between each variable's gradient norm and the central difference of `loss`
+    /// along the gradient's own direction, relative to that norm. One step moves the whole
+    /// variable, so the signal clears F32 rounding that single entries cannot.
+    fn fd_along_gradient(
+        loss: &dyn Fn() -> Result<Tensor>,
+        vars: &[(String, &hanzo_ml::Var)],
+    ) -> Result<f64> {
+        let grads = loss()?.backward()?;
+        let mut worst = 0f64;
+        for (key, var) in vars {
+            let g = grads
+                .get(var.as_tensor())
+                .ok_or_else(|| hanzo_ml::Error::msg(format!("{key} has no gradient")))?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let norm = g.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+            assert!(norm > 0.0, "{key} has an all-zero gradient");
+            let vals = var.as_tensor().flatten_all()?.to_vec1::<f32>()?;
+            let size = vals
+                .iter()
+                .map(|x| f64::from(*x).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let step = (0.004 * size).max(1e-3);
+            let at = |sign: f64| -> Result<f64> {
+                let v: Vec<f32> = vals
+                    .iter()
+                    .zip(&g)
+                    .map(|(v, g)| v + (sign * step * f64::from(*g) / norm) as f32)
+                    .collect();
+                var.set(&Tensor::from_vec(
+                    v,
+                    var.shape().clone(),
+                    var.as_tensor().device(),
+                )?)?;
+                loss()?.to_scalar::<f64>()
+            };
+            let (up, down) = (at(1.0)?, at(-1.0)?);
+            var.set(&Tensor::from_vec(
+                vals,
+                var.shape().clone(),
+                var.as_tensor().device(),
+            )?)?;
+            let fd = (up - down) / (2.0 * step);
+            let err = (norm - fd).abs() / norm;
+            eprintln!("DIR {key} analytic {norm} fd {fd} err {err:e}");
+            worst = worst.max(err);
+        }
+        Ok(worst)
+    }
+
+    /// `sum(out * r)` for a fixed random `r`: a loss whose gradient is O(1) everywhere, so central
+    /// differences in F32 stay well above rounding noise.
+    fn probe_loss(out: &Tensor, r: &Tensor) -> Result<Tensor> {
+        out.to_dtype(DType::F64)?.mul(r)?.sum_all()
+    }
+
+    fn probe_vector(like: &Tensor) -> Result<Tensor> {
+        seeded(like.dims(), 1.0, 7, like.device())
+    }
+
+    /// Normal values from a fixed seed, so every run differentiates the same function.
+    fn seeded(shape: &[usize], std: f64, seed: u64, dev: &Device) -> Result<Tensor> {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(seed);
+        let n: usize = shape.iter().product();
+        // Box-Muller from two uniforms
+        let v: Vec<f64> = (0..n)
+            .map(|_| {
+                let (u, w): (f64, f64) = (rng.random_range(1e-12..1.0), rng.random_range(0.0..1.0));
+                std * (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * w).cos()
+            })
+            .collect();
+        Tensor::from_vec(v, shape, dev)
+    }
+
+    /// Fixed A and B on every module, so each gradient is live and every run is the same function.
+    fn seed_adapter(adapter: &crate::models::zen7_lora::Adapter, dev: &Device) -> Result<()> {
+        for (i, f) in adapter.modules.values().enumerate() {
+            let cpu = Device::Cpu;
+            let b = seeded(f.b.dims(), 0.02, 100 + i as u64, &cpu)?
+                .to_dtype(DType::F32)?
+                .to_device(dev)?;
+            f.b.set(&b)?;
+            let a = seeded(f.a.dims(), 0.06, 1000 + i as u64, &cpu)?
+                .to_dtype(DType::F32)?
+                .to_device(dev)?;
+            f.a.set(&a)?;
+        }
+        Ok(())
+    }
+
+    const FD_TOLERANCE: f64 = 2e-2;
+
+    /// Adapters over `layers` of the tiny model, B randomised so every gradient is live, and the
+    /// worst finite-difference error of the mean squared logits.
+    fn adapter_fd(layers: std::ops::RangeInclusive<usize>) -> Result<f64> {
+        use crate::models::zen7_lora::{LoraSpec, Training};
+        let dev = Device::Cpu;
+        let spec = LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers,
+            attention: true,
+            shared: true,
+            routed: true,
+        };
+        let train = Training::new(spec, tiny_config().text().num_experts, dev.clone()).exact();
+        let (model, _, _dir) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+        assert!(!adapter.modules.is_empty());
+        seed_adapter(&adapter, &dev)?;
+        let toks = [1u32, 5, 9, 3, 7, 2, 11];
+        let ids = Tensor::new(&toks[..], &dev)?.unsqueeze(0)?;
+        let r = probe_vector(&model.forward_train(&ids)?)?;
+        let loss = || -> Result<Tensor> { probe_loss(&model.forward_train(&ids)?, &r) };
+        let (l0, l1) = (loss()?.to_scalar::<f64>()?, loss()?.to_scalar::<f64>()?);
+        assert!(
+            (l0 - l1).abs() <= 1e-4 * l0.abs(),
+            "forward is not repeatable: {l0} then {l1}"
+        );
+        let mut vars = Vec::new();
+        for (key, f) in &adapter.modules {
+            vars.push((format!("{key}.a"), &f.a));
+            vars.push((format!("{key}.b"), &f.b));
+        }
+        fd_along_gradient(&loss, &vars)
+    }
+
+    /// d(loss)/d(factors) through the whole serving forward against central differences.
+    #[test]
+    fn lora_gradients_match_finite_differences_through_the_model() -> Result<()> {
+        let worst = adapter_fd(0..=3)?;
+        assert!(worst < FD_TOLERANCE, "worst relative error {worst:e}");
+        Ok(())
+    }
+
+    /// One layer's adapters at a time, so a wrong backward names the layer (and block) that owns it.
+    #[test]
+    fn lora_gradients_match_finite_differences_per_layer() -> Result<()> {
+        for layer in 0..=3 {
+            let worst = adapter_fd(layer..=layer)?;
+            eprintln!("layer {layer} worst {worst:e}");
+            assert!(worst < FD_TOLERANCE, "layer {layer}: worst {worst:e}");
+        }
+        Ok(())
+    }
+
+    /// The tiny model built under a training scope that adapts nothing: frozen bases that still
+    /// pass gradients to their inputs.
+    fn frozen_model(dev: &Device) -> Result<(ModelWeights, tempfile::TempDir)> {
+        use crate::models::zen7_lora::{LoraSpec, Training};
+        let spec = LoraSpec {
+            rank: 1,
+            alpha: 1.0,
+            layers: 99..=99,
+            attention: false,
+            shared: false,
+            routed: false,
+        };
+        let train = Training::new(spec, tiny_config().text().num_experts, dev.clone()).exact();
+        let (model, _, dir) = train.load(|| tiny_model(dev, DType::F32))?;
+        Ok((model, dir))
+    }
+
+    fn block_input(dev: &Device, seq: usize) -> Result<hanzo_ml::Var> {
+        hanzo_ml::Var::from_tensor(&seeded(&[1, seq, 256], 0.5, 3, dev)?.to_dtype(DType::F32)?)
+    }
+
+    /// The delta-net block's gradient to its input, over a sequence long enough for the chunked
+    /// scan, and a carried state equal to one pass.
+    #[test]
+    fn gdn_block_gradient_and_state_across_chunks() -> Result<()> {
+        let dev = Device::Cpu;
+        let (model, _dir) = frozen_model(&dev)?;
+        let LayerImpl::LinearAttention(gdn) = &model.layers[0].mix else {
+            hanzo_ml::bail!("layer 0 is not a delta-net");
+        };
+        let seq = 70;
+        let x = block_input(&dev, seq)?;
+        let run = |x: &Tensor| -> Result<Tensor> { gdn.forward(x, &mut gdn.fresh_cache(&dev)?) };
+        let whole = run(x.as_tensor())?;
+        let mut cache = gdn.fresh_cache(&dev)?;
+        let head = gdn.forward(&x.as_tensor().narrow(1, 0, 40)?.contiguous()?, &mut cache)?;
+        let tail = gdn.forward(&x.as_tensor().narrow(1, 40, 30)?.contiguous()?, &mut cache)?;
+        let split = Tensor::cat(&[head, tail], 1)?;
+        let drift = (&whole - split)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            drift < 1e-4,
+            "carried state drifts from one pass by {drift}"
+        );
+        let r = probe_vector(&whole)?;
+        let loss = || -> Result<Tensor> { probe_loss(&run(x.as_tensor())?, &r) };
+        let worst = fd_worst(&loss, &[("gdn.x".into(), &x)], 1e-2)?;
+        assert!(worst < FD_TOLERANCE, "worst relative error {worst:e}");
+        Ok(())
+    }
+
+    /// The routed and shared experts' gradient to their input and the router's top-k selection.
+    #[test]
+    fn moe_block_gradient_to_input() -> Result<()> {
+        let dev = Device::Cpu;
+        let (model, _dir) = frozen_model(&dev)?;
+        let x = block_input(&dev, 7)?;
+        let moe = &model.layers[0].moe;
+        let r = probe_vector(&moe.forward(x.as_tensor())?)?;
+        let loss = || -> Result<Tensor> { probe_loss(&moe.forward(x.as_tensor())?, &r) };
+        let worst = fd_worst(&loss, &[("moe.x".into(), &x)], 1e-2)?;
+        assert!(worst < FD_TOLERANCE, "worst relative error {worst:e}");
+        Ok(())
+    }
+
+    /// The router's top-k selection and the gradient through the renormalized weights, against a
+    /// float64 softmax/top-k over the same logits.
+    #[test]
+    fn router_selection_and_gradient_match_float64() -> Result<()> {
+        let dev = Device::Cpu;
+        let (model, _dir) = frozen_model(&dev)?;
+        let moe = &model.layers[0].moe;
+        let (t, e, k) = (9usize, 8usize, 2usize);
+        let z = seeded(&[t, e], 1.5, 5, &dev)?;
+        let rows: Vec<Vec<f64>> = z.to_vec2::<f64>()?;
+        let r = seeded(&[t, k], 1.0, 9, &dev)?;
+        let rr: Vec<Vec<f64>> = r.to_vec2::<f64>()?;
+
+        // Reference: softmax, top k by probability (ties to the lower index), renormalize.
+        let weights = |row: &[f64], pick: &[usize]| -> Vec<f64> {
+            let m = row.iter().cloned().fold(f64::MIN, f64::max);
+            let p: Vec<f64> = row.iter().map(|v| (v - m).exp()).collect();
+            let sum: f64 = p.iter().sum();
+            let top: Vec<f64> = pick.iter().map(|&i| p[i] / sum).collect();
+            let norm: f64 = top.iter().sum();
+            top.iter().map(|v| v / norm).collect()
+        };
+        let select = |row: &[f64]| -> Vec<usize> {
+            let mut order: Vec<usize> = (0..row.len()).collect();
+            order.sort_by(|&a, &b| row[b].partial_cmp(&row[a]).unwrap().then(a.cmp(&b)));
+            order.truncate(k);
+            order
+        };
+
+        let zv = hanzo_ml::Var::from_tensor(&z.to_dtype(DType::F32)?)?;
+        let (ids, w) = moe.route(zv.as_tensor())?;
+        let ids = ids.to_vec2::<u32>()?;
+        let wv = w.to_vec2::<f32>()?;
+        let mut picks = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            let pick = select(row);
+            let got: Vec<usize> = ids[i].iter().map(|&v| v as usize).collect();
+            assert_eq!(got, pick, "row {i} selects {got:?}, expected {pick:?}");
+            let want = weights(row, &pick);
+            for (a, b) in wv[i].iter().zip(&want) {
+                assert!((*a as f64 - b).abs() < 1e-6, "row {i} weight {a} vs {b}");
+            }
+            picks.push(pick);
+        }
+
+        let grads = probe_loss(&w, &r)?.backward()?;
+        let got = grads
+            .get(zv.as_tensor())
+            .expect("router gradient")
+            .to_vec2::<f32>()?;
+        // Float64 central differences with the selection held fixed.
+        let mut worst = 0f64;
+        let mut rms = 0f64;
+        for i in 0..t {
+            for j in 0..e {
+                let f = |d: f64| -> f64 {
+                    let mut row = rows[i].clone();
+                    row[j] += d;
+                    weights(&row, &picks[i])
+                        .iter()
+                        .zip(&rr[i])
+                        .map(|(a, b)| a * b)
+                        .sum()
+                };
+                let h = 1e-6;
+                let fd = (f(h) - f(-h)) / (2.0 * h);
+                worst = worst.max((got[i][j] as f64 - fd).abs());
+                rms += fd * fd;
+            }
+        }
+        let rms = (rms / (t * e) as f64).sqrt();
+        assert!(
+            worst / rms < 1e-5,
+            "router gradient differs by {:e} of its rms",
+            worst / rms
+        );
+        Ok(())
+    }
+
+    /// Adapter gradients with the base quantized (activations quantized in the forward, the
+    /// backward reading the dequantized weight) against the same adapters over the dense
+    /// dequantized base. Returns each module's cosine and relative difference.
+    fn straight_through_vs_dense() -> Result<Vec<(String, f64, f64)>> {
+        use crate::models::zen7_lora::{LoraSpec, Training};
+        let dev = Device::Cpu;
+        let spec = || LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers: 0..=3,
+            attention: true,
+            shared: true,
+            routed: true,
+        };
+        let experts = tiny_config().text().num_experts;
+        let ids = Tensor::new(&[1u32, 5, 9, 3, 7, 2, 11], &dev)?.unsqueeze(0)?;
+        let mut out = Vec::new();
+        let mut grads_of = Vec::new();
+        let mut probe = None;
+        for exact in [true, false] {
+            let train = Training::new(spec(), experts, dev.clone());
+            let train = if exact { train.exact() } else { train };
+            let (model, _, _dir) = train.load(|| tiny_model(&dev, DType::F32))?;
+            let adapter = train.adapter();
+            seed_adapter(&adapter, &dev)?;
+            let logits = model.forward_train(&ids)?;
+            let r = probe.get_or_insert_with(|| probe_vector(&logits).expect("probe"));
+            let g = probe_loss(&logits, r)?.backward()?;
+            let mut v = Vec::new();
+            for (key, f) in &adapter.modules {
+                for (n, var) in [("a", &f.a), ("b", &f.b)] {
+                    let t = g.get(var.as_tensor()).expect("adapter gradient");
+                    v.push((format!("{key}.{n}"), t.flatten_all()?.to_vec1::<f32>()?));
+                }
+            }
+            grads_of.push(v);
+        }
+        for ((name, d), (_, q)) in grads_of[0].iter().zip(&grads_of[1]) {
+            let dot: f64 = d
+                .iter()
+                .zip(q)
+                .map(|(a, b)| (*a as f64) * (*b as f64))
+                .sum();
+            let nd: f64 = d.iter().map(|a| (*a as f64).powi(2)).sum::<f64>().sqrt();
+            let nq: f64 = q.iter().map(|a| (*a as f64).powi(2)).sum::<f64>().sqrt();
+            let diff: f64 = d
+                .iter()
+                .zip(q)
+                .map(|(a, b)| ((*a - *b) as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            out.push((name.clone(), dot / (nd * nq), diff / nd));
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn straight_through_gradient_follows_the_dense_base() -> Result<()> {
+        let rows = straight_through_vs_dense()?;
+        assert!(!rows.is_empty());
+        // The forward quantizes activations, so the gradient is an estimate of the dense one:
+        // its direction must hold (measured: worst cosine 0.926, mean 0.977, noisiest at layer 0
+        // where error has crossed every later layer).
+        let worst = rows.iter().map(|r| r.1).fold(1.0, f64::min);
+        let mean = rows.iter().map(|r| r.1).sum::<f64>() / rows.len() as f64;
+        assert!(worst > 0.9, "worst cosine {worst}");
+        assert!(mean > 0.96, "mean cosine {mean}");
+        Ok(())
+    }
+
+    fn train_config(total: usize) -> crate::models::zen7_train::Config {
+        use crate::models::zen7_train::{Config, Schedule};
+        Config {
+            schedule: Schedule {
+                peak: 5e-3,
+                floor: 5e-4,
+                warmup: 2,
+                total,
+            },
+            clip: 1.0,
+            weight_decay: 0.0,
+            checkpoint: false,
+        }
+    }
+
+    fn examples() -> Vec<crate::models::zen7_train::Example> {
+        use crate::models::zen7_train::Example;
+        vec![
+            Example::from_turns(&[(vec![1, 5, 9], false), (vec![3, 7, 2], true)]),
+            Example::from_turns(&[(vec![4, 8], false), (vec![6, 10, 12, 14], true)]),
+            Example::from_turns(&[(vec![2, 3, 5, 7], false), (vec![11], true)]),
+        ]
+    }
+
+    fn lora_spec(layers: std::ops::RangeInclusive<usize>) -> crate::models::zen7_lora::LoraSpec {
+        crate::models::zen7_lora::LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers,
+            attention: true,
+            shared: true,
+            routed: true,
+        }
+    }
+
+    fn flat(v: &[hanzo_ml::Var]) -> Result<Vec<Vec<f32>>> {
+        v.iter()
+            .map(|v| v.flatten_all()?.to_vec1::<f32>())
+            .collect()
+    }
+
+    /// Accumulating one example at a time is the gradient of the summed loss.
+    #[test]
+    fn accumulation_equals_the_gradient_of_the_summed_loss() -> Result<()> {
+        use crate::models::zen7_lora::Training;
+        use crate::models::zen7_train::{sft_loss, Trainer};
+        let dev = Device::Cpu;
+        let train = Training::new(
+            lora_spec(0..=3),
+            tiny_config().text().num_experts,
+            dev.clone(),
+        )
+        .exact();
+        let (model, _, _dir) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+        seed_adapter(&adapter, &dev)?;
+        let trainer = Trainer::new(&model, adapter.clone(), train_config(10))?;
+        let batch = examples();
+        let (loss, accumulated) = trainer.accumulate(&batch)?;
+
+        let mut whole: Option<Tensor> = None;
+        for ex in &batch {
+            let ids = Tensor::new(ex.ids.as_slice(), &dev)?.unsqueeze(0)?;
+            let l = sft_loss(&model.forward_train(&ids)?, ex)?;
+            whole = Some(match whole {
+                Some(w) => (w + l)?,
+                None => l,
+            });
+        }
+        let whole = whole.expect("a loss");
+        assert!((whole.to_scalar::<f32>()? as f64 - loss).abs() < 1e-3 * loss.abs());
+        let grads = whole.backward()?;
+        let mut worst = 0f32;
+        for (var, got) in adapter.params().iter().zip(&accumulated) {
+            let want = grads.get(var.as_tensor()).expect("a gradient");
+            let rms = want
+                .sqr()?
+                .mean_all()?
+                .sqrt()?
+                .to_scalar::<f32>()?
+                .max(1e-12);
+            worst = worst.max((want - got)?.abs()?.max_all()?.to_scalar::<f32>()? / rms);
+        }
+        assert!(
+            worst < 1e-4,
+            "accumulated gradient differs by {worst:e} of its rms"
+        );
+        Ok(())
+    }
+
+    /// Recomputing each layer in the backward pass gives the gradients of keeping every graph.
+    #[test]
+    fn checkpointed_gradients_equal_the_plain_ones() -> Result<()> {
+        use crate::models::zen7_lora::Training;
+        use crate::models::zen7_train::Trainer;
+        let dev = Device::Cpu;
+        let mut got = Vec::new();
+        for checkpoint in [false, true] {
+            let train = Training::new(
+                lora_spec(0..=3),
+                tiny_config().text().num_experts,
+                dev.clone(),
+            )
+            .exact();
+            let (model, _, _dir) = train.load(|| tiny_model(&dev, DType::F32))?;
+            let adapter = train.adapter();
+            seed_adapter(&adapter, &dev)?;
+            let mut config = train_config(10);
+            config.checkpoint = checkpoint;
+            let trainer = Trainer::new(&model, adapter, config)?;
+            let (loss, g) = trainer.accumulate(&examples())?;
+            got.push((loss, g));
+        }
+        let (l0, g0) = &got[0];
+        let (l1, g1) = &got[1];
+        assert!((l0 - l1).abs() < 1e-5 * l0.abs(), "loss {l0} vs {l1}");
+        let mut worst = 0f32;
+        for (a, b) in g0.iter().zip(g1) {
+            let rms = a.sqr()?.mean_all()?.sqrt()?.to_scalar::<f32>()?.max(1e-12);
+            worst = worst.max((a - b)?.abs()?.max_all()?.to_scalar::<f32>()? / rms);
+        }
+        eprintln!("CKPT worst {worst:e} of rms");
+        assert!(
+            worst < 1e-4,
+            "checkpointed gradients differ by {worst:e} of rms"
+        );
+        Ok(())
+    }
+
+    /// A trainable model with the loop attached computes what the plain one does, with the loop
+    /// off (one pass) and on (three): zero adapters add exactly zero.
+    #[test]
+    fn training_hooks_leave_the_looped_forward_unchanged() -> Result<()> {
+        use crate::models::zen7_lora::Training;
+        for passes in [1usize, 3] {
+            let limits = Limits { default: 1, max: 3 };
+            let (plain, _d) = looped_model(DType::F32, limits, false)?;
+            let want = passes_logits(&plain, &LOOP_TOKS, &[7], &[passes])?;
+            let train = Training::new(
+                lora_spec(0..=3),
+                tiny_config().text().num_experts,
+                Device::Cpu,
+            );
+            let (hooked, _d2) = train.load(|| looped_model(DType::F32, limits, false))?;
+            assert!(!train.adapter().modules.is_empty());
+            let got = passes_logits(&hooked, &LOOP_TOKS, &[7], &[passes])?;
+            assert_eq!(got, want, "passes {passes}");
+        }
+        Ok(())
+    }
+
+    /// A trained routed-expert adapter, saved and mounted through the per-request adapter path
+    /// over the shared compressed base, computes what the same adapter computes while training.
+    #[test]
+    fn trained_adapter_mounts_and_matches_the_adapter_applied_forward() -> Result<()> {
+        use crate::models::zen7_adapters::SwitchLinearAdapterSpec;
+        use crate::models::zen7_lora::{Adapter, LoraSpec, Training};
+        use crate::models::zen7_train::Trainer;
+        let dev = Device::Cpu;
+        let spec = LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers: 0..=3,
+            attention: false,
+            shared: false,
+            routed: true,
+        };
+        let train = Training::new(spec, tiny_config().text().num_experts, dev.clone());
+        let (trained, _, _src) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+        seed_adapter(&adapter, &dev)?;
+        let mut trainer = Trainer::new(&trained, adapter.clone(), train_config(6))?;
+        for _ in 0..3 {
+            trainer.train_step(&examples())?;
+        }
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        adapter.save(dir.path(), "tiny")?;
+
+        // The training model computes with the factors the file holds.
+        let reloaded = Adapter::load(dir.path(), &dev)?;
+        for (key, f) in &adapter.modules {
+            f.a.set(reloaded.modules[key].a.as_tensor())?;
+            f.b.set(reloaded.modules[key].b.as_tensor())?;
+        }
+        let toks = [1u32, 5, 9, 3, 7, 2, 11];
+        let ids = Tensor::new(&toks[..], &dev)?.unsqueeze(0)?;
+        let want = trained
+            .forward_train(&ids)?
+            .narrow(1, toks.len() - 1, 1)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+        let (mut served, _, _d) = tiny_model(&dev, DType::F32)?;
+        served
+            .register_switch_linear_adapter(
+                SwitchLinearAdapterSpec::from_path("zen7-test", dir.path())
+                    .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?,
+            )
+            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
+        let run = |sku: Option<&str>| -> Result<Vec<f32>> {
+            served.reset_single_slot_cache()?;
+            served
+                .forward_with_batch_memory_and_adapters(
+                    &ids,
+                    &[Vec::new()],
+                    &[0],
+                    vec![(toks.len() - 1, 1)],
+                    None,
+                    &[crate::memory::RequestMemoryScope::all()],
+                    &[],
+                    &[],
+                    &[sku.map(str::to_string)],
+                )?
+                .flatten_all()?
+                .to_vec1::<f32>()
+        };
+        let mounted = run(Some("zen7-test"))?;
+        let bare = run(None)?;
+        let rms = (want.iter().map(|v| v * v).sum::<f32>() / want.len() as f32).sqrt();
+        let diff = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max)
+                / rms
+        };
+        let (d_mount, d_bare) = (diff(&mounted, &want), diff(&bare, &want));
+        eprintln!("MOUNT vs training {d_mount:e}; no adapter vs training {d_bare:e}");
+        assert!(
+            d_bare > 10.0 * d_mount,
+            "the adapter must matter: {d_bare} vs {d_mount}"
+        );
+        assert!(
+            d_mount < 1e-3,
+            "mounted forward differs by {d_mount:e} of rms"
+        );
+        Ok(())
+    }
+
+    /// Loss falls, and only the adapted modules (inside the layer mask) hold factors that move.
+    #[test]
+    fn training_lowers_the_loss_inside_the_layer_mask() -> Result<()> {
+        use crate::models::zen7_lora::Training;
+        use crate::models::zen7_train::Trainer;
+        let dev = Device::Cpu;
+        let train = Training::new(
+            lora_spec(1..=2),
+            tiny_config().text().num_experts,
+            dev.clone(),
+        );
+        let (model, _, _dir) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+        assert!(!adapter.modules.is_empty());
+        for key in adapter.modules.keys() {
+            let layer: usize = key.split('.').nth(1).unwrap().parse().unwrap();
+            assert!((1..=2).contains(&layer), "{key} is outside the mask");
+        }
+        seed_adapter(&adapter, &dev)?;
+        let before = flat(&adapter.params())?;
+        let mut trainer = Trainer::new(&model, adapter.clone(), train_config(40))?;
+        let batch = examples();
+        let first = trainer.train_step(&batch)?;
+        let mut last = first;
+        for _ in 1..40 {
+            last = trainer.train_step(&batch)?;
+        }
+        eprintln!("TRAIN loss {} -> {}", first.loss, last.loss);
+        assert!(
+            last.loss < 0.5 * first.loss,
+            "loss {} did not fall from {}",
+            last.loss,
+            first.loss
+        );
+        let after = flat(&adapter.params())?;
+        let moved = before.iter().zip(&after).filter(|(b, a)| b != a).count();
+        assert_eq!(moved, after.len(), "every masked factor moves");
+        Ok(())
+    }
+
+    /// A checkpoint restores the master factors and the step exactly.
+    #[test]
+    fn checkpoint_restores_the_master_factors() -> Result<()> {
+        use crate::models::zen7_lora::Training;
+        use crate::models::zen7_train::Trainer;
+        let dev = Device::Cpu;
+        let train = Training::new(
+            lora_spec(0..=3),
+            tiny_config().text().num_experts,
+            dev.clone(),
+        );
+        let (model, _, _dir) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+        seed_adapter(&adapter, &dev)?;
+        let mut trainer = Trainer::new(&model, adapter.clone(), train_config(10))?;
+        trainer.train_step(&examples())?;
+        trainer.train_step(&examples())?;
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        trainer.checkpoint(dir.path())?;
+        let saved = flat(&adapter.params())?;
+        trainer.train_step(&examples())?;
+        assert_eq!(trainer.step_count(), 3);
+        trainer.resume(dir.path())?;
+        assert_eq!(trainer.step_count(), 2);
+        assert_eq!(saved, flat(&adapter.params())?);
+        Ok(())
+    }
+
+    /// Adapter gradients with the base computing in BF16 against F32, factors F32 in both.
+    #[test]
+    fn bf16_compute_gradients_track_f32() -> Result<()> {
+        use crate::models::zen7_lora::Training;
+        use crate::models::zen7_train::Trainer;
+        let dev = Device::Cpu;
+        let mut grads = Vec::new();
+        for dtype in [DType::F32, DType::BF16] {
+            let train = Training::new(
+                lora_spec(0..=3),
+                tiny_config().text().num_experts,
+                dev.clone(),
+            );
+            let (model, _, _dir) = train.load(|| tiny_model(&dev, dtype))?;
+            let adapter = train.adapter();
+            seed_adapter(&adapter, &dev)?;
+            let trainer = Trainer::new(&model, adapter, train_config(10))?;
+            let (loss, g) = trainer.accumulate(&examples())?;
+            let flat: Vec<Vec<f32>> = g
+                .iter()
+                .map(|t| t.flatten_all()?.to_vec1::<f32>())
+                .collect::<Result<_>>()?;
+            grads.push((loss, flat));
+        }
+        let (l32, g32) = &grads[0];
+        let (l16, g16) = &grads[1];
+        assert!((l32 - l16).abs() < 0.05 * l32.abs(), "loss {l32} vs {l16}");
+        let mut worst = 1f64;
+        let mut sum = 0f64;
+        for (a, b) in g32.iter().zip(g16) {
+            let dot: f64 = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| (*x as f64) * (*y as f64))
+                .sum();
+            let na: f64 = a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+            let c = dot / (na * nb);
+            worst = worst.min(c);
+            sum += c;
+        }
+        let mean = sum / g32.len() as f64;
+        eprintln!("BF16 cosine worst {worst:.4} mean {mean:.4} loss {l32} vs {l16}");
+        assert!(worst > 0.9 && mean > 0.97, "worst {worst} mean {mean}");
+        Ok(())
+    }
+
+    /// The merged BF16 shards hold, for every adapted weight, the engine's own dequantized base
+    /// plus the adapter's delta (to BF16 rounding), no scale tensors of a dequantized weight, and
+    /// every unadapted tensor of its own dtype unchanged. The adapter is the one read back from disk.
+    #[test]
+    fn merged_checkpoint_holds_base_plus_adapter() -> Result<()> {
+        use crate::models::zen6::PREFIX;
+        use crate::models::zen7_lora::{merged_delta, Adapter, Training};
+        use crate::models::zen7_merge::{merge_out, Experts};
+        let dev = Device::Cpu;
+        let train = Training::new(
+            lora_spec(0..=3),
+            tiny_config().text().num_experts,
+            dev.clone(),
+        )
+        .exact();
+        let (_model, _, src) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+        seed_adapter(&adapter, &dev)?;
+        let saved = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        adapter.save(saved.path(), "tiny")?;
+        let reloaded = Adapter::load(saved.path(), &dev)?;
+        let bases = train.bases();
+        let files = weights_in(src.path());
+
+        let out = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let report = merge_out(src.path(), &files, &reloaded, out.path(), Experts::Bf16)?;
+        assert!(
+            report.unmatched.is_empty(),
+            "unmatched {:?}",
+            report.unmatched
+        );
+        let mut merged = std::collections::HashMap::new();
+        for f in weights_in(out.path()) {
+            merged.extend(hanzo_ml::safetensors::load(&f, &dev)?);
+        }
+        let mut source = std::collections::HashMap::new();
+        for f in &files {
+            source.extend(hanzo_ml::safetensors::load(f, &dev)?);
+        }
+        assert!(!merged.keys().any(|n| n.ends_with(".weight_scale_inv")
+            || n.ends_with(".weight_scale_2")
+            || n.ends_with(".input_scale")));
+        let expected: usize = reloaded
+            .modules
+            .values()
+            .map(|f| f.experts().unwrap_or(1))
+            .sum();
+        assert_eq!(report.merged, expected);
+
+        let scale = reloaded.spec.scale();
+        let mut worst = 0f32;
+        let mut adapted = std::collections::HashSet::new();
+        for (key, f) in &reloaded.modules {
+            let base = &bases[key];
+            let delta = merged_delta(f, scale)?;
+            let (layer, rest) = key
+                .strip_prefix("layers.")
+                .unwrap()
+                .split_once('.')
+                .unwrap();
+            let pairs: Vec<(String, Tensor)> = match f.experts() {
+                None => vec![(
+                    format!("{PREFIX}layers.{layer}.{rest}.weight"),
+                    (base + &delta)?,
+                )],
+                Some(e) => {
+                    let proj = rest.rsplit('.').next().unwrap();
+                    (0..e)
+                        .map(|i| {
+                            Ok((
+                                format!("{PREFIX}layers.{layer}.mlp.experts.{i}.{proj}.weight"),
+                                (base.get(i)? + delta.get(i)?)?,
+                            ))
+                        })
+                        .collect::<Result<_>>()?
+                }
+            };
+            for (name, want) in pairs {
+                assert_eq!(merged[&name].dtype(), DType::BF16);
+                let got = merged[&name].to_dtype(DType::F32)?;
+                let rms = want.sqr()?.mean_all()?.sqrt()?.to_scalar::<f32>()?;
+                // BF16 rounds to nearest: each element is within 2^-8 of itself; anything beyond is error.
+                let excess = ((&got - &want)?.abs()? - want.abs()?.affine(1.0 / 256.0, 0.0)?)?;
+                worst = worst.max(excess.max_all()?.to_scalar::<f32>()? / rms);
+                adapted.insert(name);
+            }
+        }
+        eprintln!("MERGE worst {worst:e} of rms");
+        assert!(
+            worst < 1e-2,
+            "merged weight differs by {worst:e} of its rms"
+        );
+
+        let mut identical = 0;
+        for (name, t) in &source {
+            let Some(m) = merged.get(name) else { continue };
+            if adapted.contains(name) || m.dtype() != t.dtype() || m.dims() != t.dims() {
+                continue;
+            }
+            let (a, b) = (
+                m.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+                t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+            );
+            assert!(a == b, "{name} changed");
+            identical += 1;
+        }
+        assert!(identical > 0);
+
+        // Re-quantized experts: NVFP4 again, within quantization error of the BF16 merge.
+        let q = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let report = merge_out(src.path(), &files, &reloaded, q.path(), Experts::Nvfp4)?;
+        assert_eq!(report.requantized, 4 * 8 * 3);
+        let mut requant = std::collections::HashMap::new();
+        for f in weights_in(q.path()) {
+            requant.extend(hanzo_ml::safetensors::load(&f, &dev)?);
+        }
+        let mut worst_q = 0f32;
+        for (name, bf16) in &merged {
+            if !name.contains(".experts.") || !name.ends_with(".weight") {
+                continue;
+            }
+            let p = name.strip_suffix(".weight").unwrap();
+            assert_eq!(requant[name].dtype(), DType::U8, "{name}");
+            assert!(requant.contains_key(&format!("{p}.input_scale")));
+            let back = hanzo_quant::nvfp4::ops::nvfp4_dequantize(
+                &requant[name],
+                &requant[&format!("{p}.weight_scale")],
+                Some(&requant[&format!("{p}.weight_scale_2")]),
+                DType::F32,
+            )?;
+            let want = bf16.to_dtype(DType::F32)?;
+            let rms = want.sqr()?.mean_all()?.sqrt()?.to_scalar::<f32>()?;
+            let err = (back - &want)?
+                .sqr()?
+                .mean_all()?
+                .sqrt()?
+                .to_scalar::<f32>()?;
+            worst_q = worst_q.max(err / rms);
+            if name.contains(".gate_proj.") {
+                let up = name.replace(".gate_proj.", ".up_proj.");
+                let (g, u) = (
+                    requant[&format!("{p}.weight_scale_2")].to_scalar::<f32>()?,
+                    requant[&format!("{}.weight_scale_2", up.strip_suffix(".weight").unwrap())]
+                        .to_scalar::<f32>()?,
+                );
+                assert_eq!(g, u, "{name} and its up projection share a global scale");
+            }
+        }
+        eprintln!("REQUANT worst rms error {worst_q:e}");
+        assert!(worst_q < 0.15, "requantized experts off by {worst_q}");
+        Ok(())
+    }
+
+    fn weights_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut v: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// A delta-net block inside the model has the gradient it has alone: the state pool takes the
+    /// final state in place, and must not rewrite the initial state the backward pass reads.
+    #[test]
+    fn pooled_delta_net_gradient_equals_the_block_alone() -> Result<()> {
+        let dev = Device::Cpu;
+        let (model, _dir) = frozen_model(&dev)?;
+        let ids = Tensor::new(&[1u32, 5, 9, 3, 7, 2, 11], &dev)?.unsqueeze(0)?;
+        let (taps, _) = model.forward_taps(&ids)?;
+        let head = taps.head.as_ref().expect("a head tap");
+        let r = seeded(head.dims(), 1.0, 7, &dev)?;
+        let grads = probe_loss(head, &r)?.backward()?;
+        let LayerImpl::LinearAttention(gdn) = &model.layers[0].mix else {
+            hanzo_ml::bail!("layer 0 is not a delta-net");
+        };
+        let (input, _, in_probe, out_probe) = &taps.blocks[0];
+        let cotangent = grads.get(out_probe.as_tensor()).expect("output gradient");
+        let u = hanzo_ml::Var::from_tensor(&input.detach())?;
+        let out = gdn.forward(u.as_tensor(), &mut gdn.fresh_cache(&dev)?)?;
+        let alone = probe_loss(&out, &cotangent.to_dtype(DType::F64)?)?.backward()?;
+        let alone = alone.get(u.as_tensor()).expect("block gradient");
+        let inside = grads.get(in_probe.as_tensor()).expect("input gradient");
+        let rms = inside.sqr()?.mean_all()?.sqrt()?.to_scalar::<f32>()?;
+        let worst = (alone - inside)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            worst / rms < 1e-4,
+            "gradient differs by {:e} of its rms",
+            worst / rms
+        );
+        Ok(())
+    }
+
+    /// Every layer's output and gradient, the head, the logits and each adapter gradient against the
+    /// reference decoder in float64 (scripts/zen7_oracle), over the same checkpoint.
+    #[test]
+    #[ignore = "runs the pinned reference through uv"]
+    fn parity_with_the_reference_decoder() -> Result<()> {
+        use crate::models::zen7_lora::{LoraSpec, Training};
+        use std::collections::HashMap;
+        let dev = Device::Cpu;
+        let spec = LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers: 0..=3,
+            attention: true,
+            shared: true,
+            routed: true,
+        };
+        let scale = spec.scale();
+        let train = Training::new(spec, tiny_config().text().num_experts, dev.clone()).exact();
+        let (model, _, ckpt) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+        seed_adapter(&adapter, &dev)?;
+        let ids = Tensor::new(&[1i64, 5, 9, 3, 7, 2, 11], &dev)?.unsqueeze(0)?;
+        let (taps, logits) = model.forward_taps(&ids.to_dtype(DType::U32)?)?;
+        let head = taps.head.as_ref().expect("a head tap");
+        let r = seeded(head.dims(), 1.0, 7, &dev)?;
+        let loss = probe_loss(head, &r)?;
+        let grads = loss.backward()?;
+        let grad = |t: &Tensor| -> Result<Tensor> {
+            grads.get(t).cloned().ok_or_else(|| {
+                hanzo_ml::Error::msg(format!(
+                    "{:?} {:?} (tracked {}) has no gradient",
+                    t.dims(),
+                    t.dtype(),
+                    t.track_op()
+                ))
+            })
+        };
+        let mut dump: HashMap<String, Tensor> = HashMap::new();
+        // The first delta-net block alone: input, probe, output and the gradient to the input.
+        if let LayerImpl::LinearAttention(gdn) = &model.layers[0].mix {
+            let u = hanzo_ml::Var::from_tensor(&taps.blocks[0].0.detach())?;
+            let mut cache = gdn.fresh_cache(&dev)?;
+            let out = gdn.forward(u.as_tensor(), &mut cache)?;
+            let probe = seeded(out.dims(), 1.0, 11, &dev)?;
+            let g = probe_loss(&out, &probe)?.backward()?;
+            dump.insert("gdn.in".into(), u.as_tensor().clone());
+            dump.insert("gdn.r".into(), probe.to_dtype(DType::F32)?);
+            dump.insert("gdn.out".into(), out.clone());
+            dump.insert(
+                "gdn.grad".into(),
+                g.get(u.as_tensor()).expect("gdn grad").clone(),
+            );
+        }
+        dump.insert("ids".into(), ids);
+        dump.insert("h".into(), head.clone());
+        dump.insert("logits".into(), logits);
+        dump.insert("r".into(), r.to_dtype(DType::F32)?);
+        for (i, (out, probe)) in taps.layers.iter().enumerate() {
+            dump.insert(format!("layer.{i}.out"), out.clone());
+            dump.insert(format!("layer.{i}.grad"), grad(probe.as_tensor())?);
+        }
+        for (i, t) in taps.mids.iter().enumerate() {
+            dump.insert(format!("layer.{i}.mid"), t.clone());
+        }
+        for (i, (u, r, probe, out_probe)) in taps.blocks.iter().enumerate() {
+            dump.insert(format!("layer.{i}.block_in"), u.clone());
+            dump.insert(format!("layer.{i}.block_out"), r.clone());
+            dump.insert(format!("layer.{i}.block_grad"), grad(probe.as_tensor())?);
+            dump.insert(
+                format!("layer.{i}.block_out_grad"),
+                grad(out_probe.as_tensor())?,
+            );
+        }
+        for (key, f) in &adapter.modules {
+            dump.insert(format!("adapter.{key}.a"), f.a.as_tensor().clone());
+            dump.insert(format!("adapter.{key}.b"), f.b.as_tensor().clone());
+            dump.insert(format!("adapter.{key}.ga"), grad(f.a.as_tensor())?);
+            dump.insert(format!("adapter.{key}.gb"), grad(f.b.as_tensor())?);
+        }
+        for (key, w) in train.bases() {
+            dump.insert(format!("base.{key}"), w);
+        }
+        let out = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        hanzo_ml::safetensors::save(&dump, out.path().join("engine.safetensors"))?;
+        let meta = serde_json::json!({
+            "config": serde_json::to_value(&tiny_config().text_config).map_err(hanzo_ml::Error::wrap)?,
+            "scale": scale,
+            "modules": adapter.modules.keys().collect::<Vec<_>>(),
+        });
+        std::fs::write(out.path().join("spec.json"), meta.to_string())
+            .map_err(hanzo_ml::Error::msg)?;
+        let oracle = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join("scripts/zen7_oracle");
+        let run = std::process::Command::new("uv")
+            .arg("run")
+            .arg("--project")
+            .arg(&oracle)
+            .arg("python")
+            .arg(oracle.join("parity.py"))
+            .arg(ckpt.path())
+            .arg(out.path())
+            .output()
+            .map_err(hanzo_ml::Error::msg)?;
+        eprintln!("{}", String::from_utf8_lossy(&run.stdout));
+        eprintln!("{}", String::from_utf8_lossy(&run.stderr));
+        assert!(
+            run.status.success(),
+            "the reference disagrees with the engine"
+        );
         Ok(())
     }
 
@@ -3781,7 +5087,10 @@ pub(crate) mod tests {
         // yields the same logits.
         for legacy in crate::legacy::spellings::ARCHITECTURES {
             let legacy_logits = run_variant(legacy, false)?;
-            assert_eq!(modelopt_logits, legacy_logits, "{legacy} must load identically");
+            assert_eq!(
+                modelopt_logits, legacy_logits,
+                "{legacy} must load identically"
+            );
         }
         assert!(modelopt_logits.iter().all(|v| v.is_finite()));
         assert!(ct_logits.iter().all(|v| v.is_finite()));
@@ -4104,6 +5413,8 @@ pub(crate) mod tests {
                     side: layers,
                     index: None,
                     capture_attn_in: None,
+                    tap_mid: None,
+                    tap_block: None,
                     overlay_selection: None,
                     router_bias: None,
                     adapters: &[],
