@@ -258,6 +258,7 @@ mod gguf_decode_graph_eligibility_tests {
 }
 
 pub struct GGUFPipeline {
+    artifacts: crate::receipt::ModelArtifacts,
     model: Model,
     tokenizer: Arc<Tokenizer>,
     no_kv_cache: bool,
@@ -1271,6 +1272,7 @@ impl Loader for GGUFLoader {
         );
         admission_lease.commit();
         Ok(Arc::new(Mutex::new(GGUFPipeline {
+            artifacts: crate::receipt::ModelArtifacts::from_paths(paths.as_ref()),
             model,
             tokenizer: tokenizer.into(),
             no_kv_cache: self.no_kv_cache,
@@ -2762,6 +2764,9 @@ impl GGUFPipeline {
 
 #[async_trait::async_trait]
 impl Pipeline for GGUFPipeline {
+    fn artifacts(&self) -> Option<crate::receipt::ModelArtifacts> {
+        Some(self.artifacts.clone())
+    }
     fn pipeline_parallel_worker(&self) -> Result<(), hanzo_ml::Error> {
         loop {
             let cont = match self.model {

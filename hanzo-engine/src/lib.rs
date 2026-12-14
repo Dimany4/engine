@@ -151,6 +151,7 @@ pub mod precompile_bridge;
 mod prefix_cacher;
 pub mod reasoning_parsers;
 pub mod remote_fetch;
+pub mod receipt;
 mod request;
 mod response;
 mod sampler;
@@ -488,6 +489,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Clone)]
 pub struct Config {
     pub kind: ModelKind,
+    pub artifacts: Option<receipt::ModelArtifacts>,
     pub device: Device,
     pub category: ModelCategory,
     pub modalities: Modalities,
@@ -883,6 +885,7 @@ impl Hanzo {
         let generation_defaults = pipeline_guard.generation_defaults();
         let encoder_cache_counters = pipeline_guard.encoder_cache_counters();
         let drafter = pipeline_guard.drafter();
+        let artifacts = pipeline_guard.artifacts();
         let indexer_budget = pipeline_guard.indexer_budget();
         let chat_template = pipeline_guard.get_chat_template();
         let vocab_size = pipeline_guard
@@ -906,6 +909,7 @@ impl Hanzo {
 
         let hanzo_config = Config {
             kind,
+            artifacts,
             device,
             category: category.clone(),
             modalities,

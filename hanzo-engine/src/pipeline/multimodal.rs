@@ -76,6 +76,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, trace, warn};
 
 pub struct MultimodalPipeline {
+    artifacts: crate::receipt::ModelArtifacts,
     model: Box<dyn MultimodalModel + Send + Sync>,
     tokenizer: Arc<Tokenizer>,
     chat_template: Arc<ChatTemplate>,
@@ -966,6 +967,7 @@ impl Loader for MultimodalLoader {
         let sliding_window = model.config().sliding_window;
         admission_lease.commit();
         Ok(Arc::new(Mutex::new(MultimodalPipeline {
+            artifacts: crate::receipt::ModelArtifacts::from_paths(paths.as_ref()),
             model,
             tokenizer: tokenizer.into(),
             chat_template: Arc::new(chat_template),
@@ -1359,6 +1361,9 @@ impl MultimodalPipeline {
 
 #[async_trait::async_trait]
 impl Pipeline for MultimodalPipeline {
+    fn artifacts(&self) -> Option<crate::receipt::ModelArtifacts> {
+        Some(self.artifacts.clone())
+    }
     fn forward_inputs(
         &mut self,
         inputs: Box<dyn Any>,

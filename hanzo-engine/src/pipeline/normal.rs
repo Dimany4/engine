@@ -84,6 +84,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, trace, warn};
 
 pub struct NormalPipeline {
+    artifacts: crate::receipt::ModelArtifacts,
     model: Box<dyn NormalModel + Send + Sync>,
     tokenizer: Arc<Tokenizer>,
     no_kv_cache: bool,
@@ -1132,6 +1133,7 @@ impl Loader for NormalLoader {
         let sliding_window = model.config().sliding_window;
         admission_lease.commit();
         Ok(Arc::new(Mutex::new(NormalPipeline {
+            artifacts: crate::receipt::ModelArtifacts::from_paths(paths.as_ref()),
             model,
             tokenizer: tokenizer.into(),
             no_kv_cache: self.no_kv_cache,
@@ -1698,6 +1700,9 @@ impl NormalPipeline {
 
 #[async_trait::async_trait]
 impl Pipeline for NormalPipeline {
+    fn artifacts(&self) -> Option<crate::receipt::ModelArtifacts> {
+        Some(self.artifacts.clone())
+    }
     fn recurrence(&self) -> Option<crate::recurrence::Limits> {
         self.model.recurrence()
     }

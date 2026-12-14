@@ -1176,6 +1176,11 @@ pub trait Pipeline:
         false
     }
 
+    /// The files this pipeline was loaded from, when it knows them.
+    fn artifacts(&self) -> Option<crate::receipt::ModelArtifacts> {
+        None
+    }
+
     /// The speculative proposer attached at load, as it was logged.
     fn drafter(&self) -> Option<crate::speculative::SpeculativeAttachInfo> {
         None

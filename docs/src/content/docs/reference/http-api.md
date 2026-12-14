@@ -257,6 +257,33 @@ Query a model's current status.
 { "model_id": "qwen" }
 ```
 
+### `POST /v1/models/verify`
+
+Runs a bundled suite on a loaded model and returns a verification receipt. The engine runs every
+item sequentially at temperature 0 through the chat completions path and measures from its own usage.
+Any failed item fails the request; there is no partial receipt.
+
+```json
+{"model": "<id>", "suite": "quick-perf", "max_tokens": 128, "include_outputs": false}
+```
+
+Suites: `quick-perf` (one item, ungraded). An unknown suite, or one with no bundled items, is a 422.
+Graders are `none` (`correct` is null), `exact` (trimmed, whitespace-collapsed, lowercase equality)
+and `regex` (full match); empty output is never correct.
+
+The receipt (`schema: hanzo.verification-receipt/1`) holds engine version and revision, the model
+(`weights_sha256` over the loaded weight files' bytes, `weights_scheme` `file` or `sharded-manifest`,
+`tokenizer_sha256`, `context_length`), the suite (`dataset_sha256`, `harness_sha256`,
+`items_total`, `items_executed`), sampling, per-item metrics, `started_at`/`ended_at`, and
+`receipt_sha256`. Times are integer microseconds. A value the engine did not measure, or cannot
+locate (weights of a remote or unknown artifact, GGUF's embedded tokenizer, quantization), is null,
+never estimated. The engine counts prompt and decode time in milliseconds; `prefill_us` is the
+prompt step and `ttft_us` equals it (the first token is sampled at its end; scheduler queue wait is
+not included). `total_us` is the wall clock around the whole item.
+
+`receipt_sha256` is SHA-256 over the canonical JSON of the receipt without `receipt_sha256` and
+without `items[].output` (keys sorted recursively, compact separators, UTF-8, integers only).
+
 ### `POST /v1/models/tune`
 
 Launch a tune run.

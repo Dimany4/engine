@@ -264,6 +264,7 @@ pub mod training;
 pub mod tryon_generation;
 pub mod types;
 pub mod util;
+pub mod verify;
 pub mod video;
 pub mod video_generation;
 pub mod worlds;

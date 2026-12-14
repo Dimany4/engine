@@ -41,8 +41,8 @@ use crate::{
         SYSTEM_INFO_ROUTE, THREED_CONTENT_ROUTE, THREED_GENERATION_ROUTE, THREED_JOB_ROUTE,
         TRAINING_CLIENTS_ROUTE, TRAINING_CLIENT_ROUTE, TRAINING_FORWARD_BACKWARD_ROUTE,
         TRAINING_OPTIM_STEP_ROUTE, TRAINING_SAMPLE_ROUTE, TRAINING_SAVE_WEIGHTS_ROUTE,
-        TRYON_GENERATION_ROUTE, TUNE_MODEL_ROUTE, UNLOAD_MODEL_ROUTE, VIDEO_CONTENT_ROUTE,
-        VIDEO_GENERATION_ROUTE, VIDEO_JOB_ROUTE, WORLDS_INFERENCE_ROUTE,
+        TRYON_GENERATION_ROUTE, TUNE_MODEL_ROUTE, UNLOAD_MODEL_ROUTE, VERIFY_MODEL_ROUTE,
+        VIDEO_CONTENT_ROUTE, VIDEO_GENERATION_ROUTE, VIDEO_JOB_ROUTE, WORLDS_INFERENCE_ROUTE,
     },
     speech_generation::speech_generation,
     threed_generation::{create_3d, get_3d, get_3d_content},
@@ -352,6 +352,7 @@ fn init_router(
         .route(UNLOAD_MODEL_ROUTE.path, post(unload_model))
         .route(RELOAD_MODEL_ROUTE.path, post(reload_model))
         .route(MODEL_STATUS_ROUTE.path, post(get_model_status))
+        .route(VERIFY_MODEL_ROUTE.path, post(crate::verify::verify_model))
         .route(TUNE_MODEL_ROUTE.path, post(tune_model))
         .route(SYSTEM_INFO_ROUTE.path, get(system_info))
         .route(SYSTEM_DOCTOR_ROUTE.path, post(system_doctor))
