@@ -669,6 +669,7 @@ fn build_bank_from_facts(
     include_low_rank: bool,
     contextual_gate: bool,
     facts: &[CompiledFact],
+    peer_facts: &[CompiledFact],
     generic_preserve_keys: &[Vec<f64>],
     tok_sha256: &str,
     ple_fp: &str,
@@ -678,22 +679,70 @@ fn build_bank_from_facts(
     let trigram_dim_start = trigram_head_start * head_width;
 
     let gate = if contextual_gate && !facts.is_empty() {
-        // Compute unit-L2 mean Layer-0 hidden state across facts in this domain bank so
-        // `MoDEGate::Contextual::evaluate` computes exact cosine similarity + bias.
-        let mut mean_h = vec![0.0f32; hidden];
-        for f in facts {
-            for j in 0..hidden.min(f.h0_mean.len()) {
-                mean_h[j] += f.h0_mean[j] / (facts.len() as f32);
+        // Compute a discriminative unit-L2 Layer-0 hidden-state router key (`mu_in - mu_out` when
+        // peer domain banks exist, else `mu_in`) and calibrate `(temperature, bias)` around the
+        // in-domain vs out-of-domain cosine midpoint so `MoDEGate::Contextual::evaluate` separates
+        // domain banks instead of saturating to 1.0 on every prompt.
+        let unit_vec = |v: &[f32]| -> Vec<f32> {
+            let mut out = vec![0.0f32; hidden];
+            let d = hidden.min(v.len());
+            let sq: f32 = v[..d].iter().map(|&x| x * x).sum();
+            let norm = (sq + 1e-12).sqrt();
+            for j in 0..d {
+                out[j] = v[j] / norm;
+            }
+            out
+        };
+        let dot_f32 = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+        };
+
+        let in_vecs: Vec<Vec<f32>> = facts.iter().map(|f| unit_vec(&f.h0_mean)).collect();
+        let mut mu_in = vec![0.0f32; hidden];
+        for v in &in_vecs {
+            for j in 0..hidden {
+                mu_in[j] += v[j] / (in_vecs.len() as f32);
             }
         }
-        let norm = (mean_h.iter().map(|&x| x * x).sum::<f32>() + 1e-12).sqrt();
-        for x in &mut mean_h {
-            *x /= norm;
-        }
+
+        let (router_key, temperature, bias) = if !peer_facts.is_empty() {
+            let out_vecs: Vec<Vec<f32>> = peer_facts.iter().map(|f| unit_vec(&f.h0_mean)).collect();
+            let mut mu_out = vec![0.0f32; hidden];
+            for v in &out_vecs {
+                for j in 0..hidden {
+                    mu_out[j] += v[j] / (out_vecs.len() as f32);
+                }
+            }
+            let diff: Vec<f32> = (0..hidden).map(|j| mu_in[j] - mu_out[j]).collect();
+            let diff_norm = (diff.iter().map(|&x| x * x).sum::<f32>() + 1e-12).sqrt();
+            let r_key: Vec<f32> = if diff_norm > 1e-4 {
+                diff.into_iter().map(|x| x / diff_norm).collect()
+            } else {
+                unit_vec(&mu_in)
+            };
+            let c_in = in_vecs.iter().map(|v| dot_f32(v, &r_key)).sum::<f32>()
+                / (in_vecs.len() as f32);
+            let c_out = out_vecs.iter().map(|v| dot_f32(v, &r_key)).sum::<f32>()
+                / (out_vecs.len() as f32);
+            let margin = (c_in - c_out).max(0.02);
+            let mid = 0.5 * (c_in + c_out);
+            // Target logit ≈ +3.0 (σ ≈ 0.953) at c_in and -3.0 (σ ≈ 0.047) at c_out.
+            let temp = (margin / 6.0).clamp(0.005, 0.25);
+            let b = -mid / temp;
+            (r_key, temp, b)
+        } else {
+            let r_key = unit_vec(&mu_in);
+            let c_in = in_vecs.iter().map(|v| dot_f32(v, &r_key)).sum::<f32>()
+                / (in_vecs.len() as f32);
+            let mid = 0.5 * c_in;
+            let temp = 0.1f32;
+            let b = -mid / temp;
+            (r_key, temp, b)
+        };
         MoDEGate::Contextual {
-            router_key: mean_h,
-            temperature: 0.05,
-            bias: 2.0,
+            router_key,
+            temperature,
+            bias,
             gain: 1.0,
         }
     } else {
@@ -1675,6 +1724,7 @@ fn main() -> Result<()> {
             }
         };
         if best_min_m < 3.0 && args.refine_steps > 0 {
+            let (mut b_obj, mut b_min) = eval_v_total(&best_v, true)?;
             let mut cur_v = best_v.clone();
             let mut m_full = vec![0.0f64; hidden];
             let mut v_full = vec![0.0f64; hidden];
@@ -1682,7 +1732,7 @@ fn main() -> Result<()> {
             let lr_full = 0.18f64;
             let k_pairs_full = 4usize;
             for step in 1..=args.refine_steps {
-                if best_min_m >= 3.5 {
+                if b_min >= 3.5 {
                     break;
                 }
                 let mut g_est = vec![0.0f64; hidden];
@@ -1698,16 +1748,16 @@ fn main() -> Result<()> {
                         .zip(&z)
                         .map(|(&c, &zi)| c - sigma_full * zi)
                         .collect();
-                    let (fp, mp) = eval_v_total(&v_plus, false)?;
-                    let (fm, mm) = eval_v_total(&v_minus, false)?;
-                    if mp > best_min_m || (mp == best_min_m && fp > best_obj) {
-                        best_obj = fp;
-                        best_min_m = mp;
+                    let (fp, mp) = eval_v_total(&v_plus, true)?;
+                    let (fm, mm) = eval_v_total(&v_minus, true)?;
+                    if mp > b_min || (mp == b_min && fp > b_obj) {
+                        b_obj = fp;
+                        b_min = mp;
                         best_v = v_plus;
                     }
-                    if mm > best_min_m || (mm == best_min_m && fm > best_obj) {
-                        best_obj = fm;
-                        best_min_m = mm;
+                    if mm > b_min || (mm == b_min && fm > b_obj) {
+                        b_obj = fm;
+                        b_min = mm;
                         best_v = v_minus;
                     }
                     let diff = f64::from(fp - fm) / (2.0 * sigma_full * (k_pairs_full as f64));
@@ -1724,13 +1774,16 @@ fn main() -> Result<()> {
                     v_full[j] = b2 * v_full[j] + (1.0 - b2) * g_est[j] * g_est[j];
                     cur_v[j] += lr_full * (m_full[j] / bc1) / ((v_full[j] / bc2).sqrt() + 1e-8);
                 }
-                let (fc, mc) = eval_v_total(&cur_v, false)?;
-                if mc > best_min_m || (mc == best_min_m && fc > best_obj) {
-                    best_obj = fc;
-                    best_min_m = mc;
+                let (fc, mc) = eval_v_total(&cur_v, true)?;
+                if mc > b_min || (mc == b_min && fc > b_obj) {
+                    b_obj = fc;
+                    b_min = mc;
                     best_v = cur_v.clone();
                 }
             }
+            best_obj = b_obj;
+            best_min_m = b_min;
+            let _ = best_obj;
         }
         // Final multi-prompt check for reporting honesty across all training prompts.
         let (_, final_all_min_m) = eval_v_total(&best_v, true)?;
@@ -1861,11 +1914,28 @@ fn main() -> Result<()> {
         }
         let mut banks = Vec::new();
         let mut total_collisions = 0usize;
-        for ((ns, dom), group_facts) in grouped {
+        for ((ns, dom), group_facts) in &grouped {
             let bank_id = format!("zen7-{dom}");
+            // Cross-bank null-space orthogonalization: project out every peer domain bank's edited
+            // cue keys so simultaneously mounted multi-bank MoDE overlays do not interfere with
+            // one another's low-rank value projections.
+            let mut bank_preserve_keys = preserve_keys.clone();
+            let mut peer_facts: Vec<CompiledFact> = Vec::new();
+            if per_domain {
+                for ((other_ns, other_dom), other_facts) in &grouped {
+                    if other_ns != ns || other_dom != dom {
+                        for of in other_facts {
+                            bank_preserve_keys.push(of.e_edited.clone());
+                            if other_ns == ns {
+                                peer_facts.push(of.clone());
+                            }
+                        }
+                    }
+                }
+            }
             let (bank, col) = build_bank_from_facts(
                 &bank_id,
-                &ns,
+                ns,
                 head_width,
                 num_heads,
                 embed_dim,
@@ -1873,8 +1943,9 @@ fn main() -> Result<()> {
                 include_rows,
                 include_lr,
                 contextual,
-                &group_facts,
-                &preserve_keys,
+                group_facts,
+                &peer_facts,
+                &bank_preserve_keys,
                 &tok_sha256,
                 &ple_fp,
                 &corpus.corpus_sha256,
@@ -2183,6 +2254,7 @@ fn main() -> Result<()> {
         true,
         false,
         &v2_compiled,
+        &[],
         &preserve_keys,
         &tok_sha256,
         &ple_fp,
@@ -2229,6 +2301,7 @@ fn main() -> Result<()> {
         true,
         false,
         &del_compiled,
+        &[],
         &preserve_keys,
         &tok_sha256,
         &ple_fp,
