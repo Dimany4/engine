@@ -1199,6 +1199,12 @@ pub trait Pipeline:
         Ok(None)
     }
 
+    /// Return a thread-safe handle to this pipeline's live MVCC `SparseMemoryOverlay` (if any)
+    /// so `/v1/memory/banks` can inspect and atomically swap `.hmem` banks without stalling decode.
+    fn memory_overlay_handle(&self) -> Option<crate::memory::LiveMemoryOverlayHandle> {
+        None
+    }
+
     /// Registers a per-expert SwitchLinear MoE LoRA adapter (`zen7-coder`, `zen7-cyber`, ...) on
     /// this pipeline so requests targeting `spec.sku` share the resident base weights and PLE.
     fn register_switch_linear_adapter(

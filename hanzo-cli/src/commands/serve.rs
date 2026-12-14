@@ -45,6 +45,23 @@ pub async fn run_server(
     validate_agent_options(&runtime)?;
     log_agent_runtime(&runtime, server.max_tool_rounds);
 
+    if !runtime.memory_banks.is_empty() {
+        let mut combined: Vec<String> = std::env::var("HANZO_MEMORY_BANKS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        for p in &runtime.memory_banks {
+            let s = p.to_string_lossy().trim().to_string();
+            if !s.is_empty() && !combined.contains(&s) {
+                combined.push(s);
+            }
+        }
+        std::env::set_var("HANZO_MEMORY_BANKS", combined.join(","));
+    }
+
     // Convert our clean args to ModelSelected for the existing loader infrastructure
     let matformer = runtime.matformer_selection();
     let original_model_id = model_id_of(&model_type).to_string();

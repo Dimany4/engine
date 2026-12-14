@@ -1004,6 +1004,11 @@ pub struct RuntimeOptions {
     #[serde(default)]
     pub lsa_top_p: Option<usize>,
 
+    /// Programmable Zen 7 `.hmem` memory bank(s) to mount at startup (repeatable; merges with `HANZO_MEMORY_BANKS`).
+    #[arg(long = "memory-bank", value_name = "PATH")]
+    #[serde(default)]
+    pub memory_banks: Vec<PathBuf>,
+
     /// Path to an MCP client configuration JSON. Also reads `MCP_CONFIG_PATH` if unset.
     #[arg(long)]
     #[serde(default)]
@@ -1411,6 +1416,7 @@ impl Default for RuntimeOptions {
             lsa_min_seq_len: None,
             lsa_top_k: None,
             lsa_top_p: None,
+            memory_banks: Vec::new(),
             mcp_config: None,
             agent: false,
             enable_search: false,

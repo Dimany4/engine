@@ -244,6 +244,7 @@ pub mod files;
 pub mod handler_core;
 mod handlers;
 pub mod image_generation;
+pub mod memory_banks;
 pub mod model_registry;
 pub mod music_generation;
 pub mod observe;

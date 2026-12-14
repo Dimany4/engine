@@ -35,7 +35,9 @@ use crate::{
         ANTHROPIC_MESSAGES_ROUTE, AUDIO_TRANSCRIPTION_ROUTE, CACHE_ROUTE, CANCEL_RESPONSE_ROUTE,
         CHAT_COMPLETIONS_ROUTE, COMPLETIONS_ROUTE, EMBEDDINGS_ROUTE, FILES_ROUTE,
         FILE_CONTENT_ROUTE, FILE_ROUTE, HEALTH_ROUTE, IMAGE_GENERATION_ROUTE, LIPSYNC_ROUTE,
-        LSA_CONFIG_ROUTE, METRICS_ROUTE, MODELS_ROUTE, MODEL_STATUS_ROUTE, MUSIC_GENERATION_ROUTE,
+        LSA_CONFIG_ROUTE, MEMORY_BANKS_MOUNT_ROUTE, MEMORY_BANKS_ROLLBACK_ROUTE,
+        MEMORY_BANKS_ROUTE, MEMORY_BANKS_UNMOUNT_ROUTE, METRICS_ROUTE, MODELS_ROUTE,
+        MODEL_STATUS_ROUTE, MUSIC_GENERATION_ROUTE,
         RELOAD_MODEL_ROUTE, RESPONSES_ROUTE, RESPONSE_ROUTE, RE_ISQ_ROUTE, ROOT_ROUTE, ROUTE_ROUTE,
         ROUTING_ROUTE, SESSION_ROUTE, SPEECH_GENERATION_ROUTE, SYSTEM_DOCTOR_ROUTE,
         SYSTEM_INFO_ROUTE, THREED_CONTENT_ROUTE, THREED_GENERATION_ROUTE, THREED_JOB_ROUTE,
@@ -360,6 +362,22 @@ fn init_router(
             get(get_lsa_config)
                 .post(set_lsa_config)
                 .delete(delete_lsa_config),
+        )
+        .route(
+            MEMORY_BANKS_ROUTE.path,
+            get(crate::memory_banks::list_memory_banks),
+        )
+        .route(
+            MEMORY_BANKS_MOUNT_ROUTE.path,
+            post(crate::memory_banks::mount_memory_bank),
+        )
+        .route(
+            MEMORY_BANKS_UNMOUNT_ROUTE.path,
+            post(crate::memory_banks::unmount_memory_bank),
+        )
+        .route(
+            MEMORY_BANKS_ROLLBACK_ROUTE.path,
+            post(crate::memory_banks::rollback_memory_banks),
         )
         .route(HEALTH_ROUTE.path, get(health))
         .route(METRICS_ROUTE.path, get(metrics))

@@ -1708,6 +1708,10 @@ impl Pipeline for NormalPipeline {
         self.model.memory_overlay_snapshot()
     }
 
+    fn memory_overlay_handle(&self) -> Option<crate::memory::LiveMemoryOverlayHandle> {
+        self.model.memory_overlay_handle()
+    }
+
     fn register_switch_linear_adapter(
         &mut self,
         spec: crate::models::zen7_adapters::SwitchLinearAdapterSpec,

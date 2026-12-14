@@ -159,6 +159,10 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
         Ok(None)
     }
+    /// Expose the thread-safe MVCC memory overlay handle for live `.hmem` mount/swap/rollback.
+    fn memory_overlay_handle(&self) -> Option<crate::memory::LiveMemoryOverlayHandle> {
+        None
+    }
 }
 
 /// Metadata for loading a model with ISQ or device mapping.

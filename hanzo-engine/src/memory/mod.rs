@@ -1764,6 +1764,215 @@ impl SparseMemoryOverlay {
     }
 }
 
+/// Sanitized metadata summary of one mounted `.hmem` bank (never leaks raw row weights or symbols).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MountedBankSummary {
+    pub bank_id: String,
+    pub namespace: String,
+    pub version: u32,
+    pub head_width: usize,
+    pub quant: RowQuant,
+    pub sparse_rows: usize,
+    pub symbol_entries: usize,
+    pub has_low_rank_delta: bool,
+    pub estimated_bytes: usize,
+    pub content_sha256: String,
+    pub provenance: BankProvenance,
+}
+
+impl MountedBankSummary {
+    pub fn from_bank(bank: &MemoryBank) -> Self {
+        Self {
+            bank_id: bank.bank_id.clone(),
+            namespace: bank.namespace.clone(),
+            version: bank.version,
+            head_width: bank.head_width,
+            quant: bank.quant,
+            sparse_rows: bank.rows.len(),
+            symbol_entries: bank.symbol_index.len(),
+            has_low_rank_delta: bank.value_proj_delta.is_some(),
+            estimated_bytes: bank.estimated_bytes(),
+            content_sha256: hex_lower_32(&bank.content_sha256()),
+            provenance: bank.provenance.clone(),
+        }
+    }
+}
+
+/// Snapshot of a loaded model's live programmable memory overlay (`GET /v1/memory/banks`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemoryBanksStatus {
+    pub model_id: String,
+    pub supported: bool,
+    pub mvcc_rev: u32,
+    pub active: bool,
+    pub head_width: usize,
+    pub ple_hash_fingerprint: String,
+    pub top_k_banks: Option<usize>,
+    pub total_sparse_rows: usize,
+    pub total_estimated_bytes: usize,
+    pub content_digest_sha256: String,
+    pub banks: Vec<MountedBankSummary>,
+}
+
+impl MemoryBanksStatus {
+    pub fn unsupported(model_id: impl Into<String>) -> Self {
+        Self {
+            model_id: model_id.into(),
+            supported: false,
+            mvcc_rev: 0,
+            active: false,
+            head_width: 0,
+            ple_hash_fingerprint: String::new(),
+            top_k_banks: None,
+            total_sparse_rows: 0,
+            total_estimated_bytes: 0,
+            content_digest_sha256: String::new(),
+            banks: Vec::new(),
+        }
+    }
+}
+
+/// Result of a live MVCC memory bank mount / hot-swap / unmount / rollback mutation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemoryBankMutationResponse {
+    pub model_id: String,
+    pub action: String,
+    pub mvcc_rev: u32,
+    pub active_banks: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bank_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bank: Option<MountedBankSummary>,
+    pub removed: bool,
+}
+
+/// Lock-free-to-acquire handle shared between a running Zen 7 pipeline and `EngineInstance` so
+/// `/v1/memory/banks` can inspect and atomically swap `.hmem` banks without stalling inference.
+#[derive(Clone)]
+pub struct LiveMemoryOverlayHandle {
+    pub overlay: Arc<SparseMemoryOverlay>,
+    pub head_width: usize,
+    pub ple_hash_fingerprint: String,
+}
+
+impl LiveMemoryOverlayHandle {
+    pub fn new(
+        overlay: Arc<SparseMemoryOverlay>,
+        head_width: usize,
+        ple_hash_fingerprint: String,
+    ) -> Self {
+        Self {
+            overlay,
+            head_width,
+            ple_hash_fingerprint,
+        }
+    }
+
+    pub fn status(&self, model_id: &str) -> Result<MemoryBanksStatus> {
+        let snap = self.overlay.snapshot()?;
+        let banks: Vec<MountedBankSummary> = snap
+            .banks
+            .iter()
+            .map(|b| MountedBankSummary::from_bank(b))
+            .collect();
+        let total_sparse_rows: usize = banks.iter().map(|b| b.sparse_rows).sum();
+        let total_estimated_bytes: usize = banks.iter().map(|b| b.estimated_bytes).sum();
+        Ok(MemoryBanksStatus {
+            model_id: model_id.to_string(),
+            supported: true,
+            mvcc_rev: snap.rev,
+            active: snap.is_active(),
+            head_width: self.head_width,
+            ple_hash_fingerprint: self.ple_hash_fingerprint.clone(),
+            top_k_banks: snap.top_k_banks,
+            total_sparse_rows,
+            total_estimated_bytes,
+            content_digest_sha256: snap.content_digest_hex(),
+            banks,
+        })
+    }
+
+    /// Load, validate compatibility (`head_width` + `ple_hash_fingerprint`), and atomically mount
+    /// or hot-swap a `.hmem` bank into the live MVCC overlay.
+    pub fn mount_hmem_path(
+        &self,
+        model_id: &str,
+        path: &Path,
+    ) -> Result<MemoryBankMutationResponse> {
+        if path.extension().and_then(|e| e.to_str()) != Some("hmem") {
+            bail!(
+                "refusing to mount non-.hmem path '{}': expected .hmem extension",
+                path.display()
+            );
+        }
+        let bank = MemoryBank::load_hmem(path)?;
+        bank.check_compatibility(self.head_width, Some(&self.ple_hash_fingerprint))?;
+        let summary = MountedBankSummary::from_bank(&bank);
+        let bank_id = bank.bank_id.clone();
+        let namespace = bank.namespace.clone();
+        let mvcc_rev = self.overlay.mount(bank)?;
+        let active_banks = self.overlay.active_count.load(Ordering::Acquire) as usize;
+        Ok(MemoryBankMutationResponse {
+            model_id: model_id.to_string(),
+            action: "mount".to_string(),
+            mvcc_rev,
+            active_banks,
+            bank_id: Some(bank_id),
+            namespace: Some(namespace),
+            bank: Some(summary),
+            removed: false,
+        })
+    }
+
+    /// Unmount a bank by `bank_id` (and optional `namespace`). Restores base behavior if last bank.
+    pub fn unmount(
+        &self,
+        model_id: &str,
+        bank_id: &str,
+        namespace: Option<&str>,
+    ) -> Result<MemoryBankMutationResponse> {
+        let maybe_rev = match namespace {
+            Some(ns) => self.overlay.unmount_in_namespace(ns, bank_id)?,
+            None => self.overlay.unmount(bank_id)?,
+        };
+        let removed = maybe_rev.is_some();
+        let mvcc_rev = maybe_rev.unwrap_or_else(|| self.overlay.rev());
+        let active_banks = self.overlay.active_count.load(Ordering::Acquire) as usize;
+        Ok(MemoryBankMutationResponse {
+            model_id: model_id.to_string(),
+            action: "unmount".to_string(),
+            mvcc_rev,
+            active_banks,
+            bank_id: Some(bank_id.to_string()),
+            namespace: namespace.map(str::to_string),
+            bank: None,
+            removed,
+        })
+    }
+
+    /// Roll back mounted banks to a retained MVCC revision (including `0` for pure immutable base).
+    pub fn rollback_to(
+        &self,
+        model_id: &str,
+        target_rev: u32,
+    ) -> Result<MemoryBankMutationResponse> {
+        let mvcc_rev = self.overlay.rollback_to(target_rev)?;
+        let active_banks = self.overlay.active_count.load(Ordering::Acquire) as usize;
+        Ok(MemoryBankMutationResponse {
+            model_id: model_id.to_string(),
+            action: "rollback".to_string(),
+            mvcc_rev,
+            active_banks,
+            bank_id: None,
+            namespace: None,
+            bank: None,
+            removed: false,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

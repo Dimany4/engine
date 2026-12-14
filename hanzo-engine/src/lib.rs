@@ -568,6 +568,8 @@ struct EngineInstance {
     session_store: Arc<std::sync::Mutex<engine::agentic_session::AgenticSessionStore>>,
     /// Shared with the engine for fetch-by-id from the SDK/HTTP layer.
     pub(crate) file_store: files::FileStore,
+    /// Shared MVCC handle to the model's programmable memory overlay (if supported, e.g. Zen 7 PLE).
+    memory_overlay: Option<memory::LiveMemoryOverlayHandle>,
 }
 
 impl Drop for EngineInstance {
@@ -888,6 +890,7 @@ impl Hanzo {
         let vocab_size = pipeline_guard
             .tokenizer()
             .map(|tokenizer| tokenizer.get_vocab_size(true));
+        let memory_overlay = pipeline_guard.memory_overlay_handle();
         drop(pipeline_guard);
         let slots = method.max_seqs();
 
@@ -1002,6 +1005,7 @@ impl Hanzo {
             logger,
             session_store,
             file_store,
+            memory_overlay,
         })
     }
 
@@ -1694,6 +1698,99 @@ impl Hanzo {
             .map_err(|_| "Failed to acquire write lock on adapter_models")?;
         adapters.insert(sku, resolved_base);
         Ok(())
+    }
+
+    fn resolve_memory_overlay_handle(
+        &self,
+        model_id: Option<&str>,
+    ) -> Result<(String, Option<memory::LiveMemoryOverlayHandle>), String> {
+        let requested = match model_id {
+            Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+            _ => self
+                .resolve_alias_or_default(None)
+                .map_err(|e| e.to_string())?,
+        };
+        // If `requested` is an adapter SKU (e.g. "zen7-coder"), resolve to its resident base model.
+        let target = {
+            let adapters = self
+                .adapter_models
+                .read()
+                .map_err(|_| "Failed to acquire read lock on adapter_models")?;
+            if let Some(base) = adapters.get(&requested) {
+                base.clone()
+            } else {
+                drop(adapters);
+                self.resolve_alias(&requested)
+                    .map_err(|e| e.to_string())?
+            }
+        };
+        let engines = self
+            .engines
+            .read()
+            .map_err(|_| "Failed to acquire read lock on engines")?;
+        let inst = engines
+            .get(&target)
+            .ok_or_else(|| format!("Model '{target}' not found"))?;
+        Ok((target, inst.memory_overlay.clone()))
+    }
+
+    /// Inspect active programmable `.hmem` memory banks and MVCC revision for a loaded model.
+    pub fn list_memory_banks(
+        &self,
+        model_id: Option<&str>,
+    ) -> Result<memory::MemoryBanksStatus, String> {
+        let (resolved, maybe_handle) = self.resolve_memory_overlay_handle(model_id)?;
+        match maybe_handle {
+            Some(h) => h.status(&resolved).map_err(|e| e.to_string()),
+            None => Ok(memory::MemoryBanksStatus::unsupported(resolved)),
+        }
+    }
+
+    /// Validate and atomically mount (or hot-swap by `(namespace, bank_id)`) a `.hmem` bank file
+    /// into a live model's MVCC `SparseMemoryOverlay` with zero inference interruption.
+    pub fn mount_memory_bank(
+        &self,
+        model_id: Option<&str>,
+        path: &std::path::Path,
+    ) -> Result<memory::MemoryBankMutationResponse, String> {
+        let (resolved, maybe_handle) = self.resolve_memory_overlay_handle(model_id)?;
+        let handle = maybe_handle.ok_or_else(|| {
+            format!("Model '{resolved}' does not support programmable .hmem memory overlays")
+        })?;
+        handle
+            .mount_hmem_path(&resolved, path)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Unmount a `.hmem` bank from a live model by `bank_id` (and optional `namespace`).
+    pub fn unmount_memory_bank(
+        &self,
+        model_id: Option<&str>,
+        bank_id: &str,
+        namespace: Option<&str>,
+    ) -> Result<memory::MemoryBankMutationResponse, String> {
+        let (resolved, maybe_handle) = self.resolve_memory_overlay_handle(model_id)?;
+        let handle = maybe_handle.ok_or_else(|| {
+            format!("Model '{resolved}' does not support programmable .hmem memory overlays")
+        })?;
+        handle
+            .unmount(&resolved, bank_id, namespace)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Roll back a live model's mounted `.hmem` banks to a retained MVCC revision (`0` = base).
+    pub fn rollback_memory_banks(
+        &self,
+        model_id: Option<&str>,
+        target_rev: u32,
+    ) -> Result<memory::MemoryBankMutationResponse, String> {
+        let (resolved, maybe_handle) = self.resolve_memory_overlay_handle(model_id)?;
+        let handle = maybe_handle.ok_or_else(|| {
+            format!("Model '{resolved}' does not support programmable .hmem memory overlays")
+        })?;
+        handle
+            .rollback_to(&resolved, target_rev)
+            .map_err(|e| e.to_string())
     }
 
     fn resolve_alias_or_default(&self, model_id: Option<&str>) -> Result<String, Error> {

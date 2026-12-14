@@ -3052,6 +3052,12 @@ impl Pipeline for GGUFPipeline {
             _ => Ok(None),
         }
     }
+    fn memory_overlay_handle(&self) -> Option<crate::memory::LiveMemoryOverlayHandle> {
+        match self.model {
+            Model::Zen6(ref model) => model.memory_overlay_handle(),
+            _ => None,
+        }
+    }
     fn register_switch_linear_adapter(
         &mut self,
         spec: crate::models::zen7_adapters::SwitchLinearAdapterSpec,

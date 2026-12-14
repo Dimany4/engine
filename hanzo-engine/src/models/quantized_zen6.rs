@@ -1428,6 +1428,18 @@ impl ModelWeights {
         }
     }
 
+    /// Expose a thread-safe handle to the live MVCC memory overlay + model PLE compatibility metadata.
+    pub fn memory_overlay_handle(&self) -> Option<crate::memory::LiveMemoryOverlayHandle> {
+        let ngram = self.layers.get(self.ngram_layer)?.ngram.as_ref()?;
+        let head_width = ngram.head_width().ok()?;
+        let ple_fp = ngram.ple_hash_fingerprint();
+        Some(crate::memory::LiveMemoryOverlayHandle::new(
+            Arc::clone(ngram.overlay()),
+            head_width,
+            ple_fp,
+        ))
+    }
+
     /// Current monotone MVCC revision of the mounted memory overlay (`0` = pure immutable base).
     pub fn overlay_rev(&self) -> u32 {
         self.memory_overlay().map_or(0, |o| o.rev())
@@ -2250,6 +2262,9 @@ impl crate::pipeline::NormalModel for ModelWeights {
         &self,
     ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
         ModelWeights::memory_overlay_snapshot(self)
+    }
+    fn memory_overlay_handle(&self) -> Option<crate::memory::LiveMemoryOverlayHandle> {
+        ModelWeights::memory_overlay_handle(self)
     }
     fn xlora_forward(
         &self,
