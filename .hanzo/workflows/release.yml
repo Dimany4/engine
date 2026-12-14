@@ -27,7 +27,7 @@ concurrency:
 jobs:
   build-linux:
     name: hanzo-engine-${{ matrix.id }}
-    runs-on: [linux-amd64]
+    runs-on: [${{ matrix.runner }}]
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -35,9 +35,11 @@ jobs:
       matrix:
         include:
           - id: linux-amd64
+            runner: linux-amd64
             zigtarget: x86_64-unknown-linux-gnu.2.17
             dir: x86_64-unknown-linux-gnu
           - id: linux-arm64
+            runner: linux-arm64
             zigtarget: aarch64-unknown-linux-gnu.2.17
             dir: aarch64-unknown-linux-gnu
     env:
