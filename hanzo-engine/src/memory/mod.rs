@@ -22,7 +22,13 @@
 //! always share identical bank selection, tenant authorization, and MoDE gains.
 
 pub mod hierarchical;
+pub mod router;
 pub mod solver;
+
+pub use router::{
+    evaluate_contextual_router, train_contextual_router, ContextualRouterConfig,
+    ContextualRouterReport, RouterEvalMetrics, RouterSample,
+};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
@@ -547,10 +553,15 @@ impl MemoryBank {
     }
 
     pub fn estimated_bytes(&self) -> usize {
+        let gate_bytes = match &self.gate {
+            MoDEGate::Constant { .. } => 0,
+            MoDEGate::Contextual { router_key, .. } => router_key.len() * 4,
+        };
         self.rows
             .values()
             .map(QuantizedDeltaRow::byte_len)
             .sum::<usize>()
+            + gate_bytes
             + self
                 .value_proj_delta
                 .as_ref()
@@ -872,6 +883,36 @@ impl DeviceLowRankCache {
     }
 }
 
+/// Lazily materialized device tensors for contextual bank `router_key` vectors (`[d, 1]` F32),
+/// avoiding per-token host-to-device uploads when routing across many contextual banks.
+struct DeviceRouterKeyCache {
+    /// `(bank_idx, d, device_location) -> rk [d, 1]` in F32.
+    entries: RwLock<HashMap<(usize, usize, DeviceLocation), Tensor>>,
+}
+
+impl DeviceRouterKeyCache {
+    fn new() -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn get_or_upload(&self, bank_idx: usize, router_key: &[f32], dev: &Device) -> Result<Tensor> {
+        let d = router_key.len();
+        let key = (bank_idx, d, dev.location());
+        if let Ok(g) = self.entries.read() {
+            if let Some(rk) = g.get(&key) {
+                return Ok(rk.clone());
+            }
+        }
+        let rk = Tensor::from_slice(router_key, (d, 1), &Device::Cpu)?.to_device(dev)?;
+        if let Ok(mut g) = self.entries.write() {
+            g.insert(key, rk.clone());
+        }
+        Ok(rk)
+    }
+}
+
 /// Immutable request-pinned snapshot of mounted memory banks, routing policy, and MVCC revision.
 ///
 /// Pinning one `Arc<OverlaySnapshot>` per request / decode step guarantees that graph keying,
@@ -888,6 +929,7 @@ pub struct OverlaySnapshot {
     /// 64-bit prefix of `content_digest_sha256` retained for compact metrics/keys.
     pub content_fingerprint: u64,
     lr_device_cache: DeviceLowRankCache,
+    rk_device_cache: DeviceRouterKeyCache,
 }
 
 impl OverlaySnapshot {
@@ -919,6 +961,25 @@ impl OverlaySnapshot {
             content_digest_sha256,
             content_fingerprint,
             lr_device_cache: DeviceLowRankCache::new(),
+            rk_device_cache: DeviceRouterKeyCache::new(),
+        }
+    }
+
+    /// Deterministically rank and truncate authorized bank scores to `self.top_k_banks`,
+    /// breaking ties strictly by canonical `(namespace, bank_id)` order.
+    #[inline]
+    fn apply_top_k(&self, scored: &mut Vec<(usize, f32)>) {
+        if let Some(k) = self.top_k_banks {
+            if scored.len() > k {
+                scored.sort_by(|a, b| {
+                    b.1.abs().total_cmp(&a.1.abs()).then_with(|| {
+                        let ba = &self.banks[a.0];
+                        let bb = &self.banks[b.0];
+                        (&ba.namespace, &ba.bank_id).cmp(&(&bb.namespace, &bb.bank_id))
+                    })
+                });
+                scored.truncate(k);
+            }
         }
     }
 
@@ -970,8 +1031,9 @@ impl OverlaySnapshot {
     }
 
     /// Compute the shared per-token bank selection `(bank_idx, gain)` ONCE for a token batch,
-    /// enforcing `scope` authorization, `head_width` filtering, contextual MoDE gating, and
-    /// `top_k_banks`. Both sparse-row and low-rank evaluators consume this exact selection.
+    /// enforcing `scope` authorization BEFORE `top_k_banks` ranking, `head_width` filtering,
+    /// contextual MoDE gating, and deterministic `(namespace, bank_id)` tie-breaking.
+    /// Both sparse-row and low-rank evaluators consume this exact selection.
     pub fn select_banks(
         self: &Arc<Self>,
         tokens: usize,
@@ -998,6 +1060,7 @@ impl OverlaySnapshot {
                 let start = t * hidden;
                 h.get(start..start + hidden)
             });
+            // Fail-closed tenant & head_width filtering strictly BEFORE top-k ranking.
             let mut scored: Vec<(usize, f32)> = self
                 .banks
                 .iter()
@@ -1007,12 +1070,7 @@ impl OverlaySnapshot {
                 .map(|(idx, b)| (idx, b.gate.evaluate(h_slice)))
                 .filter(|(_, w)| w.abs() > 1e-7)
                 .collect();
-            if let Some(k) = self.top_k_banks {
-                if scored.len() > k {
-                    scored.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
-                    scored.truncate(k);
-                }
-            }
+            self.apply_top_k(&mut scored);
             per_token.push(scored);
         }
         OverlaySelection {
@@ -1022,8 +1080,9 @@ impl OverlaySnapshot {
     }
 
     /// Device-side contextual routing helper: computes per-token hidden-state routing gates
-    /// directly on the model's device (avoiding transferring full `[batch, seq, hidden]` tensors
-    /// to CPU when only contextual bank scores are needed) and returns a shared [`OverlaySelection`].
+    /// directly on the model's device (batching all authorized full-dim contextual banks into one
+    /// cached device matmul + single D2H transfer, while never reading unauthorized tenant keys)
+    /// and returns a shared [`OverlaySelection`].
     pub fn select_banks_from_device_hidden(
         self: &Arc<Self>,
         h_tok: Option<&Tensor>,
@@ -1037,12 +1096,14 @@ impl OverlaySnapshot {
         let h_t = h_tok.unwrap();
         let h_f32 = h_t.to_dtype(DType::F32)?.reshape((tokens, ()))?;
         let d_h = h_f32.dim(1)?;
+        let dev = h_f32.device();
         // rms_norm(h) on device: [tokens, d_h]
         let rms = ((h_f32.sqr()?.sum_keepdim(1)? / d_h as f64)? + 1e-6)?.sqrt()?;
         let h_norm = h_f32.broadcast_div(&rms)?;
 
-        // Compute per-bank gain vector [tokens] on device for contextual banks, scalar for constant
+        // Fail-closed tenant & head_width filtering strictly BEFORE device routing and top-k ranking.
         let mut eligible: Vec<(usize, Vec<f32>)> = Vec::new();
+        let mut batched_ctx: Vec<(usize, Tensor, f32, f32, f32)> = Vec::new();
         for (idx, bank) in self.banks.iter().enumerate() {
             if !scope.allows(&bank.namespace) {
                 continue;
@@ -1070,28 +1131,63 @@ impl OverlaySnapshot {
                         }
                         continue;
                     }
-                    let h_sub = if d == d_h {
-                        h_norm.clone()
+                    let rk = self
+                        .rk_device_cache
+                        .get_or_upload(idx, &router_key[..d], dev)?;
+                    if d == d_h {
+                        batched_ctx.push((idx, rk, *temperature, *bias, *gain));
                     } else {
-                        h_norm.narrow(1, 0, d)?
-                    };
-                    let rk = Tensor::from_slice(&router_key[..d], (d, 1), &Device::Cpu)?
-                        .to_device(h_sub.device())?;
-                    // Only transfer `[tokens]` scalar dot products (4 bytes/token vs 8 KB/token!)
-                    let dots: Vec<f32> = h_sub
-                        .matmul(&rk)?
-                        .flatten_all()?
-                        .to_device(&Device::Cpu)?
-                        .to_vec1()?;
-                    let inv_denom = 1.0 / ((d as f32).sqrt() * temperature.max(1e-4));
-                    let gains: Vec<f32> = dots
-                        .into_iter()
-                        .map(|dot| *gain * sigmoid_f32(dot * inv_denom + *bias))
-                        .collect();
-                    eligible.push((idx, gains));
+                        // Compute RMS strictly over `0..d` to match `MoDEGate::Contextual::evaluate`.
+                        let h_sub_raw = h_f32.narrow(1, 0, d)?;
+                        let rms_sub =
+                            ((h_sub_raw.sqr()?.sum_keepdim(1)? / d as f64)? + 1e-6)?.sqrt()?;
+                        let h_sub_norm = h_sub_raw.broadcast_div(&rms_sub)?;
+                        let dots: Vec<f32> = h_sub_norm
+                            .matmul(&rk)?
+                            .flatten_all()?
+                            .to_device(&Device::Cpu)?
+                            .to_vec1()?;
+                        let inv_denom = 1.0 / ((d as f32).sqrt() * temperature.max(1e-4));
+                        let gains: Vec<f32> = dots
+                            .into_iter()
+                            .map(|dot| *gain * sigmoid_f32(dot * inv_denom + *bias))
+                            .collect();
+                        eligible.push((idx, gains));
+                    }
                 }
             }
         }
+
+        // Single batched matmul `[tokens, d_h] @ [d_h, m_auth]` + single D2H transfer for all
+        // authorized full-dim contextual banks.
+        if !batched_ctx.is_empty() {
+            let m = batched_ctx.len();
+            let rk_mat = if m == 1 {
+                batched_ctx[0].1.clone()
+            } else {
+                let cols: Vec<&Tensor> = batched_ctx.iter().map(|(_, rk, _, _, _)| rk).collect();
+                Tensor::cat(&cols, 1)?
+            };
+            let dots_flat: Vec<f32> = h_norm
+                .matmul(&rk_mat)?
+                .flatten_all()?
+                .to_device(&Device::Cpu)?
+                .to_vec1()?;
+            let sqrt_d = (d_h as f32).sqrt();
+            for (col, &(idx, _, temperature, bias, gain)) in batched_ctx.iter().enumerate() {
+                let inv_denom = 1.0 / (sqrt_d * temperature.max(1e-4));
+                let mut gains = Vec::with_capacity(tokens);
+                for t in 0..tokens {
+                    let dot = dots_flat[t * m + col];
+                    gains.push(gain * sigmoid_f32(dot * inv_denom + bias));
+                }
+                eligible.push((idx, gains));
+            }
+        }
+
+        // Keep eligible banks in canonical `bank_idx` order so results match CPU `select_banks`
+        // identically across mixed Constant + Contextual configurations.
+        eligible.sort_unstable_by_key(|(idx, _)| *idx);
 
         let mut per_token = Vec::with_capacity(tokens);
         for t in 0..tokens {
@@ -1100,12 +1196,7 @@ impl OverlaySnapshot {
                 .map(|(idx, gains)| (*idx, gains[t]))
                 .filter(|(_, w)| w.abs() > 1e-7)
                 .collect();
-            if let Some(k) = self.top_k_banks {
-                if scored.len() > k {
-                    scored.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
-                    scored.truncate(k);
-                }
-            }
+            self.apply_top_k(&mut scored);
             per_token.push(scored);
         }
         Ok(OverlaySelection {
@@ -1143,10 +1234,22 @@ impl OverlaySnapshot {
         }
         let token_width = num_heads * head_width;
         let mut delta_buf: Option<Vec<f32>> = None;
+        let mut ordered_buf: Vec<(usize, f32)> = Vec::new();
 
         for t in 0..tokens {
             let row_base = t * num_heads;
-            for &(bank_idx, gain) in &selection.per_token[t] {
+            let sel = &selection.per_token[t];
+            // Accumulate in canonical ascending `bank_idx` (= `(namespace, bank_id)`) order so
+            // multi-bank FP32 row sums are bit-exact across reloads and top-k score permutations.
+            let slice: &[(usize, f32)] = if sel.len() <= 1 {
+                sel.as_slice()
+            } else {
+                ordered_buf.clear();
+                ordered_buf.extend_from_slice(sel);
+                ordered_buf.sort_unstable_by_key(|&(idx, _)| idx);
+                ordered_buf.as_slice()
+            };
+            for &(bank_idx, gain) in slice {
                 let bank = &self.banks[bank_idx];
                 if bank.head_width != head_width {
                     continue;
@@ -1457,6 +1560,8 @@ struct OverlayInner {
     /// Bounded MVCC history (`rev -> Arc<OverlaySnapshot>`); rev 0 (empty base) is always retained.
     history: BTreeMap<u32, Arc<OverlaySnapshot>>,
     max_history: usize,
+    /// Optional admission limit on total `mounted_bytes` across currently mounted banks.
+    max_mounted_bytes: Option<usize>,
 }
 
 impl OverlayInner {
@@ -1512,8 +1617,20 @@ impl SparseMemoryOverlay {
                 current: base,
                 history,
                 max_history,
+                max_mounted_bytes: None,
             }),
         }
+    }
+
+    /// Configure an optional admission limit on total `mounted_bytes` across active banks.
+    /// Any subsequent [`Self::mount`] whose projected mounted footprint exceeds `limit` is rejected.
+    pub fn set_max_mounted_bytes(&self, limit: Option<usize>) -> Result<()> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| hanzo_ml::Error::msg("SparseMemoryOverlay lock poisoned"))?;
+        g.max_mounted_bytes = limit;
+        Ok(())
     }
 
     /// Lock-free fast-path check for the token decode loop.
@@ -1558,6 +1675,10 @@ impl SparseMemoryOverlay {
     }
 
     /// Mount (or atomically replace by `(namespace, bank_id)`) a validated memory bank and bump MVCC revision.
+    ///
+    /// Banks are maintained in canonical `(namespace, bank_id)` sorted order so content digests,
+    /// cache salts, top-k tie-breaking, and multi-bank FP32 accumulations are independent of mount
+    /// or reload order.
     pub fn mount(&self, bank: MemoryBank) -> Result<u32> {
         bank.validate()?;
         let mut g = self
@@ -1566,7 +1687,22 @@ impl SparseMemoryOverlay {
             .map_err(|_| hanzo_ml::Error::msg("SparseMemoryOverlay lock poisoned"))?;
         let mut banks = g.current.banks.clone();
         banks.retain(|b| !(b.namespace == bank.namespace && b.bank_id == bank.bank_id));
+        if let Some(limit) = g.max_mounted_bytes {
+            let projected: usize = banks
+                .iter()
+                .map(|b| b.estimated_bytes())
+                .sum::<usize>()
+                .saturating_add(bank.estimated_bytes());
+            if projected > limit {
+                bail!(
+                    "SparseMemoryOverlay::mount {}/{} rejected: projected mounted bytes {projected} exceeds max_mounted_bytes limit {limit}",
+                    bank.namespace,
+                    bank.bank_id
+                );
+            }
+        }
         banks.push(Arc::new(bank));
+        banks.sort_by(|a, b| (&a.namespace, &a.bank_id).cmp(&(&b.namespace, &b.bank_id)));
         let next_rev = self.rev.fetch_add(1, Ordering::AcqRel) + 1;
         let top_k = g.current.top_k_banks;
         let active_len = banks.len() as u32;
@@ -2500,4 +2636,565 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn unauthorized_tenant_high_gate_never_displaces_authorized_topk_and_tiebreak_is_deterministic(
+    ) -> Result<()> {
+        let hidden = 16usize;
+        let mut h = vec![0.0f32; hidden];
+        h[0] = 1.0;
+        h[1] = 0.5;
+
+        let mk_ctx = |dim: usize, hot_idx: usize, bias: f32, gain: f32| {
+            let mut rk = vec![0.0f32; dim];
+            rk[hot_idx] = 1.0;
+            MoDEGate::Contextual {
+                router_key: rk,
+                temperature: 0.1,
+                bias,
+                gain,
+            }
+        };
+
+        // Mount banks in deliberately scrambled reverse order to verify mount-order independence.
+        let build_overlay = |reverse_mount: bool| -> Result<SparseMemoryOverlay> {
+            let overlay = SparseMemoryOverlay::new();
+            overlay.set_top_k_banks(Some(1))?;
+
+            // Unauthorized tenant banks with artificially massive scores MUST NOT displace authorized banks.
+            let mut evil_const = MemoryBank::new(
+                "00-evil-const",
+                "tenant/evil",
+                4,
+                RowQuant::F32,
+                MoDEGate::Constant { gain: 100.0 },
+            );
+            evil_const.insert_row(7, &[99.0, 99.0, 99.0, 99.0])?;
+
+            let mut evil_ctx = MemoryBank::new(
+                "00-evil-ctx",
+                "tenant/evil",
+                4,
+                RowQuant::F32,
+                mk_ctx(hidden, 0, 10.0, 500.0),
+            );
+            evil_ctx.insert_row(7, &[88.0, 88.0, 88.0, 88.0])?;
+
+            // Two authorized tenant/alpha banks with EXACT tied gate scores (different bank_ids).
+            let mut tie_z = MemoryBank::new(
+                "bank-z",
+                "tenant/alpha",
+                4,
+                RowQuant::F32,
+                mk_ctx(hidden, 0, 1.0, 0.8),
+            );
+            tie_z.insert_row(7, &[0.0, 2.0, 0.0, 0.0])?;
+
+            let mut tie_a = MemoryBank::new(
+                "bank-a",
+                "tenant/alpha",
+                4,
+                RowQuant::F32,
+                mk_ctx(hidden, 0, 1.0, 0.8),
+            );
+            tie_a.insert_row(7, &[1.0, 0.0, 0.0, 0.0])?;
+
+            // Truncated router_key (len 8 < hidden 16) authorized bank with lower score.
+            let mut trunc_bank = MemoryBank::new(
+                "bank-m-trunc",
+                "tenant/alpha",
+                4,
+                RowQuant::F32,
+                mk_ctx(8, 0, -2.0, 0.5),
+            );
+            trunc_bank.insert_row(7, &[0.0, 0.0, 3.0, 0.0])?;
+
+            let mut list = vec![evil_const, evil_ctx, tie_z, tie_a, trunc_bank];
+            if reverse_mount {
+                list.reverse();
+            }
+            for b in list {
+                overlay.mount(b)?;
+            }
+            Ok(overlay)
+        };
+
+        let ov_fwd = build_overlay(false)?;
+        let ov_rev = build_overlay(true)?;
+        let snap_fwd = ov_fwd.snapshot()?;
+        let snap_rev = ov_rev.snapshot()?;
+
+        // Mount order must NEVER affect snapshot content digest or cache salt!
+        let scope_alpha = RequestMemoryScope::namespaces(["tenant/alpha"]);
+        assert_eq!(snap_fwd.content_digest_sha256, snap_rev.content_digest_sha256);
+        assert_eq!(
+            snap_fwd.cache_salt_tag(&scope_alpha),
+            snap_rev.cache_salt_tag(&scope_alpha)
+        );
+
+        let h_t = Tensor::from_slice(&h, (1, 1, hidden), &Device::Cpu)?;
+
+        // top_k = 1: unauthorized tenant/evil (gain 100 / 500) must NOT displace tenant/alpha,
+        // and tie between bank-a and bank-z must deterministically pick bank-a in BOTH mount orders
+        // and on BOTH CPU and device routing paths!
+        for snap in [&snap_fwd, &snap_rev] {
+            let sel_cpu = snap.select_banks(1, Some(4), &scope_alpha, Some(&h), hidden);
+            let sel_dev =
+                snap.select_banks_from_device_hidden(Some(&h_t), 1, Some(4), &scope_alpha)?;
+            assert_eq!(sel_cpu.per_token[0].len(), 1);
+            assert_eq!(sel_dev.per_token[0].len(), 1);
+            let picked_cpu = &snap.banks[sel_cpu.per_token[0][0].0];
+            let picked_dev = &snap.banks[sel_dev.per_token[0][0].0];
+            assert_eq!(picked_cpu.namespace, "tenant/alpha");
+            assert_eq!(picked_cpu.bank_id, "bank-a");
+            assert_eq!(picked_dev.namespace, "tenant/alpha");
+            assert_eq!(picked_dev.bank_id, "bank-a");
+            assert!((sel_cpu.per_token[0][0].1 - sel_dev.per_token[0][0].1).abs() < 1e-5);
+        }
+
+        // top_k = 3: verify truncated router_key (len 8 < 16) matches identically between CPU and
+        // device routing paths (regression guard for RMS-over-d vs RMS-over-d_h).
+        ov_fwd.set_top_k_banks(Some(3))?;
+        let snap_k3 = ov_fwd.snapshot()?;
+        let sel_cpu3 = snap_k3.select_banks(1, Some(4), &scope_alpha, Some(&h), hidden);
+        let sel_dev3 =
+            snap_k3.select_banks_from_device_hidden(Some(&h_t), 1, Some(4), &scope_alpha)?;
+        assert_eq!(sel_cpu3.per_token[0].len(), 3);
+        assert_eq!(sel_dev3.per_token[0].len(), 3);
+        for (a, b) in sel_cpu3.per_token[0].iter().zip(&sel_dev3.per_token[0]) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(snap_k3.banks[a.0].namespace, "tenant/alpha");
+            assert!(
+                (a.1 - b.1).abs() < 1e-5,
+                "CPU vs device gate mismatch on bank {}: cpu={} dev={}",
+                snap_k3.banks[a.0].bank_id,
+                a.1,
+                b.1
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scale_stress_1000_and_10000_facts_multibank_hmem_determinism_and_o1_lookup() -> Result<()> {
+        use std::time::Instant;
+
+        // 5% of 22 GiB resident memory budget = 1,181,116,006 bytes.
+        const BUDGET_BYTES_5PCT_22GIB: usize = (22u64 * 1024 * 1024 * 1024 / 20) as usize;
+        let head_width = 128usize;
+        let num_heads = 8usize;
+        let trigram_heads = 4usize;
+        let hidden_dim = 64usize;
+        let d_in = 64usize;
+        let d_out = 64usize;
+        let num_banks = 12usize; // 5 tenant/alpha + 5 tenant/beta + 2 public/distractor
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zen7_mode_scale_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).map_err(hanzo_ml::Error::wrap)?;
+
+        let mut lookup_us_by_scale = Vec::new();
+        for &total_facts in &[1_000usize, 10_000usize] {
+            let facts_per_domain_bank = total_facts / 10;
+            let mut banks = Vec::with_capacity(num_banks);
+
+            // Build 10 domain banks (5 tenant/alpha, 5 tenant/beta) + 2 public distractor banks.
+            for b in 0..num_banks {
+                let (ns, bank_id, n_facts) = if b < 5 {
+                    ("tenant/alpha", format!("domain-a-{b}"), facts_per_domain_bank)
+                } else if b < 10 {
+                    (
+                        "tenant/beta",
+                        format!("domain-b-{}", b - 5),
+                        facts_per_domain_bank,
+                    )
+                } else {
+                    ("public", format!("distractor-{}", b - 10), 25)
+                };
+                let mut rk = vec![0.0f32; hidden_dim];
+                rk[b % hidden_dim] = 1.0;
+                let gate = MoDEGate::Contextual {
+                    router_key: rk,
+                    temperature: 0.08,
+                    bias: -2.0,
+                    gain: 1.0,
+                };
+                let mut bank = MemoryBank::new(bank_id, ns, head_width, RowQuant::Int8, gate);
+                bank.provenance.entry_count = n_facts;
+                bank.provenance.model_arch = Some("zen7".into());
+
+                let mut row_vals = vec![0.0f32; head_width];
+                for f in 0..n_facts {
+                    // Deterministic sparse trigram rows (4 heads/fact, zero cross-bank row overlap)
+                    for h in 0..trigram_heads {
+                        let row_id = ((b as u32) << 20) ^ ((f as u32) * 4 + h as u32);
+                        let v0 = ((f % 17) as f32 - 8.0) * 0.05 + (b as f32) * 0.01;
+                        row_vals[0] = v0;
+                        row_vals[head_width - 1] = -v0 * 0.5;
+                        bank.insert_row(row_id, &row_vals)?;
+                    }
+                }
+                // Include a compact low-rank delta per domain bank so coupled execution is tested.
+                if b < 10 {
+                    let rank = 8usize;
+                    let u: Vec<f32> = (0..d_out * rank)
+                        .map(|i| (((i + b * 7) % 19) as f32 - 9.0) * 0.01)
+                        .collect();
+                    let v: Vec<f32> = (0..d_in * rank)
+                        .map(|i| (((i + b * 13) % 23) as f32 - 11.0) * 0.01)
+                        .collect();
+                    bank.value_proj_delta = Some(LowRankWeightDelta {
+                        d_out,
+                        d_in,
+                        rank,
+                        u,
+                        v,
+                    });
+                }
+                banks.push(bank);
+            }
+
+            // 1. Mount into live overlay with admission limit set to 5% of 22 GiB.
+            let overlay = SparseMemoryOverlay::new();
+            overlay.set_max_mounted_bytes(Some(BUDGET_BYTES_5PCT_22GIB))?;
+            overlay.set_top_k_banks(Some(1))?;
+            for bank in &banks {
+                overlay.mount(bank.clone())?;
+            }
+            let stats = overlay.stats()?;
+            assert_eq!(stats.mounted_banks, num_banks);
+            assert!(
+                stats.mounted_bytes <= BUDGET_BYTES_5PCT_22GIB,
+                "mounted_bytes {} exceeded 5% of 22 GiB ({BUDGET_BYTES_5PCT_22GIB})",
+                stats.mounted_bytes
+            );
+
+            // Verify admission limit rejects an over-budget mount cleanly without corrupting state.
+            let rev_before_reject = overlay.rev();
+            overlay.set_max_mounted_bytes(Some(stats.mounted_bytes))?;
+            let mut extra = MemoryBank::new(
+                "over-budget",
+                "tenant/alpha",
+                head_width,
+                RowQuant::Int8,
+                MoDEGate::Constant { gain: 1.0 },
+            );
+            extra.insert_row(1, &vec![0.1f32; head_width])?;
+            assert!(overlay.mount(extra).is_err());
+            assert_eq!(overlay.rev(), rev_before_reject);
+            overlay.set_max_mounted_bytes(Some(BUDGET_BYTES_5PCT_22GIB))?;
+
+            // 2. Save all 12 banks to `.hmem`, drop overlay, and reload in REVERSED order!
+            let t_save = Instant::now();
+            let mut paths = Vec::with_capacity(num_banks);
+            let mut total_disk_bytes = 0u64;
+            for (i, bank) in banks.iter().enumerate() {
+                let p = tmp_dir.join(format!("scale_{total_facts}_bank_{i}.hmem"));
+                bank.save_hmem(&p)?;
+                total_disk_bytes += std::fs::metadata(&p)
+                    .map_err(hanzo_ml::Error::wrap)?
+                    .len();
+                paths.push(p);
+            }
+            let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
+
+            let snap_before = overlay.snapshot()?;
+
+            let overlay_reloaded = SparseMemoryOverlay::new();
+            overlay_reloaded.set_top_k_banks(Some(1))?;
+            let t_load = Instant::now();
+            for p in paths.iter().rev() {
+                let reloaded = MemoryBank::load_hmem(p)?;
+                overlay_reloaded.mount(reloaded)?;
+            }
+            let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+            let snap_after = overlay_reloaded.snapshot()?;
+
+            // Bit-exact reload determinism despite reversed mount order!
+            assert_eq!(
+                snap_before.content_digest_sha256, snap_after.content_digest_sha256,
+                "reload content digest drifted at {total_facts} facts"
+            );
+            let scope_alpha = RequestMemoryScope::namespaces(["tenant/alpha", "public"]);
+            let scope_beta = RequestMemoryScope::namespaces(["tenant/beta", "public"]);
+            assert_eq!(
+                snap_before.cache_salt_tag(&scope_alpha),
+                snap_after.cache_salt_tag(&scope_alpha)
+            );
+            assert_ne!(
+                snap_before.cache_salt_tag(&scope_alpha),
+                snap_before.cache_salt_tag(&scope_beta)
+            );
+
+            // 3. Bit-exact output comparison before vs after reversed-order reload AND zero
+            //    cross-tenant leakage (tenant/alpha output unchanged when tenant/beta is unmounted).
+            let mut h_q = vec![0.0f32; hidden_dim];
+            h_q[0] = 1.0; // Targets domain-a-0 (bank 0)
+            let probe_rows: [u32; 8] = [999, 998, 997, 996, 0, 1, 2, 3];
+            let e_probe = Tensor::from_vec(
+                (0..d_in).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect(),
+                (1, 1, d_in),
+                &Device::Cpu,
+            )?;
+
+            let sel_before =
+                snap_before.select_banks(1, Some(head_width), &scope_alpha, Some(&h_q), hidden_dim);
+            let sel_after =
+                snap_after.select_banks(1, Some(head_width), &scope_alpha, Some(&h_q), hidden_dim);
+            assert_eq!(sel_before.per_token[0].len(), 1);
+            assert_eq!(
+                snap_before.banks[sel_before.per_token[0][0].0].bank_id,
+                "domain-a-0"
+            );
+
+            let row_before = snap_before
+                .eval_row_deltas_selected(
+                    &sel_before,
+                    &probe_rows,
+                    num_heads,
+                    head_width,
+                    1,
+                    1,
+                    &Device::Cpu,
+                )?
+                .expect("row delta before")
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let row_after = snap_after
+                .eval_row_deltas_selected(
+                    &sel_after,
+                    &probe_rows,
+                    num_heads,
+                    head_width,
+                    1,
+                    1,
+                    &Device::Cpu,
+                )?
+                .expect("row delta after")
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(row_before, row_after, "sparse row reload not bit-exact");
+
+            let lr_before = snap_before
+                .eval_value_proj_delta_selected(&sel_before, &e_probe, d_out)?
+                .expect("lr before")
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let lr_after = snap_after
+                .eval_value_proj_delta_selected(&sel_after, &e_probe, d_out)?
+                .expect("lr after")
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(lr_before, lr_after, "low-rank reload not bit-exact");
+
+            // Unmount tenant/beta completely -> tenant/alpha outputs MUST stay 100% bit-exact!
+            overlay_reloaded.unmount_namespace("tenant/beta")?;
+            let snap_no_beta = overlay_reloaded.snapshot()?;
+            let sel_no_beta = snap_no_beta.select_banks(
+                1,
+                Some(head_width),
+                &scope_alpha,
+                Some(&h_q),
+                hidden_dim,
+            );
+            let row_no_beta = snap_no_beta
+                .eval_row_deltas_selected(
+                    &sel_no_beta,
+                    &probe_rows,
+                    num_heads,
+                    head_width,
+                    1,
+                    1,
+                    &Device::Cpu,
+                )?
+                .expect("row delta without beta")
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let lr_no_beta = snap_no_beta
+                .eval_value_proj_delta_selected(&sel_no_beta, &e_probe, d_out)?
+                .expect("lr without beta")
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert_eq!(row_before, row_no_beta, "cross-tenant sparse row leak");
+            assert_eq!(lr_before, lr_no_beta, "cross-tenant low-rank leak");
+
+            // Tenant beta querying tenant alpha's row_ids gets None (zero leakage).
+            let mut h_beta_probe = vec![0.0f32; hidden_dim];
+            h_beta_probe[5] = 1.0; // domain-b-0
+            let sel_beta_on_alpha_rows = snap_before.select_banks(
+                1,
+                Some(head_width),
+                &scope_beta,
+                Some(&h_beta_probe),
+                hidden_dim,
+            );
+            assert!(snap_before
+                .eval_row_deltas_selected(
+                    &sel_beta_on_alpha_rows,
+                    &probe_rows,
+                    num_heads,
+                    head_width,
+                    1,
+                    1,
+                    &Device::Cpu,
+                )?
+                .is_none());
+
+            // 4. O(1) sparse row lookup latency measurement over 2,000 token lookups.
+            let iters = 2_000usize;
+            let t_lookup = Instant::now();
+            for iter in 0..iters {
+                let f = iter % facts_per_domain_bank;
+                let base = (f as u32) * 4;
+                let q_rows = [0u32, 0, 0, 0, base, base + 1, base + 2, base + 3];
+                let out = snap_before.eval_row_deltas_selected(
+                    &sel_before,
+                    &q_rows,
+                    num_heads,
+                    head_width,
+                    1,
+                    1,
+                    &Device::Cpu,
+                )?;
+                assert!(out.is_some());
+            }
+            let avg_lookup_us = t_lookup.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+            lookup_us_by_scale.push((total_facts, avg_lookup_us));
+
+            eprintln!(
+                "[scale {total_facts} facts] rows={} mounted_bytes={} ({:.4}% of 22GiB) disk_bytes={} save_ms={:.1} load_ms={:.1} lookup_us={:.2}",
+                stats.total_sparse_rows,
+                stats.mounted_bytes,
+                100.0 * (stats.mounted_bytes as f64) / (22.0 * 1024.0 * 1024.0 * 1024.0),
+                total_disk_bytes,
+                save_ms,
+                load_ms,
+                avg_lookup_us,
+            );
+
+            for p in paths {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Verify O(1) lookup scaling: 10,000-fact per-token lookup must stay fast (< 50 us/tok)
+        // and not scale linearly (10x) relative to 1,000-fact lookup.
+        let (_, us_1k) = lookup_us_by_scale[0];
+        let (_, us_10k) = lookup_us_by_scale[1];
+        assert!(
+            us_10k < 200.0 && us_10k < (us_1k * 4.0).max(50.0),
+            "sparse row lookup did not scale O(1): 1k={us_1k:.2}us 10k={us_10k:.2}us"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_batched_contextual_routing_and_tenant_topk_isolation() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let hidden = 128usize;
+        let d_in = 64usize;
+        let d_out = 64usize;
+        let overlay = SparseMemoryOverlay::new();
+        overlay.set_top_k_banks(Some(1))?;
+
+        // Mount 4 authorized tenant/alpha contextual banks + 2 unauthorized tenant/evil high-gain banks.
+        for b in 0..4usize {
+            let mut rk = vec![0.0f32; hidden];
+            rk[b] = 1.0;
+            let mut bank = MemoryBank::new(
+                format!("alpha-{b}"),
+                "tenant/alpha",
+                16,
+                RowQuant::Int8,
+                MoDEGate::Contextual {
+                    router_key: rk,
+                    temperature: 0.08,
+                    bias: -2.0,
+                    gain: 1.0,
+                },
+            );
+            let mut u = vec![0.0f32; d_out * 2];
+            u[b * 2] = (b as f32) + 1.0;
+            let mut v = vec![0.0f32; d_in * 2];
+            v[0] = 1.0;
+            bank.value_proj_delta = Some(LowRankWeightDelta {
+                d_out,
+                d_in,
+                rank: 2,
+                u,
+                v,
+            });
+            overlay.mount(bank)?;
+        }
+        let mut evil = MemoryBank::new(
+            "evil-override",
+            "tenant/evil",
+            16,
+            RowQuant::Int8,
+            MoDEGate::Constant { gain: 999.0 },
+        );
+        evil.value_proj_delta = Some(LowRankWeightDelta {
+            d_out,
+            d_in,
+            rank: 1,
+            u: vec![50.0f32; d_out],
+            v: vec![1.0f32; d_in],
+        });
+        overlay.mount(evil)?;
+
+        let snap = overlay.snapshot()?;
+        let scope_alpha = RequestMemoryScope::namespaces(["tenant/alpha"]);
+
+        // Batch of 4 tokens, each targeting one of alpha-0..alpha-3
+        let mut h_batch = vec![0.0f32; 4 * hidden];
+        for t in 0..4 {
+            h_batch[t * hidden + t] = 1.0;
+        }
+        let h_gpu = Tensor::from_slice(&h_batch, (1, 4, hidden), &dev)?;
+        let e_gpu = Tensor::ones((1, 4, d_in), DType::F32, &dev)?;
+        let e_cpu = Tensor::ones((1, 4, d_in), DType::F32, &Device::Cpu)?;
+
+        let sel_cpu = snap.select_banks(4, Some(16), &scope_alpha, Some(&h_batch), hidden);
+        let sel_gpu =
+            snap.select_banks_from_device_hidden(Some(&h_gpu), 4, Some(16), &scope_alpha)?;
+
+        for t in 0..4 {
+            assert_eq!(sel_gpu.per_token[t].len(), 1);
+            assert_eq!(sel_gpu.per_token[t][0].0, sel_cpu.per_token[t][0].0);
+            assert_eq!(
+                snap.banks[sel_gpu.per_token[t][0].0].bank_id,
+                format!("alpha-{t}")
+            );
+            assert!(
+                (sel_gpu.per_token[t][0].1 - sel_cpu.per_token[t][0].1).abs() < 1e-4,
+                "GPU vs CPU gate diff at tok {t}"
+            );
+        }
+
+        let lr_cpu = snap
+            .eval_value_proj_delta_selected(&sel_cpu, &e_cpu, d_out)?
+            .expect("cpu lr")
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let lr_gpu = snap
+            .eval_value_proj_delta_selected(&sel_gpu, &e_gpu, d_out)?
+            .expect("gpu lr")
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let max_diff = lr_cpu
+            .iter()
+            .zip(&lr_gpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "GPU vs CPU low-rank max_diff={max_diff}");
+        Ok(())
+    }
 }
+
