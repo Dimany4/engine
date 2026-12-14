@@ -21,6 +21,7 @@
 //! BOTH sparse-row overlay lookup and low-rank `ple_value` projection deltas so coupled edits
 //! always share identical bank selection, tenant authorization, and MoDE gains.
 
+pub mod hierarchical;
 pub mod solver;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -772,6 +773,13 @@ impl RequestMemoryScope {
         self.allowed_namespaces
             .as_ref()
             .is_some_and(HashSet::is_empty)
+    }
+
+    /// Returns `Some(&set)` when restricted to an explicit namespace allowlist (including empty
+    /// fail-closed deny-all), or `None` for unrestricted `RequestMemoryScope::all()`.
+    #[inline]
+    pub fn authorized_namespaces(&self) -> Option<&HashSet<String>> {
+        self.allowed_namespaces.as_ref()
     }
 
     /// Domain-separated SHA-256 digest of the authorized namespace policy.
