@@ -1024,6 +1024,7 @@ path -> provably lossless (greedy byte-identical on/off). Auto-gates: drafts onl
 - CPU/GGUF now works: the GGUF non-paged spec path was made GENERIC (was Deepseek-only) so any
   normal-cache GGUF (qwen2/qwen3) drives `NormalSpeculativeCacheAccess`. CLI `--prompt-lookup-ngram <N>`
   (reuses `--gamma`); server default-OFF (opt-in). Gate test: hanzo-cli/tests/prompt_lookup_lossless.rs (CPU).
+- from-config honours `[runtime] prompt_lookup_ngram` + `gamma` (gamma > 7 refused: DSL verify trail = 8).
 - MEASURED (zen-eco-4b Q4 GGUF, CPU, grounded code-repeat prompt): 85% acceptance (mean_accepted 6.83/8),
   byte-identical. ~6 target forwards emitted ~47 tokens vs 48 forwards without = ~8x fewer target forwards.
   Wall-clock ~break-even here (0.85-1.12x across runs) because CPU decode of this small model is
