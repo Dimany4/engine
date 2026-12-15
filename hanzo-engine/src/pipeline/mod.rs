@@ -1046,6 +1046,18 @@ impl ForwardInputsResult {
 pub(crate) struct FileListCache {
     files: Vec<String>,
 }
+/// Decide whether `passes="auto"` convergence early-halting is allowed for this forward step.
+///
+/// Restricted strictly to single-sequence, single-chunk prompt forwards so:
+/// - mixed fixed-pass + Auto batches never shorten a fixed-pass sequence, and
+/// - multi-chunk prefill never changes pass depth mid-prompt across chunk boundaries.
+pub(crate) fn should_allow_auto_halt_step(
+    single_chunk: bool,
+    seq_flags: &[(bool, bool)],
+) -> bool {
+    single_chunk && seq_flags.len() == 1 && seq_flags[0].0 && seq_flags[0].1
+}
+
 /// Tell the target what the next forward is: the sequences it runs and, for a hybrid target,
 /// whether it verifies staged drafts, which is when the recurrent layers must keep a trail.
 fn announce_forward<P: Pipeline + ?Sized>(
@@ -1059,14 +1071,11 @@ fn announce_forward<P: Pipeline + ?Sized>(
         .map(|&idx| *input_seqs[idx].id())
         .collect();
     pipeline.note_forward_sequences(&ids);
-    // Only allow `passes="auto"` convergence early-halting for a single-sequence, single-chunk
-    // prompt forward. Mixed fixed/Auto batches must never shorten a fixed-pass sequence, and
-    // multi-chunk prefill must keep identical pass counts across all chunks so KV/GDN cache banks
-    // stay aligned across chunk boundaries.
-    let allow_auto_halt = single_chunk
-        && seq_indices.len() == 1
-        && input_seqs[seq_indices[0]].auto_passes()
-        && input_seqs[seq_indices[0]].is_prompt();
+    let flags: Vec<(bool, bool)> = seq_indices
+        .iter()
+        .map(|&idx| (input_seqs[idx].auto_passes(), input_seqs[idx].is_prompt()))
+        .collect();
+    let allow_auto_halt = should_allow_auto_halt_step(single_chunk, &flags);
     crate::recurrence::begin_step_observation(allow_auto_halt);
     if pipeline.has_hybrid_cache() {
         let verify_len =
@@ -2486,5 +2495,27 @@ mod tests {
         let s_lora =
             super::recurrent_prefix_scope_from_parts("zen6-35b", &lora_meta, Some("tenant-1"));
         assert_ne!(s_base, s_lora);
+    }
+
+    #[test]
+    fn auto_halt_step_is_restricted_to_single_sequence_single_chunk_prompt() {
+        // Single-sequence, single-chunk Auto prompt -> allowed.
+        assert!(super::should_allow_auto_halt_step(true, &[(true, true)]));
+        // Mixed batch [Auto prompt, Fixed-9 prompt] -> disallowed (never shorten fixed-pass peer).
+        assert!(!super::should_allow_auto_halt_step(
+            true,
+            &[(true, true), (false, true)]
+        ));
+        // Two Auto prompts batched together -> disallowed (no cross-sequence convergence reduction).
+        assert!(!super::should_allow_auto_halt_step(
+            true,
+            &[(true, true), (true, true)]
+        ));
+        // Multi-chunk prefill (e.g. hybrid block split) -> disallowed (keep consistent depth across chunks).
+        assert!(!super::should_allow_auto_halt_step(false, &[(true, true)]));
+        // Single-sequence decode step -> disallowed (depth locked after prefill).
+        assert!(!super::should_allow_auto_halt_step(true, &[(true, false)]));
+        // Fixed-pass single-sequence prompt -> disallowed.
+        assert!(!super::should_allow_auto_halt_step(true, &[(false, true)]));
     }
 }

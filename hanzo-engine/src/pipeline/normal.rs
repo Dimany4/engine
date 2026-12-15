@@ -116,6 +116,9 @@ pub struct NormalPipeline {
 struct CudaDecodeGraphState {
     entries: Vec<CudaDecodeGraphEntry>,
     disabled: bool,
+    /// Multi-pass counts (`> 1`) whose CUDA graph capture failed once; skipped on subsequent
+    /// decode steps without retrying capture or disturbing valid 1-pass graph entries.
+    failed_multi_passes: std::collections::BTreeSet<usize>,
     captures: u64,
     replays: u64,
     evictions: u64,
@@ -1485,7 +1488,7 @@ impl NormalPipeline {
             .cuda_decode_graph
             .lock()
             .expect("CUDA graph mutex poisoned");
-        if state.disabled {
+        if state.disabled || (effective_passes > 1 && state.failed_multi_passes.contains(&effective_passes)) {
             return Ok(None);
         }
 
@@ -1577,8 +1580,9 @@ impl NormalPipeline {
             }
             Err(err) => {
                 if effective_passes > 1 {
+                    state.failed_multi_passes.insert(effective_passes);
                     warn!(
-                        "CUDA decode graph capture failed for passes={effective_passes}; keeping 1-pass graph cache intact: {err}"
+                        "CUDA decode graph capture failed for passes={effective_passes}; caching eager fallback for this pass count and keeping 1-pass graph cache intact: {err}"
                     );
                 } else {
                     if !state.disabled {
