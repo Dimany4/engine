@@ -1305,6 +1305,9 @@ pub trait Pipeline:
     ) -> anyhow::Result<()> {
         anyhow::bail!("This pipeline does not support CompressedDeltaBundle dense residuals")
     }
+    fn unmount_compressed_delta_bundle(&mut self, _sku: &str) -> bool {
+        false
+    }
 
     /// Returns `true` when `sku` resolves to a registered/mounted CompressedDeltaBundle on this
     /// pipeline.

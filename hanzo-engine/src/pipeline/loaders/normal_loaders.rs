@@ -120,6 +120,9 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     ) -> anyhow::Result<()> {
         anyhow::bail!("This model does not support CompressedDeltaBundle dense residuals")
     }
+    fn unmount_compressed_delta_bundle(&mut self, _sku: &str) -> bool {
+        false
+    }
     fn set_default_compressed_delta_bundle(&mut self, _sku: Option<String>) {}
     fn has_compressed_delta_bundle(&self, _sku: &str) -> bool {
         false

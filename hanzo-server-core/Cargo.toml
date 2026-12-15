@@ -39,6 +39,9 @@ tokio.workspace = true
 tower-http = { workspace = true, features = ["cors"] }
 tracing.workspace = true
 url.workspace = true
+chrono.workspace = true
+hex.workspace = true
+sha2.workspace = true
 utoipa = { workspace = true, features = ["axum_extras"] }
 utoipa-swagger-ui = { workspace = true, features = ["axum"], optional = true }
 uuid = { workspace = true, features = ["v4"] }

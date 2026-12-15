@@ -1248,12 +1248,77 @@ pub async fn chatcompletions(
             None
         };
 
-    // Extract model_id for routing before parsing
-    let model_id = if oairequest.model == "default" {
+    // Extract model_id for routing before parsing; if the caller sent an authorized x-project-id
+    // with an activated project CompressedDeltaBundle SKU, route transparently to that project SKU.
+    let caller_org = crate::tenant::org(&headers);
+    let caller_project = crate::tenant::project(&headers);
+    let requested_model_id = if oairequest.model == "default" {
         None
     } else {
         Some(oairequest.model.clone())
     };
+    let model_id = crate::learning::active_project_delta_sku(
+        caller_org.as_deref(),
+        caller_project.as_deref(),
+        requested_model_id.as_deref(),
+    )
+    .or(requested_model_id);
+
+    // If the caller's authorized (org, project) namespace has grounded `.hmem` project facts
+    // mounted, inject only authorized hits (fail-closed across projects and organizations).
+    if caller_project.is_some() {
+        let auth_namespaces = crate::tenant::memory_namespaces_for_project(
+            caller_org.as_deref(),
+            caller_project.as_deref(),
+        );
+        let scope = hanzo_engine::memory::RequestMemoryScope::namespaces(auth_namespaces);
+        let query_text = match &oairequest.messages {
+            either::Either::Left(msgs) => msgs
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .and_then(|m| m.content.as_ref())
+                .and_then(|c| c.as_ref().left().cloned())
+                .unwrap_or_default(),
+            either::Either::Right(s) => s.clone(),
+        };
+        let mut hits = crate::learning::query_activated_project_symbols(&scope, &query_text, 16);
+        if hits.is_empty() {
+            hits = state.query_authorized_memory_symbols(
+                model_id.as_deref(),
+                &scope,
+                &query_text,
+                16,
+            );
+        }
+        if !hits.is_empty() {
+            let mut block = String::from(
+                "Verified project memory (authorized for this project scope only):\n",
+            );
+            for h in &hits {
+                block.push_str("- ");
+                block.push_str(&h.value);
+                block.push('\n');
+            }
+            if let either::Either::Left(ref mut msgs) = oairequest.messages {
+                if let Ok(content) = serde_json::from_value::<crate::openai::MessageContent>(
+                    serde_json::Value::String(block),
+                ) {
+                    msgs.insert(
+                        0,
+                        crate::openai::Message {
+                            content: Some(content),
+                            role: "system".to_string(),
+                            name: None,
+                            tool_calls: None,
+                            tool_call_id: None,
+                            reasoning_content: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
 
     let requested_salt = oairequest.cache_salt.take();
     // tool_dispatch_url is server-level only (not settable per-request via HTTP API) for security

@@ -1820,6 +1820,9 @@ impl Pipeline for NormalPipeline {
     ) -> anyhow::Result<()> {
         self.model.register_compressed_delta_bundle(spec)
     }
+    fn unmount_compressed_delta_bundle(&mut self, sku: &str) -> bool {
+        self.model.unmount_compressed_delta_bundle(sku)
+    }
 
     fn has_compressed_delta_bundle(&self, sku: &str) -> bool {
         self.model.has_compressed_delta_bundle(sku)

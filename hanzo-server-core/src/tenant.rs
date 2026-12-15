@@ -6,6 +6,10 @@ use hanzo_engine::Request;
 /// The caller's org, set by the gateway in front of the engine from the validated principal.
 pub const ORG_HEADER: &str = "x-org-id";
 
+/// The caller's project scope (`[A-Za-z0-9._-]`, 1..=64 chars), isolating per-project learned
+/// `.hmem` banks, compressed delta SKUs, and prefix-cache partitions across projects.
+pub const PROJECT_HEADER: &str = "x-project-id";
+
 /// The caller's org, which owns whatever the request stores and is the only org that can read it.
 pub fn org(headers: &HeaderMap) -> Option<String> {
     headers
@@ -16,10 +20,40 @@ pub fn org(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Validated project identifier from `x-project-id` (rejects path separators and traversal).
+pub fn project(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(PROJECT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|p| is_valid_project_id(p))
+        .map(str::to_owned)
+}
+
+/// Strictly validate a project ID (`[A-Za-z0-9._-]`, 1..=64 chars, no `..`).
+pub fn is_valid_project_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Canonical private namespace for a project's `.hmem` memory bank.
+///
+/// Always private by default — never `"public"`.
+pub fn project_namespace(org: Option<&str>, project_id: &str) -> String {
+    match org.map(str::trim).filter(|o| !o.is_empty()) {
+        Some(o) => format!("org/{o}/project/{project_id}"),
+        None => format!("project/{project_id}"),
+    }
+}
+
 /// The cache salt for a request: its caller's org, then the salt the request asked for within
 /// that org. Both parts are encoded together so a requested salt can never equal another org's.
 pub fn cache_salt(headers: &HeaderMap, requested: Option<String>) -> Option<String> {
-    salt(org(headers).as_deref(), requested)
+    salt_for_project(org(headers).as_deref(), project(headers).as_deref(), requested)
 }
 
 /// [`cache_salt`] for an org already read with [`org`].
@@ -29,6 +63,21 @@ pub fn salt(org: Option<&str>, requested: Option<String>) -> Option<String> {
         return None;
     }
     Some(serde_json::json!([org, requested]).to_string())
+}
+
+/// Prefix-cache salt binding caller org, optional project scope, and requested salt.
+/// When `project` is `None`, matches [`salt`] verbatim for backwards compatibility.
+pub fn salt_for_project(
+    org: Option<&str>,
+    project: Option<&str>,
+    requested: Option<String>,
+) -> Option<String> {
+    let project = project.map(str::trim).filter(|p| is_valid_project_id(p));
+    let Some(project) = project else {
+        return salt(org, requested);
+    };
+    let requested = requested.filter(|s| !s.is_empty());
+    Some(serde_json::json!([org, format!("project/{project}"), requested]).to_string())
 }
 
 /// Authorized programmable memory bank namespaces derived from the gateway-validated caller org.
@@ -45,6 +94,18 @@ pub fn memory_namespaces(org: Option<&str>) -> Vec<String> {
         if !org.contains('/') && org != "public" {
             namespaces.push(org.to_owned());
         }
+    }
+    namespaces
+}
+
+/// Authorized programmable memory bank namespaces for `(org, project)`.
+///
+/// - Project banks live in `project/{project}` (local single-org) or `org/{org}/project/{project}`
+///   (multi-org) and are NEVER authorized for any other project or for unscoped callers.
+pub fn memory_namespaces_for_project(org: Option<&str>, project: Option<&str>) -> Vec<String> {
+    let mut namespaces = memory_namespaces(org);
+    if let Some(p) = project.map(str::trim).filter(|p| is_valid_project_id(p)) {
+        namespaces.push(project_namespace(org, p));
     }
     namespaces
 }
@@ -69,14 +130,26 @@ pub fn partition_for_org(request: &mut Request, org: Option<&str>, requested_sal
     }
 }
 
-/// Convenience wrapper around [`partition_for_org`] reading `x-org-id` directly from `headers`.
+/// Convenience wrapper reading `x-org-id` and `x-project-id` from `headers` to partition both
+/// prefix-cache salt and authorized programmable memory namespaces.
 pub fn partition_for_headers(
     request: &mut Request,
     headers: &HeaderMap,
     requested_salt: Option<String>,
 ) {
     let caller_org = org(headers);
-    partition_for_org(request, caller_org.as_deref(), requested_salt);
+    let caller_project = project(headers);
+    if let Request::Normal(req) = request {
+        req.cache_salt = salt_for_project(
+            caller_org.as_deref(),
+            caller_project.as_deref(),
+            requested_salt,
+        );
+        req.memory_namespaces = Some(memory_namespaces_for_project(
+            caller_org.as_deref(),
+            caller_project.as_deref(),
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -183,5 +256,36 @@ mod tests {
         assert!(!evil_ns.contains(&"tenant/acme".to_owned()));
         assert!(!evil_ns.contains(&"org/acme".to_owned()));
         assert!(!evil_ns.contains(&"acme".to_owned()));
+    }
+
+    #[test]
+    fn project_headers_isolate_memory_namespaces_and_cache_salt() {
+        let mut h_a = HeaderMap::new();
+        h_a.insert(PROJECT_HEADER, "proj-alpha".parse().unwrap());
+        let mut h_b = HeaderMap::new();
+        h_b.insert(PROJECT_HEADER, "proj-beta".parse().unwrap());
+        let mut h_bad = HeaderMap::new();
+        h_bad.insert(PROJECT_HEADER, "../escape".parse().unwrap());
+
+        assert_eq!(project(&h_a).as_deref(), Some("proj-alpha"));
+        assert_eq!(project(&h_bad), None);
+
+        let ns_a = memory_namespaces_for_project(None, project(&h_a).as_deref());
+        let ns_b = memory_namespaces_for_project(None, project(&h_b).as_deref());
+        assert!(ns_a.contains(&"project/proj-alpha".to_owned()));
+        assert!(!ns_a.contains(&"project/proj-beta".to_owned()));
+        assert!(ns_b.contains(&"project/proj-beta".to_owned()));
+        assert!(!ns_b.contains(&"project/proj-alpha".to_owned()));
+
+        let salt_a = cache_salt(&h_a, None);
+        let salt_b = cache_salt(&h_b, None);
+        assert!(salt_a.is_some());
+        assert_ne!(salt_a, salt_b);
+        assert_ne!(salt_a, cache_salt(&HeaderMap::new(), None));
+
+        // Org-scoped projects are nested under org/{org}/project/{proj}.
+        let ns_org_a = memory_namespaces_for_project(Some("acme"), Some("proj-alpha"));
+        assert!(ns_org_a.contains(&"org/acme/project/proj-alpha".to_owned()));
+        assert!(!ns_org_a.contains(&"project/proj-alpha".to_owned()));
     }
 }

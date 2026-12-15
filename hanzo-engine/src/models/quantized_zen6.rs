@@ -2622,6 +2622,9 @@ impl crate::pipeline::NormalModel for ModelWeights {
     ) -> anyhow::Result<()> {
         ModelWeights::register_compressed_delta_bundle(self, spec)
     }
+    fn unmount_compressed_delta_bundle(&mut self, sku: &str) -> bool {
+        ModelWeights::unmount_compressed_delta_bundle(self, sku)
+    }
     fn set_default_compressed_delta_bundle(&mut self, sku: Option<String>) {
         ModelWeights::set_default_compressed_delta_bundle(self, sku);
     }

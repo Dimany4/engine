@@ -57,6 +57,16 @@ pub const MEMORY_BANKS_UNMOUNT_ROUTE: RouteInfo =
     RouteInfo::new("/v1/memory/banks/unmount", "POST", RouteKind::Hanzo);
 pub const MEMORY_BANKS_ROLLBACK_ROUTE: RouteInfo =
     RouteInfo::new("/v1/memory/banks/rollback", "POST", RouteKind::Hanzo);
+pub const LEARNING_IDENTITY_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/identity", "GET", RouteKind::Hanzo);
+pub const LEARNING_COMPILE_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/compile", "POST", RouteKind::Hanzo);
+pub const LEARNING_JOB_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/jobs/{job_id}", "GET", RouteKind::Hanzo);
+pub const LEARNING_ACTIVATE_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/activate", "POST", RouteKind::Hanzo);
+pub const LEARNING_DEACTIVATE_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/deactivate", "POST", RouteKind::Hanzo);
 pub const HEALTH_ROUTE: RouteInfo = RouteInfo::new("/health", "GET", RouteKind::Hanzo);
 /// Prometheus text: the request totals and the engine's load.
 pub const METRICS_ROUTE: RouteInfo = RouteInfo::new("/metrics", "GET", RouteKind::Hanzo);
@@ -159,6 +169,11 @@ pub const API_ROUTES: &[RouteInfo] = &[
     MEMORY_BANKS_MOUNT_ROUTE,
     MEMORY_BANKS_UNMOUNT_ROUTE,
     MEMORY_BANKS_ROLLBACK_ROUTE,
+    LEARNING_IDENTITY_ROUTE,
+    LEARNING_COMPILE_ROUTE,
+    LEARNING_JOB_ROUTE,
+    LEARNING_ACTIVATE_ROUTE,
+    LEARNING_DEACTIVATE_ROUTE,
     CHAT_COMPLETIONS_ROUTE,
     AI_CHAT_COMPLETIONS_ROUTE,
     RESPONSES_ROUTE,

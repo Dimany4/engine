@@ -35,7 +35,9 @@ use crate::{
         ANTHROPIC_COUNT_TOKENS_ROUTE,
         ANTHROPIC_MESSAGES_ROUTE, AUDIO_TRANSCRIPTION_ROUTE, CACHE_ROUTE, CANCEL_RESPONSE_ROUTE,
         CHAT_COMPLETIONS_ROUTE, COMPLETIONS_ROUTE, EMBEDDINGS_ROUTE, FILES_ROUTE,
-        FILE_CONTENT_ROUTE, FILE_ROUTE, HEALTH_ROUTE, IMAGE_GENERATION_ROUTE, LIPSYNC_ROUTE,
+        FILE_CONTENT_ROUTE, FILE_ROUTE, HEALTH_ROUTE, IMAGE_GENERATION_ROUTE,
+        LEARNING_ACTIVATE_ROUTE, LEARNING_COMPILE_ROUTE, LEARNING_DEACTIVATE_ROUTE,
+        LEARNING_IDENTITY_ROUTE, LEARNING_JOB_ROUTE, LIPSYNC_ROUTE,
         LSA_CONFIG_ROUTE, MEMORY_BANKS_MOUNT_ROUTE, MEMORY_BANKS_ROLLBACK_ROUTE,
         MEMORY_BANKS_ROUTE, MEMORY_BANKS_UNMOUNT_ROUTE, METRICS_ROUTE, MODELS_ROUTE,
         MODEL_STATUS_ROUTE, MUSIC_GENERATION_ROUTE,
@@ -381,6 +383,26 @@ fn init_router(
         .route(
             MEMORY_BANKS_ROLLBACK_ROUTE.path,
             post(crate::memory_banks::rollback_memory_banks),
+        )
+        .route(
+            LEARNING_IDENTITY_ROUTE.path,
+            get(crate::learning::learning_identity),
+        )
+        .route(
+            LEARNING_COMPILE_ROUTE.path,
+            post(crate::learning::submit_compile_job),
+        )
+        .route(
+            LEARNING_JOB_ROUTE.path,
+            get(crate::learning::get_compile_job),
+        )
+        .route(
+            LEARNING_ACTIVATE_ROUTE.path,
+            post(crate::learning::activate_project_revision),
+        )
+        .route(
+            LEARNING_DEACTIVATE_ROUTE.path,
+            post(crate::learning::deactivate_project_revision),
         )
         .route(HEALTH_ROUTE.path, get(health))
         .route(METRICS_ROUTE.path, get(metrics))

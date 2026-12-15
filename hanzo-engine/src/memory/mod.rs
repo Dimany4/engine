@@ -425,6 +425,10 @@ pub struct BankProvenance {
     pub ple_hash_fingerprint: Option<String>,
     #[serde(default)]
     pub corpus_sha256: Option<String>,
+    #[serde(default)]
+    pub base_model_sha256: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
 }
 
 /// One independently mountable, versioned programmable memory bank (`.hmem`).
@@ -2123,6 +2127,81 @@ impl LiveMemoryOverlayHandle {
             removed: false,
         })
     }
+
+    /// Query grounded `symbol_index` facts from mounted `.hmem` banks strictly filtered by
+    /// `scope.allows(&bank.namespace)`.
+    ///
+    /// Never returns entries from unauthorized namespaces (fail-closed across projects/orgs).
+    /// Entries are deterministically ordered by lexical token overlap with `query_text`, then
+    /// `(namespace, bank_id, key)`.
+    pub fn query_authorized_symbols(
+        &self,
+        scope: &RequestMemoryScope,
+        query_text: &str,
+        max_hits: usize,
+    ) -> Vec<AuthorizedSymbolHit> {
+        if max_hits == 0 || scope.is_none() || !self.overlay.is_active() {
+            return Vec::new();
+        }
+        let Ok(snap) = self.overlay.snapshot() else {
+            return Vec::new();
+        };
+        let query_tokens: HashSet<String> = query_text
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .filter(|t| t.len() >= 2)
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+
+        let mut scored: Vec<(usize, AuthorizedSymbolHit)> = Vec::new();
+        for bank in &snap.banks {
+            if !scope.allows(&bank.namespace) {
+                continue;
+            }
+            for (key, value) in &bank.symbol_index {
+                let mut overlap = 0usize;
+                if !query_tokens.is_empty() {
+                    let hay_key = key.to_ascii_lowercase();
+                    let hay_val = value.to_ascii_lowercase();
+                    for tok in &query_tokens {
+                        if hay_key.contains(tok.as_str()) || hay_val.contains(tok.as_str()) {
+                            overlap += 1;
+                        }
+                    }
+                }
+                scored.push((
+                    overlap,
+                    AuthorizedSymbolHit {
+                        namespace: bank.namespace.clone(),
+                        bank_id: bank.bank_id.clone(),
+                        version: bank.version,
+                        key: key.clone(),
+                        value: value.clone(),
+                    },
+                ));
+            }
+        }
+        scored.sort_by(|(sa, a), (sb, b)| {
+            sb.cmp(sa)
+                .then_with(|| a.namespace.cmp(&b.namespace))
+                .then_with(|| a.bank_id.cmp(&b.bank_id))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        scored
+            .into_iter()
+            .take(max_hits)
+            .map(|(_, hit)| hit)
+            .collect()
+    }
+}
+
+/// One grounded symbol/fact hit returned from an authorized mounted `.hmem` bank.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorizedSymbolHit {
+    pub namespace: String,
+    pub bank_id: String,
+    pub version: u32,
+    pub key: String,
+    pub value: String,
 }
 
 #[cfg(test)]
