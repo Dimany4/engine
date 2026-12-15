@@ -1732,8 +1732,7 @@ impl Hanzo {
                 base.clone()
             } else {
                 drop(adapters);
-                self.resolve_alias(&requested)
-                    .map_err(|e| e.to_string())?
+                self.resolve_alias(&requested).map_err(|e| e.to_string())?
             }
         };
         let engines = self
@@ -1889,10 +1888,7 @@ impl Hanzo {
             };
             inst.reboot_state.pipeline.clone()
         };
-        let removed = pipeline
-            .lock()
-            .await
-            .unmount_compressed_delta_bundle(sku);
+        let removed = pipeline.lock().await.unmount_compressed_delta_bundle(sku);
         if sku != resolved_base {
             if let Ok(mut adapters) = self.adapter_models.write() {
                 adapters.remove(sku);
@@ -2934,4 +2930,3 @@ fn resolve_verified_artifact_hashes(pipeline_name: &str) -> (Option<String>, Opt
     }
     result
 }
-

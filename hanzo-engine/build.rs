@@ -313,8 +313,7 @@ fn set_git_revision() {
     };
 
     let git_dir = run_git(&["rev-parse", "--git-dir"]).map(|s| resolve_git_path(&s));
-    let git_common_dir =
-        run_git(&["rev-parse", "--git-common-dir"]).map(|s| resolve_git_path(&s));
+    let git_common_dir = run_git(&["rev-parse", "--git-common-dir"]).map(|s| resolve_git_path(&s));
 
     if let Some(ref gd) = git_dir {
         let head_path = gd.join("HEAD");
@@ -411,11 +410,7 @@ fn parse_hanzo_ml_from_cargo_lock(content: &str) -> Option<String> {
             }
         }
         if let Some((_, after_rev)) = src.split_once("rev=") {
-            let rev = after_rev
-                .split(['#', '&'])
-                .next()
-                .unwrap_or("")
-                .trim();
+            let rev = after_rev.split(['#', '&']).next().unwrap_or("").trim();
             if !rev.is_empty() {
                 return Some(rev.to_string());
             }

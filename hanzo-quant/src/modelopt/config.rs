@@ -7,7 +7,9 @@ use serde_json::{json, Map, Value};
 /// (`full_attention` | `linear_attention`) whose PLE n-gram table lives in layer `ple_layer`.
 pub fn quant_configs(layer_types: &[String], ple_layer: usize, version: &str) -> (Value, Value) {
     let p = "model.language_model";
-    let experts: Vec<String> = (0..layer_types.len()).map(|l| format!("{p}.layers.{l}.mlp.experts")).collect();
+    let experts: Vec<String> = (0..layer_types.len())
+        .map(|l| format!("{p}.layers.{l}.mlp.experts"))
+        .collect();
     let table = format!("{p}.layers.{ple_layer}.ple.ple_embedding.ngram_embedding");
 
     let mut layers = Map::new();
@@ -16,9 +18,13 @@ pub fn quant_configs(layer_types: &[String], ple_layer: usize, version: &str) ->
     }
     layers.insert(table.clone(), json!({"quant_algo": "FP8"}));
 
-    let mut ignore: Vec<String> = ["lm_head", "model.language_model.embed_tokens", "model.language_model.hyper_connection_mixer*"]
-        .map(String::from)
-        .into();
+    let mut ignore: Vec<String> = [
+        "lm_head",
+        "model.language_model.embed_tokens",
+        "model.language_model.hyper_connection_mixer*",
+    ]
+    .map(String::from)
+    .into();
     for (l, t) in layer_types.iter().enumerate() {
         let b = format!("{p}.layers.{l}");
         ignore.push(format!("{b}.attn_hyper_connection*"));
@@ -26,7 +32,11 @@ pub fn quant_configs(layer_types: &[String], ple_layer: usize, version: &str) ->
         ignore.push(format!("{b}.mlp.shared_expert*"));
         ignore.push(format!("{b}.mlp.shared_expert_gate"));
         ignore.push(format!("{b}.mlp_hyper_connection*"));
-        ignore.push(if t == "full_attention" { format!("{b}.self_attn*") } else { format!("{b}.linear_attn*") });
+        ignore.push(if t == "full_attention" {
+            format!("{b}.self_attn*")
+        } else {
+            format!("{b}.linear_attn*")
+        });
         if l == ple_layer {
             for x in ["conv1d", "key_proj", "value_proj"] {
                 ignore.push(format!("{b}.ple.{x}"));

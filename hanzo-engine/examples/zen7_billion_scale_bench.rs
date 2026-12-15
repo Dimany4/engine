@@ -118,7 +118,11 @@ fn run_materialized_tier(
             &prototypes[(s as usize) % prototypes.len()],
         )?;
         for f in 1..facts_per_shard {
-            let tri = [s.wrapping_mul(31) ^ f, f.wrapping_mul(17) + 3, (f & 0x3FFF) + 1];
+            let tri = [
+                s.wrapping_mul(31) ^ f,
+                f.wrapping_mul(17) + 3,
+                (f & 0x3FFF) + 1,
+            ];
             let proto = &prototypes[((s as usize) + (f as usize)) % prototypes.len()];
             payload.insert_fact(tri, format!("s{s}-f{f}"), proto)?;
         }
@@ -333,7 +337,9 @@ fn main() -> Result<()> {
         .map(|w| w[1].clone());
 
     println!("==========================================================================================");
-    println!("  Zen 7 Billion-Fact Hierarchical Memory Architecture — Scale & Residency Verifier (CPU)");
+    println!(
+        "  Zen 7 Billion-Fact Hierarchical Memory Architecture — Scale & Residency Verifier (CPU)"
+    );
     println!("  Immutable Base PLE Table: {BASE_PLE_TABLE_ROWS} rows (0 bytes mutated)");
     println!("==========================================================================================\n");
 
@@ -345,8 +351,8 @@ fn main() -> Result<()> {
         20,
         5_000,
         16,
-        2 * 1024 * 1024,  // 2 MiB strict L0 GPU cap
-        4 * 1024 * 1024,  // 4 MiB strict L1 RAM cap
+        2 * 1024 * 1024, // 2 MiB strict L0 GPU cap
+        4 * 1024 * 1024, // 4 MiB strict L1 RAM cap
     )?;
     let m1m = run_materialized_tier(
         "1M_materialized",

@@ -804,7 +804,8 @@ pub(crate) fn query_activated_project_symbols(
     }
     let mut hits = Vec::new();
     for (ns, binding) in &guard.active_by_namespace {
-        if guard.blocked_namespaces.contains_key(ns) || !scope.allows(ns) || binding.bank.is_none() {
+        if guard.blocked_namespaces.contains_key(ns) || !scope.allows(ns) || binding.bank.is_none()
+        {
             continue;
         }
         hits.extend(binding.query_symbols(query_text, max_hits));
@@ -2547,7 +2548,12 @@ struct ValidatedActivationArtifacts {
     verified_tok_sha: String,
     server_receipt_verified: bool,
     loaded_hmem: Option<(PathBuf, MemoryBank, String)>,
-    validated_delta: Option<(PathBuf, String, String, hanzo_engine::zen7::CompressedDeltaSpec)>,
+    validated_delta: Option<(
+        PathBuf,
+        String,
+        String,
+        hanzo_engine::zen7::CompressedDeltaSpec,
+    )>,
 }
 
 /// Validate all activation artifacts (`.hmem` bank and/or dense `CompressedDeltaBundle`),
@@ -4586,8 +4592,18 @@ mod tests {
         write_test_safetensors(
             &delta_path,
             &[
-                ("model.layers.0.self_attn.o_proj.u.data", "F32", &[2, 2], &f32_zeros),
-                ("model.layers.0.self_attn.o_proj.v.data", "F32", &[2, 2], &f32_zeros),
+                (
+                    "model.layers.0.self_attn.o_proj.u.data",
+                    "F32",
+                    &[2, 2],
+                    &f32_zeros,
+                ),
+                (
+                    "model.layers.0.self_attn.o_proj.v.data",
+                    "F32",
+                    &[2, 2],
+                    &f32_zeros,
+                ),
             ],
             &[("parent_base_sha256", &good_base)],
         );
@@ -4644,7 +4660,11 @@ mod tests {
             false,
         );
         let eval_receipt_path = dir.path().join(EVAL_RECEIPT_FILE);
-        std::fs::write(&eval_receipt_path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+        std::fs::write(
+            &eval_receipt_path,
+            serde_json::to_vec_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
 
         let identity = hanzo_engine::LearningModelIdentity {
             model_id: "zen7".into(),
@@ -4670,7 +4690,10 @@ mod tests {
         }))
         .expect("dense-only request without hmem_path must deserialize");
         assert!(req_dense.hmem_path.is_none());
-        assert_eq!(req_dense.delta_sha256.as_deref(), Some(actual_delta_sha.as_str()));
+        assert_eq!(
+            req_dense.delta_sha256.as_deref(),
+            Some(actual_delta_sha.as_str())
+        );
 
         let req_alias: ActivateProjectRequest = serde_json::from_value(json!({
             "project_id": "proj-dense",
@@ -4689,9 +4712,16 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            validate_activation_artifacts(&req_empty, "proj-dense", Some("org-dense"), &prod_ns, None, &identity)
-                .err()
-                .map(|(s, _)| s),
+            validate_activation_artifacts(
+                &req_empty,
+                "proj-dense",
+                Some("org-dense"),
+                &prod_ns,
+                None,
+                &identity
+            )
+            .err()
+            .map(|(s, _)| s),
             Some(StatusCode::BAD_REQUEST)
         );
 
@@ -4699,9 +4729,16 @@ mod tests {
         let mut req_bad_sha = req_dense.clone();
         req_bad_sha.delta_sha256 = Some("f".repeat(64));
         assert_eq!(
-            validate_activation_artifacts(&req_bad_sha, "proj-dense", Some("org-dense"), &prod_ns, None, &identity)
-                .err()
-                .map(|(s, _)| s),
+            validate_activation_artifacts(
+                &req_bad_sha,
+                "proj-dense",
+                Some("org-dense"),
+                &prod_ns,
+                None,
+                &identity
+            )
+            .err()
+            .map(|(s, _)| s),
             Some(StatusCode::CONFLICT),
             "mismatched delta_sha256 must return 409 Conflict"
         );
@@ -4710,9 +4747,16 @@ mod tests {
         let mut unverifiable_id = identity.clone();
         unverifiable_id.base_model_sha256 = None;
         assert_eq!(
-            validate_activation_artifacts(&req_dense, "proj-dense", Some("org-dense"), &prod_ns, None, &unverifiable_id)
-                .err()
-                .map(|(s, _)| s),
+            validate_activation_artifacts(
+                &req_dense,
+                "proj-dense",
+                Some("org-dense"),
+                &prod_ns,
+                None,
+                &unverifiable_id
+            )
+            .err()
+            .map(|(s, _)| s),
             Some(StatusCode::CONFLICT)
         );
 
@@ -4722,8 +4766,18 @@ mod tests {
             &ph_path,
             &[
                 ("engram.project_memory", "F32", &[2, 2], &f32_zeros),
-                ("model.layers.0.self_attn.o_proj.u.data", "F32", &[2, 2], &f32_zeros),
-                ("model.layers.0.self_attn.o_proj.v.data", "F32", &[2, 2], &f32_zeros),
+                (
+                    "model.layers.0.self_attn.o_proj.u.data",
+                    "F32",
+                    &[2, 2],
+                    &f32_zeros,
+                ),
+                (
+                    "model.layers.0.self_attn.o_proj.v.data",
+                    "F32",
+                    &[2, 2],
+                    &f32_zeros,
+                ),
             ],
             &[("parent_base_sha256", &good_base)],
         );
@@ -4731,9 +4785,16 @@ mod tests {
         req_ph.delta_path = Some(ph_path.display().to_string());
         req_ph.delta_sha256 = None;
         assert_eq!(
-            validate_activation_artifacts(&req_ph, "proj-dense", Some("org-dense"), &prod_ns, None, &identity)
-                .err()
-                .map(|(s, _)| s),
+            validate_activation_artifacts(
+                &req_ph,
+                "proj-dense",
+                Some("org-dense"),
+                &prod_ns,
+                None,
+                &identity
+            )
+            .err()
+            .map(|(s, _)| s),
             Some(StatusCode::BAD_REQUEST),
             "placeholder tensors must be rejected"
         );
@@ -4769,7 +4830,10 @@ mod tests {
             &identity,
         )
         .expect("dense-only EvalProbe must pass without eval_receipt.json");
-        assert_eq!(validated_probe.artifact_kind, ARTIFACT_KIND_COMPRESSED_DELTA);
+        assert_eq!(
+            validated_probe.artifact_kind,
+            ARTIFACT_KIND_COMPRESSED_DELTA
+        );
         assert!(!validated_probe.server_receipt_verified);
         let (_, _, probe_sku, _) = validated_probe.validated_delta.expect("probe delta");
         assert!(probe_sku.contains("probe-dense-1"));
@@ -4995,19 +5059,40 @@ mod tests {
         // 2. Authorized Project A caller succeeds BOTH via base model AND via its own exact SKU!
         let disp_via_base = resolve_and_authorize_inference_dispatch(&h_proj_a, Some("zen7"))
             .expect("Project A caller on base model routes to active delta SKU");
-        assert_eq!(disp_via_base.effective_model_id.as_deref(), Some(sku_a.as_str()));
-        assert_eq!(disp_via_base.active_delta_sku.as_deref(), Some(sku_a.as_str()));
-        assert_eq!(disp_via_base.active_delta_sha256.as_deref(), Some(sha_a.as_str()));
+        assert_eq!(
+            disp_via_base.effective_model_id.as_deref(),
+            Some(sku_a.as_str())
+        );
+        assert_eq!(
+            disp_via_base.active_delta_sku.as_deref(),
+            Some(sku_a.as_str())
+        );
+        assert_eq!(
+            disp_via_base.active_delta_sha256.as_deref(),
+            Some(sha_a.as_str())
+        );
 
         let disp_via_default = resolve_and_authorize_inference_dispatch(&h_proj_a, Some("default"))
             .expect("Project A caller on 'default' routes to active delta SKU");
-        assert_eq!(disp_via_default.effective_model_id.as_deref(), Some(sku_a.as_str()));
+        assert_eq!(
+            disp_via_default.effective_model_id.as_deref(),
+            Some(sku_a.as_str())
+        );
 
         let disp_direct_self = resolve_and_authorize_inference_dispatch(&h_proj_a, Some(&sku_a))
             .expect("Project A authorized caller requesting its own exact SKU succeeds");
-        assert_eq!(disp_direct_self.effective_model_id.as_deref(), Some(sku_a.as_str()));
-        assert_eq!(disp_direct_self.active_delta_sku.as_deref(), Some(sku_a.as_str()));
-        assert_eq!(disp_direct_self.active_delta_sha256.as_deref(), Some(sha_a.as_str()));
+        assert_eq!(
+            disp_direct_self.effective_model_id.as_deref(),
+            Some(sku_a.as_str())
+        );
+        assert_eq!(
+            disp_direct_self.active_delta_sku.as_deref(),
+            Some(sku_a.as_str())
+        );
+        assert_eq!(
+            disp_direct_self.active_delta_sha256.as_deref(),
+            Some(sha_a.as_str())
+        );
 
         // 3. Authorized admin + eval_probe caller succeeds for its exact probe SKU!
         let mut h_probe_admin = admin_headers(test_auth, Some(gw_auth), Some("a"), Some("proj-a"));
@@ -5015,8 +5100,14 @@ mod tests {
         h_probe_admin.insert(crate::tenant::EVAL_PROBE_HEADER, probe_id.parse().unwrap());
         let disp_probe = resolve_and_authorize_inference_dispatch(&h_probe_admin, Some(&sku_probe))
             .expect("authorized admin probe caller requesting its own probe SKU succeeds");
-        assert_eq!(disp_probe.effective_model_id.as_deref(), Some(sku_probe.as_str()));
-        assert_eq!(disp_probe.active_delta_sha256.as_deref(), Some(sha_probe.as_str()));
+        assert_eq!(
+            disp_probe.effective_model_id.as_deref(),
+            Some(sku_probe.as_str())
+        );
+        assert_eq!(
+            disp_probe.active_delta_sha256.as_deref(),
+            Some(sha_probe.as_str())
+        );
 
         // 4. Attribution headers: emitted when active, absent when inactive!
         let mut active_hdrs = HeaderMap::new();
@@ -5044,8 +5135,9 @@ mod tests {
         assert!(inactive_hdrs.get(DELTA_SHA256_HEADER).is_none());
         assert!(inactive_hdrs.get(DELTA_SKU_HEADER).is_none());
 
-        let disp_proj_b_no_delta = resolve_and_authorize_inference_dispatch(&h_proj_b, Some("zen7"))
-            .expect("Project B with .hmem-only succeeds without delta headers");
+        let disp_proj_b_no_delta =
+            resolve_and_authorize_inference_dispatch(&h_proj_b, Some("zen7"))
+                .expect("Project B with .hmem-only succeeds without delta headers");
         assert!(disp_proj_b_no_delta.active_delta_sku.is_none());
         let mut proj_b_hdrs = HeaderMap::new();
         attach_delta_attribution_headers(&mut proj_b_hdrs, &disp_proj_b_no_delta);

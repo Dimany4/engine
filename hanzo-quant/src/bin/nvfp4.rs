@@ -76,36 +76,64 @@ fn main() -> Result<()> {
             }
             println!("amax\t{all}");
         }
-        Cmd::Shard { src, dst, table_amax } => {
+        Cmd::Shard {
+            src,
+            dst,
+            table_amax,
+        } => {
             let names = convert_shard(&src, &dst, table_amax.map(table_scale))?;
             println!("{}\t{} tensors", dst.display(), names.len());
         }
-        Cmd::Finish { dir, scales, config } => {
+        Cmd::Finish {
+            dir,
+            scales,
+            config,
+        } => {
             write_index(&dir)?;
             let n = write_input_scales(&dir, &InputScales::read(&scales)?)?;
-            let mut cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(&config).context("config")?)?;
+            let mut cfg: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&config).context("config")?)?;
             let text = cfg.get("text_config").unwrap_or(&cfg);
-            let layer_types: Vec<String> = serde_json::from_value(text["layer_types"].clone()).context("layer_types")?;
+            let layer_types: Vec<String> =
+                serde_json::from_value(text["layer_types"].clone()).context("layer_types")?;
             let ple = text["ple_layer_ids"]
                 .as_array()
                 .and_then(|a| a.first())
                 .and_then(|v| v.as_u64())
                 .context("ple_layer_ids")? as usize;
             // The checkpoint keeps the table in the layer before the one that mixes it in.
-            let (q, hf) = quant_configs(&layer_types, ple.checked_sub(1).context("ple_layer_ids starts at layer 0")?, env!("CARGO_PKG_VERSION"));
+            let (q, hf) = quant_configs(
+                &layer_types,
+                ple.checked_sub(1)
+                    .context("ple_layer_ids starts at layer 0")?,
+                env!("CARGO_PKG_VERSION"),
+            );
             cfg["quantization_config"] = q;
             std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&cfg)?)?;
-            std::fs::write(dir.join("hf_quant_config.json"), serde_json::to_vec_pretty(&hf)?)?;
+            std::fs::write(
+                dir.join("hf_quant_config.json"),
+                serde_json::to_vec_pretty(&hf)?,
+            )?;
             println!("{n} input scales written");
         }
-        Cmd::Parity { shard, tensor, reference, experts } => {
+        Cmd::Parity {
+            shard,
+            tensor,
+            reference,
+            experts,
+        } => {
             if !tensor.ends_with(".gate_up_proj") && !tensor.ends_with(".down_proj") {
                 bail!("tensor must be a fused expert tensor");
             }
             let r = expert_parity(&shard, &tensor, &reference, &experts)?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
-        Cmd::TableParity { shard, tensor, reference, amax } => {
+        Cmd::TableParity {
+            shard,
+            tensor,
+            reference,
+            amax,
+        } => {
             let r = table_parity(&shard, &tensor, &reference, amax)?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }

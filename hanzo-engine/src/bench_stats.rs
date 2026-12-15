@@ -272,7 +272,10 @@ impl BuildProvenance {
 
     /// Compare an optional runtime working-directory git SHA against this executable's
     /// compile-time baked `git_sha`. Returns `(mismatch, warning)`.
-    pub fn check_runtime_cwd_sha(&self, runtime_cwd_git_sha: Option<&str>) -> (bool, Option<String>) {
+    pub fn check_runtime_cwd_sha(
+        &self,
+        runtime_cwd_git_sha: Option<&str>,
+    ) -> (bool, Option<String>) {
         match runtime_cwd_git_sha {
             Some(cwd_sha)
                 if !cwd_sha.is_empty()
@@ -707,9 +710,9 @@ pub fn paired_proportion_diff_ci_95(
 /// Uses exact tabulated values for `df = 1..=30` and Cornish-Fisher expansion for `df > 30`.
 pub fn t_critical_95(df: usize) -> f64 {
     const TABLE_1_TO_30: [f64; 30] = [
-        12.706_204_736_432_095, // df=1
-        4.302_652_729_911_275,  // df=2
-        3.182_446_305_284_263,  // df=3
+        12.706_204_736_432_095,  // df=1
+        4.302_652_729_911_275,   // df=2
+        3.182_446_305_284_263,   // df=3
         2.776_445_105_197_798_7, // df=4
         2.570_581_836_614_739_5, // df=5
         2.446_911_848_791_680_6, // df=6
@@ -717,25 +720,25 @@ pub fn t_critical_95(df: usize) -> f64 {
         2.306_004_135_033_370_4, // df=8
         2.262_157_162_740_991_5, // df=9
         2.228_138_851_964_938_5, // df=10
-        2.200_985_160_082_949,  // df=11
+        2.200_985_160_082_949,   // df=11
         2.178_812_829_663_417_7, // df=12
         2.160_368_656_461_012_7, // df=13
         2.144_786_687_916_927_3, // df=14
-        2.131_449_545_559_323,  // df=15
+        2.131_449_545_559_323,   // df=15
         2.119_905_299_221_011_2, // df=16
         2.109_815_577_833_180_6, // df=17
-        2.100_922_040_240_96,   // df=18
-        2.093_024_054_408_263,  // df=19
+        2.100_922_040_240_96,    // df=18
+        2.093_024_054_408_263,   // df=19
         2.085_963_447_265_836_4, // df=20
-        2.079_613_844_727_662,  // df=21
+        2.079_613_844_727_662,   // df=21
         2.073_873_067_904_014_7, // df=22
         2.068_657_610_419_040_6, // df=23
         2.063_898_561_628_020_5, // df=24
-        2.059_538_552_753_294,  // df=25
-        2.055_529_438_642_871,  // df=26
+        2.059_538_552_753_294,   // df=25
+        2.055_529_438_642_871,   // df=26
         2.051_830_516_480_283_3, // df=27
-        2.048_407_141_795_244,  // df=28
-        2.045_229_642_132_703,  // df=29
+        2.048_407_141_795_244,   // df=28
+        2.045_229_642_132_703,   // df=29
         2.042_272_456_301_237_3, // df=30
     ];
     if df == 0 {
@@ -950,7 +953,11 @@ impl LatencyDistribution {
     /// 20% symmetric trimmed mean (at least 1 min & 1 max dropped when `len >= 3`, e.g. middle 3
     /// of `R = 5` replicates) to expose host-contention spikes.
     pub fn from_samples(samples_ms: Vec<f64>) -> Self {
-        let finite: Vec<f64> = samples_ms.iter().copied().filter(|v| v.is_finite()).collect();
+        let finite: Vec<f64> = samples_ms
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .collect();
         if finite.is_empty() {
             return Self {
                 samples_ms,
@@ -1364,7 +1371,8 @@ pub fn evaluate_qualification_decision(
         (None, Some(_)) => {
             quality_passed = false;
             missing_measurements.push("structured_output".to_string());
-            reasons.push("structured_output missing (required by qualification policy)".to_string());
+            reasons
+                .push("structured_output missing (required by qualification policy)".to_string());
         }
         (None, None) => {
             missing_measurements.push("structured_output".to_string());
@@ -1545,7 +1553,6 @@ pub fn evaluate_qualification_decision(
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1632,7 +1639,10 @@ mod tests {
         ];
         let r1 = paired_proportion_diff_ci_95(&a, &b, 5_000, 12345);
         let r2 = paired_proportion_diff_ci_95(&a, &b, 5_000, 12345);
-        assert_eq!(r1, r2, "paired bootstrap must be bit-identical for same seed");
+        assert_eq!(
+            r1, r2,
+            "paired bootstrap must be bit-identical for same seed"
+        );
         assert_eq!(r1.n, 20);
         assert_eq!(r1.both_pass, 2);
         assert_eq!(r1.a_only, 10);
@@ -1688,7 +1698,11 @@ mod tests {
         assert!((dist.mean_ms - 52.0).abs() < 1e-12);
         // Trimmed mean drops 34 and 120 -> mean([35, 35, 36]) = 35.3333...
         assert!((dist.trimmed_mean_ms - (106.0 / 3.0)).abs() < 1e-9);
-        assert!(dist.cv_pct > 70.0, "spike should cause high CV%, got {}", dist.cv_pct);
+        assert!(
+            dist.cv_pct > 70.0,
+            "spike should cause high CV%, got {}",
+            dist.cv_pct
+        );
     }
 
     #[test]
@@ -1851,10 +1865,7 @@ SwapFree:         8388608 kB
         assert_eq!(dec.outcome, QualificationOutcome::Failed);
         assert!(!dec.quality_passed);
         assert!(dec.performance_valid);
-        assert!(dec
-            .reasons
-            .iter()
-            .any(|r| r.contains("structured_output")));
+        assert!(dec.reasons.iter().any(|r| r.contains("structured_output")));
 
         // Programmable memory unauthorized leakage != 0.0 fails closed even if passed==true
         let mut bad_mem = clean_mini_inputs(PerformanceMeasurementStatus::Valid);
@@ -1922,14 +1933,20 @@ SwapFree:         8388608 kB
 
         // Executable identity (std::env::current_exe() + streaming SHA-256)
         assert!(
-            prov.executable_path.as_deref().is_some_and(|p| !p.is_empty()),
+            prov.executable_path
+                .as_deref()
+                .is_some_and(|p| !p.is_empty()),
             "expected executable_path from current_exe()"
         );
         let exe_sha = prov
             .executable_sha256
             .as_deref()
             .expect("expected executable_sha256 from current_exe()");
-        assert_eq!(exe_sha.len(), 64, "expected 64-char SHA-256 hex, got {exe_sha}");
+        assert_eq!(
+            exe_sha.len(),
+            64,
+            "expected 64-char SHA-256 hex, got {exe_sha}"
+        );
         assert!(exe_sha.chars().all(|c| c.is_ascii_hexdigit()));
         let (_, direct_sha) = current_exe_identity();
         assert_eq!(direct_sha.as_deref(), Some(exe_sha));
@@ -1946,4 +1963,3 @@ SwapFree:         8388608 kB
         assert!(warn_diff.as_deref().unwrap_or("").contains(fake_sha));
     }
 }
-

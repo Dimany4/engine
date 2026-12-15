@@ -32,7 +32,9 @@ pub fn global_scale(amax: f32) -> f32 {
 /// The E4M3 bytes of the 126 positive finite values, ascending.
 fn candidates() -> &'static [(u8, f32); 126] {
     static C: std::sync::OnceLock<[(u8, f32); 126]> = std::sync::OnceLock::new();
-    C.get_or_init(|| std::array::from_fn(|i| (i as u8 + 1, F8E4M3::from_bits(i as u8 + 1).to_f32())))
+    C.get_or_init(|| {
+        std::array::from_fn(|i| (i as u8 + 1, F8E4M3::from_bits(i as u8 + 1).to_f32()))
+    })
 }
 
 /// The value of `x` after a round trip through E2M1 at step `d`.
@@ -144,7 +146,11 @@ mod tests {
             let amax = b.iter().fold(0f32, |a, x| a.max(x.abs()));
             let d = F8E4M3::from_f32((amax / 6.0 / global).min(E4M3_MAX)).to_f32() * global;
             let base: f32 = b.iter().map(|x| (x - round_trip(*x, d)).powi(2)).sum();
-            let got: f32 = b.iter().zip(&swept[i * 16..]).map(|(x, y)| (x - y).powi(2)).sum();
+            let got: f32 = b
+                .iter()
+                .zip(&swept[i * 16..])
+                .map(|(x, y)| (x - y).powi(2))
+                .sum();
             assert!(got <= base, "block {i}: {got} > {base}");
         }
     }
@@ -165,7 +171,10 @@ mod tests {
         quantize_fp8(&w, scale, &mut q);
         for (x, b) in w.iter().zip(q) {
             let y = F8E4M3::from_bits(b).to_f32() * scale;
-            assert!((x - y).abs() <= x.abs() / 16.0 + scale * 2f32.powi(-9), "{x} {y}");
+            assert!(
+                (x - y).abs() <= x.abs() / 16.0 + scale * 2f32.powi(-9),
+                "{x} {y}"
+            );
         }
     }
 

@@ -1660,7 +1660,10 @@ pub(crate) mod tests {
         };
         let decision = policy.plan_escalation(1, 2, &sig, 3, 16_384, Some(40.0));
         assert!(
-            matches!(decision, EscalationDecision::StayAtBaseline { passes: 1, .. }),
+            matches!(
+                decision,
+                EscalationDecision::StayAtBaseline { passes: 1, .. }
+            ),
             "default policy must block L=2 escalation: {decision:?}"
         );
     }
@@ -1764,30 +1767,20 @@ pub(crate) mod tests {
         let c2 = cfg(2, (4, 10), &[5]);
         let loop_2p = load(&c2, &file(&c2, &small(), false)).unwrap();
         assert_eq!(loop_2p.trained_passes(), 2);
-        let dec_2p = loop_2p.plan_adaptive_escalation(
-            &policy_l3,
-            1,
-            3,
-            &signals[1],
-            512,
-            Some(60.0),
-        );
+        let dec_2p =
+            loop_2p.plan_adaptive_escalation(&policy_l3, 1, 3, &signals[1], 512, Some(60.0));
         assert!(
             matches!(dec_2p, EscalationDecision::StayAtBaseline { passes: 1, ref reason } if reason.contains("trained_passes=2")),
             "L=3 must be blocked on a 2-pass checkpoint: {dec_2p:?}"
         );
 
         let c3 = cfg(3, (4, 10), &[5]);
-        let loop_3p = load(&c3, &file(&c3, &small(), false)).unwrap().with_max_passes(9);
+        let loop_3p = load(&c3, &file(&c3, &small(), false))
+            .unwrap()
+            .with_max_passes(9);
         assert_eq!(loop_3p.trained_passes(), 3);
-        let dec_3p = loop_3p.plan_adaptive_escalation(
-            &policy_l3,
-            1,
-            3,
-            &signals[1],
-            512,
-            Some(60.0),
-        );
+        let dec_3p =
+            loop_3p.plan_adaptive_escalation(&policy_l3, 1, 3, &signals[1], 512, Some(60.0));
         assert!(
             matches!(
                 dec_3p,
@@ -1877,7 +1870,10 @@ pub(crate) mod tests {
         assert_eq!(outcome_overrun.selected_answer, "baseline_l1_answer");
         assert_eq!(outcome_overrun.selected_passes, 1);
         assert!(outcome_overrun.telemetry.fell_back_to_baseline);
-        assert!(outcome_overrun.telemetry.decision_reason.contains("budget exceeded"));
+        assert!(outcome_overrun
+            .telemetry
+            .decision_reason
+            .contains("budget exceeded"));
 
         // Case C: L=2 improves the measurable check within budget -> accepted!
         let outcome_accept = policy.execute_escalation(

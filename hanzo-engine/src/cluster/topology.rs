@@ -656,7 +656,9 @@ pub fn plan_training_strategy(
         .map(|n| n.interconnect_gbps)
         .fold(f64::INFINITY, f64::min);
 
-    let per_node_sharded_opt_bytes = workload.optimizer_state_bytes.div_ceil(n_primary_u64.max(1));
+    let per_node_sharded_opt_bytes = workload
+        .optimizer_state_bytes
+        .div_ceil(n_primary_u64.max(1));
     let full_replica_with_sharded_opt = workload
         .parameter_bytes
         .saturating_add(per_node_sharded_opt_bytes)
@@ -714,7 +716,9 @@ pub fn plan_training_strategy(
                     "cooperative data-parallel training across {n_primary_u32} nodes with sharded optimizer state"
                 ),
             )
-        } else if min_primary_link >= workload.min_tp_interconnect_gbps && is_homogeneous_band(&primary_nodes) {
+        } else if min_primary_link >= workload.min_tp_interconnect_gbps
+            && is_homogeneous_band(&primary_nodes)
+        {
             (
                 TrainingParallelismMode::TensorParallel,
                 OptimizerShardingStrategy::FullShardedParametersAndOptimizer,
@@ -765,9 +769,9 @@ pub fn plan_training_strategy(
 
     let per_worker_param_bytes = match optimizer_sharding {
         OptimizerShardingStrategy::Replicated => workload.parameter_bytes,
-        OptimizerShardingStrategy::ShardedOptimizerState => {
-            workload.parameter_bytes.div_ceil(u64::from(pp_stages.max(1)))
-        }
+        OptimizerShardingStrategy::ShardedOptimizerState => workload
+            .parameter_bytes
+            .div_ceil(u64::from(pp_stages.max(1))),
         OptimizerShardingStrategy::FullShardedParametersAndOptimizer => {
             workload.parameter_bytes.div_ceil(n_primary_u64.max(1))
         }
@@ -941,8 +945,10 @@ fn partition_primary_and_auxiliary<'a>(
 
     for &node in eligible {
         let is_cpu_with_gpus = has_accelerator && !node.backend.is_accelerator();
-        let is_severely_slower_compute_and_bw =
-            max_bw > 0.0 && max_tflops > 0.0 && node.mem_bw_gbps < max_bw * 0.25 && node.tflops_fp16 < max_tflops * 0.25;
+        let is_severely_slower_compute_and_bw = max_bw > 0.0
+            && max_tflops > 0.0
+            && node.mem_bw_gbps < max_bw * 0.25
+            && node.tflops_fp16 < max_tflops * 0.25;
         let is_weak_interconnect_straggler =
             max_link >= 40.0 && node.interconnect_gbps < 10.0 && node.mem_bw_gbps < max_bw * 0.5;
 
@@ -1126,8 +1132,11 @@ fn assign_primary_inference_nodes(
         }
         .min(n - 1);
 
-        let prefill_indices: std::collections::HashSet<usize> =
-            scored.iter().take(prefill_count).map(|(i, _, _)| *i).collect();
+        let prefill_indices: std::collections::HashSet<usize> = scored
+            .iter()
+            .take(prefill_count)
+            .map(|(i, _, _)| *i)
+            .collect();
 
         let mut assignments = Vec::with_capacity(n);
         let mut prefill_names = Vec::new();
@@ -1166,9 +1175,9 @@ fn assign_primary_inference_nodes(
 
     // 4. Pipeline Parallelism: partition layers proportionally to available memory across
     //    stages when single nodes cannot fit the full model or interconnect < TP floor.
-    let total_mem: u64 = primary
-        .iter()
-        .fold(0u64, |acc, node| acc.saturating_add(node.avail_memory_bytes));
+    let total_mem: u64 = primary.iter().fold(0u64, |acc, node| {
+        acc.saturating_add(node.avail_memory_bytes)
+    });
     let layer_counts = allocate_pipeline_layers(primary, workload.total_layers, total_mem);
 
     let mut assignments = Vec::with_capacity(n);
@@ -1224,9 +1233,7 @@ fn allocate_pipeline_layers(nodes: &[&ClusterNode], total_layers: u32, total_mem
 
     if total_mem > 0 {
         for (i, node) in nodes.iter().enumerate() {
-            let share = u64::from(remaining)
-                .saturating_mul(node.avail_memory_bytes)
-                / total_mem;
+            let share = u64::from(remaining).saturating_mul(node.avail_memory_bytes) / total_mem;
             let share_u32 = u32::try_from(share).unwrap_or(0);
             counts[i] += share_u32;
             assigned_extra += share_u32;
@@ -1249,7 +1256,8 @@ fn estimate_inference_throughput(
     strategy: ExecutionStrategy,
     workload: &ClusterWorkload,
 ) -> (f64, f64) {
-    let model_gib = (u64_to_f64_exact_halves(workload.model_memory_bytes) / 1_073_741_824.0).max(0.5);
+    let model_gib =
+        (u64_to_f64_exact_halves(workload.model_memory_bytes) / 1_073_741_824.0).max(0.5);
     // For MoE models, active bytes per token scale with active_experts / total_experts (floor 0.2).
     let active_fraction = if workload.num_experts > 0 && workload.active_experts_per_token > 0 {
         (f64::from(workload.active_experts_per_token) / f64::from(workload.num_experts))
@@ -1303,7 +1311,11 @@ mod tests {
             mem_bw_gbps: 273.0,
             interconnect_gbps: 100.0,
             is_airgapped: true,
-            supported_formats: vec![WeightFormat::Nvfp4, WeightFormat::Bf16, WeightFormat::GgufQ4],
+            supported_formats: vec![
+                WeightFormat::Nvfp4,
+                WeightFormat::Bf16,
+                WeightFormat::GgufQ4,
+            ],
             healthy: true,
         }
     }
@@ -1335,7 +1347,11 @@ mod tests {
             mem_bw_gbps: 256.0,
             interconnect_gbps: 80.0,
             is_airgapped: true,
-            supported_formats: vec![WeightFormat::Bf16, WeightFormat::GgufQ4, WeightFormat::GgufPq2],
+            supported_formats: vec![
+                WeightFormat::Bf16,
+                WeightFormat::GgufQ4,
+                WeightFormat::GgufPq2,
+            ],
             healthy: true,
         }
     }
@@ -1349,7 +1365,11 @@ mod tests {
             mem_bw_gbps: 45.0,
             interconnect_gbps: 1.0,
             is_airgapped: true,
-            supported_formats: vec![WeightFormat::GgufPq2, WeightFormat::GgufPtq1, WeightFormat::GgufQ4],
+            supported_formats: vec![
+                WeightFormat::GgufPq2,
+                WeightFormat::GgufPtq1,
+                WeightFormat::GgufQ4,
+            ],
             healthy: true,
         }
     }
@@ -1551,8 +1571,8 @@ mod tests {
         let local_node = ra_metal_node("local-ra");
 
         let workload = ClusterWorkload::zen7_default(24 * GIB);
-        let plan = plan_execution_strategy(&[cloud_node, dead_node, local_node], &workload)
-            .expect("plan");
+        let plan =
+            plan_execution_strategy(&[cloud_node, dead_node, local_node], &workload).expect("plan");
 
         assert!(plan.airgapped_verified);
         assert_eq!(plan.coordinator_node_id, "local-ra");

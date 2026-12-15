@@ -1227,7 +1227,10 @@ impl CompressedDeltaPool {
         }
     }
 
-    fn verify_spec(&self, spec: &CompressedDeltaSpec) -> std::result::Result<(), AdapterLineageError> {
+    fn verify_spec(
+        &self,
+        spec: &CompressedDeltaSpec,
+    ) -> std::result::Result<(), AdapterLineageError> {
         if self.allow_unverified {
             return Ok(());
         }

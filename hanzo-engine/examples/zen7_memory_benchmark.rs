@@ -688,7 +688,8 @@ fn build_bank_from_facts(
             // Train a discriminative unit-norm `MoDEGate::Contextual` directly via exact
             // first-order L2-regularized BCE + margin-contrastive Adam.
             let num_banks = if peer_facts.is_empty() { 1 } else { 2 };
-            let mut samples = Vec::with_capacity(facts.len() + peer_facts.len() + negative_h0.len());
+            let mut samples =
+                Vec::with_capacity(facts.len() + peer_facts.len() + negative_h0.len());
             for f in facts {
                 samples.push(RouterSample {
                     bank_idx: Some(0),
@@ -1863,11 +1864,8 @@ fn main() -> Result<()> {
         // Also capture Layer-0/1 stream-averaged hidden states on generic calibration prompts
         // (never touching evaluation controls) as out-of-domain negative samples (`None`) for the
         // learned MoDE contextual router.
-        let x_l0 = model.capture_ple_layer_input(&Tensor::from_slice(
-            &pids,
-            (1, pids.len()),
-            &dev,
-        )?)?;
+        let x_l0 =
+            model.capture_ple_layer_input(&Tensor::from_slice(&pids, (1, pids.len()), &dev)?)?;
         let x_vec = x_l0.flatten_all()?.to_vec1::<f32>()?;
         let step = (pids.len() / 4).max(1);
         for pos in (0..pids.len()).step_by(step) {

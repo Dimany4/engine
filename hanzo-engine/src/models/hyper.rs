@@ -104,11 +104,10 @@ pub(crate) fn flush_pending(x: Tensor, pending: Option<PendingWrite>) -> Result<
     if let Some(out) = hanzo_ml::zen6::try_hyper_combine_gated(&x, &p.y, &p.gate)? {
         return Ok(out);
     }
-    let y = p
-        .y
-        .to_dtype(DType::F32)?
-        .unsqueeze(2)?
-        .broadcast_mul(&p.gate.to_dtype(DType::F32)?.unsqueeze(3)?)?;
+    let y =
+        p.y.to_dtype(DType::F32)?
+            .unsqueeze(2)?
+            .broadcast_mul(&p.gate.to_dtype(DType::F32)?.unsqueeze(3)?)?;
     x.to_dtype(DType::F32)?
         .broadcast_add(&y)?
         .to_dtype(x.dtype())
@@ -360,8 +359,7 @@ impl Branch {
             && self.inject.is_none()
             && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
         {
-            if let (Some(down), Some(up)) =
-                (self.mixer.down.afq_inner(), self.mixer.up.afq_inner())
+            if let (Some(down), Some(up)) = (self.mixer.down.afq_inner(), self.mixer.up.afq_inner())
             {
                 if let Some((u, _, _)) = hanzo_quant::metal_hc_fused_decode_afq(
                     x,
@@ -398,8 +396,7 @@ impl Branch {
             && self.inject.is_none()
             && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
         {
-            if let (Some(down), Some(up)) =
-                (self.mixer.down.afq_inner(), self.mixer.up.afq_inner())
+            if let (Some(down), Some(up)) = (self.mixer.down.afq_inner(), self.mixer.up.afq_inner())
             {
                 let pend_ref = pending.as_ref().map(|p| (&p.y, &p.gate));
                 if let Some((u, Some(inj_gate), updated_x)) =
@@ -415,13 +412,7 @@ impl Branch {
                 {
                     let x_cur = updated_x.unwrap_or(x);
                     let y = f(&u)?;
-                    return Ok((
-                        x_cur,
-                        Some(PendingWrite {
-                            y,
-                            gate: inj_gate,
-                        }),
-                    ));
+                    return Ok((x_cur, Some(PendingWrite { y, gate: inj_gate })));
                 }
             }
         }
@@ -441,8 +432,7 @@ impl Branch {
             && self.inject.is_none()
             && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
         {
-            if let (Some(down), Some(up)) =
-                (self.mixer.down.afq_inner(), self.mixer.up.afq_inner())
+            if let (Some(down), Some(up)) = (self.mixer.down.afq_inner(), self.mixer.up.afq_inner())
             {
                 if let Some((u, Some(inj_gate), _)) = hanzo_quant::metal_hc_fused_decode_afq(
                     x,
@@ -454,13 +444,7 @@ impl Branch {
                     None,
                 )? {
                     let y = f(&u)?;
-                    return flush_pending(
-                        x.clone(),
-                        Some(PendingWrite {
-                            y,
-                            gate: inj_gate,
-                        }),
-                    );
+                    return flush_pending(x.clone(), Some(PendingWrite { y, gate: inj_gate }));
                 }
             }
         }

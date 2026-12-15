@@ -1019,7 +1019,9 @@ pub struct HybridStateSnapshot {
 pub enum HybridStateError {
     #[error("contract admission rejected: {0}")]
     Incompatible(#[from] StateIncompatibilityReason),
-    #[error("GDN recurrent state layer {layer_index:?} has dtype {dtype:?}, violating strict F32 floor")]
+    #[error(
+        "GDN recurrent state layer {layer_index:?} has dtype {dtype:?}, violating strict F32 floor"
+    )]
     SubF32GdnRecurrentState {
         layer_index: Option<u32>,
         dtype: StateDType,
@@ -1129,9 +1131,8 @@ impl HybridStateSnapshot {
             });
         }
 
-        let payload_len_u64 = u64::try_from(payload_bytes.len()).map_err(|_| {
-            HybridStateError::WireFormat("payload length exceeds u64".to_string())
-        })?;
+        let payload_len_u64 = u64::try_from(payload_bytes.len())
+            .map_err(|_| HybridStateError::WireFormat("payload length exceeds u64".to_string()))?;
         let digest: [u8; 32] = Sha256::digest(&payload_bytes).into();
 
         let mut out = Vec::with_capacity(HZHS_HEADER_BYTES + payload_bytes.len());
@@ -1191,15 +1192,14 @@ impl HybridStateSnapshot {
             )));
         }
 
-        let payload_len = usize::try_from(declared_len).map_err(|_| {
-            HybridStateError::PayloadExceedsLimit {
+        let payload_len =
+            usize::try_from(declared_len).map_err(|_| HybridStateError::PayloadExceedsLimit {
                 declared_bytes: declared_len,
                 limit_bytes: max_payload_bytes,
-            }
+            })?;
+        let expected_total = HZHS_HEADER_BYTES.checked_add(payload_len).ok_or_else(|| {
+            HybridStateError::WireFormat("total frame length overflow".to_string())
         })?;
-        let expected_total = HZHS_HEADER_BYTES
-            .checked_add(payload_len)
-            .ok_or_else(|| HybridStateError::WireFormat("total frame length overflow".to_string()))?;
         if bytes.len() != expected_total {
             return Err(HybridStateError::WireFormat(format!(
                 "HZHS frame length mismatch: header declares {expected_total} total bytes, got {}",
@@ -1380,8 +1380,9 @@ impl DistributedHybridStateStore {
     /// Creates a store backed by an air-gapped local or cluster-shared filesystem directory.
     pub fn with_directory(dir: impl AsRef<Path>) -> Result<Self, HybridStateError> {
         let path = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&path)
-            .map_err(|e| HybridStateError::Io(format!("create_dir_all({}): {e}", path.display())))?;
+        fs::create_dir_all(&path).map_err(|e| {
+            HybridStateError::Io(format!("create_dir_all({}): {e}", path.display()))
+        })?;
         Ok(Self {
             storage_dir: Some(path),
             snapshots: HashMap::new(),
@@ -1391,7 +1392,10 @@ impl DistributedHybridStateStore {
 
     /// Validates, serializes (`HZHS` v1), and stores a committed snapshot.
     /// Returns the deterministic 64-hex `contract_digest`.
-    pub fn put_snapshot(&mut self, snapshot: HybridStateSnapshot) -> Result<String, HybridStateError> {
+    pub fn put_snapshot(
+        &mut self,
+        snapshot: HybridStateSnapshot,
+    ) -> Result<String, HybridStateError> {
         snapshot.validate()?;
         let wire = snapshot.to_bytes()?;
         let digest = snapshot.key.contract_digest();
@@ -1481,12 +1485,14 @@ impl DistributedHybridStateStore {
             if let Some(lineage) = self.lineages.get_mut(&ckpt_id) {
                 if let Some(mut staged) = lineage.staged_by_epoch.remove(&epoch) {
                     // Promote draft tokens as accepted upon commit.
-                    staged.speculative.accepted_token_cursor = staged
-                        .speculative
-                        .accepted_token_cursor
-                        .saturating_add(u64::try_from(staged.speculative.pending_draft_tokens.len()).unwrap_or(0));
+                    staged.speculative.accepted_token_cursor =
+                        staged.speculative.accepted_token_cursor.saturating_add(
+                            u64::try_from(staged.speculative.pending_draft_tokens.len())
+                                .unwrap_or(0),
+                        );
                     staged.speculative.pending_draft_tokens.clear();
-                    staged.speculative.verified_prefix_sha256 = staged.key.prefix_tokens_sha256.clone();
+                    staged.speculative.verified_prefix_sha256 =
+                        staged.key.prefix_tokens_sha256.clone();
 
                     let wire = staged.to_bytes()?;
                     let new_digest = staged.key.contract_digest();
@@ -1586,11 +1592,9 @@ impl DistributedHybridStateStore {
         // Fail-closed target node capability verification.
         target_node_caps.verify_can_host(&snapshot)?;
 
-        let payload_sha256 = hex_lower_32(
-            wire_bytes[16..48]
-                .try_into()
-                .map_err(|_| HybridStateError::WireFormat("invalid header digest slice".to_string()))?,
-        );
+        let payload_sha256 = hex_lower_32(wire_bytes[16..48].try_into().map_err(|_| {
+            HybridStateError::WireFormat("invalid header digest slice".to_string())
+        })?);
 
         Ok(MigrationReceipt {
             contract_digest: digest,
@@ -1716,8 +1720,9 @@ impl WireWriter {
                 bytes.len()
             )));
         }
-        let len_u32 = u32::try_from(bytes.len())
-            .map_err(|_| HybridStateError::WireFormat("byte field length exceeds u32".to_string()))?;
+        let len_u32 = u32::try_from(bytes.len()).map_err(|_| {
+            HybridStateError::WireFormat("byte field length exceeds u32".to_string())
+        })?;
         self.write_u32(len_u32);
         self.buf.extend_from_slice(bytes);
         Ok(())
@@ -1786,10 +1791,9 @@ impl<'a> WireReader<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], HybridStateError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or_else(|| HybridStateError::WireFormat("wire reader offset overflow".to_string()))?;
+        let end = self.pos.checked_add(n).ok_or_else(|| {
+            HybridStateError::WireFormat("wire reader offset overflow".to_string())
+        })?;
         if end > self.buf.len() {
             return Err(HybridStateError::WireFormat(format!(
                 "unexpected EOF: need {n} bytes, only {} remaining",
@@ -1907,7 +1911,10 @@ impl<'a> WireReader<'a> {
     }
 }
 
-fn write_contract_key(w: &mut WireWriter, key: &HybridStateContractKey) -> Result<(), HybridStateError> {
+fn write_contract_key(
+    w: &mut WireWriter,
+    key: &HybridStateContractKey,
+) -> Result<(), HybridStateError> {
     w.write_str(&key.model_sha256)?;
     w.write_str(&key.tokenizer_sha256)?;
     w.write_str(&key.weight_revision)?;
@@ -2349,10 +2356,12 @@ mod tests {
         };
 
         // 4 channels * 4 kernel_size = 16 f32 elements
-        let conv_vals: Vec<f32> = (0..16).map(|i| f32::from(u8::try_from(i).unwrap()) * 0.1).collect();
+        let conv_vals: Vec<f32> = (0..16)
+            .map(|i| f32::from(u8::try_from(i).unwrap()) * 0.1)
+            .collect();
         let conv1d_state = Conv1dStatePlane {
             layers: vec![
-                Conv1dLayerState::from_f32_slice(0, 4, 4, 3, &conv_vals).expect("f32 conv1d"),
+                Conv1dLayerState::from_f32_slice(0, 4, 4, 3, &conv_vals).expect("f32 conv1d")
             ],
         };
 
@@ -2388,7 +2397,12 @@ mod tests {
             loaded_weight_revision: snap.key.weight_revision.clone(),
             loaded_ple_table_sha256: snap.ple_overlay.ple_table_sha256.clone(),
             loaded_adapter_skus: vec!["zen7-coder".to_string()],
-            loaded_delta_bundles: snap.adapter_state.delta_bundle_ref.iter().cloned().collect(),
+            loaded_delta_bundles: snap
+                .adapter_state
+                .delta_bundle_ref
+                .iter()
+                .cloned()
+                .collect(),
             max_loop_pass_count: 4,
             is_airgapped: true,
         }
@@ -2615,7 +2629,11 @@ mod tests {
         let mut bad_caps = metal_caps.clone();
         bad_caps.supports_f32_gdn = false;
         assert!(matches!(
-            store.migrate_and_verify(&baseline.key, &bad_caps, &baseline.key.authorized_tenant_scope),
+            store.migrate_and_verify(
+                &baseline.key,
+                &bad_caps,
+                &baseline.key.authorized_tenant_scope
+            ),
             Err(HybridStateError::TargetNodeIncompatible { .. })
         ));
 
@@ -2635,7 +2653,9 @@ mod tests {
         )
         .unwrap();
 
-        store.stage_speculative(draft_epoch2.clone()).expect("stage epoch 2");
+        store
+            .stage_speculative(draft_epoch2.clone())
+            .expect("stage epoch 2");
         let rolled_back = store.rollback(2).expect("rollback epoch 2");
         assert_eq!(rolled_back.len(), 1);
         assert_eq!(rolled_back[0], baseline);
@@ -2653,7 +2673,9 @@ mod tests {
         draft_epoch3.speculative.rollback_epoch = 3;
         draft_epoch3.speculative.pending_draft_tokens = vec![707, 808];
         draft_epoch3.key.prefix_tokens_sha256 = hash_token_ids(&[101, 202, 303, 404, 707, 808]);
-        store.stage_speculative(draft_epoch3.clone()).expect("stage epoch 3");
+        store
+            .stage_speculative(draft_epoch3.clone())
+            .expect("stage epoch 3");
 
         let committed = store.commit(3).expect("commit epoch 3");
         assert_eq!(committed.len(), 1);

@@ -1223,12 +1223,26 @@ mod fused_glu_oracle {
         let r0_mmvq_m1_f32 = plain(&q4k, &x4_f32.narrow(0, 0, 1)?)?;
         let r0_mmvq_m2_f32 = plain(&q4k, &x4_f32.narrow(0, 0, 2)?)?.narrow(0, 0, 1)?;
         let r0_mmvq_m1_bf16 = plain(&q4k, &x4_bf16.narrow(0, 0, 1)?)?.to_dtype(DType::F32)?;
-        let r0_mmvq_m2_bf16 = plain(&q4k, &x4_bf16.narrow(0, 0, 2)?)?.narrow(0, 0, 1)?.to_dtype(DType::F32)?;
-        let r0_mmq_m1_bf16 = super::super::fast_mmq::plain(&q4k, &x4_bf16.narrow(0, 0, 1)?)?.to_dtype(DType::F32)?;
-        let r0_mmq_m16_bf16 = super::super::fast_mmq::plain(&q4k, &x4_bf16.narrow(0, 0, 16)?)?.narrow(0, 0, 1)?.to_dtype(DType::F32)?;
-        let d_m1_m2_f32 = (&r0_mmvq_m1_f32 - &r0_mmvq_m2_f32)?.abs()?.max_all()?.to_scalar::<f32>()?;
-        let d_m1_m2_bf16 = (&r0_mmvq_m1_bf16 - &r0_mmvq_m2_bf16)?.abs()?.max_all()?.to_scalar::<f32>()?;
-        let d_mmq_m1_m16_bf16 = (&r0_mmq_m1_bf16 - &r0_mmq_m16_bf16)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        let r0_mmvq_m2_bf16 = plain(&q4k, &x4_bf16.narrow(0, 0, 2)?)?
+            .narrow(0, 0, 1)?
+            .to_dtype(DType::F32)?;
+        let r0_mmq_m1_bf16 =
+            super::super::fast_mmq::plain(&q4k, &x4_bf16.narrow(0, 0, 1)?)?.to_dtype(DType::F32)?;
+        let r0_mmq_m16_bf16 = super::super::fast_mmq::plain(&q4k, &x4_bf16.narrow(0, 0, 16)?)?
+            .narrow(0, 0, 1)?
+            .to_dtype(DType::F32)?;
+        let d_m1_m2_f32 = (&r0_mmvq_m1_f32 - &r0_mmvq_m2_f32)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        let d_m1_m2_bf16 = (&r0_mmvq_m1_bf16 - &r0_mmvq_m2_bf16)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        let d_mmq_m1_m16_bf16 = (&r0_mmq_m1_bf16 - &r0_mmq_m16_bf16)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
         println!(
             "Q4K K=4096 N=2048: mmvq(m1 vs m2) f32={d_m1_m2_f32:.4e} bf16={d_m1_m2_bf16:.4e} | mmq(m1 vs m16) bf16={d_mmq_m1_m16_bf16:.4e}"
         );

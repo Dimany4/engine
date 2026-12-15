@@ -193,22 +193,18 @@ impl Engine {
             let p = get_mut_arcmutex!(self.pipeline);
             (p.recurrence(), p.recurrence_trained_passes())
         };
-        let (passes, auto_passes) = match resolve_passes(
-            limits,
-            trained_passes,
-            request.passes,
-            req_reasoning_effort,
-        ) {
-            Ok(pair) => pair,
-            Err(refusal) => {
-                request
-                    .response
-                    .send(Response::ValidationError(refusal.into()))
-                    .await
-                    .unwrap_or_else(|_| warn!("Receiver disconnected"));
-                return;
-            }
-        };
+        let (passes, auto_passes) =
+            match resolve_passes(limits, trained_passes, request.passes, req_reasoning_effort) {
+                Ok(pair) => pair,
+                Err(refusal) => {
+                    request
+                        .response
+                        .send(Response::ValidationError(refusal.into()))
+                        .await
+                        .unwrap_or_else(|_| warn!("Receiver disconnected"));
+                    return;
+                }
+            };
         if auto_passes {
             crate::recurrence::LAP_METRICS.record_auto_request();
         }

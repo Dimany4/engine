@@ -34,8 +34,8 @@ pub use tier_policy::{
     MemoryCompilationTier, Tier0StageOutput, Tier1StageOutput, Tier2StageOutput, Tier3Budget,
     Tier3StepOutput, Tier3StopReason, TierAcceptanceCriteria, TierAttemptRecord,
     TierDecisionReceipt, TierDecisionStatus, TierEscalationConfig, TierEscalationEngine,
-    TierProbeOutcome, TierProbeVerdict, TierResourceSpend, TierStageRunner,
-    TrainableVariableKind, TrainableVariableManifest, TrainableVariableSpec,
+    TierProbeOutcome, TierProbeVerdict, TierResourceSpend, TierStageRunner, TrainableVariableKind,
+    TrainableVariableManifest, TrainableVariableSpec,
 };
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2813,7 +2813,10 @@ mod tests {
 
         // Mount order must NEVER affect snapshot content digest or cache salt!
         let scope_alpha = RequestMemoryScope::namespaces(["tenant/alpha"]);
-        assert_eq!(snap_fwd.content_digest_sha256, snap_rev.content_digest_sha256);
+        assert_eq!(
+            snap_fwd.content_digest_sha256,
+            snap_rev.content_digest_sha256
+        );
         assert_eq!(
             snap_fwd.cache_salt_tag(&scope_alpha),
             snap_rev.cache_salt_tag(&scope_alpha)
@@ -2876,10 +2879,8 @@ mod tests {
         let d_out = 64usize;
         let num_banks = 12usize; // 5 tenant/alpha + 5 tenant/beta + 2 public/distractor
 
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "zen7_mode_scale_test_{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("zen7_mode_scale_test_{}", std::process::id()));
         std::fs::create_dir_all(&tmp_dir).map_err(hanzo_ml::Error::wrap)?;
 
         let mut lookup_us_by_scale = Vec::new();
@@ -2890,7 +2891,11 @@ mod tests {
             // Build 10 domain banks (5 tenant/alpha, 5 tenant/beta) + 2 public distractor banks.
             for b in 0..num_banks {
                 let (ns, bank_id, n_facts) = if b < 5 {
-                    ("tenant/alpha", format!("domain-a-{b}"), facts_per_domain_bank)
+                    (
+                        "tenant/alpha",
+                        format!("domain-a-{b}"),
+                        facts_per_domain_bank,
+                    )
                 } else if b < 10 {
                     (
                         "tenant/beta",
@@ -2980,9 +2985,7 @@ mod tests {
             for (i, bank) in banks.iter().enumerate() {
                 let p = tmp_dir.join(format!("scale_{total_facts}_bank_{i}.hmem"));
                 bank.save_hmem(&p)?;
-                total_disk_bytes += std::fs::metadata(&p)
-                    .map_err(hanzo_ml::Error::wrap)?
-                    .len();
+                total_disk_bytes += std::fs::metadata(&p).map_err(hanzo_ml::Error::wrap)?.len();
                 paths.push(p);
             }
             let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
@@ -3284,4 +3287,3 @@ mod tests {
         Ok(())
     }
 }
-
