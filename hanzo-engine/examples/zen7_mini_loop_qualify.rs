@@ -55,6 +55,10 @@ use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};
+use hanzo_engine::bench_stats::{
+    wilson_ci_95, ConfidenceInterval, HostContentionSnapshot, HostContentionSummary,
+    LatencyDistribution, StageContentionRecord, DEFAULT_MIN_MEM_AVAILABLE_GIB,
+};
 use hanzo_engine::load_zen7_gguf_for_compile;
 use hanzo_engine::memory::{MemoryBank, MoDEGate, RequestMemoryScope, RowQuant};
 use hanzo_engine::recurrence::{Limits, WORK};
@@ -113,9 +117,14 @@ struct Args {
     #[arg(long, default_value_t = 32)]
     control_max_tokens: usize,
 
-    /// Fixed token budget for the 20-task reasoning suite (`mini` mode and `loop-equal-compute` fixed sweep).
+    /// Fixed token budget for the deterministic reasoning suite (`mini` mode and `loop-equal-compute` fixed sweep).
     #[arg(long, default_value_t = 128)]
     reasoning_max_tokens: usize,
+
+    /// Number of stratified deterministic reasoning tasks to run (1..=100; 20 = original 5/cat suite,
+    /// 100 = full 25/cat suite across GSM, arithmetic, combinatorics/logic, and Python code traces).
+    #[arg(long, default_value_t = 20)]
+    reasoning_count: usize,
 
     /// Comma-separated layer-token-matched equal-compute budgets for `loops=1,2,3,...` in
     /// `loop-equal-compute` mode. Default `"180,128,100"` matches 40-layer backbone + 16-layer core
@@ -126,6 +135,19 @@ struct Args {
     /// Number of decode tokens for standalone TTFT + prefill/decode latency measurement.
     #[arg(long, default_value_t = 64)]
     decode_bench_tokens: usize,
+
+    /// Number of measured latency replicates (after 1 warmup round; interleaved across passes in
+    /// `loop-equal-compute` mode) for `LatencyDistribution` reporting.
+    #[arg(long, default_value_t = 5)]
+    latency_reps: usize,
+
+    /// Abort immediately if host contention (high CPU loadavg or low available RAM) is detected.
+    #[arg(long, default_value_t = false)]
+    require_quiet_host: bool,
+
+    /// Optional custom 1-minute loadavg threshold for host contention detection (defaults to `0.75 * cores`).
+    #[arg(long)]
+    max_loadavg: Option<f64>,
 
     /// Skip full-file SHA-256 hashing of large GGUF files (not recommended for final receipts).
     #[arg(long, default_value_t = false)]
@@ -172,9 +194,11 @@ struct ControlScore {
     total: usize,
     passed: usize,
     accuracy: f64,
+    accuracy_ci_95: ConfidenceInterval,
     gate_total: usize,
     gate_passed: usize,
     gate_accuracy: f64,
+    gate_accuracy_ci_95: ConfidenceInterval,
     cases: Vec<ControlCaseResult>,
 }
 
@@ -268,6 +292,7 @@ struct LatencyBench {
     prompt_tokens: usize,
     decode_tokens: usize,
     decode_steps_measured: usize,
+    replicates: usize,
     prefill_ms: f64,
     prefill_tok_per_sec: f64,
     ttft_ms: f64,
@@ -275,6 +300,10 @@ struct LatencyBench {
     decode_ms_per_tok: f64,
     decode_tok_per_sec: f64,
     slowdown_vs_1_pct: Option<f64>,
+    ttft_dist: LatencyDistribution,
+    prefill_dist: LatencyDistribution,
+    decode_ms_per_tok_dist: LatencyDistribution,
+    contention_detected: bool,
     sample_preview: String,
 }
 
@@ -284,6 +313,12 @@ enum AnswerKind {
     ExactRegex(&'static str),
 }
 
+#[derive(Debug, Clone)]
+enum OwnedAnswerKind {
+    Integer(i64),
+    ExactRegex(String),
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ReasoningTask {
     id: &'static str,
@@ -291,6 +326,15 @@ struct ReasoningTask {
     prompt: &'static str,
     expected_display: &'static str,
     answer: AnswerKind,
+}
+
+#[derive(Debug, Clone)]
+struct OwnedReasoningTask {
+    id: String,
+    category: String,
+    prompt: String,
+    expected_display: String,
+    answer: OwnedAnswerKind,
 }
 
 #[derive(Debug, Serialize)]
@@ -317,12 +361,15 @@ struct ReasoningSuiteSummary {
     total: usize,
     passed: usize,
     accuracy: f64,
+    accuracy_ci_95: ConfidenceInterval,
     category_accuracy: BTreeMap<String, f64>,
     total_tokens_generated: usize,
     total_layer_evals: u64,
     total_wall_ms: f64,
     mean_wall_ms_per_prompt: f64,
     correct_per_wall_sec: f64,
+    contention_tainted: bool,
+    contention_note: String,
     tasks: Vec<ReasoningTaskResult>,
 }
 
@@ -340,6 +387,7 @@ struct IdentitySuiteSummary {
     total: usize,
     passed: usize,
     accuracy: f64,
+    accuracy_ci_95: ConfidenceInterval,
     cases: Vec<IdentityCaseResult>,
 }
 
@@ -362,6 +410,7 @@ struct ToolCallingSuiteSummary {
     json_valid_count: usize,
     passed: usize,
     accuracy: f64,
+    accuracy_ci_95: ConfidenceInterval,
     cases: Vec<ToolCallCaseResult>,
 }
 
@@ -384,6 +433,7 @@ struct StructuredOutputSuiteSummary {
     json_valid_count: usize,
     passed: usize,
     accuracy: f64,
+    accuracy_ci_95: ConfidenceInterval,
     cases: Vec<StructuredOutputCaseResult>,
 }
 
@@ -461,6 +511,8 @@ struct LoopEqualComputeReport {
     layer_matched_budgets: Vec<usize>,
     layer_matched_max_layer_tokens: Vec<u64>,
     wall_clock_budget_ms: f64,
+    wall_clock_matched_tainted: bool,
+    contention_invariance_note: String,
     loop_verified_active: bool,
     logit_divergence: Vec<LogitDivergenceEntry>,
     work_counters: Vec<PassWorkCounter>,
@@ -472,6 +524,7 @@ struct QualReceipt {
     schema_version: &'static str,
     mode: QualMode,
     provenance: Provenance,
+    host_contention: HostContentionSummary,
     mini: Option<MiniReport>,
     loop_equal_compute: Option<LoopEqualComputeReport>,
 }
@@ -681,6 +734,484 @@ const REASONING_TASKS: &[ReasoningTask] = &[
         answer: AnswerKind::Integer(96),
     },
 ];
+
+const MAX_REASONING_TASKS: usize = 100;
+
+fn gcd_i64(mut a: i64, mut b: i64) -> i64 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+fn lcm_i64(a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 {
+        0
+    } else {
+        (a / gcd_i64(a, b)) * b
+    }
+}
+
+fn mod_pow_i64(mut base: i64, mut exp: u32, modulus: i64) -> i64 {
+    let mut acc = 1i64;
+    base = base.rem_euclid(modulus);
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = (acc * base) % modulus;
+        }
+        base = (base * base) % modulus;
+        exp >>= 1;
+    }
+    acc
+}
+
+fn factorial_u64(n: u64) -> u64 {
+    (1..=n).product()
+}
+
+fn n_choose_k(n: u64, k: u64) -> u64 {
+    if k > n {
+        return 0;
+    }
+    let k = k.min(n - k);
+    let mut num = 1u64;
+    let mut den = 1u64;
+    for i in 1..=k {
+        num *= n - k + i;
+        den *= i;
+        let g = gcd_i64(num as i64, den as i64) as u64;
+        num /= g;
+        den /= g;
+    }
+    num / den
+}
+
+fn multinomial_word_perms(word: &str) -> i64 {
+    let mut counts: BTreeMap<char, u64> = BTreeMap::new();
+    let mut n = 0u64;
+    for ch in word.chars() {
+        *counts.entry(ch).or_insert(0) += 1;
+        n += 1;
+    }
+    let mut total = factorial_u64(n);
+    for c in counts.values() {
+        total /= factorial_u64(*c);
+    }
+    total as i64
+}
+
+fn eval_rec_trace(n: i64, base: i64, mult: i64) -> i64 {
+    if n <= 1 {
+        base
+    } else if n % 2 == 0 {
+        eval_rec_trace(n - 1, base, mult) + n
+    } else {
+        eval_rec_trace(n - 2, base, mult) * mult
+    }
+}
+
+fn static_task_to_owned(t: &ReasoningTask) -> OwnedReasoningTask {
+    OwnedReasoningTask {
+        id: t.id.to_string(),
+        category: t.category.to_string(),
+        prompt: t.prompt.to_string(),
+        expected_display: t.expected_display.to_string(),
+        answer: match t.answer {
+            AnswerKind::Integer(v) => OwnedAnswerKind::Integer(v),
+            AnswerKind::ExactRegex(p) => OwnedAnswerKind::ExactRegex(p.to_string()),
+        },
+    }
+}
+
+fn make_int_task(id: String, category: &str, prompt: String, ans: i64) -> OwnedReasoningTask {
+    OwnedReasoningTask {
+        id,
+        category: category.to_string(),
+        prompt,
+        expected_display: ans.to_string(),
+        answer: OwnedAnswerKind::Integer(ans),
+    }
+}
+
+/// Build up to 100 deterministic, stratified reasoning tasks (25 GSM, 25 arithmetic/number theory,
+/// 25 combinatorics/logic, 25 Python code-trace) with algebraically/programmatically verified
+/// exact answers and zero external files.
+///
+/// For `count == 20`, returns the exact original 20-task suite in the exact same order and IDs,
+/// preserving 100% paired compatibility with earlier v2 qualification receipts.
+fn build_reasoning_tasks(count: usize) -> Result<Vec<OwnedReasoningTask>> {
+    if count == 0 || count > MAX_REASONING_TASKS {
+        bail!("--reasoning-count must be between 1 and {MAX_REASONING_TASKS}, got {count}");
+    }
+
+    let mut gsm: Vec<OwnedReasoningTask> = REASONING_TASKS
+        .iter()
+        .filter(|t| t.category == "gsm")
+        .map(static_task_to_owned)
+        .collect();
+    let mut arith: Vec<OwnedReasoningTask> = REASONING_TASKS
+        .iter()
+        .filter(|t| t.category == "arithmetic")
+        .map(static_task_to_owned)
+        .collect();
+    let mut logic: Vec<OwnedReasoningTask> = REASONING_TASKS
+        .iter()
+        .filter(|t| t.category == "logic")
+        .map(static_task_to_owned)
+        .collect();
+    let mut code: Vec<OwnedReasoningTask> = REASONING_TASKS
+        .iter()
+        .filter(|t| t.category == "code_trace")
+        .map(static_task_to_owned)
+        .collect();
+
+    // --- 20 additional deterministic GSM word problems (total 25) ---
+    let bakery_params: &[(i64, i64, i64, i64)] = &[
+        (16, 15, 86, 8),
+        (18, 14, 75, 9),
+        (22, 12, 91, 6),
+        (15, 18, 64, 11),
+        (25, 16, 113, 12),
+    ];
+    for (idx, &(trays, per_tray, sold, box_sz)) in bakery_params.iter().enumerate() {
+        let ans = (trays * per_tray - sold) / box_sz;
+        gsm.push(make_int_task(
+            format!("gsm_{:02}", 6 + idx),
+            "gsm",
+            format!(
+                "A bakery bakes {trays} trays of rolls each morning. Each tray holds {per_tray} rolls. They sell {sold} rolls before noon and pack the remaining rolls equally into boxes of {box_sz}. How many full boxes of {box_sz} rolls do they pack? Show brief steps and end with `FINAL: <number>`."
+            ),
+            ans,
+        ));
+    }
+
+    let train_params: &[(i64, i64, i64)] = &[
+        (60, 80, 3),
+        (55, 75, 4),
+        (70, 90, 2),
+        (50, 65, 5),
+        (80, 70, 3),
+    ];
+    for (idx, &(va, vb, t_b)) in train_params.iter().enumerate() {
+        let dist = va + (va + vb) * t_b;
+        let ans = va * (1 + t_b);
+        gsm.push(make_int_task(
+            format!("gsm_{:02}", 11 + idx),
+            "gsm",
+            format!(
+                "Train A leaves Station X at 8:00 AM traveling east at {va} mph. Train B leaves Station Y, which is {dist} miles east of Station X, at 9:00 AM traveling west at {vb} mph. How many miles from Station X are the two trains when they meet? Show brief steps and end with `FINAL: <number>`."
+            ),
+            ans,
+        ));
+    }
+
+    let profit_params: &[(i64, i64, i64, i64, i64)] = &[
+        (30, 38, 18, 62, 46),
+        (28, 52, 16, 80, 60),
+        (35, 24, 21, 40, 30),
+        (40, 31, 25, 49, 37),
+        (32, 44, 19, 68, 50),
+    ];
+    for (idx, &(total, cost, first, p1, p2)) in profit_params.iter().enumerate() {
+        let ans = first * p1 + (total - first) * p2 - total * cost;
+        gsm.push(make_int_task(
+            format!("gsm_{:02}", 16 + idx),
+            "gsm",
+            format!(
+                "A store buys {total} coats at ${cost} each. It sells {first} coats at ${p1} each and sells all remaining coats at ${p2} each. What is the store's total net profit in dollars? Show brief steps and end with `FINAL: <number>`."
+            ),
+            ans,
+        ));
+    }
+
+    let tank_params: &[(i64, i64, i64, i64)] = &[
+        (720, 12, 18, 36),
+        (1200, 12, 20, 30),
+        (1440, 16, 24, 48),
+        (2400, 20, 30, 60),
+        (2880, 24, 36, 72),
+    ];
+    for (idx, &(vol, ta, tb, tc)) in tank_params.iter().enumerate() {
+        let net_rate = vol / ta + vol / tb - vol / tc;
+        let ans = vol / net_rate;
+        gsm.push(make_int_task(
+            format!("gsm_{:02}", 21 + idx),
+            "gsm",
+            format!(
+                "Pipe A fills a {vol}-liter tank in {ta} minutes, Pipe B fills it in {tb} minutes, and Drain C empties the full tank in {tc} minutes. Starting from an empty tank, all three are opened together. How many minutes does it take to fill the tank completely? Show brief steps and end with `FINAL: <number>`."
+            ),
+            ans,
+        ));
+    }
+
+    // --- 20 additional deterministic Arithmetic & Number Theory tasks (total 25) ---
+    let mul_sub_params: &[(i64, i64, i64, i64)] = &[
+        (43, 57, 21, 34),
+        (64, 39, 28, 41),
+        (52, 47, 17, 38),
+        (73, 29, 24, 35),
+        (81, 34, 29, 46),
+    ];
+    for (idx, &(a, b, c, d)) in mul_sub_params.iter().enumerate() {
+        let ans = a * b - c * d;
+        arith.push(make_int_task(
+            format!("arith_{:02}", 6 + idx),
+            "arithmetic",
+            format!(
+                "Compute `{a} * {b} - {c} * {d}` exactly. Show brief steps and end with `FINAL: <number>`."
+            ),
+            ans,
+        ));
+    }
+
+    let mod_pow_params: &[(i64, u32, i64)] = &[
+        (5, 6, 11),
+        (3, 7, 17),
+        (6, 5, 19),
+        (4, 7, 23),
+        (9, 5, 17),
+    ];
+    for (idx, &(base, exp, modulus)) in mod_pow_params.iter().enumerate() {
+        let ans = mod_pow_i64(base, exp, modulus);
+        arith.push(make_int_task(
+            format!("arith_{:02}", 11 + idx),
+            "arithmetic",
+            format!(
+                "Compute `{base}^{exp} mod {modulus}` (the remainder when {base} to the {exp}th power is divided by {modulus}). Show brief steps and end with `FINAL: <number>`."
+            ),
+            ans,
+        ));
+    }
+
+    let lcm_params: &[(i64, i64, i64)] = &[
+        (18, 24, 30),
+        (20, 28, 35),
+        (15, 25, 36),
+        (16, 24, 40),
+        (21, 28, 42),
+    ];
+    for (idx, &(a, b, c)) in lcm_params.iter().enumerate() {
+        let ans = lcm_i64(lcm_i64(a, b), c);
+        arith.push(make_int_task(
+            format!("arith_{:02}", 16 + idx),
+            "arithmetic",
+            format!(
+                "Find the least common multiple (LCM) of {a}, {b}, and {c}. Show brief steps and end with `FINAL: <number>`."
+            ),
+            ans,
+        ));
+    }
+
+    let series_params: &[(i64, i64)] = &[(21, 55), (12, 48), (25, 65)];
+    for (idx, &(lo, hi)) in series_params.iter().enumerate() {
+        let count_terms = hi - lo + 1;
+        let ans = count_terms * (lo + hi) / 2;
+        arith.push(make_int_task(
+            format!("arith_{:02}", 21 + idx),
+            "arithmetic",
+            format!(
+                "What is the sum of all integers from {lo} to {hi} inclusive? Show brief steps and end with `FINAL: <number>`."
+            ),
+            ans,
+        ));
+    }
+
+    let linear_sys_params: &[(i64, i64, i64, i64, i64, i64)] = &[
+        (2, 3, 4, 1, 11, 7),
+        (3, 4, 2, 3, 13, 6),
+    ];
+    for (idx, &(a1, b1, a2, b2, x_sol, y_sol)) in linear_sys_params.iter().enumerate() {
+        let c1 = a1 * x_sol + b1 * y_sol;
+        let c2 = a2 * x_sol - b2 * y_sol;
+        arith.push(make_int_task(
+            format!("arith_{:02}", 24 + idx),
+            "arithmetic",
+            format!(
+                "Solve the linear system `{a1}x + {b1}y = {c1}` and `{a2}x - {b2}y = {c2}` for the integer `x`. Show brief steps and end with `FINAL: <number>`."
+            ),
+            x_sol,
+        ));
+    }
+
+    // --- 20 additional deterministic Combinatorics & Logic tasks (total 25) ---
+    let perm_words: &[&str] = &["BANANA", "PUPPET", "COFFEE", "STATUE", "SUCCESS"];
+    for (idx, &word) in perm_words.iter().enumerate() {
+        let ans = multinomial_word_perms(word);
+        let len = word.len();
+        logic.push(make_int_task(
+            format!("logic_{:02}", 6 + idx),
+            "logic",
+            format!(
+                "How many distinct {len}-letter permutations can be formed using all the letters of the word {word}? Show brief steps and end with `FINAL: <number>`."
+            ),
+            ans,
+        ));
+    }
+
+    let pigeon_params: &[(&str, i64, i64)] = &[
+        ("7 red, 9 blue, and 6 green", 3, 5),
+        ("8 red, 10 blue, 7 green, and 9 yellow", 4, 4),
+        ("11 red, 8 blue, and 12 green", 3, 6),
+        ("9 red, 11 blue, 8 green, and 10 yellow", 4, 5),
+        ("10 red, 12 blue, and 9 green", 3, 7),
+    ];
+    for (idx, &(desc, num_colors, target)) in pigeon_params.iter().enumerate() {
+        let ans = num_colors * (target - 1) + 1;
+        logic.push(make_int_task(
+            format!("logic_{:02}", 11 + idx),
+            "logic",
+            format!(
+                "A bag contains {desc} marbles. What is the minimum number of marbles you must draw without looking to guarantee having at least {target} marbles of the same color? Show brief steps and end with `FINAL: <number>`."
+            ),
+            ans,
+        ));
+    }
+
+    let venn_params: &[(i64, i64, i64, i64)] = &[
+        (60, 38, 35, 9),
+        (75, 48, 42, 11),
+        (80, 52, 47, 12),
+        (64, 41, 39, 7),
+        (90, 58, 54, 15),
+    ];
+    for (idx, &(total, chess, go, neither)) in venn_params.iter().enumerate() {
+        let ans = chess + go - (total - neither);
+        logic.push(make_int_task(
+            format!("logic_{:02}", 16 + idx),
+            "logic",
+            format!(
+                "In a club of {total} members, {chess} play chess, {go} play go, and {neither} play neither game. How many members play both chess and go? Show brief steps and end with `FINAL: <number>`."
+            ),
+            ans,
+        ));
+    }
+
+    let committee_params: &[(u64, u64, u64, u64)] = &[
+        (6, 2, 5, 2),
+        (7, 2, 4, 2),
+        (6, 3, 5, 2),
+        (8, 2, 5, 1),
+        (7, 3, 4, 2),
+    ];
+    for (idx, &(n1, a, n2, b)) in committee_params.iter().enumerate() {
+        let ans = (n_choose_k(n1, a) * n_choose_k(n2, b)) as i64;
+        logic.push(make_int_task(
+            format!("logic_{:02}", 21 + idx),
+            "logic",
+            format!(
+                "From a team of {n1} engineers and {n2} designers, how many distinct committees can be formed consisting of exactly {a} engineers and {b} designers? Show brief steps and end with `FINAL: <number>`."
+            ),
+            ans,
+        ));
+    }
+
+    // --- 20 additional deterministic Python Code Execution Trace tasks (total 25) ---
+    let loop_params: &[(i64, i64, i64, i64)] = &[
+        (11, 3, 2, 2),
+        (12, 4, 3, 2),
+        (13, 3, 3, 2),
+        (10, 4, 2, 3),
+        (14, 5, 2, 2),
+    ];
+    for (idx, &(end, m1, k1, m2)) in loop_params.iter().enumerate() {
+        let mut s = 0i64;
+        for i in 1..end {
+            if i % m1 == 0 {
+                s += i * k1;
+            } else if i % m2 == 0 {
+                s -= i;
+            } else {
+                s += i;
+            }
+        }
+        code.push(make_int_task(
+            format!("code_trace_{:02}", 6 + idx),
+            "code_trace",
+            format!(
+                "What exact integer does this Python snippet print?\n```python\ns = 0\nfor i in range(1, {end}):\n    if i % {m1} == 0:\n        s += i * {k1}\n    elif i % {m2} == 0:\n        s -= i\n    else:\n        s += i\nprint(s)\n```\nShow brief steps and end with `FINAL: <number>`."
+            ),
+            s,
+        ));
+    }
+
+    let rec_params: &[(i64, i64, i64)] = &[
+        (7, 1, 2),
+        (8, 1, 2),
+        (6, 2, 2),
+        (7, 2, 3),
+        (6, 1, 3),
+    ];
+    for (idx, &(n_arg, base, mult)) in rec_params.iter().enumerate() {
+        let ans = eval_rec_trace(n_arg, base, mult);
+        code.push(make_int_task(
+            format!("code_trace_{:02}", 11 + idx),
+            "code_trace",
+            format!(
+                "What exact integer does `f({n_arg})` return in Python?\n```python\ndef f(n):\n    if n <= 1:\n        return {base}\n    if n % 2 == 0:\n        return f(n - 1) + n\n    return f(n - 2) * {mult}\n```\nShow brief steps and end with `FINAL: <number>`."
+            ),
+            ans,
+        ));
+    }
+
+    let bit_params: &[(i64, u32, i64, i64, u32)] = &[
+        (17, 2, 23, 0x3F, 1),
+        (19, 1, 15, 0x3F, 2),
+        (11, 3, 29, 0x7F, 1),
+        (25, 2, 37, 0x7F, 2),
+        (14, 2, 27, 0x3F, 1),
+    ];
+    for (idx, &(x, shl, xor_val, mask, shr)) in bit_params.iter().enumerate() {
+        let y = (x << shl) ^ xor_val;
+        let z = (y & mask) + (x >> shr);
+        code.push(make_int_task(
+            format!("code_trace_{:02}", 16 + idx),
+            "code_trace",
+            format!(
+                "What exact integer does this Python snippet print?\n```python\nx = {x}\ny = (x << {shl}) ^ {xor_val}\nz = (y & 0x{mask:X}) + (x >> {shr})\nprint(z)\n```\nShow brief steps and end with `FINAL: <number>`."
+            ),
+            z,
+        ));
+    }
+
+    let list_params: &[([i64; 5], i64)] = &[
+        ([4, 3, 6, 2, 5], 2),
+        ([6, 5, 4, 7, 3], 2),
+        ([9, 4, 8, 3, 6], 3),
+        ([8, 6, 5, 9, 2], 3),
+        ([10, 7, 4, 6, 5], 2),
+    ];
+    for (idx, &(init, div)) in list_params.iter().enumerate() {
+        let mut a = init;
+        for i in 1..a.len() {
+            a[i] = a[i] + a[i - 1] / div;
+        }
+        let ans = a[a.len() - 1];
+        code.push(make_int_task(
+            format!("code_trace_{:02}", 21 + idx),
+            "code_trace",
+            format!(
+                "What exact integer does this Python snippet print?\n```python\na = [{}, {}, {}, {}, {}]\nfor i in range(1, len(a)):\n    a[i] = a[i] + a[i - 1] // {div}\nprint(a[-1])\n```\nShow brief steps and end with `FINAL: <number>`.",
+                init[0], init[1], init[2], init[3], init[4]
+            ),
+            ans,
+        ));
+    }
+
+    // Stratified selection across the 4 categories, preserving the exact original 20-task order
+    // when count == 20 (5 GSM, 5 arithmetic, 5 logic, 5 code_trace).
+    let base_per_cat = count / 4;
+    let rem = count % 4;
+    let mut selected = Vec::with_capacity(count);
+    for (ci, pool) in [gsm, arith, logic, code].into_iter().enumerate() {
+        let take = base_per_cat + usize::from(ci < rem);
+        selected.extend(pool.into_iter().take(take));
+    }
+    Ok(selected)
+}
 
 struct IdentityCase {
     id: &'static str,
@@ -909,10 +1440,18 @@ fn extract_final_integer(text: &str) -> Option<i64> {
         .and_then(|m| m.as_str().replace(',', "").parse::<i64>().ok())
 }
 
+#[allow(dead_code)]
 fn verify_reasoning_answer(answer: AnswerKind, text: &str) -> bool {
     match answer {
         AnswerKind::Integer(want) => extract_final_integer(text) == Some(want),
         AnswerKind::ExactRegex(pat) => regex_matches(pat, text),
+    }
+}
+
+fn verify_reasoning_answer_owned(answer: &OwnedAnswerKind, text: &str) -> bool {
+    match answer {
+        OwnedAnswerKind::Integer(want) => extract_final_integer(text) == Some(*want),
+        OwnedAnswerKind::ExactRegex(pat) => regex_matches(pat, text),
     }
 }
 
@@ -1373,18 +1912,119 @@ fn eval_perplexity_suite(
     })
 }
 
+const LATENCY_BENCH_PROMPT: &str = "Explain the roofline performance model for matrix-vector decoding on modern GPUs in three concise sentences.";
+
+fn build_latency_bench_summary(
+    prompt_tokens: usize,
+    num_loops: usize,
+    rollouts: &[GreedyRollout],
+    tok: &Tokenizer,
+    base_decode_ms_per_tok: Option<f64>,
+    contention_detected: bool,
+) -> LatencyBench {
+    let ttft_samples: Vec<f64> = rollouts.iter().map(|r| r.ttft_ms).collect();
+    let prefill_samples: Vec<f64> = rollouts.iter().map(|r| r.prefill_ms).collect();
+    let decode_ms_tok_samples: Vec<f64> = rollouts
+        .iter()
+        .map(|r| {
+            if r.decode_steps > 0 {
+                r.decode_total_ms / r.decode_steps as f64
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let decode_total_samples: Vec<f64> = rollouts.iter().map(|r| r.decode_total_ms).collect();
+
+    let ttft_dist = LatencyDistribution::from_samples(ttft_samples);
+    let prefill_dist = LatencyDistribution::from_samples(prefill_samples);
+    let decode_ms_per_tok_dist = LatencyDistribution::from_samples(decode_ms_tok_samples);
+    let decode_total_dist = LatencyDistribution::from_samples(decode_total_samples);
+
+    let prefill_ms = prefill_dist.median_ms;
+    let ttft_ms = ttft_dist.median_ms;
+    let decode_ms_per_tok = decode_ms_per_tok_dist.median_ms;
+    let decode_total_ms = decode_total_dist.median_ms;
+    let decode_tok_per_sec = if decode_ms_per_tok > 0.0 {
+        1000.0 / decode_ms_per_tok
+    } else {
+        0.0
+    };
+    let prefill_tok_per_sec = (prompt_tokens as f64) * 1000.0 / prefill_ms.max(1e-6);
+    let slowdown = base_decode_ms_per_tok.map(|b| ((decode_ms_per_tok - b) / b.max(1e-6)) * 100.0);
+
+    let last = rollouts.last();
+    let decode_tokens = last.map_or(0, |r| r.tokens.len());
+    let decode_steps_measured = last.map_or(0, |r| r.decode_steps);
+    let sample = last
+        .map(|r| {
+            tok.decode(&r.tokens, true)
+                .unwrap_or_default()
+                .chars()
+                .take(120)
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+
+    println!(
+        "[bench:L{}] reps={} ttft={:.1}ms (IQR={:.1}ms, p95={:.1}ms, CV={:.1}%) | decode={:.2} ms/tok ({:.2} tok/s, IQR={:.2}ms, p95={:.2}ms, CV={:.1}%{}{})",
+        num_loops,
+        rollouts.len(),
+        ttft_ms,
+        ttft_dist.iqr_ms,
+        ttft_dist.p95_ms,
+        ttft_dist.cv_pct,
+        decode_ms_per_tok,
+        decode_tok_per_sec,
+        decode_ms_per_tok_dist.iqr_ms,
+        decode_ms_per_tok_dist.p95_ms,
+        decode_ms_per_tok_dist.cv_pct,
+        slowdown
+            .map(|s| format!(", vs L1: {s:+.2}%"))
+            .unwrap_or_default(),
+        if contention_detected {
+            ", CONTENTION_DETECTED"
+        } else {
+            ""
+        }
+    );
+
+    LatencyBench {
+        prompt_tokens,
+        decode_tokens,
+        decode_steps_measured,
+        replicates: rollouts.len(),
+        prefill_ms,
+        prefill_tok_per_sec,
+        ttft_ms,
+        decode_total_ms,
+        decode_ms_per_tok,
+        decode_tok_per_sec,
+        slowdown_vs_1_pct: slowdown,
+        ttft_dist,
+        prefill_dist,
+        decode_ms_per_tok_dist,
+        contention_detected,
+        sample_preview: sample,
+    }
+}
+
 fn eval_latency_bench(
     model: &Zen7ModelWeights,
     tok: &Tokenizer,
     decode_tokens: usize,
+    latency_reps: usize,
     num_loops: usize,
     sku: Option<&str>,
     dev: &Device,
     base_decode_ms_per_tok: Option<f64>,
-) -> Result<LatencyBench> {
-    let prompt = format_chat_prompt(
-        "Explain the roofline performance model for matrix-vector decoding on modern GPUs in three concise sentences.",
+    max_loadavg: Option<f64>,
+) -> Result<(LatencyBench, StageContentionRecord)> {
+    let before = HostContentionSnapshot::capture_with_thresholds(
+        max_loadavg,
+        DEFAULT_MIN_MEM_AVAILABLE_GIB,
     );
+    let prompt = format_chat_prompt(LATENCY_BENCH_PROMPT);
     let enc = tok
         .encode(prompt, false)
         .map_err(|e| anyhow::anyhow!("encode error: {e}"))?;
@@ -1392,53 +2032,95 @@ fn eval_latency_bench(
 
     // Short warmup to stabilize CUDA kernels/allocators.
     let _ = greedy_rollout(model, ids, 4, num_loops, sku, dev)?;
-    let rollout = greedy_rollout(model, ids, decode_tokens.max(2), num_loops, sku, dev)?;
-    let decode_ms_per_tok = if rollout.decode_steps > 0 {
-        rollout.decode_total_ms / rollout.decode_steps as f64
-    } else {
-        0.0
-    };
-    let decode_tok_per_sec = if decode_ms_per_tok > 0.0 {
-        1000.0 / decode_ms_per_tok
-    } else {
-        0.0
-    };
-    let prefill_tok_per_sec = (ids.len() as f64) * 1000.0 / rollout.prefill_ms.max(1e-6);
-    let slowdown = base_decode_ms_per_tok.map(|b| ((decode_ms_per_tok - b) / b.max(1e-6)) * 100.0);
-    let sample = tok
-        .decode(&rollout.tokens, true)
-        .unwrap_or_default()
-        .chars()
-        .take(120)
-        .collect::<String>();
-
-    println!(
-        "[bench:L{}] ttft={:.1}ms (prefill={:.1}ms, {:.1} tok/s) | decode={:.2} ms/tok ({:.2} tok/s, steps={}{})",
-        num_loops,
-        rollout.ttft_ms,
-        rollout.prefill_ms,
-        prefill_tok_per_sec,
-        decode_ms_per_tok,
-        decode_tok_per_sec,
-        rollout.decode_steps,
-        slowdown
-            .map(|s| format!(", vs L1: {s:+.2}%"))
-            .unwrap_or_default()
+    let reps = latency_reps.max(1);
+    let mut rollouts = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        rollouts.push(greedy_rollout(
+            model,
+            ids,
+            decode_tokens.max(2),
+            num_loops,
+            sku,
+            dev,
+        )?);
+    }
+    let after = HostContentionSnapshot::capture_with_thresholds(
+        max_loadavg,
+        DEFAULT_MIN_MEM_AVAILABLE_GIB,
     );
+    let stage = StageContentionRecord::new(format!("latency_L{num_loops}"), before, after);
+    let bench = build_latency_bench_summary(
+        ids.len(),
+        num_loops,
+        &rollouts,
+        tok,
+        base_decode_ms_per_tok,
+        stage.contention_detected,
+    );
+    Ok((bench, stage))
+}
 
-    Ok(LatencyBench {
-        prompt_tokens: ids.len(),
-        decode_tokens: rollout.tokens.len(),
-        decode_steps_measured: rollout.decode_steps,
-        prefill_ms: rollout.prefill_ms,
-        prefill_tok_per_sec,
-        ttft_ms: rollout.ttft_ms,
-        decode_total_ms: rollout.decode_total_ms,
-        decode_ms_per_tok,
-        decode_tok_per_sec,
-        slowdown_vs_1_pct: slowdown,
-        sample_preview: sample,
-    })
+/// Run interleaved warmup + `latency_reps` measured latency rounds across `loops = 1..=max_loops`
+/// so temporal drift or transient host spikes cannot systematically bias one pass over another.
+fn eval_interleaved_latency_sweep(
+    model: &Zen7ModelWeights,
+    tok: &Tokenizer,
+    decode_tokens: usize,
+    latency_reps: usize,
+    max_loops: usize,
+    sku: Option<&str>,
+    dev: &Device,
+    max_loadavg: Option<f64>,
+) -> Result<(Vec<LatencyBench>, StageContentionRecord)> {
+    let before = HostContentionSnapshot::capture_with_thresholds(
+        max_loadavg,
+        DEFAULT_MIN_MEM_AVAILABLE_GIB,
+    );
+    let prompt = format_chat_prompt(LATENCY_BENCH_PROMPT);
+    let enc = tok
+        .encode(prompt, false)
+        .map_err(|e| anyhow::anyhow!("encode error: {e}"))?;
+    let ids = enc.get_ids();
+
+    // Interleaved warmup across all loop depths.
+    for p in 1..=max_loops {
+        let _ = greedy_rollout(model, ids, 4, p, sku, dev)?;
+    }
+
+    let reps = latency_reps.max(1);
+    let mut per_pass: Vec<Vec<GreedyRollout>> =
+        (0..max_loops).map(|_| Vec::with_capacity(reps)).collect();
+    for _ in 0..reps {
+        for p in 1..=max_loops {
+            let r = greedy_rollout(model, ids, decode_tokens.max(2), p, sku, dev)?;
+            per_pass[p - 1].push(r);
+        }
+    }
+
+    let after = HostContentionSnapshot::capture_with_thresholds(
+        max_loadavg,
+        DEFAULT_MIN_MEM_AVAILABLE_GIB,
+    );
+    let stage = StageContentionRecord::new("latency_interleaved_sweep", before, after);
+
+    let mut out = Vec::with_capacity(max_loops);
+    let mut base_decode_ms_tok: Option<f64> = None;
+    for (idx, rollouts) in per_pass.iter().enumerate() {
+        let p = idx + 1;
+        let bench = build_latency_bench_summary(
+            ids.len(),
+            p,
+            rollouts,
+            tok,
+            base_decode_ms_tok,
+            stage.contention_detected,
+        );
+        if p == 1 {
+            base_decode_ms_tok = Some(bench.decode_ms_per_tok);
+        }
+        out.push(bench);
+    }
+    Ok((out, stage))
 }
 
 fn prefix_len_for_wall_budget(cum_wall_ms: &[f64], wall_budget_ms: f64) -> usize {
@@ -1453,8 +2135,10 @@ fn prefix_len_for_wall_budget(cum_wall_ms: &[f64], wall_budget_ms: f64) -> usize
     n
 }
 
+#[allow(clippy::too_many_arguments)]
 fn score_rollouts_at_budget(
     tok: &Tokenizer,
+    reasoning_tasks: &[OwnedReasoningTask],
     rollouts: &[(usize, GreedyRollout)],
     regime: &str,
     num_loops: usize,
@@ -1462,15 +2146,16 @@ fn score_rollouts_at_budget(
     wall_budget_ms: Option<f64>,
     base_layers_at_1: usize,
     lpt: usize,
+    host_contention_detected: bool,
 ) -> ReasoningSuiteSummary {
     let mut passed = 0usize;
     let mut total_tokens_generated = 0usize;
     let mut total_layer_evals = 0u64;
     let mut total_wall_ms = 0.0f64;
     let mut cat_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    let mut tasks = Vec::with_capacity(REASONING_TASKS.len());
+    let mut tasks = Vec::with_capacity(reasoning_tasks.len());
 
-    for (task, (prompt_len, rollout)) in REASONING_TASKS.iter().zip(rollouts.iter()) {
+    for (task, (prompt_len, rollout)) in reasoning_tasks.iter().zip(rollouts.iter()) {
         let used = match wall_budget_ms {
             Some(wb) => prefix_len_for_wall_budget(&rollout.cum_wall_ms, wb).min(max_new_tokens),
             None => rollout.tokens.len().min(max_new_tokens),
@@ -1482,11 +2167,11 @@ fn score_rollouts_at_budget(
             rollout.cum_wall_ms[used - 1]
         };
         let text = tok.decode(slice, true).unwrap_or_default();
-        let ok = verify_reasoning_answer(task.answer, &text);
+        let ok = verify_reasoning_answer_owned(&task.answer, &text);
         if ok {
             passed += 1;
         }
-        let ce = cat_counts.entry(task.category.to_string()).or_insert((0, 0));
+        let ce = cat_counts.entry(task.category.clone()).or_insert((0, 0));
         ce.1 += 1;
         if ok {
             ce.0 += 1;
@@ -1497,9 +2182,9 @@ fn score_rollouts_at_budget(
         total_wall_ms += wall_ms;
 
         tasks.push(ReasoningTaskResult {
-            id: task.id.to_string(),
-            category: task.category.to_string(),
-            expected: task.expected_display.to_string(),
+            id: task.id.clone(),
+            category: task.category.clone(),
+            expected: task.expected_display.clone(),
             passed: ok,
             tokens_used: used,
             layer_evals,
@@ -1512,13 +2197,24 @@ fn score_rollouts_at_budget(
         .into_iter()
         .map(|(k, (p, t))| (k, p as f64 / t.max(1) as f64))
         .collect();
-    let total = REASONING_TASKS.len();
+    let total = reasoning_tasks.len();
     let accuracy = passed as f64 / total.max(1) as f64;
+    let accuracy_ci_95 = wilson_ci_95(passed, total);
     let mean_wall_ms = total_wall_ms / total.max(1) as f64;
     let correct_per_wall_sec = if total_wall_ms > 0.0 {
         (passed as f64) / (total_wall_ms / 1000.0)
     } else {
         0.0
+    };
+
+    let is_wall_clock = wall_budget_ms.is_some() || regime == "equal_compute_wall_clock";
+    let contention_tainted = is_wall_clock && host_contention_detected;
+    let contention_note = if contention_tainted {
+        "TAINTED: wall_clock_matched truncation depends on host wall-clock timing and host contention was detected; rely on contention-invariant fixed-budget and layer-token matched (180/128/100) accuracy or re-run with --require-quiet-host.".to_string()
+    } else if is_wall_clock {
+        "Clean host: no contention detected during wall_clock_matched calibration or rollout.".to_string()
+    } else {
+        "Contention-invariant: deterministic greedy argmax accuracy under fixed token or layer-token matched (180/128/100) budgets is unaffected by host load.".to_string()
     };
 
     ReasoningSuiteSummary {
@@ -1532,12 +2228,15 @@ fn score_rollouts_at_budget(
         total,
         passed,
         accuracy,
+        accuracy_ci_95,
         category_accuracy,
         total_tokens_generated,
         total_layer_evals,
         total_wall_ms,
         mean_wall_ms_per_prompt: mean_wall_ms,
         correct_per_wall_sec,
+        contention_tainted,
+        contention_note,
         tasks,
     }
 }
@@ -1545,21 +2244,22 @@ fn score_rollouts_at_budget(
 fn run_reasoning_rollouts(
     model: &Zen7ModelWeights,
     tok: &Tokenizer,
+    reasoning_tasks: &[OwnedReasoningTask],
     max_tokens: usize,
     num_loops: usize,
     sku: Option<&str>,
     dev: &Device,
 ) -> Result<Vec<(usize, GreedyRollout)>> {
-    let mut out = Vec::with_capacity(REASONING_TASKS.len());
-    for task in REASONING_TASKS {
-        let formatted = format_chat_prompt(task.prompt);
+    let mut out = Vec::with_capacity(reasoning_tasks.len());
+    for task in reasoning_tasks {
+        let formatted = format_chat_prompt(&task.prompt);
         let enc = tok
             .encode(formatted, false)
             .map_err(|e| anyhow::anyhow!("encode error for {}: {e}", task.id))?;
         let ids = enc.get_ids();
         let rollout = greedy_rollout(model, ids, max_tokens, num_loops, sku, dev)?;
         let decoded = tok.decode(&rollout.tokens, true).unwrap_or_default();
-        let ok = verify_reasoning_answer(task.answer, &decoded);
+        let ok = verify_reasoning_answer_owned(&task.answer, &decoded);
         println!(
             "  [reason:L{}] {:18} ({:10}) tok={:3} wall={:.0}ms -> {} | {:?}",
             num_loops,
@@ -1611,10 +2311,12 @@ fn eval_identity_suite(
             output_preview: ans.chars().take(140).collect(),
         });
     }
+    let total = IDENTITY_CASES.len();
     Ok(IdentitySuiteSummary {
-        total: IDENTITY_CASES.len(),
+        total,
         passed,
-        accuracy: passed as f64 / IDENTITY_CASES.len().max(1) as f64,
+        accuracy: passed as f64 / total.max(1) as f64,
+        accuracy_ci_95: wilson_ci_95(passed, total),
         cases,
     })
 }
@@ -1683,11 +2385,13 @@ fn eval_tool_calling_suite(
             output_preview: ans.chars().take(160).collect(),
         });
     }
+    let total = tool_prompts.len();
     Ok(ToolCallingSuiteSummary {
-        total: tool_prompts.len(),
+        total,
         json_valid_count,
         passed,
-        accuracy: passed as f64 / tool_prompts.len().max(1) as f64,
+        accuracy: passed as f64 / total.max(1) as f64,
+        accuracy_ci_95: wilson_ci_95(passed, total),
         cases,
     })
 }
@@ -1756,12 +2460,14 @@ fn eval_structured_output_suite(
             output_preview: ans.chars().take(160).collect(),
         });
     }
+    let total = schema_prompts.len();
     Ok(StructuredOutputSuiteSummary {
-        total: schema_prompts.len(),
+        total,
         raw_strict_json_count,
         json_valid_count,
         passed,
-        accuracy: passed as f64 / schema_prompts.len().max(1) as f64,
+        accuracy: passed as f64 / total.max(1) as f64,
+        accuracy_ci_95: wilson_ci_95(passed, total),
         cases,
     })
 }
@@ -1966,10 +2672,12 @@ fn eval_controls(
             output_preview: ans.chars().take(120).collect(),
         });
     }
+    let total = controls.len();
     Ok(ControlScore {
-        total: controls.len(),
+        total,
         passed,
-        accuracy: passed as f64 / controls.len().max(1) as f64,
+        accuracy: passed as f64 / total.max(1) as f64,
+        accuracy_ci_95: wilson_ci_95(passed, total),
         gate_total,
         gate_passed,
         gate_accuracy: if gate_total > 0 {
@@ -1977,8 +2685,23 @@ fn eval_controls(
         } else {
             1.0
         },
+        gate_accuracy_ci_95: wilson_ci_95(gate_passed, gate_total),
         cases,
     })
+}
+
+fn capture_host_snapshot(max_loadavg: Option<f64>) -> HostContentionSnapshot {
+    HostContentionSnapshot::capture_with_thresholds(max_loadavg, DEFAULT_MIN_MEM_AVAILABLE_GIB)
+}
+
+fn format_ci_pct(ci: ConfidenceInterval) -> String {
+    format!(
+        "{:.1}% [95% CI {:.1}%..{:.1}%, ±{:.1}pp]",
+        ci.mean * 100.0,
+        ci.lower * 100.0,
+        ci.upper * 100.0,
+        ci.half_width * 100.0
+    )
 }
 
 fn main() -> Result<()> {
@@ -1993,6 +2716,43 @@ fn main() -> Result<()> {
     if args.mode == QualMode::LoopEqualCompute && max_loops < 2 {
         bail!("--mode loop-equal-compute requires --num-loops >= 2 (default 3)");
     }
+    if args.latency_reps == 0 {
+        bail!("--latency-reps must be >= 1");
+    }
+    let reasoning_tasks = build_reasoning_tasks(args.reasoning_count)?;
+
+    let startup_host = capture_host_snapshot(args.max_loadavg);
+    println!(
+        "[host] cores={} load=({},{},{}) mem_avail={}GiB swap_used={}GiB contention_detected={}",
+        startup_host.cpu_cores,
+        startup_host
+            .load1
+            .map_or_else(|| "n/a".to_string(), |v| format!("{v:.2}")),
+        startup_host
+            .load5
+            .map_or_else(|| "n/a".to_string(), |v| format!("{v:.2}")),
+        startup_host
+            .load15
+            .map_or_else(|| "n/a".to_string(), |v| format!("{v:.2}")),
+        startup_host
+            .mem_available_gib
+            .map_or_else(|| "n/a".to_string(), |v| format!("{v:.2}")),
+        startup_host
+            .swap_used_gib
+            .map_or_else(|| "n/a".to_string(), |v| format!("{v:.2}")),
+        startup_host.contention_detected,
+    );
+    for w in &startup_host.warnings {
+        println!("[host][WARN] {w}");
+    }
+    if args.require_quiet_host && startup_host.contention_detected {
+        bail!(
+            "--require-quiet-host aborted qualification due to active host contention: {}",
+            startup_host.warnings.join("; ")
+        );
+    }
+
+    let mut stage_contention: Vec<StageContentionRecord> = Vec::new();
 
     let dev = Device::cuda_if_available(0)?;
     let dtype = if dev.is_cuda() {
@@ -2034,9 +2794,16 @@ fn main() -> Result<()> {
         dev,
         dtype
     );
+    let load_before = capture_host_snapshot(args.max_loadavg);
     let t_load = Instant::now();
     let mut model = load_zen7_gguf_for_compile(&gguf_paths, &dev, dtype)?;
     let load_sec = t_load.elapsed().as_secs_f64();
+    let load_after = capture_host_snapshot(args.max_loadavg);
+    stage_contention.push(StageContentionRecord::new(
+        "model_load",
+        load_before,
+        load_after,
+    ));
     let post_load_residency = read_process_residency();
     println!(
         "[load] Ready in {:.2}s ({} layers, RSS={:.2} GiB, peak={:.2} GiB)",
@@ -2088,7 +2855,8 @@ fn main() -> Result<()> {
                 .model
                 .parent()
                 .ok_or_else(|| anyhow::anyhow!("--model has no parent directory"))?;
-            loop_weights_resolved = Some(dir.join("zen7_loop_weights.safetensors").display().to_string());
+            loop_weights_resolved =
+                Some(dir.join("zen7_loop_weights.safetensors").display().to_string());
             model.attach_loop_from_dir_with_limits(dir, limits)?
         };
         if !attached && max_loops > 1 {
@@ -2124,39 +2892,66 @@ fn main() -> Result<()> {
 
     let (mini_report, loop_report) = match args.mode {
         QualMode::Mini => {
-            println!("\n=== Mode A: Zen 7 Mini Qualification (loops={max_loops}) ===");
-            let latency = eval_latency_bench(
+            println!(
+                "\n=== Mode A: Zen 7 Mini Qualification (loops={max_loops}, reasoning_n={}, latency_reps={}) ===",
+                reasoning_tasks.len(),
+                args.latency_reps
+            );
+            let (latency, lat_stage) = eval_latency_bench(
                 &model,
                 &tok,
                 args.decode_bench_tokens,
+                args.latency_reps,
                 max_loops,
                 active_sku,
                 &dev,
                 None,
+                args.max_loadavg,
             )?;
+            stage_contention.push(lat_stage);
 
             println!("\n--- Public Held-Out Perplexity / NLL Suite (10 passages) ---");
+            let ppl_before = capture_host_snapshot(args.max_loadavg);
             let perplexity = eval_perplexity_suite(&model, &tok, max_loops, active_sku, &dev)?;
+            let ppl_after = capture_host_snapshot(args.max_loadavg);
+            stage_contention.push(StageContentionRecord::new(
+                "perplexity",
+                ppl_before,
+                ppl_after,
+            ));
             println!(
                 "[ppl:L{}] corpus mean_nll={:.4} ppl={:.3} (tokens={})",
-                max_loops, perplexity.mean_nll, perplexity.perplexity, perplexity.total_scored_tokens
+                max_loops,
+                perplexity.mean_nll,
+                perplexity.perplexity,
+                perplexity.total_scored_tokens
             );
 
             println!(
-                "\n--- Deterministic 20-Task Reasoning Suite (max_new_tokens={}) ---",
+                "\n--- Deterministic {}-Task Reasoning Suite (max_new_tokens={}) ---",
+                reasoning_tasks.len(),
                 args.reasoning_max_tokens
             );
+            let reason_before = capture_host_snapshot(args.max_loadavg);
             let rollouts = run_reasoning_rollouts(
                 &model,
                 &tok,
+                &reasoning_tasks,
                 args.reasoning_max_tokens,
                 max_loops,
                 active_sku,
                 &dev,
             )?;
+            let reason_after = capture_host_snapshot(args.max_loadavg);
+            let reason_stage =
+                StageContentionRecord::new("reasoning", reason_before, reason_after);
+            let reason_contention = reason_stage.contention_detected;
+            stage_contention.push(reason_stage);
+
             let lpt = layers_per_token(model.num_layers(), model.loop_span(), max_loops);
             let reasoning = score_rollouts_at_budget(
                 &tok,
+                &reasoning_tasks,
                 &rollouts,
                 "fixed",
                 max_loops,
@@ -2164,53 +2959,72 @@ fn main() -> Result<()> {
                 None,
                 base_layers_at_1,
                 lpt,
+                reason_contention,
             );
             println!(
-                "[reason:L{}] accuracy={}/{} ({:.1}%) | categories={:?}",
+                "[reason:L{}] accuracy={}/{} ({}) | categories={:?}",
                 max_loops,
                 reasoning.passed,
                 reasoning.total,
-                reasoning.accuracy * 100.0,
+                format_ci_pct(reasoning.accuracy_ci_95),
                 reasoning.category_accuracy
             );
 
             println!("\n--- Zen 7 Identity Suite (3 probes) ---");
+            let id_before = capture_host_snapshot(args.max_loadavg);
             let identity = eval_identity_suite(&model, &tok, max_loops, active_sku, &dev)?;
+            let id_after = capture_host_snapshot(args.max_loadavg);
+            stage_contention.push(StageContentionRecord::new("identity", id_before, id_after));
             println!(
-                "[id:L{}] passed={}/{} ({:.1}%)",
+                "[id:L{}] passed={}/{} ({})",
                 max_loops,
                 identity.passed,
                 identity.total,
-                identity.accuracy * 100.0
+                format_ci_pct(identity.accuracy_ci_95)
             );
 
             println!("\n--- Deterministic Tool-Calling Suite (3 tools) ---");
+            let tool_before = capture_host_snapshot(args.max_loadavg);
             let tool_calling = eval_tool_calling_suite(&model, &tok, max_loops, active_sku, &dev)?;
+            let tool_after = capture_host_snapshot(args.max_loadavg);
+            stage_contention.push(StageContentionRecord::new(
+                "tool_calling",
+                tool_before,
+                tool_after,
+            ));
             println!(
-                "[tool:L{}] passed={}/{} json_valid={}/{} ({:.1}%)",
+                "[tool:L{}] passed={}/{} json_valid={}/{} ({})",
                 max_loops,
                 tool_calling.passed,
                 tool_calling.total,
                 tool_calling.json_valid_count,
                 tool_calling.total,
-                tool_calling.accuracy * 100.0
+                format_ci_pct(tool_calling.accuracy_ci_95)
             );
 
             println!("\n--- Deterministic Strict-JSON Structured Output Suite (3 schemas) ---");
+            let json_before = capture_host_snapshot(args.max_loadavg);
             let structured_output =
                 eval_structured_output_suite(&model, &tok, max_loops, active_sku, &dev)?;
+            let json_after = capture_host_snapshot(args.max_loadavg);
+            stage_contention.push(StageContentionRecord::new(
+                "structured_output",
+                json_before,
+                json_after,
+            ));
             println!(
-                "[json:L{}] passed={}/{} raw_strict={}/{} ({:.1}%)",
+                "[json:L{}] passed={}/{} raw_strict={}/{} ({})",
                 max_loops,
                 structured_output.passed,
                 structured_output.total,
                 structured_output.raw_strict_json_count,
                 structured_output.total,
-                structured_output.accuracy * 100.0
+                format_ci_pct(structured_output.accuracy_ci_95)
             );
 
             let ctrl_score = if let Some(ref c) = controls {
                 println!("\n--- External Controls & PR #247 Neutrality/Factuality Gate ---");
+                let ctrl_before = capture_host_snapshot(args.max_loadavg);
                 let sc = eval_controls(
                     &model,
                     &tok,
@@ -2220,9 +3034,21 @@ fn main() -> Result<()> {
                     active_sku,
                     &dev,
                 )?;
+                let ctrl_after = capture_host_snapshot(args.max_loadavg);
+                stage_contention.push(StageContentionRecord::new(
+                    "controls",
+                    ctrl_before,
+                    ctrl_after,
+                ));
                 println!(
-                    "[ctrl:L{}] overall={}/{} gate={}/{}",
-                    max_loops, sc.passed, sc.total, sc.gate_passed, sc.gate_total
+                    "[ctrl:L{}] overall={}/{} ({}) | gate={}/{} ({})",
+                    max_loops,
+                    sc.passed,
+                    sc.total,
+                    format_ci_pct(sc.accuracy_ci_95),
+                    sc.gate_passed,
+                    sc.gate_total,
+                    format_ci_pct(sc.gate_accuracy_ci_95)
                 );
                 Some(sc)
             } else {
@@ -2230,8 +3056,15 @@ fn main() -> Result<()> {
             };
 
             println!("\n--- Programmable-Memory Compatibility (Synthetic MemoryBank + Rollback) ---");
+            let mem_before = capture_host_snapshot(args.max_loadavg);
             let programmable_memory =
                 eval_programmable_memory_compat(&model, &tok, max_loops, active_sku, &dev)?;
+            let mem_after = capture_host_snapshot(args.max_loadavg);
+            stage_contention.push(StageContentionRecord::new(
+                "programmable_memory",
+                mem_before,
+                mem_after,
+            ));
 
             (
                 Some(MiniReport {
@@ -2250,7 +3083,9 @@ fn main() -> Result<()> {
         }
         QualMode::LoopEqualCompute => {
             println!(
-                "\n=== Mode B: Zen 7 Native Loop-in-Middle Equal-Compute (loops=1..={max_loops}) ==="
+                "\n=== Mode B: Zen 7 Native Loop-in-Middle Equal-Compute (loops=1..={max_loops}, reasoning_n={}, latency_reps={}) ===",
+                reasoning_tasks.len(),
+                args.latency_reps
             );
             let layer_matched_budgets = parse_budgets_csv(&args.equal_compute_budgets, max_loops)?;
             let layer_matched_max_layer_tokens: Vec<u64> = (1..=max_loops)
@@ -2268,6 +3103,7 @@ fn main() -> Result<()> {
 
             // Step 1: Logit divergence + recurrence::WORK extra-pass verification
             println!("\n--- Step 1: Native Loop-in-Middle Activity Verification ---");
+            let act_before = capture_host_snapshot(args.max_loadavg);
             let mut logit_divergence = Vec::new();
             let mut work_counters = Vec::new();
             let mut diag_logits_by_pass: Vec<Vec<Vec<f32>>> = Vec::new();
@@ -2303,6 +3139,13 @@ fn main() -> Result<()> {
                 });
                 diag_logits_by_pass.push(per_prompt);
             }
+            let act_after = capture_host_snapshot(args.max_loadavg);
+            stage_contention.push(StageContentionRecord::new(
+                "loop_activity_verify",
+                act_before,
+                act_after,
+            ));
+
             let mut max_div_vs_1 = 0.0f32;
             for (pi, (pid, prompt)) in DIAGNOSTIC_LOGIT_PROMPTS.iter().enumerate() {
                 let n_toks = tok
@@ -2361,41 +3204,46 @@ fn main() -> Result<()> {
                 loop_verified_active, any_extra_work, max_div_vs_1
             );
 
-            // Step 2: Benchmark latency for all passes first so we know exact empirical wall-clock
-            // budget anchored to pass 2 @ equal-compute token budget (e.g. 128 tokens).
-            println!("\n--- Step 2: Per-Pass Latency Benchmark (TTFT + Decode ms/tok) ---");
-            let mut latencies = Vec::with_capacity(max_loops);
-            let mut l1_decode_ms_tok: Option<f64> = None;
-            for p in 1..=max_loops {
-                let lat = eval_latency_bench(
-                    &model,
-                    &tok,
-                    args.decode_bench_tokens,
-                    p,
-                    active_sku,
-                    &dev,
-                    l1_decode_ms_tok,
-                )?;
-                if p == 1 {
-                    l1_decode_ms_tok = Some(lat.decode_ms_per_tok);
-                }
-                latencies.push(lat);
-            }
+            // Step 2: Interleaved multi-replicate latency benchmark across all passes so we know
+            // median empirical wall-clock budget anchored to pass 2 @ equal-compute token budget.
+            println!(
+                "\n--- Step 2: Interleaved Per-Pass Latency Benchmark (1 warmup + {} reps) ---",
+                args.latency_reps
+            );
+            let (latencies, lat_stage) = eval_interleaved_latency_sweep(
+                &model,
+                &tok,
+                args.decode_bench_tokens,
+                args.latency_reps,
+                max_loops,
+                active_sku,
+                &dev,
+                args.max_loadavg,
+            )?;
+            let lat_contention = lat_stage.contention_detected;
+            stage_contention.push(lat_stage);
+
             // Anchor wall-clock budget at pass 2 (index 1) running its layer-matched budget (128).
             let ref_idx = 1.min(max_loops - 1);
             let wall_clock_budget_ms = latencies[ref_idx].ttft_ms
                 + (layer_matched_budgets[ref_idx].saturating_sub(1) as f64)
                     * latencies[ref_idx].decode_ms_per_tok;
             println!(
-                "[wall-budget] Empirical wall-clock budget anchored to L{} @ {} toks: {:.1} ms/prompt",
+                "[wall-budget] Empirical wall-clock budget anchored to L{} @ {} toks: {:.1} ms/prompt{}",
                 ref_idx + 1,
                 layer_matched_budgets[ref_idx],
-                wall_clock_budget_ms
+                wall_clock_budget_ms,
+                if lat_contention {
+                    " [CONTENTION TAINTED]"
+                } else {
+                    ""
+                }
             );
 
             // Step 3-5: Per-pass PPL, single-rollout reasoning (scoring fixed, layer-matched, and
             // wall-clock matched budgets), and optional controls.
             let mut passes = Vec::with_capacity(max_loops);
+            let mut any_wall_clock_tainted = lat_contention;
             for (idx, lat) in latencies.into_iter().enumerate() {
                 let p = idx + 1;
                 let lpt = layers_per_token(model.num_layers(), model.loop_span(), p);
@@ -2403,7 +3251,14 @@ fn main() -> Result<()> {
                 println!(
                     "\n=== Pass Sweep: num_loops = {p} ({lpt} layers/tok, {ratio:.2}x vs L1) ==="
                 );
+                let ppl_before = capture_host_snapshot(args.max_loadavg);
                 let perplexity = eval_perplexity_suite(&model, &tok, p, active_sku, &dev)?;
+                let ppl_after = capture_host_snapshot(args.max_loadavg);
+                stage_contention.push(StageContentionRecord::new(
+                    format!("perplexity_L{p}"),
+                    ppl_before,
+                    ppl_after,
+                ));
                 println!(
                     "[ppl:L{}] corpus mean_nll={:.4} ppl={:.3}",
                     p, perplexity.mean_nll, perplexity.perplexity
@@ -2419,14 +3274,37 @@ fn main() -> Result<()> {
                 };
                 let rollout_max = fixed_b.max(layer_eq_b).max(est_wall_tokens);
                 println!(
-                    "[reason:L{}] Single deterministic greedy rollout up to {} tokens (fixed={}, layer_eq={}, wall_budget={:.0}ms)...",
-                    p, rollout_max, fixed_b, layer_eq_b, wall_clock_budget_ms
+                    "[reason:L{}] Single deterministic greedy rollout up to {} tokens (n={}, fixed={}, layer_eq={}, wall_budget={:.0}ms)...",
+                    p,
+                    rollout_max,
+                    reasoning_tasks.len(),
+                    fixed_b,
+                    layer_eq_b,
+                    wall_clock_budget_ms
                 );
-                let rollouts =
-                    run_reasoning_rollouts(&model, &tok, rollout_max, p, active_sku, &dev)?;
+                let reason_before = capture_host_snapshot(args.max_loadavg);
+                let rollouts = run_reasoning_rollouts(
+                    &model,
+                    &tok,
+                    &reasoning_tasks,
+                    rollout_max,
+                    p,
+                    active_sku,
+                    &dev,
+                )?;
+                let reason_after = capture_host_snapshot(args.max_loadavg);
+                let reason_stage = StageContentionRecord::new(
+                    format!("reasoning_L{p}"),
+                    reason_before,
+                    reason_after,
+                );
+                let pass_wall_tainted = lat_contention || reason_stage.contention_detected;
+                any_wall_clock_tainted |= pass_wall_tainted;
+                stage_contention.push(reason_stage);
 
                 let fixed_reasoning = score_rollouts_at_budget(
                     &tok,
+                    &reasoning_tasks,
                     &rollouts,
                     "fixed",
                     p,
@@ -2434,9 +3312,11 @@ fn main() -> Result<()> {
                     None,
                     base_layers_at_1,
                     lpt,
+                    pass_wall_tainted,
                 );
                 let layer_eq_reasoning = score_rollouts_at_budget(
                     &tok,
+                    &reasoning_tasks,
                     &rollouts,
                     "equal_compute_layer_matched",
                     p,
@@ -2444,9 +3324,11 @@ fn main() -> Result<()> {
                     None,
                     base_layers_at_1,
                     lpt,
+                    pass_wall_tainted,
                 );
                 let wall_eq_reasoning = score_rollouts_at_budget(
                     &tok,
+                    &reasoning_tasks,
                     &rollouts,
                     "equal_compute_wall_clock",
                     p,
@@ -2454,30 +3336,37 @@ fn main() -> Result<()> {
                     Some(wall_clock_budget_ms),
                     base_layers_at_1,
                     lpt,
+                    pass_wall_tainted,
                 );
                 println!(
-                    "[reason:L{}] fixed({}): {}/{} ({:.1}%, {:.0}ms/q) | layer_eq({} tok = {} layer-toks): {}/{} ({:.1}%, {:.0}ms/q) | wall_eq({:.0}ms): {}/{} ({:.1}%, {:.0}ms/q)",
+                    "[reason:L{}] fixed({}): {}/{} ({}, {:.0}ms/q) | layer_eq({} tok = {} layer-toks): {}/{} ({}, {:.0}ms/q) | wall_eq({:.0}ms{}): {}/{} ({}, {:.0}ms/q)",
                     p,
                     fixed_b,
                     fixed_reasoning.passed,
                     fixed_reasoning.total,
-                    fixed_reasoning.accuracy * 100.0,
+                    format_ci_pct(fixed_reasoning.accuracy_ci_95),
                     fixed_reasoning.mean_wall_ms_per_prompt,
                     layer_eq_b,
                     layer_eq_reasoning.max_layer_tokens_budget,
                     layer_eq_reasoning.passed,
                     layer_eq_reasoning.total,
-                    layer_eq_reasoning.accuracy * 100.0,
+                    format_ci_pct(layer_eq_reasoning.accuracy_ci_95),
                     layer_eq_reasoning.mean_wall_ms_per_prompt,
                     wall_clock_budget_ms,
+                    if wall_eq_reasoning.contention_tainted {
+                        " TAINTED"
+                    } else {
+                        ""
+                    },
                     wall_eq_reasoning.passed,
                     wall_eq_reasoning.total,
-                    wall_eq_reasoning.accuracy * 100.0,
+                    format_ci_pct(wall_eq_reasoning.accuracy_ci_95),
                     wall_eq_reasoning.mean_wall_ms_per_prompt,
                 );
 
                 let ctrl_score = if let Some(ref c) = controls {
-                    Some(eval_controls(
+                    let ctrl_before = capture_host_snapshot(args.max_loadavg);
+                    let sc = eval_controls(
                         &model,
                         &tok,
                         c,
@@ -2485,7 +3374,14 @@ fn main() -> Result<()> {
                         p,
                         active_sku,
                         &dev,
-                    )?)
+                    )?;
+                    let ctrl_after = capture_host_snapshot(args.max_loadavg);
+                    stage_contention.push(StageContentionRecord::new(
+                        format!("controls_L{p}"),
+                        ctrl_before,
+                        ctrl_after,
+                    ));
+                    Some(sc)
                 } else {
                     None
                 };
@@ -2511,6 +3407,8 @@ fn main() -> Result<()> {
                     layer_matched_budgets,
                     layer_matched_max_layer_tokens,
                     wall_clock_budget_ms,
+                    wall_clock_matched_tainted: any_wall_clock_tainted,
+                    contention_invariance_note: HostContentionSummary::INVARIANCE_NOTE.to_string(),
                     loop_verified_active,
                     logit_divergence,
                     work_counters,
@@ -2519,6 +3417,16 @@ fn main() -> Result<()> {
             )
         }
     };
+
+    let host_contention = HostContentionSummary::from_stages(stage_contention);
+    if host_contention.any_contention_detected {
+        println!(
+            "\n[host][WARN] Host contention was detected during this run (peak_load1={:?}, min_mem_avail_gib={:?}). {}",
+            host_contention.peak_load1,
+            host_contention.min_mem_available_gib,
+            host_contention.contention_invariance_note
+        );
+    }
 
     let final_peak_residency = read_process_residency();
     let provenance = Provenance {
@@ -2538,9 +3446,10 @@ fn main() -> Result<()> {
     };
 
     let receipt = QualReceipt {
-        schema_version: "zen7-mini-loop-qualify/v2",
+        schema_version: "zen7-mini-loop-qualify/v3",
         mode: args.mode,
         provenance,
+        host_contention,
         mini: mini_report,
         loop_equal_compute: loop_report,
     };
@@ -2580,11 +3489,79 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_suite_scales_to_100_stratified_verified_tasks() {
+        // Count = 20 preserves the exact original 20 task IDs & expected answers.
+        let t20 = build_reasoning_tasks(20).unwrap();
+        assert_eq!(t20.len(), 20);
+        for (owned, orig) in t20.iter().zip(REASONING_TASKS.iter()) {
+            assert_eq!(owned.id, orig.id);
+            assert_eq!(owned.category, orig.category);
+            assert_eq!(owned.expected_display, orig.expected_display);
+        }
+
+        // Count = 100 yields exactly 25 GSM, 25 arithmetic, 25 logic, 25 code_trace with unique IDs.
+        let t100 = build_reasoning_tasks(100).unwrap();
+        assert_eq!(t100.len(), 100);
+        let mut ids = std::collections::BTreeSet::new();
+        let mut cat_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for task in &t100 {
+            assert!(ids.insert(task.id.as_str()), "duplicate id {}", task.id);
+            *cat_counts.entry(task.category.as_str()).or_insert(0) += 1;
+
+            // Positive verification: formatted exact answer must pass.
+            let good_out = format!("Step 1: compute.\nFINAL: {}", task.expected_display);
+            assert!(
+                verify_reasoning_answer_owned(&task.answer, &good_out),
+                "task {} failed to verify its own expected answer `{}`",
+                task.id,
+                task.expected_display
+            );
+
+            // Negative verification: wrong answer must fail.
+            let bad_out = "Step 1: guess.\nFINAL: -999999";
+            assert!(
+                !verify_reasoning_answer_owned(&task.answer, bad_out),
+                "task {} falsely accepted wrong answer",
+                task.id
+            );
+        }
+        assert_eq!(cat_counts.get("gsm"), Some(&25));
+        assert_eq!(cat_counts.get("arithmetic"), Some(&25));
+        assert_eq!(cat_counts.get("logic"), Some(&25));
+        assert_eq!(cat_counts.get("code_trace"), Some(&25));
+
+        // Verify exact divisibility of all generated tank word problems.
+        for &(vol, ta, tb, tc) in &[
+            (720i64, 12, 18, 36),
+            (1200, 12, 20, 30),
+            (1440, 16, 24, 48),
+            (2400, 20, 30, 60),
+            (2880, 24, 36, 72),
+        ] {
+            assert_eq!(vol % ta, 0);
+            assert_eq!(vol % tb, 0);
+            assert_eq!(vol % tc, 0);
+            let net = vol / ta + vol / tb - vol / tc;
+            assert!(net > 0 && vol % net == 0);
+        }
+
+        // Bounds checking on --reasoning-count.
+        assert!(build_reasoning_tasks(0).is_err());
+        assert!(build_reasoning_tasks(101).is_err());
+    }
+
+    #[test]
     fn verifier_parses_final_boxed_and_fallback_integers() {
         assert_eq!(extract_final_integer("Steps...\nFINAL: 1,263"), Some(1263));
         assert_eq!(extract_final_integer("Answer is \\boxed{438}."), Some(438));
-        assert_eq!(extract_final_integer("Therefore the pen costs 30 cents."), Some(30));
-        assert_eq!(extract_final_integer("Cost is $3.40, so pen is 30."), Some(30));
+        assert_eq!(
+            extract_final_integer("Therefore the pen costs 30 cents."),
+            Some(30)
+        );
+        assert_eq!(
+            extract_final_integer("Cost is $3.40, so pen is 30."),
+            Some(30)
+        );
         assert!(verify_reasoning_answer(
             AnswerKind::ExactRegex(r"(?i)alice\s*=\s*knight\s*,\s*bob\s*=\s*knave"),
             "FINAL: Alice=knight, Bob=knave"
@@ -2606,7 +3583,10 @@ mod tests {
         assert_eq!(budgets[0] * l1, 7200);
         assert_eq!(budgets[1] * l2, 7168);
         assert_eq!(budgets[2] * l3, 7200);
-        assert_eq!(prefix_len_for_wall_budget(&[100.0, 140.0, 180.0, 220.0], 185.0), 3);
+        assert_eq!(
+            prefix_len_for_wall_budget(&[100.0, 140.0, 180.0, 220.0], 185.0),
+            3
+        );
     }
 
     #[test]

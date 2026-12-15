@@ -93,6 +93,7 @@ pub use toml_selector::{get_toml_selected_model_device_map_params, get_toml_sele
 mod amoe;
 pub mod attention;
 pub use attention::{EarlyBudget, LearnedProjection, LsaConfig, LsaSessionCache, RotaryLayout};
+pub mod bench_stats;
 pub mod cluster;
 mod diagnostics;
 pub mod diffusion_models;
