@@ -1382,6 +1382,14 @@ python3 scripts/bench_http.py http://127.0.0.1:30000/v1/chat/completions --sizes
 python3 scripts/bench_http.py http://127.0.0.1:30000/v1/chat/completions --sizes 40 --concurrency 8
 ```
 
+**The serving benchmark is `scripts/bench_serve.py`** (tests `bench_serve_test.py`), the one harness every box
+runs as a nightly hanzod job (`research.bench`, `sandbox: workspace`, queue `gpu:<host>`). It waits until the box is
+quiet (GPU busy, load1, free memory, read from sysfs / nvidia-smi / vm_stat, each reading optional), warms the engine,
+sweeps `--concurrency` with `bench_http.py`'s streams, and prints one record hanzod files as a research run:
+measures `serve/<quantity>.c<N>` (decode and aggregate tok/s, TTFT, prefill; lo/hi/n over reps), the `quiet/*`
+readings, `run/gpu_time_sec`. With `--experiment` it also posts `benchmark:<model>/<host>/<format>:serve-c<N>`
+experiments (kind benchmark, tag `serve`), which hanzo.app/science reads. A noisy box is recorded, not hidden.
+
 **GB/token is two labeled numbers** (`scripts/bytes_per_token.py`):
 - *computed* weight+KV+state bytes per token from the safetensors headers and config.json, skipping
   `visual.*` and `mtp.*` and counting one `embed_tokens` row; `--resident REGEX=DTYPE` names modules an
