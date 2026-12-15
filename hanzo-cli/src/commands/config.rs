@@ -16,9 +16,10 @@ use crate::commands::run::interactive_mode;
 use crate::commands::serve::build_code_exec_config;
 use crate::commands::serve::{
     apply_agent_mode, convert_to_model_selected, default_sandbox_profile, extract_sandbox_settings,
-    load_mcp_config, log_agent_runtime, log_api_surfaces, validate_agent_options,
+    load_mcp_config, log_agent_runtime, log_api_surfaces, start_advertiser, validate_agent_options,
 };
 use crate::config::{load_cli_config, CliConfig};
+use crate::embed::EmbeddedServerHandle;
 use crate::ui::build_ui_router;
 
 /// Execute the CLI using a TOML configuration file.
@@ -28,12 +29,14 @@ pub async fn run_from_config(path: std::path::PathBuf) -> Result<()> {
     let config = load_cli_config(&path)?;
 
     match config {
-        CliConfig::Serve(cfg) => run_serve_config(*cfg).await,
+        CliConfig::Serve(cfg) => start_serve_config(*cfg).await?.wait_for_signal().await,
         CliConfig::Run(cfg) => run_run_config(*cfg).await,
     }
 }
 
-async fn run_serve_config(cfg: crate::config::ServeConfig) -> Result<()> {
+pub(crate) async fn start_serve_config(
+    cfg: crate::config::ServeConfig,
+) -> Result<EmbeddedServerHandle> {
     let crate::config::ServeConfig {
         global,
         mut runtime,
@@ -126,6 +129,8 @@ async fn run_serve_config(cfg: crate::config::ServeConfig) -> Result<()> {
 
     let hanzo = builder.build().await?;
     let hanzo_for_ui = hanzo.clone();
+    let hanzo_for_mdns = hanzo.clone();
+    let hanzo_for_handle = hanzo.clone();
 
     let default_zen7_model = default_model_id
         .clone()
@@ -145,6 +150,10 @@ async fn run_serve_config(cfg: crate::config::ServeConfig) -> Result<()> {
     } else {
         None
     };
+    let kai_model_ids: Vec<String> = kai_runtime
+        .as_ref()
+        .map(|rt| rt.models().iter().map(|m| m.id.clone()).collect())
+        .unwrap_or_default();
 
     let mut app = RouterBuilder::new()
         .with_hanzo(hanzo)
@@ -180,13 +189,21 @@ async fn run_serve_config(cfg: crate::config::ServeConfig) -> Result<()> {
 
     let listener =
         tokio::net::TcpListener::bind(format!("{}:{}", server.host, server.port)).await?;
+    let bound_port = listener.local_addr()?.port();
 
-    info!("Server listening on http://{}:{}", server.host, server.port);
-    log_api_surfaces(&server.host, server.port);
+    info!("Server listening on http://{}:{}", server.host, bound_port);
+    log_api_surfaces(&server.host, bound_port);
 
-    axum::serve(listener, app).await?;
+    let advertiser = start_advertiser(&server, bound_port, hanzo_for_mdns, kai_model_ids.clone());
 
-    Ok(())
+    EmbeddedServerHandle::spawn(
+        server.host,
+        listener,
+        app,
+        hanzo_for_handle,
+        kai_model_ids,
+        advertiser,
+    )
 }
 
 async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {

@@ -23,20 +23,37 @@ use crate::args::{
     QuantizationOptions, RuntimeOptions, SandboxMode, SandboxOptions, ServerOptions,
 };
 use crate::commands::advertise::{spawn_model_observer, Advertiser};
+use crate::embed::EmbeddedServerHandle;
 use crate::ui::build_ui_router;
 
-/// Run the HTTP server with the specified model
+/// Run the HTTP server with the specified model until SIGINT / SIGTERM.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_server(
+    model_type: ModelType,
+    server: ServerOptions,
+    runtime: RuntimeOptions,
+    agent_options: AgentCliOptions,
+    sandbox: SandboxOptions,
+    global: GlobalOptions,
+) -> Result<()> {
+    enforce_license_or_abort();
+    start_server(model_type, server, runtime, agent_options, sandbox, global)
+        .await?
+        .wait_for_signal()
+        .await
+}
+
+/// Build and start the HTTP server in the background, returning an
+/// [`EmbeddedServerHandle`] once the TCP listener is bound and serving.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_server(
     mut model_type: ModelType,
     server: ServerOptions,
     mut runtime: RuntimeOptions,
     agent_options: AgentCliOptions,
     sandbox: SandboxOptions,
     global: GlobalOptions,
-) -> Result<()> {
-    enforce_license_or_abort();
-
+) -> Result<EmbeddedServerHandle> {
     initialize_logging();
 
     let defaults = server.defaults.clone().validated()?;
@@ -222,24 +239,24 @@ pub async fn run_server(
         info!("UI available at http://{}:{}/ui", server.host, server.port);
     }
 
+    let hanzo_for_handle = hanzo_for_mdns.clone();
     let listener =
         tokio::net::TcpListener::bind(format!("{}:{}", server.host, server.port)).await?;
+    let bound_port = listener.local_addr()?.port();
 
-    info!("Server listening on http://{}:{}", server.host, server.port);
-    log_api_surfaces(&server.host, server.port);
+    info!("Server listening on http://{}:{}", server.host, bound_port);
+    log_api_surfaces(&server.host, bound_port);
 
-    let advertiser = start_advertiser(&server, hanzo_for_mdns, kai_model_ids);
+    let advertiser = start_advertiser(&server, bound_port, hanzo_for_mdns, kai_model_ids.clone());
 
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
-
-    if let Some(adv) = advertiser {
-        adv.shutdown();
-    }
-    result?;
-
-    Ok(())
+    EmbeddedServerHandle::spawn(
+        server.host,
+        listener,
+        app,
+        hanzo_for_handle,
+        kai_model_ids,
+        advertiser,
+    )
 }
 
 /// Returns `true` when `host` is a loopback bind address (`127.0.0.1`, `::1`, `localhost`,
@@ -256,8 +273,9 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
 
 /// Advertise the ready engine over mDNS (unless `--no-advertise` or bound to a loopback
 /// host) and observe model-list changes to re-publish. Failure to advertise never blocks serving.
-fn start_advertiser(
+pub(crate) fn start_advertiser(
     server: &ServerOptions,
+    port: u16,
     hanzo: hanzo_server_core::types::SharedState,
     kai_models: Vec<String>,
 ) -> Option<Arc<Advertiser>> {
@@ -281,7 +299,7 @@ fn start_advertiser(
         models
     };
     let models = collect_models(&hanzo, &kai_models);
-    match Advertiser::start(server.port, &models) {
+    match Advertiser::start(port, &models) {
         Ok(adv) => {
             spawn_model_observer(
                 move || collect_models(&hanzo, &kai_models),
@@ -299,7 +317,7 @@ fn start_advertiser(
 
 /// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM (systemd stop),
 /// so graceful shutdown can deregister the mDNS service.
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
