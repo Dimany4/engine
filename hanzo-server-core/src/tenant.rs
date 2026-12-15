@@ -256,12 +256,14 @@ pub fn eval_probe_delta_sku(
 }
 
 /// Returns `true` if `model` matches an internal private project or eval-probe delta SKU name.
-/// External `/v1/chat/completions` callers MUST NEVER directly select internal delta SKUs.
+/// External inference callers MUST NOT directly select internal delta SKUs unless authorized for
+/// that exact `(org, project)` (and `eval_probe_id` if probe).
 pub fn is_internal_project_delta_sku(model: &str) -> bool {
     let m = model.trim();
-    (m.starts_with("org:") && m.contains(":project:"))
-        || m.starts_with("local:project:")
+    m.starts_with("project:")
+        || m.contains(":project:")
         || m.starts_with("eval:")
+        || m.starts_with("eval_probe:")
 }
 
 /// The cache salt for a request: its caller's org, authorized project, then the requested salt.
@@ -581,6 +583,8 @@ mod tests {
         assert!(is_internal_project_delta_sku(&sku_a));
         assert!(is_internal_project_delta_sku(&sku_probe));
         assert!(is_internal_project_delta_sku("local:project:p1:rev:r1"));
+        assert!(is_internal_project_delta_sku("project:p1:rev:r1"));
+        assert!(is_internal_project_delta_sku("eval_probe:probe-1:p1"));
         assert!(!is_internal_project_delta_sku("zen7"));
         assert!(!is_internal_project_delta_sku("default"));
 

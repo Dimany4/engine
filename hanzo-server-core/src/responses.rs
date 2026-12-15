@@ -1706,12 +1706,14 @@ pub async fn create_response(
     Extension(defaults): Extension<Defaults>,
     headers: http::HeaderMap,
     body: Result<Json<OpenResponsesCreateRequest>, JsonRejection>,
-) -> OpenResponsesResponder {
+) -> axum::response::Response {
+    let headers = crate::tenant::sanitize_ingress_headers(&headers);
     let org = crate::tenant::org(&headers);
     let oairequest = match body {
         Ok(Json(oairequest)) => oairequest,
         Err(rejection) => {
             return OpenResponsesResponder::ValidationError(Box::new(ApiError::from(rejection)))
+                .into_response()
         }
     };
     let (tx, rx) = create_response_channel(None);
@@ -1720,12 +1722,20 @@ pub async fn create_response(
     let store = oairequest.store.unwrap_or(true);
     let background = oairequest.background.unwrap_or(false);
 
-    // Extract model_id for routing
-    let model_id = if oairequest.model == "default" {
+    // Extract requested model_id and authorize via shared fail-closed project dispatch.
+    let requested_model_id = if oairequest.model == "default" {
         None
     } else {
         Some(oairequest.model.clone())
     };
+    let dispatch = match crate::learning::resolve_and_authorize_inference_dispatch(
+        &headers,
+        requested_model_id.as_deref(),
+    ) {
+        Ok(dispatch) => dispatch,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    let model_id = dispatch.effective_model_id.clone();
 
     let model_name = defaults
         .served_name
@@ -1759,10 +1769,12 @@ pub async fn create_response(
         // Spawn background task
         let state_clone = state.clone();
         let metadata_clone = metadata.clone();
+        let headers_clone = headers.clone();
+        let dispatch_clone = dispatch.clone();
         tokio::spawn(async move {
             let (bg_tx, mut bg_rx) = create_response_channel(None);
 
-            let (request, _, conversation_history, _include_config, request_context) =
+            let (mut request, _, conversation_history, _include_config, request_context) =
                 match parse_openresponses_request(
                     oairequest,
                     state_clone.clone(),
@@ -1781,6 +1793,8 @@ pub async fn create_response(
                         return;
                     }
                 };
+            crate::tenant::partition_for_headers(&mut request, &headers_clone, None);
+            crate::learning::apply_project_dispatch_to_request(&mut request, &dispatch_clone);
 
             task_manager.mark_in_progress(&task_id);
 
@@ -1864,22 +1878,29 @@ pub async fn create_response(
             }
         });
 
-        return OpenResponsesResponder::Json(response);
+        let mut resp = OpenResponsesResponder::Json(response).into_response();
+        crate::learning::attach_delta_attribution_headers(resp.headers_mut(), &dispatch);
+        return resp;
     }
 
-    let (request, is_streaming, conversation_history, _include_config, request_context) =
+    let (mut request, is_streaming, conversation_history, _include_config, request_context) =
         match parse_openresponses_request(oairequest, state.clone(), &defaults, tx, org.clone())
             .await
         {
             Ok(x) => x,
-            Err(e) => return handle_request_error(state, e),
+            Err(e) => {
+                let resp: OpenResponsesResponder = handle_request_error(state, e);
+                return resp.into_response();
+            }
         };
+    crate::tenant::partition_for_headers(&mut request, &headers, None);
+    crate::learning::apply_project_dispatch_to_request(&mut request, &dispatch);
 
     if let Err(e) = send_request_with_model(&state, request, model_id.as_deref()).await {
-        return handle_error(state, e.into());
+        return handle_error(state, e.into()).into_response();
     }
 
-    if is_streaming {
+    let mut http_resp = if is_streaming {
         let streamer = OpenResponsesStreamer::new(
             rx,
             state.clone(),
@@ -1892,7 +1913,7 @@ pub async fn create_response(
         )
         .owned_by(org);
 
-        OpenResponsesResponder::Sse(Sse::new(streamer).keep_alive(keep_alive()))
+        OpenResponsesResponder::Sse(Sse::new(streamer).keep_alive(keep_alive())).into_response()
     } else {
         // Non-streaming response. Files are reachable via GET /v1/files/{id}.
         let mut rx = rx;
@@ -1938,7 +1959,7 @@ pub async fn create_response(
                     }
                 }
 
-                OpenResponsesResponder::Json(response)
+                OpenResponsesResponder::Json(response).into_response()
             }
             Some(Response::ModelError(msg, mut partial_resp)) => {
                 framing.finish(&mut partial_resp);
@@ -1957,15 +1978,22 @@ pub async fn create_response(
                         cache.store_response(org.as_deref(), request_id.clone(), response.clone());
                 }
 
-                OpenResponsesResponder::ModelError(msg.to_string(), response)
+                OpenResponsesResponder::ModelError(msg.to_string(), response).into_response()
             }
-            Some(Response::ValidationError(e)) => OpenResponsesResponder::ValidationError(e),
-            Some(Response::InternalError(e)) => OpenResponsesResponder::InternalError(e),
+            Some(Response::ValidationError(e)) => {
+                OpenResponsesResponder::ValidationError(e).into_response()
+            }
+            Some(Response::InternalError(e)) => {
+                OpenResponsesResponder::InternalError(e).into_response()
+            }
             _ => OpenResponsesResponder::InternalError(
                 anyhow::anyhow!("Unexpected response type").into(),
-            ),
+            )
+            .into_response(),
         }
-    }
+    };
+    crate::learning::attach_delta_attribution_headers(http_resp.headers_mut(), &dispatch);
+    http_resp
 }
 
 /// Get response by ID endpoint

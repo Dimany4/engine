@@ -15,7 +15,7 @@ use crate::{
     defaults::Defaults,
     error::ApiError,
     handler_core::{
-        base_process_non_streaming_response, create_response_channel, send_request,
+        base_process_non_streaming_response, create_response_channel, send_request_with_model,
         ModelErrorMessage,
     },
     openai::{CompletionRequest, Grammar},
@@ -356,11 +356,12 @@ pub async fn completions(
     Extension(defaults): Extension<Defaults>,
     headers: http::HeaderMap,
     body: Result<Json<CompletionRequest>, JsonRejection>,
-) -> CompletionResponder {
+) -> axum::response::Response {
     let mut oairequest = match body {
         Ok(Json(oairequest)) => oairequest,
         Err(rejection) => {
             return CompletionResponder::ValidationError(Box::new(ApiError::from(rejection)))
+                .into_response()
         }
     };
     let (tx, mut rx) = create_response_channel(None);
@@ -376,25 +377,47 @@ pub async fn completions(
         structured_schema: None,
     };
 
+    let headers = crate::tenant::sanitize_ingress_headers(&headers);
+    let requested_model_id = if oairequest.model == "default" {
+        None
+    } else {
+        Some(oairequest.model.clone())
+    };
+    let dispatch = match crate::learning::resolve_and_authorize_inference_dispatch(
+        &headers,
+        requested_model_id.as_deref(),
+    ) {
+        Ok(dispatch) => dispatch,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    let model_id = dispatch.effective_model_id.clone();
+
     let requested_salt = oairequest.cache_salt.take();
     let (mut request, is_streaming) = match parse_request(oairequest, state.clone(), &defaults, tx)
     {
         Ok(x) => x,
-        Err(e) => return handle_request_error(state, e),
+        Err(e) => {
+            let resp: CompletionResponder = handle_request_error(state, e);
+            return resp.into_response();
+        }
     };
     crate::tenant::partition_for_headers(&mut request, &headers, requested_salt);
+    crate::learning::apply_project_dispatch_to_request(&mut request, &dispatch);
 
-    if let Err(e) = send_request(&state, request).await {
-        return handle_error(state, e.into());
+    if let Err(e) = send_request_with_model(&state, request, model_id.as_deref()).await {
+        return handle_error(state, e.into()).into_response();
     }
 
-    if is_streaming {
-        CompletionResponder::Sse(create_streamer(rx, state, None, None, framing))
+    let mut resp = if is_streaming {
+        CompletionResponder::Sse(create_streamer(rx, state, None, None, framing)).into_response()
     } else {
         process_non_streaming_response(&mut rx, state)
             .await
             .framed(&framing)
-    }
+            .into_response()
+    };
+    crate::learning::attach_delta_attribution_headers(resp.headers_mut(), &dispatch);
+    resp
 }
 
 /// Handle route / generation errors and logging them.

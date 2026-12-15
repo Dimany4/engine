@@ -1665,8 +1665,24 @@ pub async fn messages(
         Err(e) => return bad_request(e.to_string()),
     };
 
+    let headers = crate::tenant::sanitize_ingress_headers(&headers);
     let model = areq.model.clone();
-    let model_id = model_id(resolve_model(&areq.model));
+    let requested_model_id = model_id(resolve_model(&areq.model));
+    let dispatch = match crate::learning::resolve_and_authorize_inference_dispatch(
+        &headers,
+        requested_model_id.as_deref(),
+    ) {
+        Ok(dispatch) => dispatch,
+        Err((status, Json(val))) => {
+            let msg = val
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("request forbidden");
+            return anthropic_api_error(ApiError::new(status, msg));
+        }
+    };
+    let effective_model_id = dispatch.effective_model_id.clone();
     let stream = areq.stream.unwrap_or(false);
     let stop_sequences = areq.stop_sequences.clone();
 
@@ -1684,6 +1700,62 @@ pub async fn messages(
         .max_tool_rounds
         .or(agentic_defaults.max_tool_rounds);
 
+    // If the caller's authorized project binding has a `.hmem` bank mounted, ground symbols from
+    // the pinned snapshot (gracefully skipping dense-only bindings where `bank == None`).
+    if let Some(ref pinned) = dispatch.binding {
+        if pinned.has_bank() {
+            let query_text = match &oairequest.messages {
+                either::Either::Left(msgs) => msgs
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == "user")
+                    .and_then(|m| m.content.as_ref())
+                    .and_then(|c| c.as_ref().left().cloned())
+                    .unwrap_or_default(),
+                either::Either::Right(s) => s.clone(),
+            };
+            let mut hits = pinned.query_symbols(&query_text, 16);
+            if hits.is_empty() && !pinned.is_eval_probe() {
+                let scope = hanzo_engine::memory::RequestMemoryScope::namespaces(vec![pinned
+                    .namespace()
+                    .to_owned()]);
+                hits = state.query_authorized_memory_symbols(
+                    effective_model_id.as_deref(),
+                    &scope,
+                    &query_text,
+                    16,
+                );
+            }
+            if !hits.is_empty() {
+                let mut block = String::from(
+                    "Verified project memory (authorized for this project scope only):\n",
+                );
+                for h in &hits {
+                    block.push_str("- ");
+                    block.push_str(&h.value);
+                    block.push('\n');
+                }
+                if let either::Either::Left(ref mut msgs) = oairequest.messages {
+                    if let Ok(content) = serde_json::from_value::<crate::openai::MessageContent>(
+                        serde_json::Value::String(block),
+                    ) {
+                        msgs.insert(
+                            0,
+                            crate::openai::Message {
+                                content: Some(content),
+                                role: "system".to_string(),
+                                name: None,
+                                tool_calls: None,
+                                tool_call_id: None,
+                                reasoning_content: None,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let (tx, mut rx) = create_response_channel(None);
     let (mut request, _is_streaming) = match parse_request(
         oairequest,
@@ -1700,8 +1772,9 @@ pub async fn messages(
         Err(e) => return anthropic_api_error(ApiError::from_request(&e)),
     };
     crate::tenant::partition_for_headers(&mut request, &headers, None);
+    crate::learning::apply_project_dispatch_to_request(&mut request, &dispatch);
 
-    if let Err(e) = send_request_with_model(&state, request, model_id.as_deref()).await {
+    if let Err(e) = send_request_with_model(&state, request, effective_model_id.as_deref()).await {
         return anthropic_error(
             StatusCode::NOT_FOUND,
             "not_found_error",
@@ -1711,7 +1784,9 @@ pub async fn messages(
 
     if stream {
         let builder = StreamBuilder::new(omit_thinking, stop_sequences);
-        return create_messages_streamer(rx, state, builder).into_response();
+        let mut resp = create_messages_streamer(rx, state, builder).into_response();
+        crate::learning::attach_delta_attribution_headers(resp.headers_mut(), &dispatch);
+        return resp;
     }
 
     match process_non_streaming_response(&mut rx, state).await {
@@ -1741,7 +1816,9 @@ pub async fn messages(
                 usage: anthropic_usage(&resp.usage),
                 timings: Some(shape::timings(&resp.usage)),
             };
-            Json(out).into_response()
+            let mut http_resp = Json(out).into_response();
+            crate::learning::attach_delta_attribution_headers(http_resp.headers_mut(), &dispatch);
+            http_resp
         }
         ChatCompletionResponder::ValidationError(e) => {
             anthropic_api_error(ApiError::from_error(e.as_ref(), StatusCode::BAD_REQUEST))
@@ -1751,7 +1828,11 @@ pub async fn messages(
             StatusCode::INTERNAL_SERVER_ERROR,
         )),
         ChatCompletionResponder::ModelError(msg, _) => anthropic_api_error(model_error(&msg)),
-        other @ ChatCompletionResponder::Sse(_) => other.into_response(),
+        other @ ChatCompletionResponder::Sse(_) => {
+            let mut http_resp = other.into_response();
+            crate::learning::attach_delta_attribution_headers(http_resp.headers_mut(), &dispatch);
+            http_resp
+        }
     }
 }
 

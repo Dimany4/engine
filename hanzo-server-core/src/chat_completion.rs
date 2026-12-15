@@ -1190,11 +1190,12 @@ pub async fn chatcompletions(
     Extension(defaults): Extension<Defaults>,
     headers: http::HeaderMap,
     body: Result<Json<ChatCompletionRequest>, JsonRejection>,
-) -> ChatCompletionResponder {
+) -> axum::response::Response {
     let mut oairequest = match body {
         Ok(Json(oairequest)) => oairequest,
         Err(rejection) => {
             return ChatCompletionResponder::ValidationError(Box::new(ApiError::from(rejection)))
+                .into_response()
         }
     };
     let (tx, mut rx) = create_response_channel(None);
@@ -1236,7 +1237,8 @@ pub async fn chatcompletions(
     if matches!(oairequest.agent_permission, Some(AgentPermission::Ask)) && !is_streaming {
         return ChatCompletionResponder::ValidationError(Box::new(JsonError::new(
             "agent_permission \"ask\" requires stream=true over HTTP; approve or deny emitted requests with POST /v1/agent/approvals/{approval_id}.".to_string(),
-        )));
+        )))
+        .into_response();
     }
 
     let agent_approval_handler = matches!(oairequest.agent_permission, Some(AgentPermission::Ask))
@@ -1252,84 +1254,75 @@ pub async fn chatcompletions(
     // and the request does not carry a verified gateway credential.
     let headers = crate::tenant::sanitize_ingress_headers(&headers);
 
-    // Forbid direct caller selection of internal private project or eval-probe delta SKUs;
-    // callers must authenticate against the base model and let Engine route internally.
-    if crate::tenant::is_internal_project_delta_sku(&oairequest.model) {
-        return ChatCompletionResponder::ValidationError(Box::new(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "direct selection of private project or eval-probe delta SKUs is forbidden",
-        )));
-    }
-
     let requested_model_id = if oairequest.model == "default" {
         None
     } else {
         Some(oairequest.model.clone())
     };
 
-    // Pin an immutable Arc snapshot of the authorized project (or isolated eval_probe) revision
-    // for the full lifetime of this in-flight request. Fails closed with 503 if a namespace has
-    // a pending runtime unmount failure awaiting reconciliation.
-    let pinned_binding = match crate::learning::resolve_request_project_binding(
+    // Shared fail-closed direct-SKU guard & authorized project dispatch across all endpoints.
+    let dispatch = match crate::learning::resolve_and_authorize_inference_dispatch(
         &headers,
         requested_model_id.as_deref(),
     ) {
-        Ok(binding) => binding,
-        Err((status, msg)) => {
-            return ChatCompletionResponder::ValidationError(Box::new(ApiError::new(status, msg)));
-        }
+        Ok(dispatch) => dispatch,
+        Err((status, body)) => return (status, body).into_response(),
     };
 
-    let model_id = pinned_binding
-        .as_ref()
-        .and_then(|b| b.delta_sku_for_model(requested_model_id.as_deref()))
-        .or(requested_model_id);
+    let model_id = dispatch.effective_model_id.clone();
 
     // If the caller's authorized (org, project) — or authorized isolated eval_probe — has grounded
-    // `.hmem` facts mounted, query from the pinned immutable revision snapshot (zero mid-request
-    // revision tearing and zero exposure of eval_probe revisions to normal project traffic).
-    if let Some(ref pinned) = pinned_binding {
-        let query_text = match &oairequest.messages {
-            either::Either::Left(msgs) => msgs
-                .iter()
-                .rev()
-                .find(|m| m.role == "user")
-                .and_then(|m| m.content.as_ref())
-                .and_then(|c| c.as_ref().left().cloned())
-                .unwrap_or_default(),
-            either::Either::Right(s) => s.clone(),
-        };
-        let mut hits = pinned.query_symbols(&query_text, 16);
-        if hits.is_empty() && !pinned.is_eval_probe() {
-            let scope = hanzo_engine::memory::RequestMemoryScope::namespaces(vec![pinned
-                .namespace()
-                .to_owned()]);
-            hits =
-                state.query_authorized_memory_symbols(model_id.as_deref(), &scope, &query_text, 16);
-        }
-        if !hits.is_empty() {
-            let mut block =
-                String::from("Verified project memory (authorized for this project scope only):\n");
-            for h in &hits {
-                block.push_str("- ");
-                block.push_str(&h.value);
-                block.push('\n');
+    // `.hmem` facts mounted, query from the pinned immutable revision snapshot (skipping cleanly
+    // when the active binding is dense-only with `bank == None`).
+    if let Some(ref pinned) = dispatch.binding {
+        if pinned.has_bank() {
+            let query_text = match &oairequest.messages {
+                either::Either::Left(msgs) => msgs
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == "user")
+                    .and_then(|m| m.content.as_ref())
+                    .and_then(|c| c.as_ref().left().cloned())
+                    .unwrap_or_default(),
+                either::Either::Right(s) => s.clone(),
+            };
+            let mut hits = pinned.query_symbols(&query_text, 16);
+            if hits.is_empty() && !pinned.is_eval_probe() {
+                let scope = hanzo_engine::memory::RequestMemoryScope::namespaces(vec![pinned
+                    .namespace()
+                    .to_owned()]);
+                hits = state.query_authorized_memory_symbols(
+                    model_id.as_deref(),
+                    &scope,
+                    &query_text,
+                    16,
+                );
             }
-            if let either::Either::Left(ref mut msgs) = oairequest.messages {
-                if let Ok(content) = serde_json::from_value::<crate::openai::MessageContent>(
-                    serde_json::Value::String(block),
-                ) {
-                    msgs.insert(
-                        0,
-                        crate::openai::Message {
-                            content: Some(content),
-                            role: "system".to_string(),
-                            name: None,
-                            tool_calls: None,
-                            tool_call_id: None,
-                            reasoning_content: None,
-                        },
-                    );
+            if !hits.is_empty() {
+                let mut block = String::from(
+                    "Verified project memory (authorized for this project scope only):\n",
+                );
+                for h in &hits {
+                    block.push_str("- ");
+                    block.push_str(&h.value);
+                    block.push('\n');
+                }
+                if let either::Either::Left(ref mut msgs) = oairequest.messages {
+                    if let Ok(content) = serde_json::from_value::<crate::openai::MessageContent>(
+                        serde_json::Value::String(block),
+                    ) {
+                        msgs.insert(
+                            0,
+                            crate::openai::Message {
+                                content: Some(content),
+                                role: "system".to_string(),
+                                name: None,
+                                tool_calls: None,
+                                tool_call_id: None,
+                                reasoning_content: None,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -1349,30 +1342,29 @@ pub async fn chatcompletions(
     .await
     {
         Ok(x) => x,
-        Err(e) => return handle_request_error(state, e),
+        Err(e) => {
+            let resp: ChatCompletionResponder = handle_request_error(state, e);
+            return resp.into_response();
+        }
     };
     crate::tenant::partition_for_headers(&mut request, &headers, requested_salt);
-    if let Some(ref pinned) = pinned_binding {
-        if pinned.is_eval_probe() {
-            if let Request::Normal(ref mut norm) = request {
-                norm.memory_namespaces =
-                    Some(vec!["public".to_owned(), pinned.namespace().to_owned()]);
-                norm.cache_salt = Some(format!("eval_probe:{}", pinned.namespace()));
-            }
-        }
-    }
+    crate::learning::apply_project_dispatch_to_request(&mut request, &dispatch);
 
     if let Err(e) = send_request_with_model(&state, request, model_id.as_deref()).await {
-        return handle_error(state, e.into());
+        return handle_error(state, e.into()).into_response();
     }
 
-    if is_streaming {
+    let mut resp = if is_streaming {
         ChatCompletionResponder::Sse(create_streamer(rx, state, None, None, framing))
+            .into_response()
     } else {
         process_non_streaming_response(&mut rx, state)
             .await
             .framed(&framing)
-    }
+            .into_response()
+    };
+    crate::learning::attach_delta_attribution_headers(resp.headers_mut(), &dispatch);
+    resp
 }
 
 /// Handle route / generation errors and logging them.
