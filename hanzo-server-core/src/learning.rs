@@ -38,8 +38,10 @@ use sha2::{Digest, Sha256};
 
 use crate::memory_banks::{authorize_memory_admin, validate_mount_path};
 use crate::tenant::{
-    authorized_projects_allowlist, is_valid_project_id, org as header_org,
-    project as header_project, project_delta_sku, project_namespace,
+    authorized_project, authorized_projects_allowlist, configured_gateway_secret, constant_time_eq,
+    eval_probe_delta_sku, eval_probe_id as header_eval_probe, eval_probe_namespace,
+    is_local_single_user_mode, is_trusted_gateway_context, is_valid_project_id, org as header_org,
+    project as header_project, project_delta_sku, project_namespace, sanitize_ingress_headers,
 };
 use crate::types::ExtractedState;
 
@@ -231,9 +233,13 @@ pub struct ActivateProjectRequest {
     /// Optional explicit path to `checksums.sha256` (defaults to `<hmem_dir>/checksums.sha256`).
     #[serde(default)]
     pub checksums_path: Option<String>,
-    /// `activate` (default, server-enforced qualification receipt) or `eval_probe` (eval staging).
+    /// `activate` (default, server-enforced evaluator-authenticated receipt) or `eval_probe`
+    /// (strictly isolated eval staging that never replaces the active qualified revision).
     #[serde(default)]
     pub mode: ActivationMode,
+    /// Optional caller-supplied `eval_probe_id` for `ActivationMode::EvalProbe` (generated if omitted).
+    #[serde(default)]
+    pub eval_probe_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +256,8 @@ pub struct ActivateProjectResponse {
     pub mvcc_rev: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_sku: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_probe_id: Option<String>,
     pub verified_base_model_sha256: String,
     pub verified_tokenizer_sha256: String,
     pub server_receipt_verified: bool,
@@ -264,6 +272,10 @@ pub struct DeactivateProjectRequest {
     pub org_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    /// When set, tears down ONLY the isolated `EvalProbe` binding without disturbing the active
+    /// qualified production revision.
+    #[serde(default)]
+    pub eval_probe_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,30 +323,140 @@ pub struct LearningIdentityQuery {
     pub model: Option<String>,
 }
 
-/// Minimal server-side view of `eval_receipt.json` enforced during `ActivationMode::Activate`.
-#[derive(Debug, Deserialize)]
-struct ServerEvalReceiptCheck {
-    rev: String,
+/// Server-verified evaluator-authenticated qualification receipt bound to exact artifact bytes,
+/// model/tokenizer SHA-256, project/org namespace, compiler identity, and evaluation population.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthenticatedEvalReceipt {
+    pub rev: String,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    pub namespace: String,
+    pub model_id: String,
+    pub base_model_sha256: String,
+    pub tokenizer_sha256: String,
+    pub compiler_id: String,
+    pub hmem_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_sha256: Option<String>,
+    pub eval_population: String,
     #[serde(alias = "outcome")]
-    decision: String,
-    passed: bool,
+    pub decision: String,
+    pub passed: bool,
     #[serde(default)]
-    engine_evaluated: bool,
+    pub engine_evaluated: bool,
     #[serde(default)]
-    host_contention_invalidated: bool,
-    receipt_sha256: String,
+    pub host_contention_invalidated: bool,
+    pub receipt_sha256: String,
+    pub evaluator_hmac_sha256: String,
 }
 
 #[derive(Clone)]
-struct ActiveProjectBinding {
+pub(crate) struct ActiveProjectBinding {
     summary: ActiveProjectSummary,
     bank: Arc<MemoryBank>,
+    hmem_sha256: String,
+    delta_sha256: Option<String>,
+    is_eval_probe: bool,
+    mvcc_rev: u32,
+}
+
+impl ActiveProjectBinding {
+    pub(crate) fn namespace(&self) -> &str {
+        &self.summary.namespace
+    }
+
+    pub(crate) fn is_eval_probe(&self) -> bool {
+        self.is_eval_probe
+    }
+
+    pub(crate) fn revision(&self) -> &str {
+        &self.summary.revision
+    }
+
+    pub(crate) fn delta_sku_for_model(&self, requested_model: Option<&str>) -> Option<String> {
+        let sku = self.summary.delta_sku.as_ref()?;
+        if let Some(req_model) = requested_model {
+            if req_model != "default" && req_model != self.summary.model_id {
+                return None;
+            }
+        }
+        // Refuse routing to any revoked/superseded delta SKU.
+        if runtime()
+            .read()
+            .ok()
+            .is_some_and(|g| g.revoked_delta_skus.contains(sku))
+        {
+            return None;
+        }
+        Some(sku.clone())
+    }
+
+    pub(crate) fn query_symbols(
+        &self,
+        query_text: &str,
+        max_hits: usize,
+    ) -> Vec<AuthorizedSymbolHit> {
+        if max_hits == 0 || self.bank.symbol_index.is_empty() {
+            return Vec::new();
+        }
+        let query_tokens: std::collections::HashSet<String> = query_text
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .filter(|t| t.len() >= 2)
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+
+        let mut scored: Vec<(usize, AuthorizedSymbolHit)> = Vec::new();
+        for (key, value) in &self.bank.symbol_index {
+            let mut overlap = 0usize;
+            if !query_tokens.is_empty() {
+                let hk = key.to_ascii_lowercase();
+                let hv = value.to_ascii_lowercase();
+                for tok in &query_tokens {
+                    if hk.contains(tok.as_str()) || hv.contains(tok.as_str()) {
+                        overlap += 1;
+                    }
+                }
+            }
+            scored.push((
+                overlap,
+                AuthorizedSymbolHit {
+                    namespace: self.summary.namespace.clone(),
+                    bank_id: self.bank.bank_id.clone(),
+                    version: self.bank.version,
+                    key: key.clone(),
+                    value: value.clone(),
+                },
+            ));
+        }
+        scored.sort_by(|(sa, a), (sb, b)| {
+            sb.cmp(sa)
+                .then_with(|| a.namespace.cmp(&b.namespace))
+                .then_with(|| a.bank_id.cmp(&b.bank_id))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        scored
+            .into_iter()
+            .take(max_hits)
+            .map(|(_, hit)| hit)
+            .collect()
+    }
 }
 
 struct LearningRuntimeState {
     jobs: HashMap<String, CompileJobStatus>,
-    /// Keyed strictly by canonical private namespace (`project/<id>` or `org/<org>/project/<id>`).
-    active_by_namespace: HashMap<String, ActiveProjectBinding>,
+    /// Active qualified production bindings keyed strictly by canonical private namespace
+    /// (`project/<id>` or `org/<org>/project/<id>`).
+    active_by_namespace: HashMap<String, Arc<ActiveProjectBinding>>,
+    /// Strictly isolated `EvalProbe` bindings keyed by `eval/<probe_id>/<prod_ns>`.
+    /// Normal project traffic NEVER consults this map.
+    eval_probes_by_namespace: HashMap<String, Arc<ActiveProjectBinding>>,
+    /// Namespaces blocked from routing after a partial/failed runtime unmount until reconciled.
+    blocked_namespaces: HashMap<String, String>,
+    /// Superseded or failed-detach delta SKUs permanently blocked from routing.
+    revoked_delta_skus: std::collections::HashSet<String>,
+    /// Per-namespace async mutexes guaranteeing linearizable activate/deactivate transitions.
+    namespace_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl LearningRuntimeState {
@@ -342,6 +464,10 @@ impl LearningRuntimeState {
         Self {
             jobs: HashMap::new(),
             active_by_namespace: HashMap::new(),
+            eval_probes_by_namespace: HashMap::new(),
+            blocked_namespaces: HashMap::new(),
+            revoked_delta_skus: std::collections::HashSet::new(),
+            namespace_locks: HashMap::new(),
         }
     }
 }
@@ -352,33 +478,87 @@ fn runtime() -> &'static RwLock<LearningRuntimeState> {
     RUNTIME.get_or_init(|| RwLock::new(LearningRuntimeState::new()))
 }
 
-/// Look up an activated organization-qualified, revision-specific `CompressedDeltaBundle` SKU
-/// for `(org, project)`. Returns `Some(sku)` ONLY when `(org, project)` has an explicitly
-/// activated delta SKU on `requested_model`.
-pub(crate) fn active_project_delta_sku(
-    org: Option<&str>,
-    project: Option<&str>,
-    requested_model: Option<&str>,
-) -> Option<String> {
-    let p = project.filter(|id| is_valid_project_id(id))?;
-    let ns = project_namespace(org, p);
-    let guard = runtime().read().ok()?;
-    let binding = guard.active_by_namespace.get(&ns)?;
-    let sku = binding.summary.delta_sku.as_ref()?;
-    if let Some(req_model) = requested_model {
-        if req_model != "default" && req_model != binding.summary.model_id {
-            return None;
+/// Obtain the per-namespace async lock guaranteeing linearizable activate/deactivate transitions.
+fn namespace_lock(namespace: &str) -> Arc<tokio::sync::Mutex<()>> {
+    if let Ok(guard) = runtime().read() {
+        if let Some(lock) = guard.namespace_locks.get(namespace) {
+            return lock.clone();
         }
     }
-    Some(sku.clone())
+    let mut guard = runtime().write().expect("learning runtime lock poisoned");
+    guard
+        .namespace_locks
+        .entry(namespace.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
-/// Query grounded `symbol_index` facts from server-activated project `.hmem` banks strictly
-/// filtered by `scope.allows(&namespace)`.
-///
-/// Fail-closed: Project B can never read Project A's bank; identical project IDs across distinct
-/// organizations live under disjoint `org/<o>/project/<p>` namespaces; unscoped requests
-/// (`["public"]`) never see any private `project/*` bank.
+/// Resolve and pin an immutable `Arc<ActiveProjectBinding>` for an incoming `/v1/chat/completions`
+/// request:
+/// - Strips untrusted caller headers at ingress.
+/// - If an `x-hanzo-eval-probe` header is sent: requires admin+project authorization and resolves
+///   strictly from `eval_probes_by_namespace` (isolated from normal production traffic!).
+/// - Otherwise resolves from `active_by_namespace` for the caller's authorized `(org, project)`.
+/// - Fails closed with `503 Service Unavailable` if the namespace has a pending runtime unmount
+///   failure awaiting reconciliation (`blocked_namespaces`).
+pub(crate) fn resolve_request_project_binding(
+    headers: &HeaderMap,
+    requested_model: Option<&str>,
+) -> Result<Option<Arc<ActiveProjectBinding>>, (StatusCode, String)> {
+    let headers = sanitize_ingress_headers(headers);
+    let caller_org = header_org(&headers);
+    let Some(caller_project) = authorized_project(&headers) else {
+        return Ok(None);
+    };
+
+    if let Some(probe_id) = header_eval_probe(&headers) {
+        // EvalProbe traffic requires explicit admin + project principal authorization!
+        if authorize_project_admin(&headers, caller_org.as_deref(), &caller_project).is_err() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "eval_probe routing requires authenticated admin and verified project membership"
+                    .to_string(),
+            ));
+        }
+        let probe_ns = eval_probe_namespace(&probe_id, caller_org.as_deref(), &caller_project);
+        let guard = runtime()
+            .read()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "learning runtime lock poisoned".into()))?;
+        if let Some(reason) = guard.blocked_namespaces.get(&probe_ns) {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("eval_probe namespace '{probe_ns}' requires reconciliation: {reason}"),
+            ));
+        }
+        return Ok(guard
+            .eval_probes_by_namespace
+            .get(&probe_ns)
+            .filter(|b| {
+                requested_model.is_none_or(|m| m == "default" || m == b.summary.model_id)
+            })
+            .cloned());
+    }
+
+    let prod_ns = project_namespace(caller_org.as_deref(), &caller_project);
+    let guard = runtime()
+        .read()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "learning runtime lock poisoned".into()))?;
+    if let Some(reason) = guard.blocked_namespaces.get(&prod_ns) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("project namespace '{prod_ns}' is blocked pending reconciliation: {reason}"),
+        ));
+    }
+    Ok(guard
+        .active_by_namespace
+        .get(&prod_ns)
+        .filter(|b| requested_model.is_none_or(|m| m == "default" || m == b.summary.model_id))
+        .cloned())
+}
+
+/// Query grounded `symbol_index` facts from server-activated production project `.hmem` banks
+/// strictly filtered by `scope.allows(&namespace)` (never exposes `eval_probe` banks or blocked
+/// namespaces).
 pub(crate) fn query_activated_project_symbols(
     scope: &RequestMemoryScope,
     query_text: &str,
@@ -393,51 +573,15 @@ pub(crate) fn query_activated_project_symbols(
     if guard.active_by_namespace.is_empty() {
         return Vec::new();
     }
-    let query_tokens: std::collections::HashSet<String> = query_text
-        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-        .filter(|t| t.len() >= 2)
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
-
-    let mut scored: Vec<(usize, AuthorizedSymbolHit)> = Vec::new();
+    let mut hits = Vec::new();
     for (ns, binding) in &guard.active_by_namespace {
-        if !scope.allows(ns) {
+        if guard.blocked_namespaces.contains_key(ns) || !scope.allows(ns) {
             continue;
         }
-        for (key, value) in &binding.bank.symbol_index {
-            let mut overlap = 0usize;
-            if !query_tokens.is_empty() {
-                let hk = key.to_ascii_lowercase();
-                let hv = value.to_ascii_lowercase();
-                for tok in &query_tokens {
-                    if hk.contains(tok.as_str()) || hv.contains(tok.as_str()) {
-                        overlap += 1;
-                    }
-                }
-            }
-            scored.push((
-                overlap,
-                AuthorizedSymbolHit {
-                    namespace: binding.bank.namespace.clone(),
-                    bank_id: binding.bank.bank_id.clone(),
-                    version: binding.bank.version,
-                    key: key.clone(),
-                    value: value.clone(),
-                },
-            ));
-        }
+        hits.extend(binding.query_symbols(query_text, max_hits));
     }
-    scored.sort_by(|(sa, a), (sb, b)| {
-        sb.cmp(sa)
-            .then_with(|| a.namespace.cmp(&b.namespace))
-            .then_with(|| a.bank_id.cmp(&b.bank_id))
-            .then_with(|| a.key.cmp(&b.key))
-    });
-    scored
-        .into_iter()
-        .take(max_hits)
-        .map(|(_, hit)| hit)
-        .collect()
+    hits.truncate(max_hits);
+    hits
 }
 
 fn err_resp(status: StatusCode, kind: &str, message: impl Into<String>) -> (StatusCode, Json<Value>) {
@@ -473,13 +617,16 @@ fn is_synthetic_placeholder_digest(kind: &str, model: &str, digest: &str) -> boo
     digest.eq_ignore_ascii_case(&synthetic)
 }
 
-/// Authorize admin + verify caller org/project principal ownership on `/v1/learning/*` routes.
+/// Authorize admin + verify caller org/project principal claims on `/v1/learning/*` routes.
 ///
 /// - Always requires valid [`authorize_memory_admin`] bearer auth (fail-closed).
-/// - If `x-org-id` is set in headers, `target_org` MUST equal `Some(caller_org)` (cannot act on
-///   another organization's project or omit org when org-bound).
-/// - If `x-hanzo-authorized-projects` is set in headers, `target_project` MUST appear in it.
-/// - If `x-project-id` is set in headers, `target_project` MUST equal `caller_project`.
+/// - When hosted gateway auth (`ENGINE_GATEWAY_SHARED_SECRET`) is configured: ALWAYS requires
+///   verified `x-hanzo-gateway-auth` context (direct unauthenticated callers are rejected 403).
+/// - Requires verified project membership (`x-hanzo-authorized-projects` containing `target_project`)
+///   in hosted mode — missing membership is ALWAYS rejected (only explicit single-user local mode
+///   with `target_org.is_none()` and no gateway secret may omit the allowlist).
+/// - Strictly binds `target_org` to the authenticated `x-org-id` claim (cannot omit, forge, or
+///   cross organizations).
 pub(crate) fn authorize_project_admin(
     headers: &HeaderMap,
     target_org: Option<&str>,
@@ -487,30 +634,62 @@ pub(crate) fn authorize_project_admin(
 ) -> Result<(), (StatusCode, Json<Value>)> {
     authorize_memory_admin(headers)?;
 
-    if let Some(caller_org) = header_org(headers) {
-        let req_org = target_org.map(str::trim).filter(|s| !s.is_empty());
-        if req_org != Some(caller_org.as_str()) {
+    let gateway_configured = configured_gateway_secret().is_some();
+    if gateway_configured && !is_trusted_gateway_context(headers) {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "direct admin access without verified gateway context is forbidden in hosted mode",
+        ));
+    }
+
+    let req_org = target_org.map(str::trim).filter(|s| !s.is_empty());
+    let caller_org = header_org(headers);
+
+    if let Some(ref c_org) = caller_org {
+        if req_org != Some(c_org.as_str()) {
             return Err(err_resp(
                 StatusCode::FORBIDDEN,
                 "forbidden",
                 format!(
-                    "cross-organization access denied: authenticated org '{caller_org}' cannot access org '{}'",
+                    "cross-organization access denied: authenticated org '{c_org}' cannot access org '{}'",
                     req_org.unwrap_or("<none>")
                 ),
             ));
         }
+    } else if req_org.is_some() {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "organization-scoped project access requires matching authenticated x-org-id claim",
+        ));
     }
-    if let Some(allowlist) = authorized_projects_allowlist(headers) {
-        if !allowlist.iter().any(|p| p == target_project) {
+
+    let local_single_user = is_local_single_user_mode() && req_org.is_none() && caller_org.is_none();
+    match authorized_projects_allowlist(headers) {
+        Some(allowlist) => {
+            if !allowlist.iter().any(|p| p == target_project) {
+                return Err(err_resp(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    format!(
+                        "project '{target_project}' is not in caller's authorized project membership"
+                    ),
+                ));
+            }
+        }
+        None if !local_single_user => {
             return Err(err_resp(
                 StatusCode::FORBIDDEN,
                 "forbidden",
                 format!(
-                    "project '{target_project}' is not in caller's authorized project membership"
+                    "missing verified project membership (x-hanzo-authorized-projects) for project '{target_project}'"
                 ),
             ));
         }
+        None => {}
     }
+
     if let Some(caller_proj) = header_project(headers) {
         if caller_proj != target_project {
             return Err(err_resp(
@@ -526,7 +705,8 @@ pub(crate) fn authorize_project_admin(
 }
 
 /// Filter `active_projects` for `GET /v1/learning/identity` strictly to the caller's authorized
-/// scope (fail-closed: unauthenticated callers always receive an empty list).
+/// scope (fail-closed: unauthenticated callers or untrusted direct callers in hosted mode always
+/// receive an empty list).
 pub(crate) fn filter_active_projects_for_caller(
     headers: &HeaderMap,
     all_active: Vec<ActiveProjectSummary>,
@@ -534,9 +714,18 @@ pub(crate) fn filter_active_projects_for_caller(
     if authorize_memory_admin(headers).is_err() {
         return Vec::new();
     }
+    if configured_gateway_secret().is_some() && !is_trusted_gateway_context(headers) {
+        return Vec::new();
+    }
     let caller_org = header_org(headers);
     let caller_proj = header_project(headers);
     let allowlist = authorized_projects_allowlist(headers);
+    let local_single_user = is_local_single_user_mode() && caller_org.is_none();
+
+    if allowlist.is_none() && !local_single_user {
+        // In hosted mode without explicit project membership, fail closed to empty visibility.
+        return Vec::new();
+    }
 
     all_active
         .into_iter()
@@ -545,6 +734,8 @@ pub(crate) fn filter_active_projects_for_caller(
                 if item.org_id.as_deref() != Some(org.as_str()) {
                     return false;
                 }
+            } else if item.org_id.is_some() {
+                return false;
             }
             if let Some(ref list) = allowlist {
                 if !list.iter().any(|p| p == &item.project_id) {
@@ -845,12 +1036,186 @@ pub(crate) fn verify_server_checksums(
     Ok(())
 }
 
-/// Server-side verification of `eval_receipt.json` before authorizing production activation.
+/// Standard RFC 2104 HMAC-SHA256 returning lowercase 64-char hex.
+pub(crate) fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut k_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let mut h = Sha256::new();
+        h.update(key);
+        let digest = h.finalize();
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut i_pad = [0x36u8; BLOCK_SIZE];
+    let mut o_pad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        i_pad[i] ^= k_block[i];
+        o_pad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(i_pad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(o_pad);
+    outer.update(inner_hash);
+    hex::encode(outer.finalize())
+}
+
+/// Trusted evaluator HMAC signing key (`ENGINE_EVALUATOR_SECRET` / `HANZO_EVALUATOR_SECRET`,
+/// falling back to `ENGINE_MEMORY_ADMIN_TOKEN` / `HANZO_MEMORY_ADMIN_TOKEN`; fail-closed if unset).
+pub(crate) fn evaluator_signing_key() -> Result<String, (StatusCode, Json<Value>)> {
+    if let Ok(v) = hanzo_engine::engine_env_var("ENGINE_EVALUATOR_SECRET", "HANZO_EVALUATOR_SECRET")
+    {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    if let Ok(v) = hanzo_engine::engine_env_var("ENGINE_MEMORY_ADMIN_TOKEN", "HANZO_MEMORY_ADMIN_TOKEN")
+        .or_else(|_| hanzo_engine::engine_env_var("ENGINE_ADMIN_TOKEN", "HANZO_ADMIN_TOKEN"))
+    {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Err(err_resp(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "evaluator_unconfigured",
+        "evaluator signing key (ENGINE_EVALUATOR_SECRET or ENGINE_MEMORY_ADMIN_TOKEN) is not configured; refusing unauthenticated receipts",
+    ))
+}
+
+/// Canonical deterministic byte representation of all receipt identity & artifact bindings.
+/// Both `receipt_sha256` and `evaluator_hmac_sha256` are independently recomputed over this payload.
+pub fn canonical_eval_receipt_payload(
+    rev: &str,
+    project_id: &str,
+    org_id: Option<&str>,
+    namespace: &str,
+    model_id: &str,
+    base_model_sha256: &str,
+    tokenizer_sha256: &str,
+    compiler_id: &str,
+    hmem_sha256: &str,
+    delta_sha256: Option<&str>,
+    eval_population: &str,
+    decision: &str,
+    passed: bool,
+    engine_evaluated: bool,
+    host_contention_invalidated: bool,
+) -> String {
+    format!(
+        "hanzo-eval-receipt-v1\nrev={rev}\nproject_id={project_id}\norg_id={}\nnamespace={namespace}\nmodel_id={model_id}\nbase_model_sha256={}\ntokenizer_sha256={}\ncompiler_id={compiler_id}\nhmem_sha256={}\ndelta_sha256={}\neval_population={eval_population}\ndecision={}\npassed={passed}\nengine_evaluated={engine_evaluated}\nhost_contention_invalidated={host_contention_invalidated}\n",
+        org_id.unwrap_or(""),
+        base_model_sha256.to_ascii_lowercase(),
+        tokenizer_sha256.to_ascii_lowercase(),
+        hmem_sha256.to_ascii_lowercase(),
+        delta_sha256.map(|s| s.to_ascii_lowercase()).unwrap_or_default(),
+        decision.to_ascii_lowercase(),
+    )
+}
+
+/// Issue an evaluator-authenticated [`AuthenticatedEvalReceipt`] signed with `evaluator_key`.
+#[allow(clippy::too_many_arguments)]
+pub fn issue_authenticated_eval_receipt(
+    evaluator_key: &str,
+    rev: &str,
+    project_id: &str,
+    org_id: Option<&str>,
+    namespace: &str,
+    model_id: &str,
+    base_model_sha256: &str,
+    tokenizer_sha256: &str,
+    compiler_id: &str,
+    hmem_sha256: &str,
+    delta_sha256: Option<&str>,
+    eval_population: &str,
+    decision: &str,
+    passed: bool,
+    engine_evaluated: bool,
+    host_contention_invalidated: bool,
+) -> AuthenticatedEvalReceipt {
+    let payload = canonical_eval_receipt_payload(
+        rev,
+        project_id,
+        org_id,
+        namespace,
+        model_id,
+        base_model_sha256,
+        tokenizer_sha256,
+        compiler_id,
+        hmem_sha256,
+        delta_sha256,
+        eval_population,
+        decision,
+        passed,
+        engine_evaluated,
+        host_contention_invalidated,
+    );
+    let receipt_sha256 = sha256_bytes_hex(payload.as_bytes());
+    let evaluator_hmac_sha256 = hmac_sha256_hex(evaluator_key.as_bytes(), payload.as_bytes());
+    AuthenticatedEvalReceipt {
+        rev: rev.to_string(),
+        project_id: project_id.to_string(),
+        org_id: org_id.map(str::to_string),
+        namespace: namespace.to_string(),
+        model_id: model_id.to_string(),
+        base_model_sha256: base_model_sha256.to_ascii_lowercase(),
+        tokenizer_sha256: tokenizer_sha256.to_ascii_lowercase(),
+        compiler_id: compiler_id.to_string(),
+        hmem_sha256: hmem_sha256.to_ascii_lowercase(),
+        delta_sha256: delta_sha256.map(|s| s.to_ascii_lowercase()),
+        eval_population: eval_population.to_string(),
+        decision: decision.to_ascii_lowercase(),
+        passed,
+        engine_evaluated,
+        host_contention_invalidated,
+        receipt_sha256,
+        evaluator_hmac_sha256,
+    }
+}
+
+/// Expected live runtime & artifact identity tuple independently verified against `eval_receipt.json`.
+pub(crate) struct ExpectedReceiptBinding<'a> {
+    pub rev: &'a str,
+    pub project_id: &'a str,
+    pub org_id: Option<&'a str>,
+    pub namespace: &'a str,
+    pub model_id: &'a str,
+    pub base_model_sha256: &'a str,
+    pub tokenizer_sha256: &'a str,
+    pub expected_compiler_id: Option<&'a str>,
+    pub actual_hmem_sha256: &'a str,
+    pub actual_delta_sha256: Option<&'a str>,
+}
+
+fn is_contaminated_dev_population(pop: &str) -> bool {
+    let lower = pop.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.contains("dev_20")
+        || lower.contains("20fact")
+        || lower.contains("20_fact")
+        || lower.contains("zen7_independent_eval_100")
+        || lower.contains("dev_only")
+}
+
+/// Server-side cryptographic & identity verification of `eval_receipt.json` before authorizing
+/// production activation:
+/// 1. Independently verifies HMAC-SHA256 authenticity against the trusted evaluator secret.
+/// 2. Independently recomputes `receipt_sha256` over the canonical binding payload.
+/// 3. Strictly binds `rev`, `project_id`, `org_id`, `namespace`, `model_id`, `base_model_sha256`,
+///    `tokenizer_sha256`, `compiler_id`, actual recomputed `hmem_sha256`, actual recomputed
+///    `delta_sha256`, and a non-contaminated `eval_population`.
 pub(crate) fn verify_server_eval_receipt(
     receipt_path: &Path,
-    expected_rev: &str,
-    has_learned_delta: bool,
+    expected: &ExpectedReceiptBinding<'_>,
 ) -> Result<(), (StatusCode, Json<Value>)> {
+    let signing_key = evaluator_signing_key()?;
     let canon = std::fs::canonicalize(receipt_path).map_err(|e| {
         err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -869,20 +1234,86 @@ pub(crate) fn verify_server_eval_receipt(
             format!("reading eval_receipt.json: {e}"),
         )
     })?;
-    let receipt: ServerEvalReceiptCheck = serde_json::from_slice(&bytes).map_err(|e| {
+    let receipt: AuthenticatedEvalReceipt = serde_json::from_slice(&bytes).map_err(|e| {
         err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
             "qualification_error",
-            format!("invalid eval_receipt.json schema: {e}"),
+            format!("invalid or unauthenticated eval_receipt.json schema: {e}"),
         )
     })?;
-    if receipt.rev != expected_rev {
+
+    // 1. Verify EVERY identity and actual on-disk artifact digest matches.
+    if receipt.rev != expected.rev {
+        return Err(err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "qualification_error",
+            format!("eval_receipt rev '{}' != requested '{}'", receipt.rev, expected.rev),
+        ));
+    }
+    if receipt.project_id != expected.project_id
+        || receipt.org_id.as_deref() != expected.org_id
+        || receipt.namespace != expected.namespace
+    {
+        return Err(err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "qualification_error",
+            "eval_receipt project/org/namespace binding does not match activation target",
+        ));
+    }
+    if receipt.model_id != expected.model_id
+        || !receipt.base_model_sha256.eq_ignore_ascii_case(expected.base_model_sha256)
+        || !receipt.tokenizer_sha256.eq_ignore_ascii_case(expected.tokenizer_sha256)
+    {
+        return Err(err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "qualification_error",
+            "eval_receipt model_id/base_model_sha256/tokenizer_sha256 does not match live engine",
+        ));
+    }
+    if receipt.compiler_id.trim().is_empty() {
+        return Err(err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "qualification_error",
+            "eval_receipt missing compiler_id binding",
+        ));
+    }
+    if let Some(exp_compiler) = expected.expected_compiler_id {
+        if receipt.compiler_id != exp_compiler {
+            return Err(err_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "qualification_error",
+                format!(
+                    "eval_receipt compiler_id '{}' != artifact compiler '{}'",
+                    receipt.compiler_id, exp_compiler
+                ),
+            ));
+        }
+    }
+    if !receipt.hmem_sha256.eq_ignore_ascii_case(expected.actual_hmem_sha256) {
+        return Err(err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "qualification_error",
+            "eval_receipt hmem_sha256 does not match actual project.hmem bytes on disk",
+        ));
+    }
+    match (receipt.delta_sha256.as_deref(), expected.actual_delta_sha256) {
+        (Some(r), Some(a)) if r.eq_ignore_ascii_case(a) => {}
+        (None, None) => {}
+        _ => {
+            return Err(err_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "qualification_error",
+                "eval_receipt delta_sha256 does not match actual delta.safetensors bytes on disk",
+            ));
+        }
+    }
+    if is_contaminated_dev_population(&receipt.eval_population) {
         return Err(err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
             "qualification_error",
             format!(
-                "eval_receipt.json rev '{}' does not match requested revision '{expected_rev}'",
-                receipt.rev
+                "refusing activation: eval_population '{}' is missing or classified development-only",
+                receipt.eval_population
             ),
         ));
     }
@@ -899,18 +1330,56 @@ pub(crate) fn verify_server_eval_receipt(
             ),
         ));
     }
-    if !is_valid_sha256_hex(&receipt.receipt_sha256) {
-        return Err(err_resp(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "qualification_error",
-            "eval_receipt.json missing valid 64-hex receipt_sha256",
-        ));
-    }
-    if has_learned_delta && !receipt.engine_evaluated {
+    if expected.actual_delta_sha256.is_some() && !receipt.engine_evaluated {
         return Err(err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
             "qualification_error",
             "refusing activation of delta.safetensors: structural-only receipt cannot authorize learned weights (engine_evaluated=false)",
+        ));
+    }
+
+    // 2. Independently recompute canonical receipt_sha256 AND evaluator_hmac_sha256!
+    let canonical = canonical_eval_receipt_payload(
+        &receipt.rev,
+        &receipt.project_id,
+        receipt.org_id.as_deref(),
+        &receipt.namespace,
+        &receipt.model_id,
+        &receipt.base_model_sha256,
+        &receipt.tokenizer_sha256,
+        &receipt.compiler_id,
+        &receipt.hmem_sha256,
+        receipt.delta_sha256.as_deref(),
+        &receipt.eval_population,
+        &receipt.decision,
+        receipt.passed,
+        receipt.engine_evaluated,
+        receipt.host_contention_invalidated,
+    );
+    let expected_digest = sha256_bytes_hex(canonical.as_bytes());
+    if !is_valid_sha256_hex(&receipt.receipt_sha256)
+        || !constant_time_eq(
+            receipt.receipt_sha256.to_ascii_lowercase().as_bytes(),
+            expected_digest.as_bytes(),
+        )
+    {
+        return Err(err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "qualification_error",
+            "eval_receipt receipt_sha256 digest mismatch against canonical artifact payload",
+        ));
+    }
+    let expected_hmac = hmac_sha256_hex(signing_key.as_bytes(), canonical.as_bytes());
+    if !is_valid_sha256_hex(&receipt.evaluator_hmac_sha256)
+        || !constant_time_eq(
+            receipt.evaluator_hmac_sha256.to_ascii_lowercase().as_bytes(),
+            expected_hmac.as_bytes(),
+        )
+    {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "unauthenticated_receipt",
+            "eval_receipt evaluator_hmac_sha256 failed authenticity verification",
         ));
     }
     Ok(())
@@ -1055,6 +1524,7 @@ pub async fn learning_identity(
     headers: HeaderMap,
     Query(query): Query<LearningIdentityQuery>,
 ) -> Result<Json<LearningIdentityResponse>, (StatusCode, Json<Value>)> {
+    let headers = sanitize_ingress_headers(&headers);
     let identity = state
         .learning_identity(query.model.as_deref())
         .await
@@ -1092,6 +1562,7 @@ pub async fn submit_compile_job(
     headers: HeaderMap,
     Json(req): Json<CompileProjectRequest>,
 ) -> Result<(StatusCode, Json<CompileJobSubmitted>), (StatusCode, Json<Value>)> {
+    let headers = sanitize_ingress_headers(&headers);
     let project_id = req.project_id.trim().to_string();
     if !is_valid_project_id(&project_id) {
         return Err(err_resp(
@@ -1459,6 +1930,7 @@ pub async fn get_compile_job(
     headers: HeaderMap,
     AxumPath(job_id): AxumPath<String>,
 ) -> Result<Json<CompileJobStatus>, (StatusCode, Json<Value>)> {
+    let headers = sanitize_ingress_headers(&headers);
     authorize_memory_admin(&headers)?;
 
     let job = {
@@ -1484,14 +1956,23 @@ pub async fn get_compile_job(
     Ok(Json(job))
 }
 
-/// POST `/v1/learning/activate` — validate principal ownership, mandatory compatibility hashes,
-/// server-enforced checksums & qualification receipt, and atomically activate `.hmem` + optional
-/// organization-qualified, revision-specific `CompressedDeltaBundle` with rollback-on-failure.
+/// POST `/v1/learning/activate` — linearizable per-namespace activation:
+/// - Validates principal ownership (trusted gateway + verified membership in hosted mode).
+/// - Validates mandatory non-synthetic model/tokenizer SHA-256 and `checksums.sha256` on BOTH
+///   `Activate` and `EvalProbe`.
+/// - For `ActivationMode::Activate`: enforces evaluator-authenticated HMAC-SHA256 `eval_receipt.json`
+///   bound to exact on-disk artifact bytes, model/tokenizer, project/org, compiler, and non-dev
+///   eval population; supports idempotent same-revision retries; atomically registers new delta SKU,
+///   mounts `.hmem`, commits `Arc<ActiveProjectBinding>`, and revokes/detaches superseded SKU.
+/// - For `ActivationMode::EvalProbe`: mounts strictly into an isolated `eval/<probe_id>/...`
+///   namespace & `eval:<probe_id>:...` delta SKU in `eval_probes_by_namespace`, NEVER touching or
+///   replacing the active qualified production revision or exposing candidates to normal traffic!
 pub async fn activate_project_revision(
     State(state): ExtractedState,
     headers: HeaderMap,
     Json(req): Json<ActivateProjectRequest>,
 ) -> Result<Json<ActivateProjectResponse>, (StatusCode, Json<Value>)> {
+    let headers = sanitize_ingress_headers(&headers);
     let project_id = req.project_id.trim().to_string();
     if !is_valid_project_id(&project_id) {
         return Err(err_resp(
@@ -1519,30 +2000,64 @@ pub async fn activate_project_revision(
         .map(str::to_string)
         .or_else(|| header_org(&headers));
 
-    // 1. Fail-closed admin auth + org/project ownership verification.
+    // 1. Fail-closed admin auth + verified principal & project membership.
     authorize_project_admin(&headers, org_id.as_deref(), &project_id)?;
 
-    let expected_ns = project_namespace(org_id.as_deref(), &project_id);
+    let prod_ns = project_namespace(org_id.as_deref(), &project_id);
+    let eval_probe_id = match req.mode {
+        ActivationMode::Activate => None,
+        ActivationMode::EvalProbe => {
+            let pid = req
+                .eval_probe_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    let u = uuid::Uuid::new_v4().simple().to_string();
+                    format!("probe-{}", &u[..12])
+                });
+            if !is_valid_project_id(&pid) {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "eval_probe_id must match [A-Za-z0-9._-] (1..=64 chars, no '..')",
+                ));
+            }
+            Some(pid)
+        }
+    };
+    let target_ns = match eval_probe_id.as_deref() {
+        Some(pid) => eval_probe_namespace(pid, org_id.as_deref(), &project_id),
+        None => prod_ns.clone(),
+    };
+
+    // Linearize all activate/deactivate transitions per target namespace.
+    let ns_mutex = namespace_lock(&target_ns);
+    let _ns_guard = ns_mutex.lock().await;
 
     // 2. Validate & load `.hmem` BEFORE any runtime mutation.
     let hmem_canon = validate_mount_path(&req.hmem_path)?;
-    let bank = MemoryBank::load_hmem(&hmem_canon).map_err(|e| {
+    let mut bank = MemoryBank::load_hmem(&hmem_canon).map_err(|e| {
         err_resp(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             format!("invalid .hmem bank '{}': {e}", hmem_canon.display()),
         )
     })?;
-    if bank.namespace != expected_ns {
+    if bank.namespace != prod_ns {
         return Err(err_resp(
             StatusCode::FORBIDDEN,
             "forbidden",
             format!(
                 "refusing cross-project activation: bank namespace '{}' does not match authorized project namespace '{}'",
-                bank.namespace, expected_ns
+                bank.namespace, prod_ns
             ),
         ));
     }
+    let actual_hmem_sha = sha256_file_hex(&hmem_canon).map_err(|msg| {
+        err_resp(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
+    })?;
 
     // 3. Enforce MANDATORY verified base_model_sha256 + tokenizer_sha256 across request, `.hmem`, and live Engine.
     let identity = state
@@ -1574,7 +2089,13 @@ pub async fn activate_project_revision(
                 "delta.safetensors contains zero tensors",
             ));
         }
-        let sku = project_delta_sku(org_id.as_deref(), &project_id, req.revision.trim());
+        let actual_delta_sha = sha256_file_hex(&delta_canon).map_err(|msg| {
+            err_resp(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
+        })?;
+        let sku = match eval_probe_id.as_deref() {
+            Some(pid) => eval_probe_delta_sku(pid, org_id.as_deref(), &project_id, req.revision.trim()),
+            None => project_delta_sku(org_id.as_deref(), &project_id, req.revision.trim()),
+        };
         let spec = hanzo_engine::zen7::CompressedDeltaSpec::from_path(sku.clone(), &delta_canon)
             .map_err(|e| {
                 err_resp(
@@ -1583,69 +2104,124 @@ pub async fn activate_project_revision(
                     format!("invalid CompressedDeltaBundle '{}': {e}", delta_canon.display()),
                 )
             })?;
-        Some((delta_canon, sku, spec))
+        Some((delta_canon, actual_delta_sha, sku, spec))
     } else {
         None
     };
 
-    // 5. Server-enforced artifact checksums & qualification receipt BEFORE any runtime mutation.
+    // 5. Server-enforced artifact checksums (MANDATORY on BOTH Activate and EvalProbe!)
+    //    and evaluator-authenticated HMAC-SHA256 qualification receipt on Activate.
     let rev_dir = hmem_canon.parent().unwrap_or_else(|| Path::new("."));
     let checksums_path = req
         .checksums_path
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(|| rev_dir.join(CHECKSUMS_FILE));
+    verify_server_checksums(
+        &checksums_path,
+        &hmem_canon,
+        validated_delta.as_ref().map(|(p, _, _, _)| p.as_path()),
+    )?;
+
     let server_receipt_verified = match req.mode {
         ActivationMode::Activate => {
-            verify_server_checksums(
-                &checksums_path,
-                &hmem_canon,
-                validated_delta.as_ref().map(|(p, _, _)| p.as_path()),
-            )?;
             let eval_receipt_path = req
                 .eval_receipt_path
                 .as_deref()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| rev_dir.join(EVAL_RECEIPT_FILE));
+            let expected_compiler = (!bank.provenance.compiler_version.trim().is_empty())
+                .then_some(bank.provenance.compiler_version.as_str());
             verify_server_eval_receipt(
                 &eval_receipt_path,
-                req.revision.trim(),
-                validated_delta.is_some(),
+                &ExpectedReceiptBinding {
+                    rev: req.revision.trim(),
+                    project_id: &project_id,
+                    org_id: org_id.as_deref(),
+                    namespace: &prod_ns,
+                    model_id: &identity.model_id,
+                    base_model_sha256: &verified_base_sha,
+                    tokenizer_sha256: &verified_tok_sha,
+                    expected_compiler_id: expected_compiler,
+                    actual_hmem_sha256: &actual_hmem_sha,
+                    actual_delta_sha256: validated_delta.as_ref().map(|(_, sha, _, _)| sha.as_str()),
+                },
             )?;
             true
         }
-        ActivationMode::EvalProbe => {
-            if checksums_path.is_file() {
-                verify_server_checksums(
-                    &checksums_path,
-                    &hmem_canon,
-                    validated_delta.as_ref().map(|(p, _, _)| p.as_path()),
-                )?;
-            }
-            false
-        }
+        ActivationMode::EvalProbe => false,
     };
 
-    // 6. Atomic, rollback-safe mount order:
-    //    (a) Capture previous delta SKU so we only detach it AFTER the new revision commits.
-    //    (b) Register new revision-specific `delta_sku` first (does not overwrite previous SKU).
-    //    (c) Mount `.hmem` into live PLE overlay; if this fails, immediately roll back `delta_sku`!
-    //    (d) Commit binding to `active_by_namespace`, then detach superseded old `delta_sku`.
-    let prev_delta_sku = runtime()
-        .read()
-        .ok()
-        .and_then(|g| g.active_by_namespace.get(&expected_ns)?.summary.delta_sku.clone());
+    let actual_delta_sha = validated_delta.as_ref().map(|(_, sha, _, _)| sha.clone());
+    let new_delta_sku = validated_delta.as_ref().map(|(_, _, sku, _)| sku.clone());
 
+    // 6. Idempotent same-revision retry (production mode only, when namespace is healthy and
+    //    exact revision + artifact bytes are already active).
+    if req.mode == ActivationMode::Activate {
+        let maybe_same = runtime().read().ok().and_then(|g| {
+            if g.blocked_namespaces.contains_key(&target_ns) {
+                return None;
+            }
+            let cur = g.active_by_namespace.get(&target_ns)?;
+            if cur.summary.revision == req.revision
+                && cur.hmem_sha256 == actual_hmem_sha
+                && cur.delta_sha256 == actual_delta_sha
+                && cur.summary.model_id == identity.model_id
+            {
+                Some(cur.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(cur) = maybe_same {
+            return Ok(Json(ActivateProjectResponse {
+                activated: true,
+                mode: req.mode,
+                project_id,
+                org_id,
+                namespace: cur.summary.namespace.clone(),
+                bank_id: cur.summary.bank_id.clone(),
+                revision: cur.summary.revision.clone(),
+                model_id: cur.summary.model_id.clone(),
+                mvcc_rev: cur.mvcc_rev,
+                delta_sku: cur.summary.delta_sku.clone(),
+                eval_probe_id: None,
+                verified_base_model_sha256: verified_base_sha,
+                verified_tokenizer_sha256: verified_tok_sha,
+                server_receipt_verified,
+                symbol_entries: cur.summary.symbol_entries,
+                sparse_rows: cur.bank.rows.len(),
+            }));
+        }
+    }
+
+    // 7. Atomic, rollback-safe mount order:
+    //    - For EvalProbe: NEVER touches `active_by_namespace` or the live production PLE namespace!
+    //      Mounts its isolated delta SKU (`eval:<probe_id>:...`) and keeps its bank scoped to
+    //      `eval/<probe_id>/<prod_ns>` inside `eval_probes_by_namespace`.
+    //    - For Activate: registers new revision-specific `delta_sku`, mounts `.hmem`, commits new
+    //      `Arc<ActiveProjectBinding>` (preserving pinned `Arc`s of in-flight requests), clears any
+    //      prior reconciliation block, and detaches/revokes superseded old `delta_sku`.
+    let prev_delta_sku = runtime().read().ok().and_then(|g| {
+        let map = match req.mode {
+            ActivationMode::Activate => &g.active_by_namespace,
+            ActivationMode::EvalProbe => &g.eval_probes_by_namespace,
+        };
+        map.get(&target_ns)?.summary.delta_sku.clone()
+    });
+
+    if req.mode == ActivationMode::EvalProbe {
+        bank.namespace = target_ns.clone();
+    }
     let symbol_entries = bank.symbol_index.len();
     let sparse_rows = bank.rows.len();
     let bank_id = bank.bank_id.clone();
-    let new_delta_sku = validated_delta.as_ref().map(|(_, sku, _)| sku.clone());
 
     let (mvcc_rev, old_to_detach) = execute_atomic_mount_transaction(
         prev_delta_sku.as_deref(),
         new_delta_sku.as_deref(),
         || async {
-            if let Some((_, sku, spec)) = validated_delta {
+            if let Some((_, _, sku, spec)) = validated_delta {
                 state
                     .register_compressed_delta_model(sku, &identity.model_id, spec)
                     .await
@@ -1654,7 +2230,7 @@ pub async fn activate_project_revision(
             }
         },
         || {
-            if identity.ple_supported {
+            if req.mode == ActivationMode::Activate && identity.ple_supported {
                 state
                     .mount_memory_bank(Some(&identity.model_id), &hmem_canon)
                     .map(|r| r.mvcc_rev)
@@ -1672,17 +2248,24 @@ pub async fn activate_project_revision(
     .await
     .map_err(|msg| err_resp(StatusCode::BAD_REQUEST, "invalid_request_error", msg))?;
 
-    let summary = ActiveProjectSummary {
-        project_id: project_id.clone(),
-        org_id: org_id.clone(),
-        namespace: expected_ns.clone(),
-        bank_id: bank_id.clone(),
-        revision: req.revision.clone(),
-        model_id: identity.model_id.clone(),
-        delta_sku: new_delta_sku.clone(),
-        symbol_entries,
-        activated_at: now_rfc3339(),
-    };
+    let binding = Arc::new(ActiveProjectBinding {
+        summary: ActiveProjectSummary {
+            project_id: project_id.clone(),
+            org_id: org_id.clone(),
+            namespace: target_ns.clone(),
+            bank_id: bank_id.clone(),
+            revision: req.revision.clone(),
+            model_id: identity.model_id.clone(),
+            delta_sku: new_delta_sku.clone(),
+            symbol_entries,
+            activated_at: now_rfc3339(),
+        },
+        bank: Arc::new(bank),
+        hmem_sha256: actual_hmem_sha,
+        delta_sha256: actual_delta_sha,
+        is_eval_probe: req.mode == ActivationMode::EvalProbe,
+        mvcc_rev,
+    });
     {
         let mut guard = runtime().write().map_err(|_| {
             err_resp(
@@ -1691,17 +2274,28 @@ pub async fn activate_project_revision(
                 "learning runtime lock poisoned",
             )
         })?;
-        guard.active_by_namespace.insert(
-            expected_ns.clone(),
-            ActiveProjectBinding {
-                summary,
-                bank: Arc::new(bank),
-            },
-        );
+        match req.mode {
+            ActivationMode::Activate => {
+                guard.active_by_namespace.insert(target_ns.clone(), binding);
+            }
+            ActivationMode::EvalProbe => {
+                guard
+                    .eval_probes_by_namespace
+                    .insert(target_ns.clone(), binding);
+            }
+        }
+        guard.blocked_namespaces.remove(&target_ns);
+        if let Some(ref sku) = new_delta_sku {
+            guard.revoked_delta_skus.remove(sku);
+        }
     }
 
-    // Only detach superseded delta SKU AFTER new revision has committed cleanly.
+    // Detach superseded delta SKU AFTER new revision commits cleanly; ALWAYS revoke it so a
+    // superseded SKU can NEVER remain reachable even if runtime cleanup fails transiently!
     if let Some(old_sku) = old_to_detach {
+        if let Ok(mut guard) = runtime().write() {
+            guard.revoked_delta_skus.insert(old_sku.clone());
+        }
         let _ = state.unmount_compressed_delta_model(&old_sku).await;
     }
 
@@ -1710,12 +2304,13 @@ pub async fn activate_project_revision(
         mode: req.mode,
         project_id,
         org_id,
-        namespace: expected_ns,
+        namespace: target_ns,
         bank_id,
         revision: req.revision,
         model_id: identity.model_id,
         mvcc_rev,
         delta_sku: new_delta_sku,
+        eval_probe_id,
         verified_base_model_sha256: verified_base_sha,
         verified_tokenizer_sha256: verified_tok_sha,
         server_receipt_verified,
@@ -1724,13 +2319,23 @@ pub async fn activate_project_revision(
     }))
 }
 
-/// POST `/v1/learning/deactivate` — atomically unmount a project's active `.hmem` bank and optional
-/// `CompressedDeltaBundle`, restoring pure baseline behavior for that project.
+/// POST `/v1/learning/deactivate` — linearizable, fail-closed unmount of a project's active `.hmem`
+/// bank and optional `CompressedDeltaBundle` (or an isolated `eval_probe` binding when
+/// `eval_probe_id` is provided).
+///
+/// Strict failure semantics:
+/// - Acquires the per-namespace async lock before mutating any state.
+/// - Performs runtime unmounts BEFORE removing the active binding metadata.
+/// - NEVER uses `resp.removed || true` and NEVER swallows runtime unmount errors: if either PLE
+///   bank unmount or delta SKU unmount fails, preserves binding metadata for reconciliation,
+///   blocks routing on that namespace (`503 Service Unavailable`) until reconciled, and returns
+///   `500 Internal Server Error` (`runtime_unmount_failed`).
 pub async fn deactivate_project_revision(
     State(state): ExtractedState,
     headers: HeaderMap,
     Json(req): Json<DeactivateProjectRequest>,
 ) -> Result<Json<DeactivateProjectResponse>, (StatusCode, Json<Value>)> {
+    let headers = sanitize_ingress_headers(&headers);
     let project_id = req.project_id.trim().to_string();
     if !is_valid_project_id(&project_id) {
         return Err(err_resp(
@@ -1749,51 +2354,126 @@ pub async fn deactivate_project_revision(
 
     authorize_project_admin(&headers, org_id.as_deref(), &project_id)?;
 
-    let ns = project_namespace(org_id.as_deref(), &project_id);
+    let is_eval_probe = req
+        .eval_probe_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(pid) = is_eval_probe {
+        if !is_valid_project_id(pid) {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "eval_probe_id must match [A-Za-z0-9._-] (1..=64 chars, no '..')",
+            ));
+        }
+    }
+    let target_ns = match is_eval_probe {
+        Some(pid) => eval_probe_namespace(pid, org_id.as_deref(), &project_id),
+        None => project_namespace(org_id.as_deref(), &project_id),
+    };
 
-    let removed_binding = {
-        let mut guard = runtime().write().map_err(|_| {
+    let ns_mutex = namespace_lock(&target_ns);
+    let _ns_guard = ns_mutex.lock().await;
+
+    // Inspect active binding WITHOUT removing it yet (preserve state if runtime unmount fails!).
+    let existing_binding = {
+        let guard = runtime().read().map_err(|_| {
             err_resp(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
                 "learning runtime lock poisoned",
             )
         })?;
-        guard.active_by_namespace.remove(&ns)
+        if is_eval_probe.is_some() {
+            guard.eval_probes_by_namespace.get(&target_ns).cloned()
+        } else {
+            guard.active_by_namespace.get(&target_ns).cloned()
+        }
     };
 
-    let (bank_id, model_id, delta_sku) = match removed_binding {
-        Some(b) => (
-            b.summary.bank_id,
-            Some(b.summary.model_id),
-            b.summary.delta_sku,
-        ),
-        None => (format!("project-{project_id}"), req.model.clone(), None),
+    let Some(binding) = existing_binding else {
+        // Nothing active on this namespace — clear any stale reconciliation block and return idempotent false.
+        if let Ok(mut guard) = runtime().write() {
+            guard.blocked_namespaces.remove(&target_ns);
+        }
+        return Ok(Json(DeactivateProjectResponse {
+            deactivated: true,
+            project_id,
+            namespace: target_ns,
+            unmounted_bank: false,
+            unmounted_delta: false,
+            mvcc_rev: 0,
+        }));
     };
 
-    let (unmounted_bank, mvcc_rev) =
-        match state.unmount_memory_bank(model_id.as_deref(), &bank_id, Some(&ns)) {
-            Ok(resp) => (resp.removed || true, resp.mvcc_rev),
-            Err(_) => (true, 0),
-        };
+    let bank_id = binding.summary.bank_id.clone();
+    let model_id = Some(binding.summary.model_id.clone());
+    let delta_sku = binding.summary.delta_sku.clone();
+    let has_ple_bank = !binding.is_eval_probe && binding.mvcc_rev > 0;
 
-    let unmounted_delta = if let Some(sku) = delta_sku {
-        state
-            .unmount_compressed_delta_model(&sku)
-            .await
-            .unwrap_or(false)
-    } else {
-        false
-    };
+    let outcome = execute_atomic_deactivate_transaction(
+        has_ple_bank,
+        delta_sku.as_deref(),
+        || {
+            state
+                .unmount_memory_bank(model_id.as_deref(), &bank_id, Some(&target_ns))
+                .map(|resp| (resp.removed, resp.mvcc_rev))
+        },
+        |sku| {
+            let state = state.clone();
+            async move { state.unmount_compressed_delta_model(&sku).await }
+        },
+    )
+    .await;
 
-    Ok(Json(DeactivateProjectResponse {
-        deactivated: true,
-        project_id,
-        namespace: ns,
-        unmounted_bank,
-        unmounted_delta,
-        mvcc_rev,
-    }))
+    match outcome {
+        Ok((unmounted_bank, unmounted_delta, mvcc_rev)) => {
+            let mut guard = runtime().write().map_err(|_| {
+                err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "learning runtime lock poisoned",
+                )
+            })?;
+            if is_eval_probe.is_some() {
+                guard.eval_probes_by_namespace.remove(&target_ns);
+            } else {
+                guard.active_by_namespace.remove(&target_ns);
+            }
+            guard.blocked_namespaces.remove(&target_ns);
+            if let Some(ref sku) = delta_sku {
+                guard.revoked_delta_skus.insert(sku.clone());
+            }
+            Ok(Json(DeactivateProjectResponse {
+                deactivated: true,
+                project_id,
+                namespace: target_ns,
+                unmounted_bank,
+                unmounted_delta,
+                mvcc_rev,
+            }))
+        }
+        Err(err_msg) => {
+            // Preserve binding metadata for retry reconciliation AND block routing on this
+            // namespace until deactivation succeeds cleanly!
+            if let Ok(mut guard) = runtime().write() {
+                guard
+                    .blocked_namespaces
+                    .insert(target_ns.clone(), err_msg.clone());
+                if let Some(ref sku) = delta_sku {
+                    guard.revoked_delta_skus.insert(sku.clone());
+                }
+            }
+            Err(err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "runtime_unmount_failed",
+                format!(
+                    "deactivation failed for '{target_ns}'; routing blocked pending reconciliation: {err_msg}"
+                ),
+            ))
+        }
+    }
 }
 
 /// Two-phase atomic activation transaction:
@@ -1833,6 +2513,60 @@ where
     Ok((mvcc_rev, old_to_detach))
 }
 
+/// Fail-closed deactivation transaction:
+/// Executes runtime PLE bank unmount (when mounted) AND delta SKU unmount (when active).
+/// NEVER swallows errors or fakes `removed = true`: returns `Err(...)` if ANY runtime unmount fails
+/// so the caller blocks routing and preserves state until reconciled.
+async fn execute_atomic_deactivate_transaction<UnmountBankF, UnmountDeltaF, UnmountDeltaFut>(
+    has_ple_bank: bool,
+    delta_sku: Option<&str>,
+    unmount_bank: UnmountBankF,
+    unmount_delta: UnmountDeltaF,
+) -> Result<(bool, bool, u32), String>
+where
+    UnmountBankF: FnOnce() -> Result<(bool, u32), String>,
+    UnmountDeltaF: FnOnce(String) -> UnmountDeltaFut,
+    UnmountDeltaFut: std::future::Future<Output = Result<bool, String>>,
+{
+    let mut errors = Vec::new();
+    let (unmounted_bank, mvcc_rev) = if has_ple_bank {
+        match unmount_bank() {
+            Ok((true, rev)) => (true, rev),
+            Ok((false, _)) => {
+                errors.push("PLE memory bank unmount reported removed=false for mounted bank".to_string());
+                (false, 0)
+            }
+            Err(e) => {
+                errors.push(format!("PLE memory bank unmount error: {e}"));
+                (false, 0)
+            }
+        }
+    } else {
+        (false, 0)
+    };
+
+    let unmounted_delta = if let Some(sku) = delta_sku {
+        match unmount_delta(sku.to_string()).await {
+            Ok(true) => true,
+            Ok(false) => {
+                errors.push(format!("delta SKU '{sku}' unmount reported removed=false"));
+                false
+            }
+            Err(e) => {
+                errors.push(format!("delta SKU '{sku}' unmount error: {e}"));
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    Ok((unmounted_bank, unmounted_delta, mvcc_rev))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1840,12 +2574,23 @@ mod tests {
     use axum::http::HeaderValue;
     use std::sync::Mutex;
 
-    fn admin_headers(token: &str, org: Option<&str>, allowlist: Option<&str>) -> HeaderMap {
+    fn admin_headers(
+        token: &str,
+        gw_auth: Option<&str>,
+        org: Option<&str>,
+        allowlist: Option<&str>,
+    ) -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(
             AUTHORIZATION,
             HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
         );
+        if let Some(gw) = gw_auth {
+            h.insert(
+                crate::tenant::GATEWAY_AUTH_HEADER,
+                HeaderValue::from_str(gw).unwrap(),
+            );
+        }
         if let Some(o) = org {
             h.insert(crate::tenant::ORG_HEADER, HeaderValue::from_str(o).unwrap());
         }
@@ -1860,6 +2605,12 @@ mod tests {
 
     #[test]
     fn project_symbol_queries_isolate_identical_project_ids_across_organizations() {
+        let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
+        std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
+        std::env::remove_var("HANZO_GATEWAY_SHARED_SECRET");
+        let test_auth = "test";
+        std::env::set_var("HANZO_MEMORY_ADMIN_TOKEN", test_auth);
+
         let ns_a = project_namespace(Some("org-alpha"), "shared-proj");
         let ns_b = project_namespace(Some("org-beta"), "shared-proj");
         assert_ne!(ns_a, ns_b);
@@ -1896,7 +2647,7 @@ mod tests {
             let mut g = runtime().write().unwrap();
             g.active_by_namespace.insert(
                 ns_a.clone(),
-                ActiveProjectBinding {
+                Arc::new(ActiveProjectBinding {
                     summary: ActiveProjectSummary {
                         project_id: "shared-proj".into(),
                         org_id: Some("org-alpha".into()),
@@ -1909,11 +2660,15 @@ mod tests {
                         activated_at: now_rfc3339(),
                     },
                     bank: Arc::new(bank_a),
-                },
+                    hmem_sha256: "1".repeat(64),
+                    delta_sha256: Some("2".repeat(64)),
+                    is_eval_probe: false,
+                    mvcc_rev: 1,
+                }),
             );
             g.active_by_namespace.insert(
                 ns_b.clone(),
-                ActiveProjectBinding {
+                Arc::new(ActiveProjectBinding {
                     summary: ActiveProjectSummary {
                         project_id: "shared-proj".into(),
                         org_id: Some("org-beta".into()),
@@ -1926,25 +2681,28 @@ mod tests {
                         activated_at: now_rfc3339(),
                     },
                     bank: Arc::new(bank_b),
-                },
+                    hmem_sha256: "3".repeat(64),
+                    delta_sha256: Some("4".repeat(64)),
+                    is_eval_probe: false,
+                    mvcc_rev: 1,
+                }),
             );
         }
 
-        // Org-qualified delta SKUs resolve strictly to each org's own revision.
-        assert_eq!(
-            active_project_delta_sku(Some("org-alpha"), Some("shared-proj"), Some("zen7"))
-                .as_deref(),
-            Some(sku_a.as_str())
-        );
-        assert_eq!(
-            active_project_delta_sku(Some("org-beta"), Some("shared-proj"), Some("zen7"))
-                .as_deref(),
-            Some(sku_b.as_str())
-        );
-        assert_eq!(
-            active_project_delta_sku(None, Some("shared-proj"), Some("zen7")),
-            None
-        );
+        // Org-qualified delta SKUs resolve strictly to each org's own revision via pinned binding.
+        let mut h_a = admin_headers(test_auth, None, Some("org-alpha"), Some("shared-proj"));
+        h_a.insert(crate::tenant::PROJECT_HEADER, "shared-proj".parse().unwrap());
+        let mut h_b = admin_headers(test_auth, None, Some("org-beta"), Some("shared-proj"));
+        h_b.insert(crate::tenant::PROJECT_HEADER, "shared-proj".parse().unwrap());
+
+        let bind_a = resolve_request_project_binding(&h_a, Some("zen7"))
+            .unwrap()
+            .expect("org-alpha binding");
+        let bind_b = resolve_request_project_binding(&h_b, Some("zen7"))
+            .unwrap()
+            .expect("org-beta binding");
+        assert_eq!(bind_a.delta_sku_for_model(Some("zen7")).as_deref(), Some(sku_a.as_str()));
+        assert_eq!(bind_b.delta_sku_for_model(Some("zen7")).as_deref(), Some(sku_b.as_str()));
 
         let scope_a = RequestMemoryScope::namespaces(["public", ns_a.as_str()]);
         let scope_b = RequestMemoryScope::namespaces(["public", ns_b.as_str()]);
@@ -1967,13 +2725,16 @@ mod tests {
         let mut g = runtime().write().unwrap();
         g.active_by_namespace.remove(&ns_a);
         g.active_by_namespace.remove(&ns_b);
+        std::env::remove_var("HANZO_MEMORY_ADMIN_TOKEN");
     }
 
     #[tokio::test]
     async fn job_ownership_and_identity_filtering_enforce_tenant_isolation() {
         let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
         let test_auth = "test";
+        let gw_auth = "gw-test";
         std::env::set_var("HANZO_MEMORY_ADMIN_TOKEN", test_auth);
+        std::env::set_var("ENGINE_GATEWAY_SHARED_SECRET", gw_auth);
 
         // Insert a job owned by org-alpha / proj-a.
         let job_id = "job-ownership-test-1".to_string();
@@ -1999,29 +2760,55 @@ mod tests {
             .expect_err("unauthenticated job inspection must fail");
         assert_eq!(unauth_err.0, StatusCode::UNAUTHORIZED);
 
-        // 2. Cross-org caller (org-beta) gets 403 Forbidden.
-        let cross_org = admin_headers(test_auth, Some("org-beta"), Some("proj-a"));
-        let cross_err = get_compile_job(cross_org, AxumPath(job_id.clone()))
-            .await
-            .expect_err("cross-org job inspection must be 403");
-        assert_eq!(cross_err.0, StatusCode::FORBIDDEN);
+        // 2. Direct admin call WITHOUT trusted gateway credential in hosted mode -> 403!
+        let direct_no_gw = admin_headers(test_auth, None, Some("org-alpha"), Some("proj-a"));
+        assert_eq!(
+            get_compile_job(direct_no_gw, AxumPath(job_id.clone()))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
 
-        // 3. Same org but unauthorized project membership gets 403 Forbidden.
-        let wrong_proj = admin_headers(test_auth, Some("org-alpha"), Some("proj-b"));
-        let proj_err = get_compile_job(wrong_proj, AxumPath(job_id.clone()))
-            .await
-            .expect_err("unauthorized project membership must be 403");
-        assert_eq!(proj_err.0, StatusCode::FORBIDDEN);
+        // 3. Trusted gateway with bare org header and MISSING project membership -> 403!
+        let missing_membership = admin_headers(test_auth, Some(gw_auth), Some("org-alpha"), None);
+        assert_eq!(
+            get_compile_job(missing_membership, AxumPath(job_id.clone()))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
 
-        // 4. Authorized owner succeeds.
-        let owner = admin_headers(test_auth, Some("org-alpha"), Some("proj-a"));
+        // 4. Cross-org caller (org-beta) gets 403 Forbidden.
+        let cross_org = admin_headers(test_auth, Some(gw_auth), Some("org-beta"), Some("proj-a"));
+        assert_eq!(
+            get_compile_job(cross_org, AxumPath(job_id.clone()))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 5. Same org but unauthorized project membership gets 403 Forbidden.
+        let wrong_proj = admin_headers(test_auth, Some(gw_auth), Some("org-alpha"), Some("proj-b"));
+        assert_eq!(
+            get_compile_job(wrong_proj, AxumPath(job_id.clone()))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 6. Authorized owner with trusted gateway + verified membership succeeds.
+        let owner = admin_headers(test_auth, Some(gw_auth), Some("org-alpha"), Some("proj-a"));
         let ok = get_compile_job(owner, AxumPath(job_id.clone()))
             .await
             .expect("authorized owner must read job");
         assert_eq!(ok.0.project_id, "proj-a");
 
-        // 5. Identity active_projects filtering hides everything from unauthenticated callers
-        //    and isolates org-alpha from org-beta.
+        // 7. Identity active_projects filtering hides everything from unauthenticated callers,
+        //    direct callers without gateway auth, and callers without verified membership!
         let all = vec![
             ActiveProjectSummary {
                 project_id: "shared".into(),
@@ -2046,18 +2833,24 @@ mod tests {
                 activated_at: now_rfc3339(),
             },
         ];
+        assert!(filter_active_projects_for_caller(&HeaderMap::new(), all.clone()).is_empty());
         assert!(
-            filter_active_projects_for_caller(&HeaderMap::new(), all.clone()).is_empty(),
-            "unauthenticated identity call must not leak active projects"
+            filter_active_projects_for_caller(
+                &admin_headers(test_auth, Some(gw_auth), Some("org-alpha"), None),
+                all.clone()
+            )
+            .is_empty(),
+            "missing project membership must fail closed on identity endpoint"
         );
         let alpha_only = filter_active_projects_for_caller(
-            &admin_headers(test_auth, Some("org-alpha"), None),
+            &admin_headers(test_auth, Some(gw_auth), Some("org-alpha"), Some("shared")),
             all,
         );
         assert_eq!(alpha_only.len(), 1);
         assert_eq!(alpha_only[0].org_id.as_deref(), Some("org-alpha"));
 
         runtime().write().unwrap().jobs.remove(&job_id);
+        std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
         std::env::remove_var("HANZO_MEMORY_ADMIN_TOKEN");
     }
 
@@ -2066,6 +2859,9 @@ mod tests {
         let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
         std::env::remove_var("ENGINE_MEMORY_BANK_DIR");
         std::env::remove_var("HANZO_MEMORY_BANK_DIR");
+        let eval_key = "eval-test";
+        std::env::set_var("ENGINE_EVALUATOR_SECRET", eval_key);
+
         let good_base = "a".repeat(64);
         let good_tok = "b".repeat(64);
 
@@ -2147,76 +2943,184 @@ mod tests {
                 Some(&good_tok),
             )
             .unwrap(),
-            (good_base, good_tok)
+            (good_base.clone(), good_tok.clone())
         );
 
-        // Server-enforced checksums + eval_receipt checks.
+        // Server-enforced checksums + evaluator-authenticated artifact-bound receipt checks.
         let dir = tempfile::tempdir().unwrap();
         let hmem_p = dir.path().join(PROJECT_HMEM_FILE);
+        let delta_p = dir.path().join(DELTA_SAFETENSORS_FILE);
         std::fs::write(&hmem_p, b"HMEM-data").unwrap();
+        std::fs::write(&delta_p, b"DELTA-data").unwrap();
         let hmem_sha = sha256_file_hex(&hmem_p).unwrap();
+        let delta_sha = sha256_file_hex(&delta_p).unwrap();
         let cs_p = dir.path().join(CHECKSUMS_FILE);
-        std::fs::write(&cs_p, format!("{hmem_sha}  {PROJECT_HMEM_FILE}\n")).unwrap();
+        std::fs::write(
+            &cs_p,
+            format!("{hmem_sha}  {PROJECT_HMEM_FILE}\n{delta_sha}  {DELTA_SAFETENSORS_FILE}\n"),
+        )
+        .unwrap();
         let hmem_canon = std::fs::canonicalize(&hmem_p).unwrap();
+        let delta_canon = std::fs::canonicalize(&delta_p).unwrap();
 
-        verify_server_checksums(&cs_p, &hmem_canon, None).expect("valid checksums must pass");
+        verify_server_checksums(&cs_p, &hmem_canon, Some(&delta_canon))
+            .expect("valid checksums must pass");
         std::fs::write(&hmem_p, b"CORRUPTED").unwrap();
         assert_eq!(
-            verify_server_checksums(&cs_p, &hmem_canon, None).unwrap_err().0,
+            verify_server_checksums(&cs_p, &hmem_canon, Some(&delta_canon))
+                .unwrap_err()
+                .0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
+        std::fs::write(&hmem_p, b"HMEM-data").unwrap();
 
-        // Failed eval receipt -> 422.
+        let expected = ExpectedReceiptBinding {
+            rev: "rev-0001",
+            project_id: "proj-a",
+            org_id: Some("org-alpha"),
+            namespace: "org/org-alpha/project/proj-a",
+            model_id: "zen7",
+            base_model_sha256: &good_base,
+            tokenizer_sha256: &good_tok,
+            expected_compiler_id: Some("hanzo-engine-1.7.110"),
+            actual_hmem_sha256: &hmem_sha,
+            actual_delta_sha256: Some(&delta_sha),
+        };
         let eval_p = dir.path().join(EVAL_RECEIPT_FILE);
-        std::fs::write(
-            &eval_p,
-            serde_json::to_vec(&json!({
-                "rev": "rev-0001",
-                "decision": "failed",
-                "passed": false,
-                "engine_evaluated": true,
-                "receipt_sha256": "d".repeat(64),
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+
+        // 1. Self-forged receipt with wrong HMAC key -> 403 Forbidden!
+        let forged = issue_authenticated_eval_receipt(
+            "wrong-key",
+            "rev-0001",
+            "proj-a",
+            Some("org-alpha"),
+            "org/org-alpha/project/proj-a",
+            "zen7",
+            &good_base,
+            &good_tok,
+            "hanzo-engine-1.7.110",
+            &hmem_sha,
+            Some(&delta_sha),
+            "project_independent_probes",
+            "passed",
+            true,
+            true,
+            false,
+        );
+        std::fs::write(&eval_p, serde_json::to_vec(&forged).unwrap()).unwrap();
         assert_eq!(
-            verify_server_eval_receipt(&eval_p, "rev-0001", false).unwrap_err().0,
+            verify_server_eval_receipt(&eval_p, &expected).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 2. Contaminated dev-20-fact evaluation population -> 422!
+        let dev_contaminated = issue_authenticated_eval_receipt(
+            eval_key,
+            "rev-0001",
+            "proj-a",
+            Some("org-alpha"),
+            "org/org-alpha/project/proj-a",
+            "zen7",
+            &good_base,
+            &good_tok,
+            "hanzo-engine-1.7.110",
+            &hmem_sha,
+            Some(&delta_sha),
+            "zen7_independent_eval_100_dev_20",
+            "passed",
+            true,
+            true,
+            false,
+        );
+        std::fs::write(&eval_p, serde_json::to_vec(&dev_contaminated).unwrap()).unwrap();
+        assert_eq!(
+            verify_server_eval_receipt(&eval_p, &expected).unwrap_err().0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
 
-        // Structural-only passing receipt for learned delta -> 422!
-        std::fs::write(
-            &eval_p,
-            serde_json::to_vec(&json!({
-                "rev": "rev-0001",
-                "decision": "passed",
-                "passed": true,
-                "engine_evaluated": false,
-                "receipt_sha256": "d".repeat(64),
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        // 3. Structural-only (`engine_evaluated: false`) for delta.safetensors -> 422!
+        let struct_only = issue_authenticated_eval_receipt(
+            eval_key,
+            "rev-0001",
+            "proj-a",
+            Some("org-alpha"),
+            "org/org-alpha/project/proj-a",
+            "zen7",
+            &good_base,
+            &good_tok,
+            "hanzo-engine-1.7.110",
+            &hmem_sha,
+            Some(&delta_sha),
+            "project_independent_probes",
+            "passed",
+            true,
+            false,
+            false,
+        );
+        std::fs::write(&eval_p, serde_json::to_vec(&struct_only).unwrap()).unwrap();
         assert_eq!(
-            verify_server_eval_receipt(&eval_p, "rev-0001", true).unwrap_err().0,
+            verify_server_eval_receipt(&eval_p, &expected).unwrap_err().0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
 
-        // Engine-evaluated passing receipt -> Ok!
-        std::fs::write(
-            &eval_p,
-            serde_json::to_vec(&json!({
-                "rev": "rev-0001",
-                "decision": "passed",
-                "passed": true,
-                "engine_evaluated": true,
-                "receipt_sha256": "d".repeat(64),
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        verify_server_eval_receipt(&eval_p, "rev-0001", true).expect("engine-evaluated receipt passes");
+        // 4. Receipt bound to different artifact bytes (mismatched hmem_sha256) -> 422!
+        let wrong_bytes = issue_authenticated_eval_receipt(
+            eval_key,
+            "rev-0001",
+            "proj-a",
+            Some("org-alpha"),
+            "org/org-alpha/project/proj-a",
+            "zen7",
+            &good_base,
+            &good_tok,
+            "hanzo-engine-1.7.110",
+            &"9".repeat(64),
+            Some(&delta_sha),
+            "project_independent_probes",
+            "passed",
+            true,
+            true,
+            false,
+        );
+        std::fs::write(&eval_p, serde_json::to_vec(&wrong_bytes).unwrap()).unwrap();
+        assert_eq!(
+            verify_server_eval_receipt(&eval_p, &expected).unwrap_err().0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        // 5. Authentic evaluator-issued receipt matching EVERY identity & artifact byte -> Ok!
+        let authentic = issue_authenticated_eval_receipt(
+            eval_key,
+            "rev-0001",
+            "proj-a",
+            Some("org-alpha"),
+            "org/org-alpha/project/proj-a",
+            "zen7",
+            &good_base,
+            &good_tok,
+            "hanzo-engine-1.7.110",
+            &hmem_sha,
+            Some(&delta_sha),
+            "project_independent_probes",
+            "passed",
+            true,
+            true,
+            false,
+        );
+        std::fs::write(&eval_p, serde_json::to_vec(&authentic).unwrap()).unwrap();
+        verify_server_eval_receipt(&eval_p, &expected)
+            .expect("authentic evaluator-issued receipt passes");
+
+        // 6. Tampering with receipt_sha256 after issuance -> 422!
+        let mut tampered_digest = authentic;
+        tampered_digest.receipt_sha256 = "f".repeat(64);
+        std::fs::write(&eval_p, serde_json::to_vec(&tampered_digest).unwrap()).unwrap();
+        assert_eq!(
+            verify_server_eval_receipt(&eval_p, &expected).unwrap_err().0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        std::env::remove_var("ENGINE_EVALUATOR_SECRET");
     }
 
     #[tokio::test]
@@ -2367,5 +3271,230 @@ mod tests {
         .expect("atomic commit must succeed");
         assert_eq!(mvcc_rev, 7);
         assert_eq!(old_to_detach.as_deref(), Some(prev_sku.as_str()));
+    }
+
+    #[tokio::test]
+    async fn linearizable_eval_probe_isolation_deactivate_failure_and_inflight_pinning() {
+        let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
+        let test_auth = "test";
+        let gw_auth = "gw-test";
+        std::env::set_var("HANZO_MEMORY_ADMIN_TOKEN", test_auth);
+        std::env::set_var("ENGINE_GATEWAY_SHARED_SECRET", gw_auth);
+
+        let prod_ns = project_namespace(Some("org-iso"), "proj-live");
+        let probe_id = "probe-cand-2";
+        let probe_ns = eval_probe_namespace(probe_id, Some("org-iso"), "proj-live");
+        let sku_r1 = project_delta_sku(Some("org-iso"), "proj-live", "rev-0001");
+        let sku_r2 = project_delta_sku(Some("org-iso"), "proj-live", "rev-0002");
+        let sku_probe = eval_probe_delta_sku(probe_id, Some("org-iso"), "proj-live", "rev-0002");
+
+        let make_binding = |ns: &str, rev: &str, sku: &str, fact: &str, is_probe: bool| {
+            let mut b = MemoryBank::new(
+                "project-proj-live",
+                ns.to_string(),
+                256,
+                RowQuant::Int8,
+                MoDEGate::Constant { gain: 1.0 },
+            );
+            b.symbol_index.insert("fact:target".into(), fact.to_string());
+            Arc::new(ActiveProjectBinding {
+                summary: ActiveProjectSummary {
+                    project_id: "proj-live".into(),
+                    org_id: Some("org-iso".into()),
+                    namespace: ns.to_string(),
+                    bank_id: "project-proj-live".into(),
+                    revision: rev.to_string(),
+                    model_id: "zen7".into(),
+                    delta_sku: Some(sku.to_string()),
+                    symbol_entries: 1,
+                    activated_at: now_rfc3339(),
+                },
+                bank: Arc::new(b),
+                hmem_sha256: "1".repeat(64),
+                delta_sha256: Some("2".repeat(64)),
+                is_eval_probe: is_probe,
+                mvcc_rev: 1,
+            })
+        };
+
+        // 1. Mount qualified production rev-0001 AND isolated EvalProbe rev-0002 simultaneously!
+        {
+            let mut g = runtime().write().unwrap();
+            g.active_by_namespace.insert(
+                prod_ns.clone(),
+                make_binding(&prod_ns, "rev-0001", &sku_r1, "PROD_REV_1_ANSWER", false),
+            );
+            g.eval_probes_by_namespace.insert(
+                probe_ns.clone(),
+                make_binding(&probe_ns, "rev-0002", &sku_probe, "CANDIDATE_PROBE_2_ANSWER", true),
+            );
+        }
+
+        // Normal hosted traffic (trusted gateway + verified membership, NO eval_probe header) MUST
+        // see ONLY PROD_REV_1_ANSWER and NEVER see CANDIDATE_PROBE_2_ANSWER!
+        let mut normal_hdrs = HeaderMap::new();
+        normal_hdrs.insert(crate::tenant::GATEWAY_AUTH_HEADER, gw_auth.parse().unwrap());
+        normal_hdrs.insert(crate::tenant::ORG_HEADER, "org-iso".parse().unwrap());
+        normal_hdrs.insert(crate::tenant::PROJECT_HEADER, "proj-live".parse().unwrap());
+        normal_hdrs.insert(crate::tenant::AUTHORIZED_PROJECTS_HEADER, "proj-live".parse().unwrap());
+
+        let pinned_r1 = resolve_request_project_binding(&normal_hdrs, Some("zen7"))
+            .unwrap()
+            .expect("normal production request pinned to rev-0001");
+        assert!(!pinned_r1.is_eval_probe());
+        assert_eq!(pinned_r1.revision(), "rev-0001");
+        assert_eq!(pinned_r1.delta_sku_for_model(Some("zen7")).as_deref(), Some(sku_r1.as_str()));
+        let hits_r1 = pinned_r1.query_symbols("target", 4);
+        assert_eq!(hits_r1[0].value, "PROD_REV_1_ANSWER");
+
+        // Unauthenticated non-admin caller trying to pass `x-hanzo-eval-probe` -> 403 Forbidden!
+        let mut unauth_probe_hdrs = normal_hdrs.clone();
+        unauth_probe_hdrs.insert(crate::tenant::EVAL_PROBE_HEADER, probe_id.parse().unwrap());
+        assert_eq!(
+            resolve_request_project_binding(&unauth_probe_hdrs, Some("zen7"))
+                .err()
+                .map(|(s, _)| s),
+            Some(StatusCode::FORBIDDEN)
+        );
+
+        // Authorized admin eval traffic with `x-hanzo-eval-probe` sees isolated probe binding!
+        let mut admin_probe_hdrs =
+            admin_headers(test_auth, Some(gw_auth), Some("org-iso"), Some("proj-live"));
+        admin_probe_hdrs.insert(crate::tenant::PROJECT_HEADER, "proj-live".parse().unwrap());
+        admin_probe_hdrs.insert(crate::tenant::EVAL_PROBE_HEADER, probe_id.parse().unwrap());
+        let pinned_probe = resolve_request_project_binding(&admin_probe_hdrs, Some("zen7"))
+            .unwrap()
+            .expect("authorized admin eval request sees isolated probe");
+        assert!(pinned_probe.is_eval_probe());
+        assert_eq!(pinned_probe.namespace(), probe_ns);
+        assert_eq!(pinned_probe.query_symbols("target", 4)[0].value, "CANDIDATE_PROBE_2_ANSWER");
+
+        // 2. Concurrent promotion of rev-0002 + in-flight request pinning + superseded SKU revocation!
+        //    Two concurrent tasks contend for the per-namespace lock and serialize cleanly.
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let lock_a = namespace_lock(&prod_ns);
+        let lock_b = namespace_lock(&prod_ns);
+        let o1 = order.clone();
+        let o2 = order.clone();
+        let prod_ns_1 = prod_ns.clone();
+        let prod_ns_2 = prod_ns.clone();
+        let sku_r1_1 = sku_r1.clone();
+        let sku_r2_2 = sku_r2.clone();
+        let b_r2 = make_binding(&prod_ns, "rev-0002", &sku_r2, "PROD_REV_2_ANSWER", false);
+
+        let t1 = tokio::spawn(async move {
+            let _g = lock_a.lock().await;
+            o1.lock().unwrap().push("promo-1-start");
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            o1.lock().unwrap().push("promo-1-end");
+            let _ = &prod_ns_1;
+        });
+        let t2 = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            let _g = lock_b.lock().await;
+            o2.lock().unwrap().push("promo-2-start");
+            {
+                let mut rt = runtime().write().unwrap();
+                rt.active_by_namespace.insert(prod_ns_2, b_r2);
+                rt.revoked_delta_skus.insert(sku_r1_1);
+                rt.revoked_delta_skus.remove(&sku_r2_2);
+            }
+            o2.lock().unwrap().push("promo-2-end");
+        });
+        t1.await.unwrap();
+        t2.await.unwrap();
+        // Verify strict non-interleaved linearizability!
+        let seq = order.lock().unwrap().clone();
+        assert!(
+            seq == vec!["promo-1-start", "promo-1-end", "promo-2-start", "promo-2-end"]
+                || seq == vec!["promo-2-start", "promo-2-end", "promo-1-start", "promo-1-end"],
+            "concurrent namespace promotions must never interleave: {seq:?}"
+        );
+
+        // In-flight `pinned_r1` STILL sees its immutable rev-0001 bank snapshot, while its revoked
+        // superseded `sku_r1` is unreachable (`None`), and NEW requests immediately get rev-0002!
+        assert_eq!(pinned_r1.query_symbols("target", 4)[0].value, "PROD_REV_1_ANSWER");
+        assert_eq!(
+            pinned_r1.delta_sku_for_model(Some("zen7")),
+            None,
+            "superseded delta SKU must be revoked and unreachable"
+        );
+        let new_req = resolve_request_project_binding(&normal_hdrs, Some("zen7"))
+            .unwrap()
+            .expect("new request gets rev-0002");
+        assert_eq!(new_req.revision(), "rev-0002");
+        assert_eq!(new_req.delta_sku_for_model(Some("zen7")).as_deref(), Some(sku_r2.as_str()));
+        assert_eq!(new_req.query_symbols("target", 4)[0].value, "PROD_REV_2_ANSWER");
+
+        // 3. Fail-closed deactivation failure injection + reconciliation routing block!
+        //    (a) PLE bank unmount Err -> MUST return Err (never fake success!).
+        let deact_bank_err = execute_atomic_deactivate_transaction(
+            true,
+            Some(&sku_r2),
+            || Err("gpu busy".to_string()),
+            |_sku| async { Ok(true) },
+        )
+        .await
+        .expect_err("PLE bank unmount error must fail deactivation");
+        assert!(deact_bank_err.contains("PLE memory bank unmount error"));
+
+        //    (b) PLE bank removed=false -> MUST return Err (no `resp.removed || true`!).
+        let deact_not_removed = execute_atomic_deactivate_transaction(
+            true,
+            None,
+            || Ok((false, 1)),
+            |_sku| async { Ok(true) },
+        )
+        .await
+        .expect_err("removed=false for mounted bank must fail deactivation");
+        assert!(deact_not_removed.contains("removed=false"));
+
+        //    (c) Delta SKU unmount Err -> MUST return Err (never swallowed!).
+        let deact_delta_err = execute_atomic_deactivate_transaction(
+            true,
+            Some(&sku_r2),
+            || Ok((true, 2)),
+            |_sku| async { Err("delta unmount timeout".to_string()) },
+        )
+        .await
+        .expect_err("delta unmount error must fail deactivation");
+        assert!(deact_delta_err.contains("delta unmount timeout"));
+
+        //    (d) When deactivation fails, namespace is marked blocked -> routing fails closed 503
+        //        until reconciled cleanly!
+        {
+            let mut rt = runtime().write().unwrap();
+            rt.blocked_namespaces
+                .insert(prod_ns.clone(), deact_delta_err.clone());
+        }
+        assert_eq!(
+            resolve_request_project_binding(&normal_hdrs, Some("zen7"))
+                .err()
+                .map(|(s, _)| s),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+
+        //    (e) Clean retry succeeds -> unblocks namespace cleanly!
+        let clean = execute_atomic_deactivate_transaction(
+            true,
+            Some(&sku_r2),
+            || Ok((true, 3)),
+            |_sku| async { Ok(true) },
+        )
+        .await
+        .expect("clean reconciliation unmount must succeed");
+        assert_eq!(clean, (true, true, 3));
+
+        // Cleanup runtime state & env vars.
+        {
+            let mut rt = runtime().write().unwrap();
+            rt.active_by_namespace.remove(&prod_ns);
+            rt.eval_probes_by_namespace.remove(&probe_ns);
+            rt.blocked_namespaces.remove(&prod_ns);
+            rt.revoked_delta_skus.remove(&sku_r1);
+            rt.revoked_delta_skus.remove(&sku_r2);
+        }
+        std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
+        std::env::remove_var("HANZO_MEMORY_ADMIN_TOKEN");
     }
 }

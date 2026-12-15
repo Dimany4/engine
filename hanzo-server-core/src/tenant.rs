@@ -7,16 +7,100 @@ use hanzo_engine::Request;
 pub const ORG_HEADER: &str = "x-org-id";
 
 /// The caller's requested project scope (`[A-Za-z0-9._-]`, 1..=64 chars).
-/// Never trusted on its own: [`authorized_project`] binds it to an authenticated principal
-/// (`x-org-id` / valid admin bearer / gateway-injected `x-hanzo-authorized-projects` allowlist).
+/// Never trusted on its own: [`authorized_project`] requires a verified principal AND verified
+/// project membership (`x-hanzo-authorized-projects`) in hosted mode.
 pub const PROJECT_HEADER: &str = "x-project-id";
 
 /// Comma-separated list of project IDs authorized for the authenticated principal (set by the
-/// gateway from verified membership). When present, `x-project-id` must be an exact member.
+/// trusted gateway from verified membership). Required in hosted mode; `x-project-id` must be an
+/// exact member.
 pub const AUTHORIZED_PROJECTS_HEADER: &str = "x-hanzo-authorized-projects";
 
+/// Shared secret header set by the trusted ingress gateway (`ENGINE_GATEWAY_SHARED_SECRET` /
+/// `HANZO_GATEWAY_SHARED_SECRET`). When configured, caller-supplied identity headers without a
+/// matching constant-time gateway credential are stripped and ignored at ingress.
+pub const GATEWAY_AUTH_HEADER: &str = "x-hanzo-gateway-auth";
+
+/// Optional isolated evaluation probe header (`[A-Za-z0-9._-]`, 1..=64 chars). Only honored for
+/// admin-authenticated eval traffic; normal project traffic never routes to `eval_probe` bindings.
+pub const EVAL_PROBE_HEADER: &str = "x-hanzo-eval-probe";
+
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Returns the configured hosted gateway shared secret (`ENGINE_GATEWAY_SHARED_SECRET` or
+/// `HANZO_GATEWAY_SHARED_SECRET`), if non-empty.
+pub fn configured_gateway_secret() -> Option<String> {
+    hanzo_engine::engine_env_var(
+        "ENGINE_GATEWAY_SHARED_SECRET",
+        "HANZO_GATEWAY_SHARED_SECRET",
+    )
+    .ok()
+    .map(|v| v.trim().to_owned())
+    .filter(|v| !v.is_empty())
+}
+
+/// Returns `true` iff `ENGINE_GATEWAY_SHARED_SECRET` is configured AND `x-hanzo-gateway-auth`
+/// matches it in constant time.
+pub fn is_trusted_gateway_context(headers: &HeaderMap) -> bool {
+    let Some(expected) = configured_gateway_secret() else {
+        return false;
+    };
+    let Some(presented) = headers
+        .get(GATEWAY_AUTH_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return false;
+    };
+    constant_time_eq(presented.as_bytes(), expected.as_bytes())
+}
+
+/// Explicit single-user local mode (`ENGINE_ALLOW_LOCAL_PROJECT_HEADER=1`), strictly disabled
+/// whenever hosted gateway authentication (`ENGINE_GATEWAY_SHARED_SECRET`) is configured.
+pub fn is_local_single_user_mode() -> bool {
+    if configured_gateway_secret().is_some() {
+        return false;
+    }
+    hanzo_engine::engine_env_var(
+        "ENGINE_ALLOW_LOCAL_PROJECT_HEADER",
+        "HANZO_ALLOW_LOCAL_PROJECT_HEADER",
+    )
+    .ok()
+    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+}
+
+/// Strip untrusted caller-supplied identity headers at ingress when hosted gateway auth is
+/// configured and the request did NOT present a valid `x-hanzo-gateway-auth` credential.
+/// Prevents direct callers from forging `x-org-id`, `x-project-id`, `x-hanzo-authorized-projects`,
+/// or `x-hanzo-eval-probe` when reaching Engine directly.
+pub fn sanitize_ingress_headers(headers: &HeaderMap) -> HeaderMap {
+    let mut out = headers.clone();
+    if configured_gateway_secret().is_some() && !is_trusted_gateway_context(headers) {
+        out.remove(ORG_HEADER);
+        out.remove(PROJECT_HEADER);
+        out.remove(AUTHORIZED_PROJECTS_HEADER);
+        out.remove(EVAL_PROBE_HEADER);
+    }
+    out
+}
+
 /// The caller's org, which owns whatever the request stores and is the only org that can read it.
+/// Fails closed to `None` when hosted gateway auth is configured and the request is not from the
+/// trusted gateway.
 pub fn org(headers: &HeaderMap) -> Option<String> {
+    if configured_gateway_secret().is_some() && !is_trusted_gateway_context(headers) {
+        return None;
+    }
     headers
         .get(ORG_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -28,6 +112,9 @@ pub fn org(headers: &HeaderMap) -> Option<String> {
 /// Syntactically validated `x-project-id` header value (does NOT check principal authorization;
 /// use [`authorized_project`] for request routing and memory scope authorization).
 pub fn project(headers: &HeaderMap) -> Option<String> {
+    if configured_gateway_secret().is_some() && !is_trusted_gateway_context(headers) {
+        return None;
+    }
     headers
         .get(PROJECT_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -36,8 +123,12 @@ pub fn project(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Parse the gateway-injected `x-hanzo-authorized-projects` allowlist (if present).
+/// Parse the gateway-injected `x-hanzo-authorized-projects` allowlist (if present and from a
+/// trusted context).
 pub fn authorized_projects_allowlist(headers: &HeaderMap) -> Option<Vec<String>> {
+    if configured_gateway_secret().is_some() && !is_trusted_gateway_context(headers) {
+        return None;
+    }
     headers
         .get(AUTHORIZED_PROJECTS_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -50,35 +141,65 @@ pub fn authorized_projects_allowlist(headers: &HeaderMap) -> Option<Vec<String>>
         })
 }
 
-/// Resolve the caller's **authorized** project scope (fail-closed):
-///
-/// 1. `x-project-id` must pass strict syntax validation ([`is_valid_project_id`]).
-/// 2. If `x-hanzo-authorized-projects` is present, `x-project-id` MUST appear in that allowlist
-///    (spoofed project IDs outside membership are rejected even for authenticated orgs).
-/// 3. Otherwise, an authenticated principal (`x-org-id`, or a valid memory-admin bearer token) or
-///    explicit local single-user opt-in (`ENGINE_ALLOW_LOCAL_PROJECT_HEADER=1`) is required.
-/// 4. Unauthenticated callers with a raw `x-project-id` fail closed to `None` (`["public"]` only).
-pub fn authorized_project(headers: &HeaderMap) -> Option<String> {
-    let requested = project(headers)?;
-    if let Some(allowlist) = authorized_projects_allowlist(headers) {
-        return allowlist.iter().any(|p| p == &requested).then_some(requested);
+/// Parse the optional isolated `x-hanzo-eval-probe` identifier (strict syntax validation).
+pub fn eval_probe_id(headers: &HeaderMap) -> Option<String> {
+    if configured_gateway_secret().is_some() && !is_trusted_gateway_context(headers) {
+        return None;
     }
-    let has_org = org(headers).is_some();
-    let has_admin = crate::memory_banks::authorize_memory_admin(headers).is_ok();
-    let local_opt_in = hanzo_engine::engine_env_var(
-        "ENGINE_ALLOW_LOCAL_PROJECT_HEADER",
-        "HANZO_ALLOW_LOCAL_PROJECT_HEADER",
-    )
-    .ok()
-    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
-    if has_org || has_admin || local_opt_in {
-        Some(requested)
-    } else {
-        None
-    }
+    headers
+        .get(EVAL_PROBE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|p| is_valid_project_id(p))
+        .map(str::to_owned)
 }
 
-/// Strictly validate a project ID (`[A-Za-z0-9._-]`, 1..=64 chars, no `..`).
+/// Resolve the caller's **authorized** project scope (strictly fail-closed):
+///
+/// 1. `x-project-id` must pass strict syntax validation ([`is_valid_project_id`]).
+/// 2. Principal authentication is checked FIRST — caller-supplied `x-hanzo-authorized-projects`
+///    or `x-org-id` headers alone are NEVER trusted:
+///    - **Hosted mode (default):** requires EITHER a verified trusted gateway context
+///      (`x-hanzo-gateway-auth` matching `ENGINE_GATEWAY_SHARED_SECRET`) OR a valid memory-admin
+///      bearer token (when gateway secret is unset) **AND** verified project membership
+///      (`x-hanzo-authorized-projects` MUST be present and MUST contain `x-project-id`).
+///      A bare `x-org-id` header without verified project membership is ALWAYS rejected.
+///    - **Explicit single-user local mode:** only when `ENGINE_ALLOW_LOCAL_PROJECT_HEADER=1` is
+///      explicitly configured AND `ENGINE_GATEWAY_SHARED_SECRET` is NOT set AND `x-org-id` is
+///      absent (local single-tenant only; if an allowlist is sent it must still contain the ID).
+/// 3. Direct unauthenticated callers or missing/forged membership fail closed to `None`.
+pub fn authorized_project(headers: &HeaderMap) -> Option<String> {
+    let requested = project(headers)?;
+
+    let gateway_configured = configured_gateway_secret().is_some();
+    let trusted_gateway = is_trusted_gateway_context(headers);
+    let valid_admin = crate::memory_banks::authorize_memory_admin(headers).is_ok();
+
+    // Hosted / authenticated path: require verified principal AND explicit project membership!
+    let principal_authenticated = if gateway_configured {
+        trusted_gateway
+    } else {
+        valid_admin
+    };
+
+    if principal_authenticated {
+        let allowlist = authorized_projects_allowlist(headers)?;
+        return allowlist.iter().any(|p| p == &requested).then_some(requested);
+    }
+
+    // Strictly separate single-user local mode (never active when hosted gateway auth is set,
+    // and never bypasses org-scoped multi-tenant membership).
+    if is_local_single_user_mode() && org(headers).is_none() {
+        if let Some(allowlist) = authorized_projects_allowlist(headers) {
+            return allowlist.iter().any(|p| p == &requested).then_some(requested);
+        }
+        return Some(requested);
+    }
+
+    None
+}
+
+/// Strictly validate a project or probe ID (`[A-Za-z0-9._-]`, 1..=64 chars, no `..`).
 pub fn is_valid_project_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -99,6 +220,12 @@ pub fn project_namespace(org: Option<&str>, project_id: &str) -> String {
     }
 }
 
+/// Isolated namespace for `EvalProbe` staging so evaluation traffic NEVER touches or replaces the
+/// active qualified production namespace.
+pub fn eval_probe_namespace(probe_id: &str, org: Option<&str>, project_id: &str) -> String {
+    format!("eval/{probe_id}/{}", project_namespace(org, project_id))
+}
+
 /// Organization-qualified, revision-specific virtual SKU identifier for a project's
 /// `CompressedDeltaBundle`, preventing collisions across organizations with identical project IDs
 /// and across concurrent revisions during atomic hot-swap/rollback.
@@ -107,6 +234,25 @@ pub fn project_delta_sku(org: Option<&str>, project_id: &str, revision: &str) ->
         Some(o) => format!("org:{o}:project:{project_id}:rev:{revision}"),
         None => format!("local:project:{project_id}:rev:{revision}"),
     }
+}
+
+/// Isolated virtual SKU identifier for an `EvalProbe` candidate `CompressedDeltaBundle`.
+pub fn eval_probe_delta_sku(
+    probe_id: &str,
+    org: Option<&str>,
+    project_id: &str,
+    revision: &str,
+) -> String {
+    format!("eval:{probe_id}:{}", project_delta_sku(org, project_id, revision))
+}
+
+/// Returns `true` if `model` matches an internal private project or eval-probe delta SKU name.
+/// External `/v1/chat/completions` callers MUST NEVER directly select internal delta SKUs.
+pub fn is_internal_project_delta_sku(model: &str) -> bool {
+    let m = model.trim();
+    (m.starts_with("org:") && m.contains(":project:"))
+        || m.starts_with("local:project:")
+        || m.starts_with("eval:")
 }
 
 /// The cache salt for a request: its caller's org, authorized project, then the requested salt.
@@ -227,6 +373,7 @@ mod tests {
 
     #[test]
     fn the_org_is_trimmed_and_never_empty() {
+        let _g = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
         assert_eq!(org(&from(" acme ")), Some("acme".into()));
         assert_eq!(org(&from(" ")), None);
         assert_eq!(org(&HeaderMap::new()), None);
@@ -234,12 +381,14 @@ mod tests {
 
     #[test]
     fn no_org_and_no_salt_shares_the_unsalted_cache() {
+        let _g = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
         assert_eq!(cache_salt(&HeaderMap::new(), None), None);
         assert_eq!(cache_salt(&from(" "), Some(String::new())), None);
     }
 
     #[test]
     fn orgs_are_partitioned() {
+        let _g = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
         let acme = cache_salt(&from("acme"), None);
         assert!(acme.is_some());
         assert_ne!(acme, cache_salt(&from("evil"), None));
@@ -248,6 +397,7 @@ mod tests {
 
     #[test]
     fn a_requested_salt_cannot_reach_another_org() {
+        let _g = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
         let acme = cache_salt(&from("acme"), None);
         let forged = [
             cache_salt(&HeaderMap::new(), Some("acme".into())),
@@ -262,6 +412,7 @@ mod tests {
 
     #[test]
     fn a_requested_salt_narrows_within_the_org() {
+        let _g = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
         let base = cache_salt(&from("acme"), None);
         let narrowed = cache_salt(&from("acme"), Some("user-7".into()));
         assert_ne!(narrowed, base);
@@ -270,6 +421,7 @@ mod tests {
 
     #[test]
     fn memory_namespaces_derived_from_validated_org_and_fail_closed() {
+        let _g = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let make_req = || {
             Request::Normal(Box::new(NormalRequest::new_simple(
@@ -322,37 +474,73 @@ mod tests {
 
     #[test]
     fn project_headers_isolate_memory_namespaces_and_cache_salt() {
-        // 1. Unauthenticated spoofed `x-project-id` fails closed (returns None, public-only).
-        let mut h_spoof = HeaderMap::new();
-        h_spoof.insert(PROJECT_HEADER, "proj-alpha".parse().unwrap());
-        assert_eq!(authorized_project(&h_spoof), None);
-        assert_eq!(cache_salt(&h_spoof, None), None);
+        let _guard = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
+        std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
+        std::env::remove_var("HANZO_GATEWAY_SHARED_SECRET");
+        std::env::remove_var("ENGINE_ALLOW_LOCAL_PROJECT_HEADER");
+        std::env::remove_var("HANZO_ALLOW_LOCAL_PROJECT_HEADER");
+        std::env::remove_var("ENGINE_MEMORY_ADMIN_TOKEN");
+        std::env::remove_var("HANZO_MEMORY_ADMIN_TOKEN");
 
-        // 2. Authenticated org + allowlist rejects spoofed project outside membership.
-        let mut h_org_spoof = HeaderMap::new();
-        h_org_spoof.insert(ORG_HEADER, "acme".parse().unwrap());
-        h_org_spoof.insert(AUTHORIZED_PROJECTS_HEADER, "proj-beta".parse().unwrap());
-        h_org_spoof.insert(PROJECT_HEADER, "proj-alpha".parse().unwrap());
-        assert_eq!(authorized_project(&h_org_spoof), None);
+        // 1. Direct unauthenticated caller forging x-org-id + x-project-id + x-hanzo-authorized-projects
+        //    MUST fail closed (`None`) — allowlist is NEVER trusted without an authenticated principal!
+        let mut h_forged_direct = HeaderMap::new();
+        h_forged_direct.insert(ORG_HEADER, "org-a".parse().unwrap());
+        h_forged_direct.insert(PROJECT_HEADER, "shared-proj".parse().unwrap());
+        h_forged_direct.insert(AUTHORIZED_PROJECTS_HEADER, "shared-proj".parse().unwrap());
+        assert_eq!(authorized_project(&h_forged_direct), None);
 
-        // 3. Authenticated org + allowlist authorizes exact member only.
+        // 2. Hosted gateway mode: configure shared secret.
+        let gw_cred = "gw-test";
+        std::env::set_var("ENGINE_GATEWAY_SHARED_SECRET", gw_cred);
+
+        // Direct caller without gateway credential -> ingress strips all identity headers, org & project = None!
+        let stripped = sanitize_ingress_headers(&h_forged_direct);
+        assert!(stripped.get(ORG_HEADER).is_none());
+        assert!(stripped.get(PROJECT_HEADER).is_none());
+        assert!(stripped.get(AUTHORIZED_PROJECTS_HEADER).is_none());
+        assert_eq!(org(&h_forged_direct), None);
+        assert_eq!(authorized_project(&h_forged_direct), None);
+
+        // Trusted gateway with bare x-org-id but MISSING project membership -> REJECTED!
+        let mut h_missing_membership = HeaderMap::new();
+        h_missing_membership.insert(GATEWAY_AUTH_HEADER, gw_cred.parse().unwrap());
+        h_missing_membership.insert(ORG_HEADER, "org-a".parse().unwrap());
+        h_missing_membership.insert(PROJECT_HEADER, "shared-proj".parse().unwrap());
+        assert_eq!(authorized_project(&h_missing_membership), None);
+
+        // Trusted gateway with wrong project membership -> REJECTED!
+        let mut h_wrong_membership = h_missing_membership.clone();
+        h_wrong_membership.insert(AUTHORIZED_PROJECTS_HEADER, "other-proj".parse().unwrap());
+        assert_eq!(authorized_project(&h_wrong_membership), None);
+
+        // Trusted gateway + verified project membership -> AUTHORIZED for exact member!
         let mut h_a = HeaderMap::new();
+        h_a.insert(GATEWAY_AUTH_HEADER, gw_cred.parse().unwrap());
         h_a.insert(ORG_HEADER, "org-a".parse().unwrap());
         h_a.insert(AUTHORIZED_PROJECTS_HEADER, "shared-proj, other".parse().unwrap());
         h_a.insert(PROJECT_HEADER, "shared-proj".parse().unwrap());
 
         let mut h_b = HeaderMap::new();
+        h_b.insert(GATEWAY_AUTH_HEADER, gw_cred.parse().unwrap());
         h_b.insert(ORG_HEADER, "org-b".parse().unwrap());
         h_b.insert(AUTHORIZED_PROJECTS_HEADER, "shared-proj".parse().unwrap());
         h_b.insert(PROJECT_HEADER, "shared-proj".parse().unwrap());
 
         let mut h_bad = HeaderMap::new();
+        h_bad.insert(GATEWAY_AUTH_HEADER, gw_cred.parse().unwrap());
         h_bad.insert(ORG_HEADER, "org-a".parse().unwrap());
+        h_bad.insert(AUTHORIZED_PROJECTS_HEADER, "../escape".parse().unwrap());
         h_bad.insert(PROJECT_HEADER, "../escape".parse().unwrap());
         assert_eq!(authorized_project(&h_bad), None);
 
         assert_eq!(authorized_project(&h_a).as_deref(), Some("shared-proj"));
         assert_eq!(authorized_project(&h_b).as_deref(), Some("shared-proj"));
+
+        // Hosted gateway mode disables single-user local opt-in even if env var is accidentally set!
+        std::env::set_var("ENGINE_ALLOW_LOCAL_PROJECT_HEADER", "1");
+        assert!(!is_local_single_user_mode());
+        assert_eq!(authorized_project(&h_forged_direct), None);
 
         // Identical project_id across distinct organizations maps to disjoint namespaces, salts, and delta SKUs.
         let ns_a = memory_namespaces_for_project(org(&h_a).as_deref(), authorized_project(&h_a).as_deref());
@@ -364,13 +552,28 @@ mod tests {
         assert!(!ns_b.contains(&"org/org-a/project/shared-proj".to_owned()));
 
         assert_ne!(cache_salt(&h_a, None), cache_salt(&h_b, None));
-        assert_ne!(
-            project_delta_sku(Some("org-a"), "shared-proj", "rev-0001"),
-            project_delta_sku(Some("org-b"), "shared-proj", "rev-0001")
-        );
-        assert_ne!(
-            project_delta_sku(Some("org-a"), "shared-proj", "rev-0001"),
-            project_delta_sku(Some("org-a"), "shared-proj", "rev-0002")
-        );
+        let sku_a = project_delta_sku(Some("org-a"), "shared-proj", "rev-0001");
+        let sku_b = project_delta_sku(Some("org-b"), "shared-proj", "rev-0001");
+        let sku_probe = eval_probe_delta_sku("probe-1", Some("org-a"), "shared-proj", "rev-0001");
+        assert_ne!(sku_a, sku_b);
+        assert_ne!(sku_a, project_delta_sku(Some("org-a"), "shared-proj", "rev-0002"));
+        assert!(is_internal_project_delta_sku(&sku_a));
+        assert!(is_internal_project_delta_sku(&sku_probe));
+        assert!(is_internal_project_delta_sku("local:project:p1:rev:r1"));
+        assert!(!is_internal_project_delta_sku("zen7"));
+        assert!(!is_internal_project_delta_sku("default"));
+
+        // 3. Separate single-user local mode (only when gateway secret is unset and no org header).
+        std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
+        assert!(is_local_single_user_mode());
+        let mut h_local = HeaderMap::new();
+        h_local.insert(PROJECT_HEADER, "my-local-repo".parse().unwrap());
+        assert_eq!(authorized_project(&h_local).as_deref(), Some("my-local-repo"));
+        // Even in local mode, sending an org header without authentication does not bypass hosted membership.
+        let mut h_local_with_org = h_local.clone();
+        h_local_with_org.insert(ORG_HEADER, "org-a".parse().unwrap());
+        assert_eq!(authorized_project(&h_local_with_org), None);
+
+        std::env::remove_var("ENGINE_ALLOW_LOCAL_PROJECT_HEADER");
     }
 }

@@ -1248,30 +1248,47 @@ pub async fn chatcompletions(
             None
         };
 
-    // Extract model_id for routing before parsing; if the caller sent an authorized x-project-id
-    // with an activated project CompressedDeltaBundle SKU, route transparently to that project SKU.
-    let caller_org = crate::tenant::org(&headers);
-    let caller_project = crate::tenant::authorized_project(&headers);
+    // Strip caller-supplied identity headers at ingress when hosted gateway auth is configured
+    // and the request does not carry a verified gateway credential.
+    let headers = crate::tenant::sanitize_ingress_headers(&headers);
+
+    // Forbid direct caller selection of internal private project or eval-probe delta SKUs;
+    // callers must authenticate against the base model and let Engine route internally.
+    if crate::tenant::is_internal_project_delta_sku(&oairequest.model) {
+        return ChatCompletionResponder::ValidationError(Box::new(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "direct selection of private project or eval-probe delta SKUs is forbidden",
+        )));
+    }
+
     let requested_model_id = if oairequest.model == "default" {
         None
     } else {
         Some(oairequest.model.clone())
     };
-    let model_id = crate::learning::active_project_delta_sku(
-        caller_org.as_deref(),
-        caller_project.as_deref(),
-        requested_model_id.as_deref(),
-    )
-    .or(requested_model_id);
 
-    // If the caller's authorized (org, project) namespace has grounded `.hmem` project facts
-    // mounted, inject only authorized hits (fail-closed across projects and organizations).
-    if caller_project.is_some() {
-        let auth_namespaces = crate::tenant::memory_namespaces_for_project(
-            caller_org.as_deref(),
-            caller_project.as_deref(),
-        );
-        let scope = hanzo_engine::memory::RequestMemoryScope::namespaces(auth_namespaces);
+    // Pin an immutable Arc snapshot of the authorized project (or isolated eval_probe) revision
+    // for the full lifetime of this in-flight request. Fails closed with 503 if a namespace has
+    // a pending runtime unmount failure awaiting reconciliation.
+    let pinned_binding = match crate::learning::resolve_request_project_binding(
+        &headers,
+        requested_model_id.as_deref(),
+    ) {
+        Ok(binding) => binding,
+        Err((status, msg)) => {
+            return ChatCompletionResponder::ValidationError(Box::new(ApiError::new(status, msg)));
+        }
+    };
+
+    let model_id = pinned_binding
+        .as_ref()
+        .and_then(|b| b.delta_sku_for_model(requested_model_id.as_deref()))
+        .or(requested_model_id);
+
+    // If the caller's authorized (org, project) — or authorized isolated eval_probe — has grounded
+    // `.hmem` facts mounted, query from the pinned immutable revision snapshot (zero mid-request
+    // revision tearing and zero exposure of eval_probe revisions to normal project traffic).
+    if let Some(ref pinned) = pinned_binding {
         let query_text = match &oairequest.messages {
             either::Either::Left(msgs) => msgs
                 .iter()
@@ -1282,8 +1299,11 @@ pub async fn chatcompletions(
                 .unwrap_or_default(),
             either::Either::Right(s) => s.clone(),
         };
-        let mut hits = crate::learning::query_activated_project_symbols(&scope, &query_text, 16);
-        if hits.is_empty() {
+        let mut hits = pinned.query_symbols(&query_text, 16);
+        if hits.is_empty() && !pinned.is_eval_probe() {
+            let scope = hanzo_engine::memory::RequestMemoryScope::namespaces(vec![
+                pinned.namespace().to_owned(),
+            ]);
             hits = state.query_authorized_memory_symbols(
                 model_id.as_deref(),
                 &scope,
@@ -1337,6 +1357,14 @@ pub async fn chatcompletions(
         Err(e) => return handle_request_error(state, e),
     };
     crate::tenant::partition_for_headers(&mut request, &headers, requested_salt);
+    if let Some(ref pinned) = pinned_binding {
+        if pinned.is_eval_probe() {
+            if let Request::Normal(ref mut norm) = request {
+                norm.memory_namespaces = Some(vec!["public".to_owned(), pinned.namespace().to_owned()]);
+                norm.cache_salt = Some(format!("eval_probe:{}", pinned.namespace()));
+            }
+        }
+    }
 
     if let Err(e) = send_request_with_model(&state, request, model_id.as_deref()).await {
         return handle_error(state, e.into());
