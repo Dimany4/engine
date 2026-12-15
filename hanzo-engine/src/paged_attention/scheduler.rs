@@ -221,12 +221,15 @@ impl PagedAttentionScheduler {
         let mut scheduled: VecDeque<Arc<Mutex<Sequence>>> = VecDeque::new();
         let mut for_waiting_again: VecDeque<Arc<Mutex<Sequence>>> = VecDeque::new();
         while !self.waiting.is_empty() {
-            let mut did_ignore = false;
-            let seq = self.waiting.front().unwrap().clone();
-
             if self.running.len() >= self.config.max_num_seqs {
                 break;
             }
+
+            let mut did_ignore = false;
+            // Pop `seq` BEFORE any `_preempt()` call: `_preempt()` pushes the victim onto the
+            // front of `self.waiting`, so popping after preemption would pop the just-preempted
+            // (Waiting, blockless) victim instead of `seq`!
+            let seq = self.waiting.pop_front().unwrap();
 
             let inputs = {
                 let seq_guard = get_mut_arcmutex!(seq);
@@ -253,7 +256,9 @@ impl PagedAttentionScheduler {
                     num_computed_tokens: 0,
                 }
             };
-            let num_computed = computed.num_computed_tokens;
+            let mut num_computed = computed.num_computed_tokens;
+            let num_required_blocks = num_tokens.div_ceil(self.block_size);
+            let num_usable_blocks = kv_mgr.num_usable_blocks();
             // Try to allocate blocks
             let alloc_result = kv_mgr.allocate_slots(seq_id, num_tokens, &computed.block_ids);
             drop(kv_mgr);
@@ -268,42 +273,72 @@ impl PagedAttentionScheduler {
                     self.waiting_counts.remove(&seq_id);
                 }
                 None => {
+                    // If we already admitted prompts in this pass, stop here instead of
+                    // preempting (which could evict a prompt already placed in `scheduled`).
+                    if !scheduled.is_empty() {
+                        self.waiting.push_front(seq);
+                        break;
+                    }
+
                     // Not enough blocks, check starvation
                     let count = self.waiting_counts.entry(seq_id).or_insert(0);
                     *count += 1;
 
                     if *count > WAITING_TIMEOUT {
-                        // Try to preempt a running sequence
-                        if let Some(seq_to_preempt) = self.running.pop_back() {
-                            self._preempt(seq_to_preempt);
-
-                            // Retry allocation
-                            let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
-                            let retry =
-                                kv_mgr.allocate_slots(seq_id, num_tokens, &computed.block_ids);
-                            drop(kv_mgr);
-
-                            if retry.is_none() {
-                                let id = seq_id;
-                                warn!(
-                                    "Sequence {id} with length of {num_tokens} tokens still exceeds KV cache size \
-                                     even after evicting another sequence.",
-                                );
-                                get_mut_arcmutex!(seq).set_state(SequenceState::FinishedIgnored);
-                                did_ignore = true;
-                            } else {
-                                self.waiting_counts.remove(&seq_id);
-                            }
-                        } else {
+                        if num_required_blocks > num_usable_blocks {
                             warn!(
-                                "Sequence {seq_id} with length of {num_tokens} tokens is too long and exceeds KV cache size. \
+                                "Sequence {seq_id} with length of {num_tokens} tokens ({num_required_blocks} blocks) \
+                                 exceeds total KV cache capacity ({num_usable_blocks} blocks). \
                                  To fix, increase the maximum sequence length for the KV cache, for example with \
                                  `--max-seq-len`/ `max_seq_len` in automatic device mapping parameters.",
                             );
                             get_mut_arcmutex!(seq).set_state(SequenceState::FinishedIgnored);
                             did_ignore = true;
+                        } else {
+                            // Preempt lowest-priority running sequences until `seq` fits or
+                            // no running sequences remain.
+                            let mut allocated = false;
+                            while let Some(seq_to_preempt) = self.running.pop_back() {
+                                self._preempt(seq_to_preempt);
+
+                                let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
+                                let retry_computed = if self.prefix_caching_enabled {
+                                    kv_mgr.get_computed_blocks(&block_hashes, num_tokens)
+                                } else {
+                                    super::kv_cache_manager::ComputedBlocks {
+                                        block_ids: Vec::new(),
+                                        num_computed_tokens: 0,
+                                    }
+                                };
+                                let retry = kv_mgr.allocate_slots(
+                                    seq_id,
+                                    num_tokens,
+                                    &retry_computed.block_ids,
+                                );
+                                drop(kv_mgr);
+
+                                if retry.is_some() {
+                                    num_computed = retry_computed.num_computed_tokens;
+                                    if self.prefix_caching_enabled {
+                                        logger.add_prefix_lookup(num_computed);
+                                    }
+                                    self.waiting_counts.remove(&seq_id);
+                                    allocated = true;
+                                    break;
+                                }
+                            }
+
+                            if !allocated {
+                                warn!(
+                                    "Sequence {seq_id} with length of {num_tokens} tokens still exceeds KV cache size \
+                                     even after evicting running sequences.",
+                                );
+                                get_mut_arcmutex!(seq).set_state(SequenceState::FinishedIgnored);
+                                did_ignore = true;
+                            }
                         }
                     } else {
+                        self.waiting.push_front(seq);
                         break;
                     }
                 }
@@ -319,7 +354,6 @@ impl PagedAttentionScheduler {
                     kv_mgr.free(seq_id);
                     drop(kv_mgr);
                 }
-                let seq = self.waiting.pop_front().unwrap();
                 for_waiting_again.push_back(seq);
                 continue;
             }
@@ -330,11 +364,9 @@ impl PagedAttentionScheduler {
                 get_mut_arcmutex!(seq).set_prefix_cache_len(num_computed);
             }
 
-            let seq = self.waiting.pop_front().unwrap();
             if did_ignore {
                 // Sequence is terminal (FinishedIgnored), do NOT add to running queue.
                 // Clean up associated state and free any allocated blocks.
-                let seq_id = *get_mut_arcmutex!(seq).id();
                 self.waiting_counts.remove(&seq_id);
                 self.seq_block_hashes.remove(&seq_id);
                 let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
@@ -894,5 +926,185 @@ mod continuous_batching_tests {
         );
         assert_eq!(sched.running_len(), 0, "errored sequence must be reaped");
         assert_eq!(sched.waiting_len(), 0);
+    }
+
+    /// Regression test for the tight-KV starvation preemption panic
+    /// (`inputs_processor.rs: Sequence must have allocated blocks for completion`):
+    /// when a waiting sequence starves past `WAITING_TIMEOUT` and preempts a running
+    /// sequence, `_preempt` pushes the victim onto the front of `self.waiting`. The
+    /// scheduler must still admit the waiting sequence (with `RunningPrompt` and allocated
+    /// blocks), never the just-preempted blockless `Waiting` victim, and subsequent
+    /// completion input construction must succeed without panicking.
+    #[test]
+    fn waiting_starvation_preemption_admits_waiting_seq_not_preempted_victim() {
+        use crate::paged_attention::AttentionBackendKind;
+        use crate::pipeline::text_models_inputs_processor::PagedAttentionMeta;
+        use crate::pipeline::InputsProcessor;
+        use hanzo_ml::Device;
+
+        // 7 blocks total (6 usable): 2 running sequences of 3*BLOCK_SIZE - 1 tokens each hold
+        // all 6 usable blocks (with 1 free slot left in their tail block so decode does not
+        // preempt them before the waiter starves), while running_len (2) < max_num_seqs (4),
+        // so a 3rd waiting sequence retries allocation every schedule() call until
+        // WAITING_TIMEOUT triggers preemption.
+        let mut sched = scheduler(4, 7);
+        let (tx, _rx) = channel::<Response>(1);
+        prefill_each(&mut sched, &[3 * BLOCK_SIZE - 1, 3 * BLOCK_SIZE - 1], &tx);
+        assert_eq!(sched.running_len(), 2);
+
+        // Enqueue a 3rd sequence needing 3 blocks (unique tokens so no prefix hit).
+        let waiter_id = 999usize;
+        sched.add_seq(waiting_seq(waiter_id, 3 * BLOCK_SIZE - 1, &tx));
+
+        let log = logger();
+        let mapper = crate::device_map::DummyDeviceMapper {
+            nm_device: Device::Cpu,
+        };
+        let mut admitted_prompt = false;
+        for step in 0..(WAITING_TIMEOUT + 5) {
+            let out = sched.schedule(&log);
+            assert!(
+                !out.scheduled.is_empty(),
+                "step {step} must schedule something"
+            );
+
+            let is_prompt = get_mut_arcmutex!(out.scheduled[0]).is_prompt();
+            {
+                let kv_mgr = get_mut_arcmutex!(sched.kv_cache_manager);
+                for seq in &out.scheduled {
+                    let g = get_mut_arcmutex!(seq);
+                    assert_eq!(
+                        g.is_prompt(),
+                        is_prompt,
+                        "step {step}: mixed prompt/completion states in batch (seq {} state={:?})",
+                        g.id(),
+                        g.getstate()
+                    );
+                    assert!(
+                        kv_mgr.get_block_ids(*g.id()).is_some(),
+                        "step {step}: scheduled seq {} (state={:?}) has NO allocated KV blocks!",
+                        g.id(),
+                        g.getstate()
+                    );
+                }
+            }
+
+            // Exercise the real `TextInputsProcessor` path (prompt & completion) every step.
+            let mut guards = out
+                .scheduled
+                .iter()
+                .map(|s| s.lock().unwrap())
+                .collect::<Vec<_>>();
+            let mut refs = guards.iter_mut().map(|g| &mut **g).collect::<Vec<_>>();
+            let meta = PagedAttentionMeta {
+                block_size: BLOCK_SIZE,
+                sliding_window: None,
+                attention_backend: AttentionBackendKind::Standard,
+                kv_cache_manager: sched.kv_cache_manager.clone(),
+            };
+            crate::pipeline::text_models_inputs_processor::TextInputsProcessor
+                .process_inputs(
+                    None,
+                    &mut refs,
+                    is_prompt,
+                    false,
+                    &Device::Cpu,
+                    false,
+                    None,
+                    false,
+                    None,
+                    None,
+                    Some(meta),
+                    Some(&mapper),
+                )
+                .expect("process_inputs must never panic or fail under tight-KV preemption");
+
+            if is_prompt {
+                let ids: Vec<usize> = refs.iter().map(|s| *s.id()).collect();
+                assert_eq!(
+                    ids,
+                    vec![waiter_id],
+                    "starvation preemption must admit the waiting seq, not the preempted victim"
+                );
+                admitted_prompt = true;
+                break;
+            }
+        }
+        assert!(
+            admitted_prompt,
+            "waiting sequence must eventually preempt and be admitted after WAITING_TIMEOUT"
+        );
+        assert_eq!(
+            sched.waiting_len(),
+            1,
+            "the preempted victim must remain cleanly in waiting"
+        );
+        assert_eq!(
+            sched.running_len(),
+            2,
+            "surviving runner + admitted waiter must be running"
+        );
+    }
+
+    /// When a waiting sequence needs more blocks than any single running sequence holds
+    /// (but still fits in total KV capacity), starvation preemption must evict enough running
+    /// sequences to admit it; an oversized sequence exceeding total KV capacity must be
+    /// `FinishedIgnored` without evicting healthy running sequences.
+    #[test]
+    fn waiting_starvation_multi_preempt_and_oversized_guard() {
+        // 7 blocks total (6 usable): 3 runners of 2*BLOCK_SIZE - 1 tokens each = 6 blocks
+        // (1 free slot left in each tail block so decode stays at 2 blocks while waiters starve).
+        let mut sched = scheduler(4, 7);
+        let (tx, _rx) = channel::<Response>(1);
+        prefill_each(
+            &mut sched,
+            &[2 * BLOCK_SIZE - 1, 2 * BLOCK_SIZE - 1, 2 * BLOCK_SIZE - 1],
+            &tx,
+        );
+        assert_eq!(sched.running_len(), 3);
+
+        // Oversized waiter (7 blocks > 6 usable): must become FinishedIgnored after timeout
+        // WITHOUT evicting any of the 3 running sequences.
+        sched.add_seq(waiting_seq(700, 7 * BLOCK_SIZE, &tx));
+
+        let log = logger();
+        for _ in 0..=(WAITING_TIMEOUT + 1) {
+            let out = sched.schedule(&log);
+            let kv_mgr = get_mut_arcmutex!(sched.kv_cache_manager);
+            for s in &out.scheduled {
+                let g = get_mut_arcmutex!(s);
+                assert!(kv_mgr.get_block_ids(*g.id()).is_some());
+            }
+        }
+        assert_eq!(sched.waiting_len(), 0, "oversized waiter dropped cleanly");
+        assert_eq!(
+            sched.running_len(),
+            3,
+            "oversized waiter must not preempt healthy runners"
+        );
+
+        // Now enqueue a 4-block waiter (fits in 6 usable, requires preempting TWO 2-block runners).
+        sched.add_seq(waiting_seq(701, 4 * BLOCK_SIZE, &tx));
+
+        let mut admitted = false;
+        for _ in 0..(WAITING_TIMEOUT + 3) {
+            let out = sched.schedule(&log);
+            let kv_mgr = get_mut_arcmutex!(sched.kv_cache_manager);
+            for s in &out.scheduled {
+                let g = get_mut_arcmutex!(s);
+                assert!(kv_mgr.get_block_ids(*g.id()).is_some());
+            }
+            if !out.scheduled.is_empty() && get_mut_arcmutex!(out.scheduled[0]).is_prompt() {
+                assert_eq!(*get_mut_arcmutex!(out.scheduled[0]).id(), 701);
+                admitted = true;
+                break;
+            }
+        }
+        assert!(
+            admitted,
+            "4-block waiter must be admitted via multi-victim preemption"
+        );
+        assert_eq!(sched.running_len(), 2, "1 survivor + 1 admitted waiter");
+        assert_eq!(sched.waiting_len(), 2, "2 preempted victims waiting");
     }
 }

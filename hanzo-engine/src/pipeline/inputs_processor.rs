@@ -1683,10 +1683,14 @@ pub mod text_models_inputs_processor {
 
             if let Some(paged_attn_metadata) = &mut paged_attn_metadata {
                 let kv_mgr = get_mut_arcmutex!(paged_attn_metadata.kv_cache_manager);
-                let table: Vec<usize> = kv_mgr
-                    .get_block_ids(*seq.id())
-                    .expect("Sequence must have allocated blocks for completion")
-                    .to_vec();
+                let Some(block_ids) = kv_mgr.get_block_ids(*seq.id()) else {
+                    anyhow::bail!(
+                        "Sequence {} has no allocated KV blocks for completion (state={:?})",
+                        seq.id(),
+                        seq.getstate()
+                    );
+                };
+                let table: Vec<usize> = block_ids.to_vec();
                 drop(kv_mgr);
 
                 let block_start = start_pos - seq.token_offset();
@@ -2541,6 +2545,38 @@ pub mod text_models_inputs_processor {
                 AttentionBackendKind::Standard,
                 true
             ));
+        }
+
+        #[test]
+        fn completion_input_returns_err_instead_of_panicking_without_blocks() {
+            let mut seq = test_sequence(vec![1, 2, 3, 4], None);
+            let kv_mgr = Arc::new(tokio::sync::Mutex::new(
+                crate::paged_attention::KVCacheManager::new(4, 16, false, vec![0]),
+            ));
+            let meta = PagedAttentionMeta {
+                block_size: 16,
+                sliding_window: None,
+                attention_backend: AttentionBackendKind::Standard,
+                kv_cache_manager: kv_mgr,
+            };
+            let res = TextInputsProcessor.process_inputs(
+                None,
+                &mut [&mut seq],
+                false,
+                false,
+                &Device::Cpu,
+                false,
+                None,
+                false,
+                None,
+                None,
+                Some(meta),
+                None,
+            );
+            assert!(
+                res.is_err(),
+                "missing KV blocks for completion must return Err instead of panicking"
+            );
         }
     }
 }

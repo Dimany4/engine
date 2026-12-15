@@ -65,9 +65,9 @@ pub use afq::ops::afq_dequantize_op;
 #[cfg(feature = "metal")]
 pub use afq::ops::{
     afq_gather_qmm_rhs_sorted, afq_gather_qmm_rhs_sorted_gate_up, afq_moe_down_weighted_decode,
-    afq_moe_gate_up_silu_decode, metal_arg_sort_u32_1d, metal_hc_combine, metal_hc_gated_mean,
-    metal_hc_silu_div, metal_hc_split_silu_div, metal_hc_stream_norm,
-    metal_moe_softmax_topk_renorm, metal_moe_weighted_reduce_add_shared,
+    afq_moe_gate_up_silu_decode, metal_arg_sort_u32_1d, metal_hc_combine,
+    metal_hc_fused_decode_afq, metal_hc_gated_mean, metal_hc_silu_div, metal_hc_split_silu_div,
+    metal_hc_stream_norm, metal_moe_softmax_topk_renorm, metal_moe_weighted_reduce_add_shared,
     metal_moe_weighted_reduce_flat,
 };
 pub use afq::{AfqBits, AfqGroupSize, AfqInner, AfqLayer};

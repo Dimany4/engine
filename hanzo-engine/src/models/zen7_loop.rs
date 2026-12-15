@@ -37,6 +37,10 @@ use crate::recurrence::{rms_match, Mixer, RMS_EPS};
 const PREFIX: &str = "zen7_loop.";
 const OPEN_CHANNEL: &str = "zen7_loop.open_channel.";
 
+/// Maximum number of recurrent span passes supported at inference time (trained or extrapolated
+/// via fixed-point clamping of the deepest trained pass gates/mixers/router bias).
+pub(crate) const MAX_LOOP_PASSES: usize = 9;
+
 /// `config.json["zen7_loop"]`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct LoopConfig {
@@ -94,6 +98,9 @@ struct Mix {
 
 pub(crate) struct Zen7Loop {
     cfg: LoopConfig,
+    /// Active pass ceiling (`cfg.num_passes..=MAX_LOOP_PASSES`); passes beyond `cfg.num_passes`
+    /// reuse the deepest trained pass gates, mixers, and router bias with dedicated KV/GDN banks.
+    max_passes: usize,
     shape: Shape,
     sha256: String,
     entry: Entry,
@@ -163,8 +170,11 @@ fn manifest(
 
 impl LoopConfig {
     fn check(&self, shape: &Shape) -> Result<()> {
-        if self.num_passes < 2 || self.num_passes > 8 {
-            hanzo_ml::bail!("zen7_loop.num_passes {} is outside 2..=8", self.num_passes);
+        if self.num_passes < 2 || self.num_passes > MAX_LOOP_PASSES {
+            hanzo_ml::bail!(
+                "zen7_loop.num_passes {} is outside 2..={MAX_LOOP_PASSES}",
+                self.num_passes
+            );
         }
         if self.core_start >= self.core_end || self.core_end > shape.layers {
             hanzo_ml::bail!(
@@ -278,11 +288,27 @@ pub(crate) fn hex(digest: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Default Zen 7 35B-A3B loop schema (40 layers, 256 experts, 3 passes over core `12..28`).
+pub(crate) fn default_zen7_35b_config(weights_file: String) -> LoopConfig {
+    LoopConfig {
+        weights_file,
+        num_passes: 3,
+        core_start: 12,
+        core_end: 28,
+        mixer_layers: vec![15, 19, 23, 27],
+        s_hat_mode: rms_match_mode(),
+        delta_rms_match: true,
+        pass_bias_shape: vec![2, 16, 256],
+        sha256: None,
+        loop_cd_omega: 0.0,
+    }
+}
+
 /// Discover a sibling `zen7_loop` config in `dir` for checkpoints without an embedded config
 /// (e.g., GGUF):
 /// 1. `dir/config.json["zen7_loop"]`,
 /// 2. `dir/zen7_loop.json`,
-/// 3. Zen7-35B default schema when `dir/zen7_loop_weights.safetensors` sits beside a 40-layer,
+/// 3. Zen 7 35B default schema when `dir/zen7_loop_weights.safetensors` sits beside a 40-layer,
 ///    256-expert model.
 pub(crate) fn discover_in_dir(dir: &Path, shape: &Shape) -> Result<Option<LoopConfig>> {
     let config_json = dir.join("config.json");
@@ -321,20 +347,50 @@ pub(crate) fn discover_in_dir(dir: &Path, shape: &Shape) -> Result<Option<LoopCo
         && shape.layers == 40
         && shape.experts == 256
     {
-        return Ok(Some(LoopConfig {
-            weights_file: "zen7_loop_weights.safetensors".into(),
-            num_passes: 3,
-            core_start: 12,
-            core_end: 28,
-            mixer_layers: vec![15, 19, 23, 27],
-            s_hat_mode: rms_match_mode(),
-            delta_rms_match: true,
-            pass_bias_shape: vec![2, 16, 256],
-            sha256: None,
-            loop_cd_omega: 0.0,
-        }));
+        return Ok(Some(default_zen7_35b_config(
+            "zen7_loop_weights.safetensors".into(),
+        )));
     }
 
+    Ok(None)
+}
+
+/// Discover a [`LoopConfig`] matching an explicit loop weights safetensors file path.
+///
+/// Checks sibling `config.json["zen7_loop"]` / `zen7_loop.json` in `weights_path`'s parent
+/// directory first; when an explicit override filename differs from `cfg.weights_file`, keeps the
+/// schema while clearing any hash pinned to a different filename. Falls back to the Zen 7 35B
+/// default schema for 40-layer, 256-expert models when no sidecar JSON is present.
+pub(crate) fn discover_for_weights_file(
+    weights_path: &Path,
+    shape: &Shape,
+) -> Result<Option<LoopConfig>> {
+    if weights_path.is_dir() {
+        return discover_in_dir(weights_path, shape);
+    }
+    if !weights_path.is_file() {
+        hanzo_ml::bail!(
+            "zen7 loop weights file does not exist: {}",
+            weights_path.display()
+        );
+    }
+    let file_name = weights_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("zen7_loop_weights.safetensors")
+        .to_string();
+    if let Some(parent) = weights_path.parent() {
+        if let Some(mut cfg) = discover_in_dir(parent, shape)? {
+            if cfg.weights_file != file_name {
+                cfg.weights_file = file_name;
+                cfg.sha256 = None;
+            }
+            return Ok(Some(cfg));
+        }
+    }
+    if shape.layers == 40 && shape.experts == 256 {
+        return Ok(Some(default_zen7_35b_config(file_name)));
+    }
     Ok(None)
 }
 
@@ -414,6 +470,7 @@ impl Zen7Loop {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
+            max_passes: cfg.num_passes,
             cfg: cfg.clone(),
             shape,
             sha256,
@@ -421,6 +478,18 @@ impl Zen7Loop {
             mixers,
             bias,
         })
+    }
+
+    /// Extend the active pass ceiling up to [`MAX_LOOP_PASSES`] (9x) by reusing the deepest
+    /// trained pass gates/mixers/router-bias on extrapolated passes while keeping independent
+    /// KV/GDN cache banks per lap via [`crate::recurrence::Unroll`].
+    pub(crate) fn with_max_passes(mut self, max_passes: usize) -> Self {
+        self.max_passes = max_passes.clamp(self.cfg.num_passes, MAX_LOOP_PASSES);
+        self
+    }
+
+    pub(crate) fn trained_passes(&self) -> usize {
+        self.cfg.num_passes
     }
 
     pub(crate) fn sha256(&self) -> &str {
@@ -450,11 +519,12 @@ fn project(x: &Tensor, a: &Tensor, b: &Tensor, like: &[usize]) -> Result<Tensor>
 
 impl Mixer for Zen7Loop {
     fn passes(&self) -> usize {
-        self.cfg.num_passes
+        self.max_passes
     }
 
     fn enter(&self, anchor: &Tensor, prev: &Tensor, pass: usize) -> Result<Tensor> {
         let e = &self.entry;
+        let idx = (pass - 1).min(e.gs.len() - 1);
         let (b, s, n, h) = anchor.dims4()?;
         let af = anchor.to_dtype(DType::F32)?;
         let sf = prev.to_dtype(DType::F32)?;
@@ -474,8 +544,8 @@ impl Mixer for Zen7Loop {
         if self.cfg.delta_rms_match {
             delta = rms_match(&delta, &af)?;
         }
-        let gate = (s_hat - &af)?.broadcast_mul(&e.gs[pass - 1])?;
-        let out = ((&af + gate)? + delta.broadcast_mul(&e.gm[pass - 1])?)?;
+        let gate = (s_hat - &af)?.broadcast_mul(&e.gs[idx])?;
+        let out = ((&af + gate)? + delta.broadcast_mul(&e.gm[idx])?)?;
         out.to_dtype(anchor.dtype())
     }
 
@@ -489,6 +559,7 @@ impl Mixer for Zen7Loop {
         let Some(m) = self.mixers.iter().find(|m| m.layer == layer) else {
             return Ok(None);
         };
+        let idx = (pass - 1).min(m.kappa.len() - 1);
         let (b, s, n, d) = h.dims4()?;
         let u = norm(&prev.to_dtype(DType::F32)?, &m.norm)?.reshape((b, s, n * d))?;
         let xf = h.to_dtype(DType::F32)?;
@@ -496,14 +567,14 @@ impl Mixer for Zen7Loop {
         if self.cfg.delta_rms_match {
             delta = rms_match(&delta, &xf)?;
         }
-        let out =
-            (xf.broadcast_mul(&m.kappa[pass - 1])? + delta.broadcast_mul(&m.gamma[pass - 1])?)?;
+        let out = (xf.broadcast_mul(&m.kappa[idx])? + delta.broadcast_mul(&m.gamma[idx])?)?;
         Ok(Some(out.to_dtype(h.dtype())?))
     }
 
     fn router_bias(&self, layer: usize, pass: usize) -> Option<&Tensor> {
+        let idx = (pass - 1).min(self.bias.len().saturating_sub(1));
         self.bias
-            .get(pass - 1)?
+            .get(idx)?
             .get(layer.checked_sub(self.cfg.core_start)?)
     }
 }
@@ -590,9 +661,8 @@ pub(crate) mod tests {
     }
 
     fn load(cfg: &LoopConfig, bytes: &[u8]) -> Result<Zen7Loop> {
-        let dir = std::env::temp_dir().join(format!("zen7loop-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join(format!("w-{}.safetensors", bytes.len() ^ cfg.num_passes));
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("w.safetensors");
         std::fs::write(&p, bytes).unwrap();
         let shape = Shape {
             streams: N,
@@ -886,5 +956,92 @@ pub(crate) mod tests {
                 "unexpected error for {tensor}={bad}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn discover_for_weights_file_handles_custom_path_and_default_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let shape_small = small();
+        let c = cfg(3, (4, 10), &[5]);
+        let bytes = file(&c, &shape_small, false);
+        let custom_file = dir.path().join("custom_loop_weights.safetensors");
+        std::fs::write(&custom_file, &bytes).unwrap();
+        // Sibling config.json with recorded hash for zen7_loop_weights.safetensors.
+        let mut with_hash = c.clone();
+        with_hash.sha256 = Some("00".repeat(32));
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({ "zen7_loop": with_hash }).to_string(),
+        )
+        .unwrap();
+
+        // Explicit alternate file inherits schema and clears stale hash for another filename.
+        let found = discover_for_weights_file(&custom_file, &shape_small)
+            .unwrap()
+            .expect("custom file config");
+        assert_eq!(found.weights_file, "custom_loop_weights.safetensors");
+        assert!(found.sha256.is_none());
+
+        // Without config.json, a 40-layer 256-expert Zen 7 35B model falls back to default schema.
+        let bare_dir = tempfile::tempdir().unwrap();
+        let bare_file = bare_dir.path().join("override.safetensors");
+        std::fs::write(&bare_file, b"placeholder").unwrap();
+        let shape_35b = Shape {
+            streams: 4,
+            hidden: 2048,
+            layers: 40,
+            experts: 256,
+        };
+        let def = discover_for_weights_file(&bare_file, &shape_35b)
+            .unwrap()
+            .expect("default 35B schema");
+        assert_eq!(def.weights_file, "override.safetensors");
+        assert_eq!(def.num_passes, 3);
+        assert_eq!((def.core_start, def.core_end), (12, 28));
+        assert_eq!(def.mixer_layers, vec![15, 19, 23, 27]);
+    }
+
+    #[test]
+    fn extrapolated_9x_loop_reuses_deepest_trained_weights() {
+        let c = cfg(3, (4, 10), &[5]);
+        let bytes = file(&c, &small(), false);
+        let loop_9x = load(&c, &bytes).unwrap().with_max_passes(9);
+        assert_eq!(loop_9x.passes(), 9);
+
+        let anchor = Tensor::randn(0f32, 1.0, (1, 2, N, H), &Device::Cpu).unwrap();
+        let prev = Tensor::randn(0f32, 1.0, (1, 2, N, H), &Device::Cpu).unwrap();
+        // Pass 2 (deepest trained) and pass 8 (9th lap) must share identical gate/mixer/bias weights.
+        let e2 = loop_9x.enter(&anchor, &prev, 2).unwrap();
+        let e8 = loop_9x.enter(&anchor, &prev, 8).unwrap();
+        let diff_e = (&e8 - &e2)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert_eq!(diff_e, 0.0);
+
+        let c2 = loop_9x.carry(5, &anchor, &prev, 2).unwrap().unwrap();
+        let c8 = loop_9x.carry(5, &anchor, &prev, 8).unwrap().unwrap();
+        let diff_c = (&c8 - &c2)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        assert_eq!(diff_c, 0.0);
+
+        let b2 = loop_9x.router_bias(5, 2).unwrap().to_vec1::<f32>().unwrap();
+        let b8 = loop_9x.router_bias(5, 8).unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(b2, b8);
+        assert_eq!(loop_9x.trained_passes(), 3);
+
+        // 10 passes is outside 2..=9 and must be rejected by LoopConfig::check.
+        let bad10 = cfg(10, (4, 10), &[5]);
+        assert!(bad10.check(&small()).is_err());
     }
 }

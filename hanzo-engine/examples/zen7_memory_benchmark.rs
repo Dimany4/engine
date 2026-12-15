@@ -32,8 +32,9 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use hanzo_engine::load_zen6_gguf_for_compile;
 use hanzo_engine::memory::{
-    combine_cache_salt, BankProvenance, LowRankWeightDelta, MemoryBank, MoDEGate,
-    RequestMemoryScope, RowQuant, SparseMemoryOverlay,
+    combine_cache_salt, train_contextual_router, BankProvenance, ContextualRouterConfig,
+    LowRankWeightDelta, MemoryBank, MoDEGate, RequestMemoryScope, RouterSample, RowQuant,
+    SparseMemoryOverlay,
 };
 use hanzo_engine::Zen6ModelWeights;
 use hanzo_ml::{DType, Device, Tensor};
@@ -668,8 +669,10 @@ fn build_bank_from_facts(
     include_rows: bool,
     include_low_rank: bool,
     contextual_gate: bool,
+    pretrained_gate: Option<MoDEGate>,
     facts: &[CompiledFact],
     peer_facts: &[CompiledFact],
+    negative_h0: &[Vec<f32>],
     generic_preserve_keys: &[Vec<f64>],
     tok_sha256: &str,
     ple_fp: &str,
@@ -679,71 +682,38 @@ fn build_bank_from_facts(
     let trigram_dim_start = trigram_head_start * head_width;
 
     let gate = if contextual_gate && !facts.is_empty() {
-        // Compute a discriminative unit-L2 Layer-0 hidden-state router key (`mu_in - mu_out` when
-        // peer domain banks exist, else `mu_in`) and calibrate `(temperature, bias)` around the
-        // in-domain vs out-of-domain cosine midpoint so `MoDEGate::Contextual::evaluate` separates
-        // domain banks instead of saturating to 1.0 on every prompt.
-        let unit_vec = |v: &[f32]| -> Vec<f32> {
-            let mut out = vec![0.0f32; hidden];
-            let d = hidden.min(v.len());
-            let sq: f32 = v[..d].iter().map(|&x| x * x).sum();
-            let norm = (sq + 1e-12).sqrt();
-            for j in 0..d {
-                out[j] = v[j] / norm;
-            }
-            out
-        };
-        let dot_f32 = |a: &[f32], b: &[f32]| -> f32 {
-            a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
-        };
-
-        let in_vecs: Vec<Vec<f32>> = facts.iter().map(|f| unit_vec(&f.h0_mean)).collect();
-        let mut mu_in = vec![0.0f32; hidden];
-        for v in &in_vecs {
-            for j in 0..hidden {
-                mu_in[j] += v[j] / (in_vecs.len() as f32);
-            }
-        }
-
-        let (router_key, temperature, bias) = if !peer_facts.is_empty() {
-            let out_vecs: Vec<Vec<f32>> = peer_facts.iter().map(|f| unit_vec(&f.h0_mean)).collect();
-            let mut mu_out = vec![0.0f32; hidden];
-            for v in &out_vecs {
-                for j in 0..hidden {
-                    mu_out[j] += v[j] / (out_vecs.len() as f32);
-                }
-            }
-            let diff: Vec<f32> = (0..hidden).map(|j| mu_in[j] - mu_out[j]).collect();
-            let diff_norm = (diff.iter().map(|&x| x * x).sum::<f32>() + 1e-12).sqrt();
-            let r_key: Vec<f32> = if diff_norm > 1e-4 {
-                diff.into_iter().map(|x| x / diff_norm).collect()
-            } else {
-                unit_vec(&mu_in)
-            };
-            let c_in = in_vecs.iter().map(|v| dot_f32(v, &r_key)).sum::<f32>()
-                / (in_vecs.len() as f32);
-            let c_out = out_vecs.iter().map(|v| dot_f32(v, &r_key)).sum::<f32>()
-                / (out_vecs.len() as f32);
-            let margin = (c_in - c_out).max(0.02);
-            let mid = 0.5 * (c_in + c_out);
-            // Target logit ≈ +3.0 (σ ≈ 0.953) at c_in and -3.0 (σ ≈ 0.047) at c_out.
-            let temp = (margin / 6.0).clamp(0.005, 0.25);
-            let b = -mid / temp;
-            (r_key, temp, b)
+        if let Some(g) = pretrained_gate {
+            g
         } else {
-            let r_key = unit_vec(&mu_in);
-            let c_in = in_vecs.iter().map(|v| dot_f32(v, &r_key)).sum::<f32>()
-                / (in_vecs.len() as f32);
-            let mid = 0.5 * c_in;
-            let temp = 0.1f32;
-            let b = -mid / temp;
-            (r_key, temp, b)
-        };
-        MoDEGate::Contextual {
-            router_key,
-            temperature,
-            bias,
-            gain: 1.0,
+            // Train a discriminative unit-norm `MoDEGate::Contextual` directly via exact
+            // first-order L2-regularized BCE + margin-contrastive Adam.
+            let num_banks = if peer_facts.is_empty() { 1 } else { 2 };
+            let mut samples = Vec::with_capacity(facts.len() + peer_facts.len() + negative_h0.len());
+            for f in facts {
+                samples.push(RouterSample {
+                    bank_idx: Some(0),
+                    hidden: f.h0_mean.clone(),
+                });
+            }
+            for pf in peer_facts {
+                samples.push(RouterSample {
+                    bank_idx: Some(1),
+                    hidden: pf.h0_mean.clone(),
+                });
+            }
+            for neg in negative_h0 {
+                samples.push(RouterSample {
+                    bank_idx: None,
+                    hidden: neg.clone(),
+                });
+            }
+            let report = train_contextual_router(
+                num_banks,
+                hidden,
+                &samples,
+                &ContextualRouterConfig::default(),
+            )?;
+            report.gates.into_iter().next().expect("at least one gate")
         }
     } else {
         MoDEGate::Constant { gain: 1.0 }
@@ -1877,6 +1847,7 @@ fn main() -> Result<()> {
         "Historical events across Asia, Europe, and the Americas shaped modern governance.",
     ];
     let mut preserve_keys: Vec<Vec<f64>> = Vec::new();
+    let mut generic_h0_negatives: Vec<Vec<f32>> = Vec::new();
     for gp in &generic_calibration_prompts {
         let pids = encode_str(&tok, &format_chat_prompt(gp))?;
         let (e0_t, _) = model.ple_base_embed_and_value(&[], &pids)?;
@@ -1888,6 +1859,26 @@ fn main() -> Result<()> {
                     .map(|&v| f64::from(v))
                     .collect(),
             );
+        }
+        // Also capture Layer-0/1 stream-averaged hidden states on generic calibration prompts
+        // (never touching evaluation controls) as out-of-domain negative samples (`None`) for the
+        // learned MoDE contextual router.
+        let x_l0 = model.capture_ple_layer_input(&Tensor::from_slice(
+            &pids,
+            (1, pids.len()),
+            &dev,
+        )?)?;
+        let x_vec = x_l0.flatten_all()?.to_vec1::<f32>()?;
+        let step = (pids.len() / 4).max(1);
+        for pos in (0..pids.len()).step_by(step) {
+            let mut h_mean = vec![0.0f32; hidden];
+            for s in 0..streams {
+                let off = (pos * streams + s) * hidden;
+                for j in 0..hidden {
+                    h_mean[j] += x_vec[off + j] / (streams as f32);
+                }
+            }
+            generic_h0_negatives.push(h_mean);
         }
     }
 
@@ -1912,9 +1903,89 @@ fn main() -> Result<()> {
             };
             grouped.entry(key).or_default().push(cf.clone());
         }
+
+        // When contextual MoDE routing is enabled, jointly train discriminative per-bank
+        // `MoDEGate::Contextual` parameters across all domain banks + distractor banks + generic
+        // calibration negatives using exact first-order BCE + margin-contrastive Adam.
+        let group_keys: Vec<(String, String)> = grouped.keys().cloned().collect();
+        let num_domain_banks = group_keys.len();
+        let num_distractor_banks = if add_distractors {
+            corpus.distractors.len()
+        } else {
+            0
+        };
+        let trained_gates: Option<Vec<MoDEGate>> = if contextual && num_domain_banks > 0 {
+            let total_banks = num_domain_banks + num_distractor_banks;
+            let mut samples: Vec<RouterSample> = Vec::new();
+            for (b_idx, key) in group_keys.iter().enumerate() {
+                for cf in &grouped[key] {
+                    samples.push(RouterSample {
+                        bank_idx: Some(b_idx),
+                        hidden: cf.h0_mean.clone(),
+                    });
+                }
+            }
+            if add_distractors {
+                for (d_idx, db) in corpus.distractors.iter().enumerate() {
+                    let b_idx = num_domain_banks + d_idx;
+                    for entry in &db.entries {
+                        let pids = encode_str(
+                            &tok,
+                            &format_chat_prompt(&format!("Record: {}.", entry.cue)),
+                        )?;
+                        let cue_toks = encode_str(&tok, &format!(" {}", entry.cue))?;
+                        let pos = find_subseq(&pids, &cue_toks)
+                            .map(|p| p + cue_toks.len() - 1)
+                            .unwrap_or(pids.len() - 1);
+                        let x_l0 = model.capture_ple_layer_input(&Tensor::from_slice(
+                            &pids,
+                            (1, pids.len()),
+                            &dev,
+                        )?)?;
+                        let x_vec = x_l0.flatten_all()?.to_vec1::<f32>()?;
+                        let mut h_mean = vec![0.0f32; hidden];
+                        for s in 0..streams {
+                            let off = (pos * streams + s) * hidden;
+                            for j in 0..hidden {
+                                h_mean[j] += x_vec[off + j] / (streams as f32);
+                            }
+                        }
+                        samples.push(RouterSample {
+                            bank_idx: Some(b_idx),
+                            hidden: h_mean,
+                        });
+                    }
+                }
+            }
+            for neg in &generic_h0_negatives {
+                samples.push(RouterSample {
+                    bank_idx: None,
+                    hidden: neg.clone(),
+                });
+            }
+            let report = train_contextual_router(
+                total_banks,
+                hidden,
+                &samples,
+                &ContextualRouterConfig::default(),
+            )?;
+            println!(
+                "  [router] Trained {} contextual gates in {} steps: top1={:.1}% in_act={:.3} peer_act={:.4} ctrl_act={:.4}",
+                total_banks,
+                report.steps_run,
+                report.train_metrics.top1_accuracy * 100.0,
+                report.train_metrics.mean_in_domain_activation,
+                report.train_metrics.mean_peer_domain_activation,
+                report.train_metrics.mean_control_activation,
+            );
+            Some(report.gates)
+        } else {
+            None
+        };
+
         let mut banks = Vec::new();
         let mut total_collisions = 0usize;
-        for ((ns, dom), group_facts) in &grouped {
+        for (b_idx, ((ns, dom), group_facts)) in grouped.iter().enumerate() {
             let bank_id = format!("zen7-{dom}");
             // Cross-bank null-space orthogonalization: project out every peer domain bank's edited
             // cue keys so simultaneously mounted multi-bank MoDE overlays do not interfere with
@@ -1933,6 +2004,7 @@ fn main() -> Result<()> {
                     }
                 }
             }
+            let pretrained = trained_gates.as_ref().map(|gs| gs[b_idx].clone());
             let (bank, col) = build_bank_from_facts(
                 &bank_id,
                 ns,
@@ -1943,8 +2015,10 @@ fn main() -> Result<()> {
                 include_rows,
                 include_lr,
                 contextual,
+                pretrained,
                 group_facts,
                 &peer_facts,
+                &generic_h0_negatives,
                 &bank_preserve_keys,
                 &tok_sha256,
                 &ple_fp,
@@ -1955,14 +2029,13 @@ fn main() -> Result<()> {
             banks.push(bank);
         }
         if add_distractors {
-            for db in &corpus.distractors {
-                let mut d_bank = MemoryBank::new(
-                    &db.bank_id,
-                    "public",
-                    head_width,
-                    RowQuant::Int8,
-                    MoDEGate::Constant { gain: 1.0 },
-                );
+            for (d_idx, db) in corpus.distractors.iter().enumerate() {
+                let d_gate = trained_gates
+                    .as_ref()
+                    .and_then(|gs| gs.get(num_domain_banks + d_idx).cloned())
+                    .unwrap_or(MoDEGate::Constant { gain: 1.0 });
+                let mut d_bank =
+                    MemoryBank::new(&db.bank_id, "public", head_width, RowQuant::Int8, d_gate);
                 for entry in &db.entries {
                     let toks = encode_str(&tok, &format!(" {}", entry.cue))?;
                     let rows = model.ple_hash_rows(&[], &toks)?;
@@ -1976,6 +2049,10 @@ fn main() -> Result<()> {
                 }
                 overlay.mount(d_bank)?;
             }
+        }
+        if contextual && add_distractors {
+            // Prune distractor and low-scoring off-domain banks while retaining 2-hop reach.
+            overlay.set_top_k_banks(Some(2))?;
         }
         Ok((banks, total_collisions))
     };
@@ -2253,7 +2330,9 @@ fn main() -> Result<()> {
         true,
         true,
         false,
+        None,
         &v2_compiled,
+        &[],
         &[],
         &preserve_keys,
         &tok_sha256,
@@ -2300,7 +2379,9 @@ fn main() -> Result<()> {
         true,
         true,
         false,
+        None,
         &del_compiled,
+        &[],
         &[],
         &preserve_keys,
         &tok_sha256,

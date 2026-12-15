@@ -285,13 +285,21 @@ impl Layer {
         })
     }
 
-    /// This layer over the streams `x` `[b, s, n, h]`.
-    fn forward(&self, i: usize, x: Tensor, step: &mut Step<'_>) -> Result<Tensor> {
+    /// This layer over the streams `x` `[b, s, n, h]`, carrying an optional deferred residual
+    /// write-back from the previous branch.
+    fn forward(
+        &self,
+        i: usize,
+        x: Tensor,
+        mut pending: Option<crate::models::hyper::PendingWrite>,
+        step: &mut Step<'_>,
+    ) -> Result<(Tensor, Option<crate::models::hyper::PendingWrite>)> {
         let prof = zen7_prof::enabled() && x.dim(1)? == 1;
         let phys = self.phys_layer;
         let deltas = step.deltas;
         let mut x = x;
         if let Some(ngram) = &self.ngram {
+            x = crate::models::hyper::flush_pending(x, pending.take())?;
             let t0 = zen7_prof::begin(prof, x.device())?;
             let Some(HybridLayerCache::Recurrent(pool)) = step.cache.get_mut(step.side) else {
                 hanzo_ml::bail!("hybrid cache has no n-gram pool at {}", step.side);
@@ -307,7 +315,7 @@ impl Layer {
             x = (x.to_dtype(DType::F32)? + delta)?.to_dtype(x.dtype())?;
             zen7_prof::end(t0, x.device(), &zen7_prof::NGRAM_NS)?;
         }
-        x = match &self.mix {
+        let (x_mid, pending_mid) = match &self.mix {
             LayerImpl::FullAttention(attn) => match (&self.index, &step.index) {
                 (Some(indexer), Some(index)) => {
                     let ordinal = step.kv_layer;
@@ -341,7 +349,7 @@ impl Layer {
                     let t_hc = zen7_prof::begin(prof, x.device())?;
                     let capture_slot = step.capture_attn_in.as_mut();
                     let mut tap_block = step.tap_block.as_mut();
-                    let out = self.attn.apply(&x, |u| {
+                    let out = self.attn.apply_deferred(x, pending, |u| {
                         if let Some(slot) = capture_slot {
                             *slot = Some(u.clone());
                         }
@@ -353,7 +361,7 @@ impl Layer {
                         zen7_prof::end(t_att, r.device(), &zen7_prof::ATTN_NS)?;
                         BlockTap::leave(tap_block.as_deref_mut(), r)
                     })?;
-                    zen7_prof::end(t_hc, out.device(), &zen7_prof::ATTN_BRANCH_NS)?;
+                    zen7_prof::end(t_hc, out.0.device(), &zen7_prof::ATTN_BRANCH_NS)?;
                     out
                 }
                 (None, _) => {
@@ -368,7 +376,7 @@ impl Layer {
                     let cos_sin = step.cos_sin;
                     let capture_slot = step.capture_attn_in.as_mut();
                     let mut tap_block = step.tap_block.as_mut();
-                    self.attn.apply(&x, |u| {
+                    self.attn.apply_deferred(x, pending, |u| {
                         if let Some(slot) = capture_slot {
                             *slot = Some(u.clone());
                         }
@@ -390,7 +398,7 @@ impl Layer {
                 let t_hc = zen7_prof::begin(prof, x.device())?;
                 let capture_slot = step.capture_attn_in.as_mut();
                 let mut tap_block = step.tap_block.as_mut();
-                let out = self.attn.apply(&x, |u| {
+                let out = self.attn.apply_deferred(x, pending, |u| {
                     if let Some(slot) = capture_slot {
                         *slot = Some(u.clone());
                     }
@@ -408,17 +416,21 @@ impl Layer {
                     zen7_prof::end(t_gdn, r.device(), &zen7_prof::GDN_NS)?;
                     BlockTap::leave(tap_block.as_deref_mut(), r)
                 })?;
-                zen7_prof::end(t_hc, out.device(), &zen7_prof::GDN_BRANCH_NS)?;
+                zen7_prof::end(t_hc, out.0.device(), &zen7_prof::GDN_BRANCH_NS)?;
                 out
             }
         };
-        if let Some(slot) = step.tap_mid.as_mut() {
-            *slot = Some(x.clone());
-        }
-        let t_ffn = zen7_prof::begin(prof, x.device())?;
+        let (x_mid, pending_mid) = if let Some(slot) = step.tap_mid.as_mut() {
+            let flushed = crate::models::hyper::flush_pending(x_mid, pending_mid)?;
+            *slot = Some(flushed.clone());
+            (flushed, None)
+        } else {
+            (x_mid, pending_mid)
+        };
+        let t_ffn = zen7_prof::begin(prof, x_mid.device())?;
         let bias = step.router_bias.clone();
         let adapters = step.adapters;
-        let out = self.ffn.apply(&x, |v| {
+        let out = self.ffn.apply_deferred(x_mid, pending_mid, |v| {
             let t_moe = zen7_prof::begin(prof, v.device())?;
             let r = self
                 .moe
@@ -426,7 +438,7 @@ impl Layer {
             zen7_prof::end(t_moe, r.device(), &zen7_prof::MOE_NS)?;
             Ok(r)
         })?;
-        zen7_prof::end(t_ffn, out.device(), &zen7_prof::FFN_BRANCH_NS)?;
+        zen7_prof::end(t_ffn, out.0.device(), &zen7_prof::FFN_BRANCH_NS)?;
         Ok(out)
     }
 }
@@ -742,9 +754,9 @@ impl ModelWeights {
             (None, max) => hanzo_ml::bail!(
                 "ENGINE_ZEN7_MAX_PASSES={max} but the checkpoint has no zen7_loop block"
             ),
-            (Some(lc), max) if max > lc.num_passes => hanzo_ml::bail!(
-                "ENGINE_ZEN7_MAX_PASSES={max} exceeds the {} passes the loop weights hold",
-                lc.num_passes
+            (Some(_), max) if max > crate::models::zen7_loop::MAX_LOOP_PASSES => hanzo_ml::bail!(
+                "ENGINE_ZEN7_MAX_PASSES={max} exceeds the maximum supported {} loop passes",
+                crate::models::zen7_loop::MAX_LOOP_PASSES
             ),
             (Some(lc), _) if (lc.core_start..lc.core_end).contains(&ngram_layer) => {
                 hanzo_ml::bail!("the loop span contains the n-gram layer {ngram_layer}")
@@ -761,7 +773,7 @@ impl ModelWeights {
                     layers: props.block_count,
                     experts: text.num_experts,
                 };
-                let mixer = Zen7Loop::load(&path, lc, shape, &device)?;
+                let mixer = Zen7Loop::load(&path, lc, shape, &device)?.with_max_passes(max);
                 tracing::info!(
                     "zen7 loop: {} passes held of {}, span {}..{}, weights {} sha256 {}",
                     max,
@@ -1380,6 +1392,11 @@ impl ModelWeights {
         self.looped.as_ref().map(|l| l.limits)
     }
 
+    /// Number of trained passes in the attached loop checkpoint (e.g. 3), or `None` if unlooped.
+    pub(crate) fn recurrence_trained_passes(&self) -> Option<usize> {
+        self.looped.as_ref().map(|l| l.mixer.trained_passes())
+    }
+
     /// Expanded paged-attention metadata when a loop sidecar is attached (or safetensors load).
     pub(crate) fn paged_meta(
         &self,
@@ -1401,6 +1418,21 @@ impl ModelWeights {
         out
     }
 
+    /// SHA-256 hex digest of the attached Zen 7 loop weights, or `None` when single-pass.
+    pub fn loop_sha256(&self) -> Option<&str> {
+        self.looped.as_ref().map(|l| l.mixer.sha256())
+    }
+
+    /// Core recurrent layer span `(core_start, core_end)` when loop weights are attached.
+    pub fn loop_span(&self) -> Option<(usize, usize)> {
+        self.looped.as_ref().map(|l| l.mixer.span())
+    }
+
+    /// Active recurrence pass limits when loop weights are attached.
+    pub fn loop_limits(&self) -> Option<Limits> {
+        self.looped.as_ref().map(|l| l.limits)
+    }
+
     /// Discover and attach a sibling `zen7_loop_weights.safetensors` sidecar from `dir` using the
     /// active server/env pass limits (`pass_limits()`).
     ///
@@ -1413,7 +1445,7 @@ impl ModelWeights {
     }
 
     /// [`Self::attach_loop_from_dir`] with explicit `limits`.
-    pub(crate) fn attach_loop_from_dir_with_limits(
+    pub fn attach_loop_from_dir_with_limits(
         &mut self,
         dir: &std::path::Path,
         limits: Limits,
@@ -1421,18 +1453,7 @@ impl ModelWeights {
         if limits.max <= 1 {
             return Ok(false);
         }
-        let Some(props) = self.gguf_props.as_ref() else {
-            hanzo_ml::bail!("attach_loop_from_dir is only for GGUF-loaded zen6/zen7 models");
-        };
-        let experts = props.num_experts.ok_or_else(|| {
-            hanzo_ml::Error::msg("zen7 loop requires an MoE model with expert_count")
-        })?;
-        let shape = LoopShape {
-            streams: self.streams,
-            hidden: props.embedding_length,
-            layers: props.block_count,
-            experts,
-        };
+        let shape = self.gguf_loop_shape()?;
         let Some(lc) = crate::models::zen7_loop::discover_in_dir(dir, &shape)? else {
             hanzo_ml::bail!(
                 "ENGINE_ZEN7_MAX_PASSES={} but no zen7_loop config found in {}",
@@ -1440,11 +1461,75 @@ impl ModelWeights {
                 dir.display()
             );
         };
-        if limits.max > lc.num_passes {
+        let path = dir.join(&lc.weights_file);
+        self.attach_loop_with_config(&path, &lc, shape, limits)
+    }
+
+    /// Attach an explicit Zen 7 loop weights `.safetensors` file (or a directory containing one)
+    /// onto a GGUF-loaded model with explicit [`Limits`].
+    ///
+    /// Preserves single-slot eager cache state if a single slot was already initialized (for
+    /// example after [`crate::load_zen7_gguf_for_compile`]).
+    pub fn attach_loop_from_file(
+        &mut self,
+        weights_path: &std::path::Path,
+        limits: Limits,
+    ) -> Result<bool> {
+        if weights_path.is_dir() {
+            return self.attach_loop_from_dir_with_limits(weights_path, limits);
+        }
+        if limits.max <= 1 {
+            return Ok(false);
+        }
+        let shape = self.gguf_loop_shape()?;
+        let Some(lc) = crate::models::zen7_loop::discover_for_weights_file(weights_path, &shape)?
+        else {
             hanzo_ml::bail!(
-                "ENGINE_ZEN7_MAX_PASSES={} exceeds the {} passes the loop weights hold",
+                "ENGINE_ZEN7_MAX_PASSES={} but no zen7_loop config found for {}",
                 limits.max,
-                lc.num_passes
+                weights_path.display()
+            );
+        };
+        self.attach_loop_with_config(weights_path, &lc, shape, limits)
+    }
+
+    fn gguf_loop_shape(&self) -> Result<LoopShape> {
+        let Some(props) = self.gguf_props.as_ref() else {
+            hanzo_ml::bail!("attach_loop_from_dir is only for GGUF-loaded Zen 7 models");
+        };
+        let experts = props.num_experts.ok_or_else(|| {
+            hanzo_ml::Error::msg("zen7 loop requires an MoE model with expert_count")
+        })?;
+        Ok(LoopShape {
+            streams: self.streams,
+            hidden: props.embedding_length,
+            layers: props.block_count,
+            experts,
+        })
+    }
+
+    fn attach_loop_with_config(
+        &mut self,
+        path: &std::path::Path,
+        lc: &crate::models::zen7_loop::LoopConfig,
+        shape: LoopShape,
+        limits: Limits,
+    ) -> Result<bool> {
+        let Some(props) = self.gguf_props.as_ref() else {
+            hanzo_ml::bail!("attach_loop_from_dir is only for GGUF-loaded Zen 7 models");
+        };
+        if limits.default == 0 || limits.default > limits.max {
+            hanzo_ml::bail!(
+                "invalid zen7 loop limits: default={} exceeds max={}",
+                limits.default,
+                limits.max
+            );
+        }
+        if limits.max > crate::models::zen7_loop::MAX_LOOP_PASSES {
+            hanzo_ml::bail!(
+                "ENGINE_ZEN7_MAX_PASSES={} exceeds the maximum supported {} loop passes",
+                limits.max,
+                crate::models::zen7_loop::MAX_LOOP_PASSES
             );
         }
         if (lc.core_start..lc.core_end).contains(&self.ngram_layer) {
@@ -1453,8 +1538,7 @@ impl ModelWeights {
                 self.ngram_layer
             );
         }
-        let path = dir.join(&lc.weights_file);
-        let mixer = Zen7Loop::load(&path, &lc, shape, &self.device)?;
+        let mixer = Zen7Loop::load(path, lc, shape, &self.device)?.with_max_passes(limits.max);
         let unroll = Unroll::new(props.block_count, lc.core_start, lc.core_end, limits.max)?;
         let cache_layers = unroll.total();
         let attention = |i: usize| matches!(self.layers[i].mix, LayerImpl::FullAttention(_));
@@ -1470,6 +1554,11 @@ impl ModelWeights {
         let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
             hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
         };
+        let had_single_slot = self
+            .cache
+            .hybrid()
+            .state_indices_host()
+            .is_some_and(|s| s.len() == 1);
         self.cache = hybrid_cache(
             props,
             cache_layers,
@@ -1514,6 +1603,9 @@ impl ModelWeights {
             unroll,
             limits,
         });
+        if had_single_slot {
+            self.reset_single_slot_cache()?;
+        }
         Ok(true)
     }
 
@@ -1528,7 +1620,7 @@ impl ModelWeights {
     ///   `ratio - 1` raw keys and write the compressed group key cleanly).
     #[allow(dead_code)]
     pub(crate) fn can_use_decode_graph(&self, seqlen_offsets: &[usize]) -> bool {
-        if self.looped.is_some() || self.default_delta_sku.is_some() {
+        if self.default_adapter_sku.is_some() || self.default_delta_sku.is_some() {
             return false;
         }
         let [offset] = *seqlen_offsets else {
@@ -1862,12 +1954,17 @@ impl ModelWeights {
             adapters: &[],
             deltas: &[],
         };
+        let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
             if let Some(ref mapper) = self.mapper {
+                x = crate::models::hyper::flush_pending(x, pending.take())?;
                 x = mapper.map(x, i)?;
             }
-            x = layer.forward(i, x, &mut step)?;
+            let (next_x, next_pending) = layer.forward(i, x, pending, &mut step)?;
+            x = next_x;
+            pending = next_pending;
         }
+        x = crate::models::hyper::flush_pending(x, pending)?;
         ngram.differentiable_gate(&x, &e_ple)
     }
 
@@ -2075,12 +2172,22 @@ impl ModelWeights {
             adapters: &[],
             deltas: &[],
         };
+        let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
             if let Some(ref mapper) = self.mapper {
-                x = mapper.map(x, i)?;
+                if mapper
+                    .device_for(i, false)
+                    .is_some_and(|dev| !dev.same_device(x.device()))
+                {
+                    x = crate::models::hyper::flush_pending(x, pending.take())?;
+                    x = mapper.map(x, i)?;
+                }
             }
-            x = layer.forward(i, x, &mut step)?;
+            let (next_x, next_pending) = layer.forward(i, x, pending, &mut step)?;
+            x = next_x;
+            pending = next_pending;
         }
+        let x = crate::models::hyper::flush_pending(x, pending)?;
         x.to_dtype(DType::F32)?.to_device(&Device::Cpu)
     }
 
@@ -2108,6 +2215,15 @@ impl ModelWeights {
         self.embed_ngram_with_snapshot(prior, input_ids, snapshot, scope)
     }
 
+    /// Effective recurrence pass count for single-sequence decode graph keying.
+    #[allow(dead_code)]
+    pub(crate) fn effective_decode_passes(&self, passes: &[usize]) -> usize {
+        passes
+            .first()
+            .copied()
+            .unwrap_or_else(|| self.looped.as_ref().map_or(1, |l| l.limits.default))
+    }
+
     /// Single-token decode forward for CUDA/ROCm graph capture, taking precomputed `ngram_embed`
     /// from a stable device buffer and skipping host-side `slot_mappings` DtoH syncs.
     #[allow(dead_code)]
@@ -2119,6 +2235,28 @@ impl ModelWeights {
         context_lens: Vec<(usize, usize)>,
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
     ) -> Result<Tensor> {
+        self.forward_decode_graph_with_passes(
+            input_ids,
+            ngram_embed,
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            &[],
+        )
+    }
+
+    /// Same as [`Self::forward_decode_graph`], forwarding explicit per-sequence recurrence pass
+    /// counts (`--num-loops 1..=3`) so looped Zen 7 models capture one CUDA graph per pass count.
+    #[allow(dead_code)]
+    pub fn forward_decode_graph_with_passes(
+        &self,
+        input_ids: &Tensor,
+        ngram_embed: &Tensor,
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        passes: &[usize],
+    ) -> Result<Tensor> {
         self.forward_inner(
             input_ids,
             &[],
@@ -2129,7 +2267,7 @@ impl ModelWeights {
             true,
             &[],
             &[],
-            &[],
+            passes,
             &[],
         )
     }
@@ -2325,38 +2463,60 @@ impl ModelWeights {
         let resume = step.kv_layer;
         let tokens = (anchor.dim(0)? * anchor.dim(1)?) as u64;
         let top = rows.iter().copied().max().unwrap_or(1);
-        let states = recurrence::run(Some(&lp.mixer), u, top, anchor, |call, mut h| {
-            if call.first && call.pass > 0 {
-                if let Some(f) = first {
-                    let c = u.cache(f, call.pass);
-                    step.kv_layer = order.iter().position(|&o| o == c).ok_or_else(|| {
-                        hanzo_ml::Error::msg("looped attention layer has no cache")
-                    })?;
+        let halt_threshold = if recurrence::step_auto_halt() {
+            Some(recurrence::auto_halt_threshold())
+        } else {
+            None
+        };
+        let (states, mut trace) = recurrence::run_observed(
+            Some(&lp.mixer),
+            u,
+            top,
+            anchor,
+            halt_threshold,
+            recurrence::step_observe(),
+            |call, mut h| {
+                if call.first && call.pass > 0 {
+                    if let Some(f) = first {
+                        let c = u.cache(f, call.pass);
+                        step.kv_layer = order.iter().position(|&o| o == c).ok_or_else(|| {
+                            hanzo_ml::Error::msg("looped attention layer has no cache")
+                        })?;
+                    }
                 }
-            }
-            recurrence::WORK.add(
-                if call.pass == 0 {
-                    recurrence::Where::Stock
-                } else {
-                    recurrence::Where::Extra
-                },
-                self.kind(call.layer),
-                tokens,
-            );
-            if let Some(ref mapper) = self.mapper {
-                h = mapper.map(h, call.layer)?;
-            }
-            let h = {
-                let layer = &self.layers[call.layer];
-                step.router_bias = call.bias.cloned();
-                let out = layer.forward(call.cache, h, step);
-                step.router_bias = None;
-                out?
-            };
-            Ok(h)
-        })?;
+                recurrence::WORK.add(
+                    if call.pass == 0 {
+                        recurrence::Where::Stock
+                    } else {
+                        recurrence::Where::Extra
+                    },
+                    self.kind(call.layer),
+                    tokens,
+                );
+                if let Some(ref mapper) = self.mapper {
+                    h = mapper.map(h, call.layer)?;
+                }
+                let h = {
+                    let layer = &self.layers[call.layer];
+                    step.router_bias = call.bias.cloned();
+                    let out = layer.forward(call.cache, h, None, step);
+                    step.router_bias = None;
+                    let (h_out, pend) = out?;
+                    crate::models::hyper::flush_pending(h_out, pend)?
+                };
+                Ok(h)
+            },
+        )?;
         step.kv_layer = resume + in_span;
-        recurrence::select(&states, rows)
+        let executed = states.len();
+        trace.trained_passes = Some(lp.mixer.trained_passes());
+        recurrence::record_step_trace(trace);
+        if executed < top {
+            let clamped: Vec<usize> = rows.iter().map(|&r| r.min(executed)).collect();
+            recurrence::select(&states, &clamped)
+        } else {
+            recurrence::select(&states, rows)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2608,7 +2768,9 @@ impl ModelWeights {
                     .filter(|l| matches!(l.mix, LayerImpl::FullAttention(_)))
                     .count();
                 let xin = hanzo_ml::Var::from_tensor(&inputs[i])?;
-                let y = self.layers[i].forward(i, xin.as_tensor().clone(), &mut step)?;
+                let (y_raw, y_pend) =
+                    self.layers[i].forward(i, xin.as_tensor().clone(), None, &mut step)?;
+                let y = crate::models::hyper::flush_pending(y_raw, y_pend)?;
                 let loss = (y.to_dtype(DType::F64)? * g.to_dtype(DType::F64)?)?.sum_all()?;
                 let grads = loss.backward()?;
                 for (slot, var) in sink.iter_mut().zip(vars.iter()) {
@@ -2628,9 +2790,22 @@ impl ModelWeights {
             *self.ckpt.lock().expect("ckpt") = ckpt;
             return Tensor::zeros(1, DType::F32, &self.device);
         }
+        let mut pending: Option<crate::models::hyper::PendingWrite> = None;
+        let mut stock_span_t0: Option<std::time::Instant> = None;
+        let stock_span_bounds = if looping.is_none() {
+            self.looped.as_ref().map(|lp| (lp.unroll.start, lp.unroll.end))
+        } else {
+            None
+        };
         for (i, layer) in self.layers.iter().enumerate() {
+            if let Some((span_start, _)) = stock_span_bounds {
+                if i == span_start {
+                    stock_span_t0 = Some(std::time::Instant::now());
+                }
+            }
             if let Some(lp) = looping {
                 if i == lp.unroll.start {
+                    x = crate::models::hyper::flush_pending(x, pending.take())?;
                     x = self.run_span(lp, x, &rows, &mut step)?;
                 }
                 if (lp.unroll.start..lp.unroll.end).contains(&i) {
@@ -2643,13 +2818,20 @@ impl ModelWeights {
                 (b_sz * seq_len) as u64,
             );
             if let Some(ref mapper) = self.mapper {
-                x = mapper.map(x, i)?;
+                if mapper
+                    .device_for(i, false)
+                    .is_some_and(|dev| !dev.same_device(x.device()))
+                {
+                    x = crate::models::hyper::flush_pending(x, pending.take())?;
+                    x = mapper.map(x, i)?;
+                }
             }
             // DFlash 2 taps the pre-attention Hyper-Connection block input of layer `l + 1`
             // (`target_layer_ids = [19, 23, 27, 31, 35]` -> layers 20, 24, 28, 32, 36).
             let want_u = !capture_layers.is_empty() && i > 0 && capture_layers.contains(&(i - 1));
             step.capture_attn_in = if want_u { Some(None) } else { None };
             if let Some(Ckpt::Forward { inputs, .. }) = ckpt.as_mut() {
+                x = crate::models::hyper::flush_pending(x, pending.take())?;
                 inputs.push(x.detach());
             }
             let tapping = self.taps.lock().expect("taps").is_some();
@@ -2659,7 +2841,9 @@ impl ModelWeights {
                 let is_attn = matches!(layer.mix, LayerImpl::FullAttention(_));
                 let has_ng = layer.ngram.is_some();
                 let t0 = std::time::Instant::now();
-                x = layer.forward(i, x, &mut step)?;
+                let (next_x, next_pending) = layer.forward(i, x, pending, &mut step)?;
+                x = next_x;
+                pending = next_pending;
                 let _ = x.device().synchronize();
                 let dt = t0.elapsed().as_nanos();
                 if has_ng {
@@ -2671,7 +2855,9 @@ impl ModelWeights {
                 }
                 let _ = &mut t_moe;
             } else {
-                x = layer.forward(i, x, &mut step)?;
+                let (next_x, next_pending) = layer.forward(i, x, pending, &mut step)?;
+                x = next_x;
+                pending = next_pending;
             }
             if want_u {
                 if let Some(Some(tapped)) = step.capture_attn_in.take() {
@@ -2683,7 +2869,10 @@ impl ModelWeights {
                     }
                 }
             }
-            trace("layer", i, &x)?;
+            if ckpt.is_some() || tapping || tracing::enabled!(tracing::Level::TRACE) {
+                x = crate::models::hyper::flush_pending(x, pending.take())?;
+                trace("layer", i, &x)?;
+            }
             if ckpt.is_some() {
                 x = x.detach();
             }
@@ -2703,6 +2892,26 @@ impl ModelWeights {
                 x = (&x + probe.as_tensor())?;
                 taps.layers.push((x.clone(), probe));
             }
+            if let Some((_, span_end)) = stock_span_bounds {
+                if i + 1 == span_end {
+                    if let Some(t0) = stock_span_t0.take() {
+                        recurrence::LAP_METRICS.record_laps(1);
+                        recurrence::record_step_trace(recurrence::StepLapTrace {
+                            passes_requested: 1,
+                            passes_executed: 1,
+                            halted_early: false,
+                            halt_threshold: None,
+                            trained_passes: self.looped.as_ref().map(|l| l.mixer.trained_passes()),
+                            laps: vec![recurrence::LapStat {
+                                pass: 0,
+                                delta_rms: None,
+                                cosine_sim: None,
+                                duration_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                            }],
+                        });
+                    }
+                }
+            }
             // Metal recycles pooled buffers without a completion check; drain large prefill
             // chunks (`seq_len >= 64`) while keeping small speculative verification blocks
             // (`seq_len = 2..16`) pipelined without 40 host sync bubbles.
@@ -2712,7 +2921,15 @@ impl ModelWeights {
         }
 
         let mut x = x.to_device(&self.device)?;
-        self.observe(input_ids, &x, seqlen_offsets, &context_lens)?;
+        let mut pending = match pending {
+            Some(p) if !p.y.device().same_device(&self.device) => Some(
+                crate::models::hyper::PendingWrite {
+                    y: p.y.to_device(&self.device)?,
+                    gate: p.gate.to_device(&self.device)?,
+                },
+            ),
+            other => other,
+        };
         let t_head0 = if prof {
             let _ = self.device.synchronize();
             Some(std::time::Instant::now())
@@ -2721,6 +2938,7 @@ impl ModelWeights {
         };
         let t_qprof_head = zen7_prof::begin(qprof, &self.device)?;
         if let Some(Ckpt::Forward { last, .. }) = ckpt.as_mut() {
+            x = crate::models::hyper::flush_pending(x, pending.take())?;
             let v = hanzo_ml::Var::from_tensor(&x)?;
             x = v.as_tensor().clone();
             *last = Some(v);
@@ -2728,7 +2946,14 @@ impl ModelWeights {
         if ckpt.is_some() {
             *self.ckpt.lock().expect("ckpt") = ckpt.take();
         }
-        let h = self.head.mix(&self.head.norm(&x)?)?;
+        let (h, x_final) = if x.track_op() {
+            let x_flushed = crate::models::hyper::flush_pending(x, pending)?;
+            let h = self.head.mix(&self.head.norm(&x_flushed)?)?;
+            (h, x_flushed)
+        } else {
+            self.head.mix_from_x_deferred(x, pending)?
+        };
+        self.observe(input_ids, &x_final, seqlen_offsets, &context_lens)?;
         if !capture_layers.is_empty() {
             let last_layer = self.layers.len().saturating_sub(1);
             for (slot_idx, &lid) in capture_layers.iter().enumerate() {
@@ -2824,6 +3049,9 @@ impl crate::speculative::SpeculativeTargetMixin for ModelWeights {
 impl crate::pipeline::NormalModel for ModelWeights {
     fn recurrence(&self) -> Option<Limits> {
         self.looped.as_ref().map(|l| l.limits)
+    }
+    fn recurrence_trained_passes(&self) -> Option<usize> {
+        self.looped.as_ref().map(|l| l.mixer.trained_passes())
     }
     fn forward(
         &self,
@@ -2941,6 +3169,10 @@ impl crate::pipeline::NormalModel for ModelWeights {
         self.active_recurrent_slot()
     }
     #[cfg(feature = "cuda")]
+    fn effective_decode_passes(&self, passes: &[usize]) -> usize {
+        self.effective_decode_passes(passes)
+    }
+    #[cfg(feature = "cuda")]
     fn compute_decode_ngram_embed(
         &self,
         prior: &[Vec<u32>],
@@ -2960,20 +3192,25 @@ impl crate::pipeline::NormalModel for ModelWeights {
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         if let Some(embed) = ngram_embed {
-            self.forward_decode_graph(
+            self.forward_decode_graph_with_passes(
                 input_ids,
                 embed,
                 ctx.seqlen_offsets(),
                 ctx.context_lens_vec(),
                 ctx.paged_metadata(),
+                ctx.passes(),
             )
         } else {
-            self.forward(
+            self.forward_with_batch_memory_and_adapters(
                 input_ids,
                 ctx.prior(),
                 ctx.seqlen_offsets(),
                 ctx.context_lens_vec(),
                 ctx.paged_metadata(),
+                ctx.memory_scopes(),
+                ctx.memory_snapshots(),
+                ctx.passes(),
+                ctx.adapter_skus(),
             )
         }
     }
@@ -4732,11 +4969,19 @@ pub(crate) mod tests {
         assert!(m1.recurrence_limits().is_none());
         assert!(m1.can_use_decode_graph(&[1]));
 
-        // Attach 3 passes onto GGUF model.
+        // Attach 3 passes onto GGUF model (and verify 10 passes is rejected).
+        let mut m10 = model(&bytes)?;
+        assert!(m10
+            .attach_loop_from_dir_with_limits(dir.path(), Limits { default: 1, max: 10 })
+            .is_err());
+
         let mut m = model(&bytes)?;
         assert!(m.attach_loop_from_dir_with_limits(dir.path(), Limits { default: 1, max: 3 })?);
         assert_eq!(m.recurrence_limits(), Some(Limits { default: 1, max: 3 }));
-        assert!(!m.can_use_decode_graph(&[1]));
+        assert_eq!(m.recurrence_trained_passes(), Some(3));
+        assert!(m.can_use_decode_graph(&[1]));
+        assert_eq!(m.effective_decode_passes(&[]), 1);
+        assert_eq!(m.effective_decode_passes(&[3]), 3);
         // 3 passes over 1 attention layer in core (layer 3) -> 3 main KV + 3 QSA index = 6 paged entries.
         let meta = m.paged_meta().expect("looped GGUF expands paged_meta");
         assert_eq!(
@@ -4812,6 +5057,52 @@ pub(crate) mod tests {
             .unwrap()
             .to_string();
         assert!(err.contains("non-finite"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn gguf_loop_attach_from_explicit_file_preserves_single_slot_cache() -> Result<()> {
+        let bytes = gguf(79)?;
+        let stock_m = model(&bytes)?;
+        stock_m.reset_single_slot_cache()?;
+        let stock = passes_logits(&stock_m, &LOOP_TOKS, &[7], &[])?;
+
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let mut lc = loop_fixture::cfg(3, (2, 4), &[3]);
+        lc.pass_bias_shape = vec![2, 2, EXPERTS];
+        let shape = LoopShape {
+            streams: STREAMS,
+            hidden: HIDDEN,
+            layers: 4,
+            experts: EXPERTS,
+        };
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({ "zen7_loop": lc }).to_string(),
+        )
+        .map_err(hanzo_ml::Error::msg)?;
+        let clean_weights = loop_fixture::file(&lc, &shape, false);
+        let custom_path = dir.path().join("explicit_loop_weights.safetensors");
+        std::fs::write(&custom_path, &clean_weights).map_err(hanzo_ml::Error::msg)?;
+
+        // Simulate `load_zen7_gguf_for_compile`: initialize single-slot cache BEFORE attaching loop.
+        let mut m = model(&bytes)?;
+        m.reset_single_slot_cache()?;
+        assert!(m.attach_loop_from_file(&custom_path, Limits { default: 1, max: 3 })?);
+        assert_eq!(m.loop_span(), Some((2, 4)));
+        assert_eq!(m.loop_limits(), Some(Limits { default: 1, max: 3 }));
+        assert_eq!(m.loop_sha256().map(str::len), Some(64));
+
+        // Forward immediately WITHOUT another reset_single_slot_cache(): single slot was preserved!
+        let p1 = passes_logits(&m, &LOOP_TOKS, &[7], &[1])?;
+        assert_eq!(p1, stock);
+
+        m.reset_single_slot_cache()?;
+        let p2 = passes_logits(&m, &LOOP_TOKS, &[7], &[2])?;
+        m.reset_single_slot_cache()?;
+        let p3 = passes_logits(&m, &LOOP_TOKS, &[7], &[3])?;
+        assert!(worst(&p2, &p1) > 1e-4, "explicit file T=2 must diverge from T=1");
+        assert!(worst(&p3, &p2) > 1e-4, "explicit file T=3 must diverge from T=2");
         Ok(())
     }
 
@@ -5632,7 +5923,8 @@ pub(crate) mod tests {
                     adapters: &[],
                     deltas: &[],
                 };
-                outs.push(layer.forward(i, xi, &mut step)?);
+                let (xi_out, pend) = layer.forward(i, xi, None, &mut step)?;
+                outs.push(crate::models::hyper::flush_pending(xi_out, pend)?);
                 at += len;
             }
             x = Tensor::cat(&outs, 1)?;

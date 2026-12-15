@@ -26,6 +26,8 @@ impl RouteInfo {
 
 pub const CHAT_COMPLETIONS_ROUTE: RouteInfo =
     RouteInfo::new("/v1/chat/completions", "POST", RouteKind::OpenAi);
+pub const AI_CHAT_COMPLETIONS_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/ai/chat/completions", "POST", RouteKind::Hanzo);
 pub const ANTHROPIC_MESSAGES_ROUTE: RouteInfo =
     RouteInfo::new("/v1/messages", "POST", RouteKind::Anthropic);
 pub const ANTHROPIC_COUNT_TOKENS_ROUTE: RouteInfo =
@@ -34,6 +36,7 @@ pub const COMPLETIONS_ROUTE: RouteInfo =
     RouteInfo::new("/v1/completions", "POST", RouteKind::OpenAi);
 pub const EMBEDDINGS_ROUTE: RouteInfo = RouteInfo::new("/v1/embeddings", "POST", RouteKind::OpenAi);
 pub const MODELS_ROUTE: RouteInfo = RouteInfo::new("/v1/models", "GET", RouteKind::OpenAi);
+pub const AI_MODELS_ROUTE: RouteInfo = RouteInfo::new("/v1/ai/models", "GET", RouteKind::Hanzo);
 pub const UNLOAD_MODEL_ROUTE: RouteInfo =
     RouteInfo::new("/v1/models/unload", "POST", RouteKind::Hanzo);
 pub const RELOAD_MODEL_ROUTE: RouteInfo =
@@ -144,6 +147,7 @@ pub const API_ROUTES: &[RouteInfo] = &[
     METRICS_ROUTE,
     CACHE_ROUTE,
     MODELS_ROUTE,
+    AI_MODELS_ROUTE,
     UNLOAD_MODEL_ROUTE,
     RELOAD_MODEL_ROUTE,
     MODEL_STATUS_ROUTE,
@@ -156,6 +160,7 @@ pub const API_ROUTES: &[RouteInfo] = &[
     MEMORY_BANKS_UNMOUNT_ROUTE,
     MEMORY_BANKS_ROLLBACK_ROUTE,
     CHAT_COMPLETIONS_ROUTE,
+    AI_CHAT_COMPLETIONS_ROUTE,
     RESPONSES_ROUTE,
     RESPONSE_ROUTE,
     CANCEL_RESPONSE_ROUTE,
@@ -245,6 +250,8 @@ mod tests {
         assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(paths.iter().all(|path| path.starts_with("/v1/")));
         for path in [
+            "/v1/ai/chat/completions",
+            "/v1/ai/models",
             "/v1/chat/completions",
             "/v1/completions",
             "/v1/messages",

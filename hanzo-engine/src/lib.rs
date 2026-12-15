@@ -93,6 +93,8 @@ pub use toml_selector::{get_toml_selected_model_device_map_params, get_toml_sele
 mod amoe;
 pub mod attention;
 pub use attention::{EarlyBudget, LearnedProjection, LsaConfig, LsaSessionCache, RotaryLayout};
+pub mod bench_stats;
+pub mod cluster;
 mod diagnostics;
 pub mod diffusion_models;
 pub mod distributed;
@@ -105,6 +107,7 @@ pub mod matformer;
 pub mod memory;
 mod mla;
 mod models;
+pub mod network;
 pub mod zen;
 /// Load a llama-family base model into a `hanzo_train::BaseModel` from an engine-loaded
 /// `Llama`, for engine-backed LoRA training.
@@ -203,6 +206,9 @@ pub fn load_zen7_safetensors_for_compile(
     model.reset_single_slot_cache()?;
     Ok((model, num_experts))
 }
+
+/// Preferred Zen 7 alias for [`load_zen6_gguf_for_compile`].
+pub use load_zen6_gguf_for_compile as load_zen7_gguf_for_compile;
 mod paged_attention;
 mod perf_flags;
 mod pipeline;

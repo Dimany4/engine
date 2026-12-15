@@ -648,8 +648,11 @@ impl Layout {
     }
 
     /// Rows `[heads, n, dim]` of the tokens in blocks `block`, at offsets `offset`: one
-    /// `index_select` over the cache viewed as rows of its longest contiguous run. For an
-    /// `F8E4M3` cache, dequantizes via `f32` with `scale` and rounds to `target_dtype`.
+    /// `index_select` over the cache viewed as rows of its longest contiguous run.
+    /// Falls back to 64-bit safe block-first indexing when total flat rows exceed `u32::MAX`
+    /// (e.g. >8.38M tokens in a 10M-context paged Value cache) so long-horizon generation never
+    /// fails with u32 overflow. For an `F8E4M3` cache, dequantizes via `f32` with `scale` and
+    /// rounds to `target_dtype`.
     fn rows(
         self,
         cache: &Tensor,
@@ -660,24 +663,65 @@ impl Layout {
     ) -> Result<Tensor> {
         let (heads, dim, run, per_block, starts) = self.runs(cache)?;
         let runs = cache.elem_count() / run;
-        if runs > u32::MAX as usize {
-            hanzo_ml::bail!("QSA: a paged cache of {runs} rows is past u32 indexing");
-        }
-        let (n, dev) = (block.dim(0)?, cache.device());
-        let m = starts.len();
-        let base = block
-            .broadcast_mul(&Tensor::new(&[per_block as u32], dev)?)?
-            .add(offset)?;
-        let idx = base
-            .unsqueeze(1)?
-            .broadcast_add(&Tensor::from_vec(starts, (1, m), dev)?)?
-            .flatten_all()?;
-        let mut out = cache
-            .reshape((runs, run))?
-            .index_select(&idx, 0)?
-            .reshape((n, heads, dim))?
-            .transpose(0, 1)?
-            .contiguous()?;
+        let mut out = if runs > u32::MAX as usize {
+            // 64-bit safe block-first gather: select the referenced blocks `[n, ...]` (block count
+            // is well within u32::MAX even at 10M+ tokens), then pick each token's offset within
+            // its block.
+            let n = block.dim(0)?;
+            let gathered_blocks = cache.index_select(block, 0)?;
+            let offsets = offset.to_vec1::<u32>()?;
+            let mut per_token = Vec::with_capacity(n);
+            match self {
+                Self::Key => {
+                    // gathered_blocks: [n, heads, chunks, size, x]
+                    for (i, &o) in offsets.iter().enumerate() {
+                        let tok = gathered_blocks
+                            .narrow(0, i, 1)?
+                            .narrow(3, o as usize, 1)?
+                            .squeeze(3)?
+                            .reshape((1, heads, dim))?;
+                        per_token.push(tok);
+                    }
+                }
+                Self::Value => {
+                    // gathered_blocks: [n, heads, dim, size]
+                    for (i, &o) in offsets.iter().enumerate() {
+                        let tok = gathered_blocks
+                            .narrow(0, i, 1)?
+                            .narrow(3, o as usize, 1)?
+                            .squeeze(3)?;
+                        per_token.push(tok);
+                    }
+                }
+                Self::Hnd => {
+                    // gathered_blocks: [n, heads, size, dim]
+                    for (i, &o) in offsets.iter().enumerate() {
+                        let tok = gathered_blocks
+                            .narrow(0, i, 1)?
+                            .narrow(2, o as usize, 1)?
+                            .squeeze(2)?;
+                        per_token.push(tok);
+                    }
+                }
+            }
+            Tensor::cat(&per_token, 0)?.transpose(0, 1)?.contiguous()?
+        } else {
+            let (n, dev) = (block.dim(0)?, cache.device());
+            let m = starts.len();
+            let base = block
+                .broadcast_mul(&Tensor::new(&[per_block as u32], dev)?)?
+                .add(offset)?;
+            let idx = base
+                .unsqueeze(1)?
+                .broadcast_add(&Tensor::from_vec(starts, (1, m), dev)?)?
+                .flatten_all()?;
+            cache
+                .reshape((runs, run))?
+                .index_select(&idx, 0)?
+                .reshape((n, heads, dim))?
+                .transpose(0, 1)?
+                .contiguous()?
+        };
         if cache.dtype() == DType::F8E4M3 {
             out = out.to_dtype(DType::F32)?;
             if let Some(scale) = scale {

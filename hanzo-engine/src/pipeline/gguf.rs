@@ -230,9 +230,9 @@ impl Model {
 /// post-budget sparse steps eagerly). Deepseek2's paged materialized-MLA path is
 /// stable. Deepseek4 stays excluded because graph capture currently regresses its
 /// kernel-bound decode. Llama has a separate runtime-specific support test.
-/// `Model::Zen6` is opt-in gated behind `ENGINE_ZEN6_CUDA_GRAPHS=1` (`zen6_enabled`)
-/// with staged PLE n-gram `Var`, QSA boundary guard, recurrent-slot keying, and FP8
-/// KV warmup deferral.
+/// `Model::Zen6` is default-on for CUDA decode graphs (`ENGINE_ZEN6_CUDA_GRAPHS=0` opts out)
+/// with staged PLE n-gram `Var`, QSA boundary guard, recurrent-slot and recurrence-pass keying,
+/// and FP8 KV warmup deferral.
 #[allow(dead_code)]
 fn gguf_graph_eligible_variant_with_zen6(name: &str, zen6_enabled: bool) -> bool {
     matches!(name, "Qwen" | "Qwen3" | "Qwen3MoE" | "Qwen35" | "Deepseek2")
@@ -241,16 +241,17 @@ fn gguf_graph_eligible_variant_with_zen6(name: &str, zen6_enabled: bool) -> bool
 
 #[allow(dead_code)]
 fn gguf_graph_eligible_variant(name: &str) -> bool {
-    gguf_graph_eligible_variant_with_zen6(name, false)
+    gguf_graph_eligible_variant_with_zen6(name, true)
 }
 
 #[cfg(test)]
 mod gguf_decode_graph_eligibility_tests {
     use super::{gguf_graph_eligible_variant, gguf_graph_eligible_variant_with_zen6};
     #[test]
-    fn zen6_gguf_is_not_decode_graph_eligible() {
-        assert!(!gguf_graph_eligible_variant("Zen6"));
+    fn zen6_gguf_decode_graph_eligibility_default_on_with_opt_out() {
+        assert!(gguf_graph_eligible_variant("Zen6"));
         assert!(gguf_graph_eligible_variant_with_zen6("Zen6", true));
+        assert!(!gguf_graph_eligible_variant_with_zen6("Zen6", false));
         assert!(gguf_graph_eligible_variant("Qwen35"));
         assert!(gguf_graph_eligible_variant("Qwen3"));
         assert!(!gguf_graph_eligible_variant("Qwen3Next"));
@@ -505,6 +506,9 @@ struct VulkanDecodeGraphEntry {
 struct CudaDecodeGraphState {
     entries: Vec<CudaDecodeGraphEntry>,
     disabled: bool,
+    /// Multi-pass counts (`> 1`) whose CUDA graph capture failed once; skipped on subsequent
+    /// decode steps without retrying capture or disturbing valid 1-pass graph entries.
+    failed_multi_passes: std::collections::BTreeSet<usize>,
     captures: u64,
     replays: u64,
     evictions: u64,
@@ -1600,6 +1604,7 @@ impl GGUFPipeline {
     /// (rebound) paged metadata. Mirrors the eager dispatch in `forward_inputs`
     /// exactly so the captured forward is identical to what the eager path runs.
     /// Device-agnostic: the captured kernels are the same for CUDA and ROCm.
+    #[allow(clippy::too_many_arguments)]
     fn run_decode_forward(
         &self,
         input_ids: &Tensor,
@@ -1607,6 +1612,7 @@ impl GGUFPipeline {
         seqlen_offsets: &[usize],
         context_lens: Vec<(usize, usize)>,
         paged_attn_meta: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        passes: &[usize],
     ) -> Result<Tensor, hanzo_ml::Error> {
         match self.model {
             Model::Llama(ref model) => {
@@ -1632,12 +1638,13 @@ impl GGUFPipeline {
                 let ngram_embed = ngram_embed.ok_or_else(|| {
                     hanzo_ml::Error::msg("decode graph: missing precomputed Zen6 n-gram embed")
                 })?;
-                model.forward_decode_graph(
+                model.forward_decode_graph_with_passes(
                     input_ids,
                     ngram_embed,
                     seqlen_offsets,
                     context_lens,
                     paged_attn_meta,
+                    passes,
                 )
             }
             Model::Deepseek2(ref model) => {
@@ -1678,6 +1685,7 @@ impl GGUFPipeline {
         metadata: &PagedAttentionInputMetadata,
         pinned_snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
         memory_scope: &crate::memory::RequestMemoryScope,
+        passes: &[usize],
     ) -> Result<Option<Tensor>, hanzo_ml::Error> {
         if !cuda_decode_graphs_enabled() || !self.model_supports_decode_graph() {
             return Ok(None);
@@ -1732,15 +1740,20 @@ impl GGUFPipeline {
             }
         }
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
+        let effective_passes = match self.model {
+            Model::Zen6(ref model) => model.effective_decode_passes(passes),
+            _ => 1,
+        };
         let key = CudaDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
-            .with_overlay_rev(overlay_rev);
+            .with_overlay_rev(overlay_rev)
+            .with_passes(effective_passes);
 
         let mut state = self
             .cuda_decode_graph
             .lock()
             .expect("CUDA graph mutex poisoned");
-        if state.disabled {
+        if state.disabled || (effective_passes > 1 && state.failed_multi_passes.contains(&effective_passes)) {
             return Ok(None);
         }
 
@@ -1800,20 +1813,26 @@ impl GGUFPipeline {
             seqlen_offsets,
             context_lens.to_vec(),
             Some((kv_cache.to_vec(), metadata)),
+            passes,
         )?;
         input_ids.device().synchronize()?;
 
-        match self.capture_cuda_decode_graph(
-            key,
-            input_ids,
-            ngram_embed.as_ref(),
-            &warmup_logits,
-            seqlen_offsets,
-            context_lens,
-            kv_cache,
-            metadata,
-            block_size,
-        ) {
+        let capture_res = {
+            let _no_obs = crate::recurrence::suppress_observation_for_capture();
+            self.capture_cuda_decode_graph(
+                key,
+                input_ids,
+                ngram_embed.as_ref(),
+                &warmup_logits,
+                seqlen_offsets,
+                context_lens,
+                kv_cache,
+                metadata,
+                block_size,
+                passes,
+            )
+        };
+        match capture_res {
             Ok(entry) => {
                 if state.entries.len() >= CUDA_DECODE_GRAPH_CACHE_CAPACITY {
                     state.entries.remove(0);
@@ -1826,11 +1845,20 @@ impl GGUFPipeline {
                 self.forward_telemetry.record_decode_capture();
             }
             Err(err) => {
-                if !state.disabled {
-                    warn!("CUDA decode graph capture failed; falling back to eager decode: {err}");
+                if effective_passes > 1 {
+                    // Record this pass count as non-capturable so we do not retry failing captures
+                    // on every token, while keeping valid 1-pass graph cache entries intact.
+                    state.failed_multi_passes.insert(effective_passes);
+                    warn!(
+                        "CUDA decode graph capture failed for passes={effective_passes}; caching eager fallback for this pass count and keeping 1-pass graph cache intact: {err}"
+                    );
+                } else {
+                    if !state.disabled {
+                        warn!("CUDA decode graph capture failed; falling back to eager decode: {err}");
+                    }
+                    state.disabled = true;
+                    state.entries.clear();
                 }
-                state.disabled = true;
-                state.entries.clear();
             }
         }
         Ok(Some(warmup_logits))
@@ -1852,6 +1880,7 @@ impl GGUFPipeline {
         kv_cache: &[(Tensor, Tensor)],
         metadata: &PagedAttentionInputMetadata,
         block_size: usize,
+        passes: &[usize],
     ) -> Result<CudaDecodeGraphEntry, hanzo_ml::Error> {
         let input_ids_var = Var::from_tensor(input_ids)?;
         let ngram_embed_var = ngram_embed.map(Var::from_tensor).transpose()?;
@@ -1868,6 +1897,7 @@ impl GGUFPipeline {
                     seqlen_offsets,
                     context_lens.to_vec(),
                     Some((kv_cache.to_vec(), &rebound_metadata)),
+                    passes,
                 )
             })?;
 
@@ -2288,6 +2318,7 @@ impl GGUFPipeline {
             seqlen_offsets,
             context_lens.to_vec(),
             Some((kv_cache.to_vec(), metadata)),
+            &[],
         )?;
         input_ids.device().synchronize()?;
 
@@ -2364,6 +2395,7 @@ impl GGUFPipeline {
             seqlen_offsets,
             context_lens.to_vec(),
             Some((kv_cache.to_vec(), &rebound_metadata)),
+            &[],
         ) {
             Ok(logits) => logits,
             Err(err) => {
@@ -2930,6 +2962,7 @@ impl Pipeline for GGUFPipeline {
                     meta,
                     graph_pinned_snapshot,
                     graph_memory_scope,
+                    &passes,
                 ) {
                     Ok(Some(logits)) => {
                         return if return_raw_logits {
@@ -3145,6 +3178,13 @@ impl Pipeline for GGUFPipeline {
     fn recurrence(&self) -> Option<crate::recurrence::Limits> {
         match self.model {
             Model::Zen6(ref model) => model.recurrence_limits(),
+            _ => None,
+        }
+    }
+
+    fn recurrence_trained_passes(&self) -> Option<usize> {
+        match self.model {
+            Model::Zen6(ref model) => model.recurrence_trained_passes(),
             _ => None,
         }
     }

@@ -91,6 +91,31 @@ impl Norm {
     }
 }
 
+/// Deferred residual write-back (`x + gate * y`), fused into the next Hyper-Connection's
+/// `hc_ndn_afq` launch on Metal decode so 79 of 80 `hc_combine` launches disappear.
+pub(crate) struct PendingWrite {
+    pub(crate) y: Tensor,
+    pub(crate) gate: Tensor,
+}
+
+/// Materialize an optional deferred residual write-back into `x`.
+pub(crate) fn flush_pending(x: Tensor, pending: Option<PendingWrite>) -> Result<Tensor> {
+    let Some(p) = pending else {
+        return Ok(x);
+    };
+    if let Some(out) = hanzo_ml::zen6::try_hyper_combine_gated(&x, &p.y, &p.gate)? {
+        return Ok(out);
+    }
+    let y = p
+        .y
+        .to_dtype(DType::F32)?
+        .unsqueeze(2)?
+        .broadcast_mul(&p.gate.to_dtype(DType::F32)?.unsqueeze(3)?)?;
+    x.to_dtype(DType::F32)?
+        .broadcast_add(&y)?
+        .to_dtype(x.dtype())
+}
+
 /// Reads the streams into one block input.
 pub(crate) struct Mixer {
     pub(crate) norm: Norm,
@@ -175,6 +200,34 @@ impl Mixer {
         let (b, s, n, h) = xn.dims4()?;
         let g = self.up.forward(&silu(r, n)?)?;
         mean(xn, &g.reshape((b, s, n, h))?)
+    }
+
+    /// The block input `[b, s, h]` and materialized streams `[b, s, n, h]` from `(x, pending)`.
+    pub(crate) fn mix_from_x_deferred(
+        &self,
+        x: Tensor,
+        pending: Option<PendingWrite>,
+    ) -> Result<(Tensor, Tensor)> {
+        #[cfg(feature = "metal")]
+        if x.device().is_metal() && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16) {
+            if let (Some(down), Some(up)) = (self.down.afq_inner(), self.up.afq_inner()) {
+                let pend_ref = pending.as_ref().map(|p| (&p.y, &p.gate));
+                if let Some((u, _, updated_x)) = hanzo_quant::metal_hc_fused_decode_afq(
+                    &x,
+                    &self.norm.weight,
+                    self.norm.eps,
+                    &down,
+                    &up,
+                    false,
+                    pend_ref,
+                )? {
+                    return Ok((u, updated_x.unwrap_or(x)));
+                }
+            }
+        }
+        let x = flush_pending(x, pending)?;
+        let xn = self.norm(&x)?;
+        Ok((self.mix(&xn)?, x))
     }
 
     /// The block input `[b, s, h]` from the normed streams.
@@ -335,12 +388,78 @@ impl Branch {
 
     /// The block input `[b, s, h]` alone, for a caller that writes nothing back.
     pub(crate) fn input(&self, x: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "metal")]
+        if x.device().is_metal()
+            && self.inject.is_none()
+            && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            if let (Some(down), Some(up)) =
+                (self.mixer.down.afq_inner(), self.mixer.up.afq_inner())
+            {
+                if let Some((u, _, _)) = hanzo_quant::metal_hc_fused_decode_afq(
+                    x,
+                    &self.mixer.norm.weight,
+                    self.mixer.norm.eps,
+                    &down,
+                    &up,
+                    true,
+                    None,
+                )? {
+                    return Ok(u);
+                }
+            }
+        }
         let xn = self.mixer.norm(x)?;
         if self.inject.is_some() {
             self.mixer.mix(&xn)
         } else {
             Ok(self.mix_and_inject(&xn)?.0)
         }
+    }
+
+    /// Like [`Branch::apply`], but folds an incoming [`PendingWrite`] into this branch's
+    /// fused norm+down kernel and returns this branch's own write-back as a [`PendingWrite`]
+    /// on Metal decode — eliminating `hc_combine` launches between consecutive branches.
+    pub(crate) fn apply_deferred(
+        &self,
+        x: Tensor,
+        pending: Option<PendingWrite>,
+        f: impl FnOnce(&Tensor) -> Result<Tensor>,
+    ) -> Result<(Tensor, Option<PendingWrite>)> {
+        #[cfg(feature = "metal")]
+        if x.device().is_metal()
+            && self.inject.is_none()
+            && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            if let (Some(down), Some(up)) =
+                (self.mixer.down.afq_inner(), self.mixer.up.afq_inner())
+            {
+                let pend_ref = pending.as_ref().map(|p| (&p.y, &p.gate));
+                if let Some((u, Some(inj_gate), updated_x)) =
+                    hanzo_quant::metal_hc_fused_decode_afq(
+                        &x,
+                        &self.mixer.norm.weight,
+                        self.mixer.norm.eps,
+                        &down,
+                        &up,
+                        true,
+                        pend_ref,
+                    )?
+                {
+                    let x_cur = updated_x.unwrap_or(x);
+                    let y = f(&u)?;
+                    return Ok((
+                        x_cur,
+                        Some(PendingWrite {
+                            y,
+                            gate: inj_gate,
+                        }),
+                    ));
+                }
+            }
+        }
+        let x = flush_pending(x, pending)?;
+        Ok((self.apply(&x, f)?, None))
     }
 
     /// `x_s + 2σ((W_inj vec(xn))_s / n) · f(u)` over `[b, s, n, h]`, where `f` maps the block
@@ -350,6 +469,34 @@ impl Branch {
         x: &Tensor,
         f: impl FnOnce(&Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
+        #[cfg(feature = "metal")]
+        if x.device().is_metal()
+            && self.inject.is_none()
+            && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            if let (Some(down), Some(up)) =
+                (self.mixer.down.afq_inner(), self.mixer.up.afq_inner())
+            {
+                if let Some((u, Some(inj_gate), _)) = hanzo_quant::metal_hc_fused_decode_afq(
+                    x,
+                    &self.mixer.norm.weight,
+                    self.mixer.norm.eps,
+                    &down,
+                    &up,
+                    true,
+                    None,
+                )? {
+                    let y = f(&u)?;
+                    return flush_pending(
+                        x.clone(),
+                        Some(PendingWrite {
+                            y,
+                            gate: inj_gate,
+                        }),
+                    );
+                }
+            }
+        }
         if self.inject.is_none() && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16) {
             let xn = self.mixer.norm(x)?;
             let (b, s, n, h) = xn.dims4()?;

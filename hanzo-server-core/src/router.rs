@@ -31,7 +31,8 @@ use crate::{
     responses::{cancel_response, create_response, delete_response, get_response},
     route::{classify_handler, route_handler},
     route_registry::{
-        AGENT_APPROVAL_ROUTE, ANIMATE_ROUTE, ANTHROPIC_COUNT_TOKENS_ROUTE,
+        AGENT_APPROVAL_ROUTE, AI_CHAT_COMPLETIONS_ROUTE, AI_MODELS_ROUTE, ANIMATE_ROUTE,
+        ANTHROPIC_COUNT_TOKENS_ROUTE,
         ANTHROPIC_MESSAGES_ROUTE, AUDIO_TRANSCRIPTION_ROUTE, CACHE_ROUTE, CANCEL_RESPONSE_ROUTE,
         CHAT_COMPLETIONS_ROUTE, COMPLETIONS_ROUTE, EMBEDDINGS_ROUTE, FILES_ROUTE,
         FILE_CONTENT_ROUTE, FILE_ROUTE, HEALTH_ROUTE, IMAGE_GENERATION_ROUTE, LIPSYNC_ROUTE,
@@ -340,6 +341,7 @@ fn init_router(
     // all (a path registered twice panics axum).
     let router = Router::new()
         .route(CHAT_COMPLETIONS_ROUTE.path, post(chatcompletions))
+        .route(AI_CHAT_COMPLETIONS_ROUTE.path, post(chatcompletions))
         .route(
             ANTHROPIC_MESSAGES_ROUTE.path,
             post(crate::anthropic::messages),
@@ -351,6 +353,7 @@ fn init_router(
         .route(COMPLETIONS_ROUTE.path, post(completions))
         .route(EMBEDDINGS_ROUTE.path, post(embeddings))
         .route(MODELS_ROUTE.path, get(models))
+        .route(AI_MODELS_ROUTE.path, get(models))
         .route(UNLOAD_MODEL_ROUTE.path, post(unload_model))
         .route(RELOAD_MODEL_ROUTE.path, post(reload_model))
         .route(MODEL_STATUS_ROUTE.path, post(get_model_status))

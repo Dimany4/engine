@@ -1635,3 +1635,16 @@ one source shard on disk at a time). The layout is the ModelOpt one the loader a
   agreement with another ModelOpt checkpoint). Source shards are never needed together.
 - Tests: `cargo test -p hanzo-quant --lib -- modelopt::block modelopt::tests` (block math, a mini
   MoE through convert, index, `NVFP4Layer::experts` and back).
+
+## Evidence receipt: `hanzo.verification-receipt/1` (`hanzo-receipt/`)
+
+- **One contract, owned here.** `hanzo-receipt` defines, emits and reads the receipt; `hanzoai/cli`
+  (`src/commands/receipt.rs`) and hanzo-inc/app (`desktop/src/lib/open-science-evidence.ts`) carry readers
+  pinned to `hanzo-receipt/fixtures/manifest.json` by its sha256. The rules are the crate doc comment.
+- **Fixtures are produced by the emitter.** `cargo run -p hanzo-receipt --example write_corpus` rewrites
+  `fixtures/` and prints the manifest digest; the test fails if the committed bytes differ. A changed
+  fixture means a new manifest digest, bumped in the CLI and App in the same sweep.
+- **The legacy `hanzo.open_science.receipt.v1` is read, never written.** It maps ms to us, absent to null,
+  and reads as unverified (its digest cannot be checked against its samples).
+- **Not wired yet**: nothing serves `POST /v1/models/verify` from `emit`; the Engine does not yet hash the
+  loaded weights, so a run without that identity must pass `weights: None`.

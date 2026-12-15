@@ -187,6 +187,9 @@ pub struct Usage {
     pub draft_tokens: usize,
     /// Drafted tokens the target model accepted.
     pub draft_accepted: usize,
+    /// Per-lap recurrent loop telemetry when a looped model served this request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loop_telemetry: Option<crate::recurrence::LoopTelemetry>,
 }
 
 generate_repr!(Usage);

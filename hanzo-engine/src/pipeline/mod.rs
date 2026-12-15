@@ -1046,18 +1046,37 @@ impl ForwardInputsResult {
 pub(crate) struct FileListCache {
     files: Vec<String>,
 }
+/// Decide whether `passes="auto"` convergence early-halting is allowed for this forward step.
+///
+/// Restricted strictly to single-sequence, single-chunk prompt forwards so:
+/// - mixed fixed-pass + Auto batches never shorten a fixed-pass sequence, and
+/// - multi-chunk prefill never changes pass depth mid-prompt across chunk boundaries.
+pub(crate) fn should_allow_auto_halt_step(
+    single_chunk: bool,
+    seq_flags: &[(bool, bool)],
+) -> bool {
+    single_chunk && seq_flags.len() == 1 && seq_flags[0].0 && seq_flags[0].1
+}
+
 /// Tell the target what the next forward is: the sequences it runs and, for a hybrid target,
 /// whether it verifies staged drafts, which is when the recurrent layers must keep a trail.
 fn announce_forward<P: Pipeline + ?Sized>(
     pipeline: &P,
     input_seqs: &[&mut Sequence],
     seq_indices: &[usize],
+    single_chunk: bool,
 ) {
     let ids: Vec<usize> = seq_indices
         .iter()
         .map(|&idx| *input_seqs[idx].id())
         .collect();
     pipeline.note_forward_sequences(&ids);
+    let flags: Vec<(bool, bool)> = seq_indices
+        .iter()
+        .map(|&idx| (input_seqs[idx].auto_passes(), input_seqs[idx].is_prompt()))
+        .collect();
+    let allow_auto_halt = should_allow_auto_halt_step(single_chunk, &flags);
+    crate::recurrence::begin_step_observation(allow_auto_halt);
     if pipeline.has_hybrid_cache() {
         let verify_len =
             crate::speculative::staging::staged_batch_width(input_seqs).map(|width| width + 1);
@@ -1113,17 +1132,26 @@ impl AtomicForwardStepTelemetry {
 
 fn finish_forward_step<P: Pipeline + ?Sized>(
     pipeline: &P,
-    input_seqs: &[&mut Sequence],
+    input_seqs: &mut [&mut Sequence],
     seq_indices: &[usize],
 ) {
     let telemetry = pipeline.take_forward_step_telemetry();
+    let loop_trace = crate::recurrence::take_step_trace();
     let lsa_cfg = crate::attention::LsaConfig::global();
     for &idx in seq_indices {
-        let seq = &input_seqs[idx];
+        let seq = &mut input_seqs[idx];
         let lsa_active = lsa_cfg
             .as_ref()
             .is_some_and(|cfg| cfg.active_for_seq_len(seq.get_toks().len()));
         seq.record_forward_step_telemetry(telemetry, lsa_active);
+        if let Some(ref trace) = loop_trace {
+            // Record step telemetry BEFORE updating `seq.passes` so step 0 preserves the original
+            // requested budget (`passes_requested`) even when `passes="auto"` halts early.
+            seq.record_loop_step(trace);
+            if trace.halted_early && seq.auto_passes() {
+                seq.set_passes(trace.passes_executed);
+            }
+        }
     }
 }
 
@@ -1188,6 +1216,11 @@ pub trait Pipeline:
 
     /// The pass counts of a looped model; `None` when it runs once.
     fn recurrence(&self) -> Option<crate::recurrence::Limits> {
+        None
+    }
+
+    /// The trained pass count of a looped checkpoint (e.g. 3); `None` when unlooped.
+    fn recurrence_trained_passes(&self) -> Option<usize> {
         None
     }
 
@@ -1321,7 +1354,7 @@ pub trait Pipeline:
                         }
                     }
 
-                    announce_forward(self, input_seqs, &seq_indices);
+                    announce_forward(self, input_seqs, &seq_indices, len_inputs == 1);
                     let start = Instant::now();
                     let raw_logits = self.forward_inputs(inputs, return_raw_logits)?;
                     let end = Instant::now();
@@ -1770,7 +1803,7 @@ pub trait Pipeline:
                             seq_indices,
                         } = inputs.map_err(hanzo_ml::Error::msg)?;
 
-                        announce_forward(self, input_seqs, &seq_indices);
+                        announce_forward(self, input_seqs, &seq_indices, len_inputs == 1);
                         let start = Instant::now();
                         let raw_logits = self.forward_inputs(inputs, return_raw_logits)?;
                         let end = Instant::now();
@@ -2462,5 +2495,27 @@ mod tests {
         let s_lora =
             super::recurrent_prefix_scope_from_parts("zen6-35b", &lora_meta, Some("tenant-1"));
         assert_ne!(s_base, s_lora);
+    }
+
+    #[test]
+    fn auto_halt_step_is_restricted_to_single_sequence_single_chunk_prompt() {
+        // Single-sequence, single-chunk Auto prompt -> allowed.
+        assert!(super::should_allow_auto_halt_step(true, &[(true, true)]));
+        // Mixed batch [Auto prompt, Fixed-9 prompt] -> disallowed (never shorten fixed-pass peer).
+        assert!(!super::should_allow_auto_halt_step(
+            true,
+            &[(true, true), (false, true)]
+        ));
+        // Two Auto prompts batched together -> disallowed (no cross-sequence convergence reduction).
+        assert!(!super::should_allow_auto_halt_step(
+            true,
+            &[(true, true), (true, true)]
+        ));
+        // Multi-chunk prefill (e.g. hybrid block split) -> disallowed (keep consistent depth across chunks).
+        assert!(!super::should_allow_auto_halt_step(false, &[(true, true)]));
+        // Single-sequence decode step -> disallowed (depth locked after prefill).
+        assert!(!super::should_allow_auto_halt_step(true, &[(true, false)]));
+        // Fixed-pass single-sequence prompt -> disallowed.
+        assert!(!super::should_allow_auto_halt_step(true, &[(false, true)]));
     }
 }

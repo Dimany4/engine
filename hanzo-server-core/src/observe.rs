@@ -39,6 +39,7 @@ const SUPPORTED: &[&str] = &[
     "stream",
     "stream_options",
     "drafter",
+    "passes",
 ];
 
 /// The three names of one token budget, reasoning included.
@@ -491,6 +492,25 @@ pub fn work_metrics(work: &[u64; 4]) -> String {
         ));
     }
     out
+}
+
+/// Prometheus counters for looped-depth lap executions and `passes="auto"` convergence halting.
+pub fn loop_metrics(snap: &[u64; 4]) -> String {
+    format!(
+        "# HELP hanzo:loop_laps_executed_total Total looped span passes executed.\n\
+         # TYPE hanzo:loop_laps_executed_total counter\n\
+         hanzo:loop_laps_executed_total {}\n\
+         # HELP hanzo:loop_auto_requests_total Requests admitted with passes=auto.\n\
+         # TYPE hanzo:loop_auto_requests_total counter\n\
+         hanzo:loop_auto_requests_total {}\n\
+         # HELP hanzo:loop_auto_halted_early_total Forward steps halted early by passes=auto convergence probe.\n\
+         # TYPE hanzo:loop_auto_halted_early_total counter\n\
+         hanzo:loop_auto_halted_early_total {}\n\
+         # HELP hanzo:loop_auto_laps_saved_total Extra span laps skipped by passes=auto early exit.\n\
+         # TYPE hanzo:loop_auto_laps_saved_total counter\n\
+         hanzo:loop_auto_laps_saved_total {}\n",
+        snap[0], snap[1], snap[2], snap[3],
+    )
 }
 
 pub fn metrics(totals: &Totals, previous: &Totals, loads: &[Load]) -> String {
