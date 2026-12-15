@@ -5196,7 +5196,7 @@ mod tests {
         let hits = binding.query_symbols_with_mode(
             "look up an existing buyer by mail address",
             3,
-            RetrievalMode::HybridSemantic,
+            RetrievalMode::Semantic,
         );
         assert!(
             !hits.is_empty(),
@@ -5223,7 +5223,7 @@ mod tests {
             "delete_customer",
         ] {
             let exact_hits =
-                binding.query_symbols_with_mode(exact, 3, RetrievalMode::HybridSemantic);
+                binding.query_symbols_with_mode(exact, 3, RetrievalMode::Semantic);
             assert!(
                 !exact_hits.is_empty(),
                 "exact query '{exact}' must return hit"
@@ -5246,14 +5246,14 @@ mod tests {
             1
         );
 
-        // 4. Env mode toggle cleanly selects A0 (`lexical`) vs A1 (`hybrid`).
+        // 4. Env mode toggle cleanly selects A0 (`lexical`) vs A1 (`semantic`).
         std::env::set_var(crate::semantic_memory::RETRIEVAL_MODE_ENV, "lexical");
-        assert_eq!(RetrievalMode::from_env(), RetrievalMode::LexicalOnly);
+        assert_eq!(RetrievalMode::from_env(), RetrievalMode::Lexical);
         let a0_via_env = binding.query_symbols("fetch shopper profile via inbox", 2);
         assert_eq!(a0_via_env.len(), 2);
 
-        std::env::set_var(crate::semantic_memory::RETRIEVAL_MODE_ENV, "hybrid");
-        assert_eq!(RetrievalMode::from_env(), RetrievalMode::HybridSemantic);
+        std::env::set_var(crate::semantic_memory::RETRIEVAL_MODE_ENV, "semantic");
+        assert_eq!(RetrievalMode::from_env(), RetrievalMode::Semantic);
         let a1_via_env = binding.query_symbols("fetch shopper profile via inbox", 2);
         assert!(
             a1_via_env.iter().any(
@@ -5315,7 +5315,7 @@ mod tests {
         let read_hits = binding.query_symbols_with_mode(
             "find a customer by email",
             4,
-            RetrievalMode::HybridSemantic,
+            RetrievalMode::Semantic,
         );
         assert_eq!(read_hits[0].key, "symbol:find_customer_by_email");
         assert!(
@@ -5328,7 +5328,7 @@ mod tests {
         let create_hits = binding.query_symbols_with_mode(
             "onboard a new shopper account with email",
             4,
-            RetrievalMode::HybridSemantic,
+            RetrievalMode::Semantic,
         );
         assert_eq!(create_hits[0].key, "symbol:create_customer");
         assert!(
@@ -5342,7 +5342,7 @@ mod tests {
         let update_hits = binding.query_symbols_with_mode(
             "modify buyer email address",
             4,
-            RetrievalMode::HybridSemantic,
+            RetrievalMode::Semantic,
         );
         assert_eq!(update_hits[0].key, "symbol:update_customer_email");
         assert!(
@@ -5355,7 +5355,7 @@ mod tests {
         let delete_hits = binding.query_symbols_with_mode(
             "permanently remove a customer record",
             4,
-            RetrievalMode::HybridSemantic,
+            RetrievalMode::Semantic,
         );
         assert_eq!(delete_hits[0].key, "symbol:delete_customer");
         assert!(
@@ -5370,7 +5370,7 @@ mod tests {
         let pre_hits = binding.query_symbols_with_mode(
             "what is the order status before payment is captured?",
             3,
-            RetrievalMode::HybridSemantic,
+            RetrievalMode::Semantic,
         );
         assert_eq!(pre_hits[0].key, "fact:order_state_before_capture");
         assert!(
@@ -5383,7 +5383,7 @@ mod tests {
         let post_hits = binding.query_symbols_with_mode(
             "what is the order status after payment settles?",
             3,
-            RetrievalMode::HybridSemantic,
+            RetrievalMode::Semantic,
         );
         assert_eq!(post_hits[0].key, "fact:order_state_after_capture");
         assert!(
@@ -5397,7 +5397,7 @@ mod tests {
         let blocked_hits = binding.query_symbols_with_mode(
             "what happens when a project namespace fails and is blocked?",
             2,
-            RetrievalMode::HybridSemantic,
+            RetrievalMode::Semantic,
         );
         assert_eq!(blocked_hits[0].key, "fact:namespace_blocked_state");
         assert!(
@@ -5488,7 +5488,7 @@ mod tests {
             &scope_alpha,
             "look up an existing buyer by email address",
             8,
-            RetrievalMode::HybridSemantic,
+            RetrievalMode::Semantic,
         );
         assert_eq!(alpha_hits.len(), 1);
         assert!(alpha_hits[0].value.contains("ALPHA_R1"));
@@ -5499,7 +5499,7 @@ mod tests {
             &scope_public,
             "look up an existing buyer by email address",
             8,
-            RetrievalMode::HybridSemantic,
+            RetrievalMode::Semantic,
         );
         assert!(
             pub_hits.is_empty(),
@@ -5549,7 +5549,7 @@ mod tests {
                 &scope_alpha,
                 "look up an existing buyer by email address",
                 8,
-                RetrievalMode::HybridSemantic,
+                RetrievalMode::Semantic,
             )
             .is_empty(),
             "blocked namespace must yield zero semantic hits"
@@ -5878,8 +5878,8 @@ mod tests {
             m
         };
 
-        let a0 = evaluate(RetrievalMode::LexicalOnly);
-        let a1 = evaluate(RetrievalMode::HybridSemantic);
+        let a0 = evaluate(RetrievalMode::Lexical);
+        let a1 = evaluate(RetrievalMode::Semantic);
 
         println!(
             "\n=== JEPA Semantic Memory Benchmark (n={} queries, {} bank entries) ===",
@@ -5887,7 +5887,7 @@ mod tests {
             bank_entries.len()
         );
         println!(
-            "Arm A0 (lexical_only)    : R@1={:.3} P@1={:.3} R@3={:.3} P@3={:.3} MRR@3={:.3} Action/StateConfusion@3={:.3} ExactSym@1={:.3}",
+            "Arm A0 (lexical)  : R@1={:.3} P@1={:.3} R@3={:.3} P@3={:.3} MRR@3={:.3} Action/StateConfusion@3={:.3} ExactSym@1={:.3}",
             a0.recall_at_1,
             a0.precision_at_1,
             a0.recall_at_3,
@@ -5897,7 +5897,7 @@ mod tests {
             a0.exact_symbol_top1
         );
         println!(
-            "Arm A1 (hybrid_semantic) : R@1={:.3} P@1={:.3} R@3={:.3} P@3={:.3} MRR@3={:.3} Action/StateConfusion@3={:.3} ExactSym@1={:.3}",
+            "Arm A1 (semantic) : R@1={:.3} P@1={:.3} R@3={:.3} P@3={:.3} MRR@3={:.3} Action/StateConfusion@3={:.3} ExactSym@1={:.3}",
             a1.recall_at_1,
             a1.precision_at_1,
             a1.recall_at_3,
