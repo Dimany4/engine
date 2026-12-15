@@ -1043,6 +1043,21 @@ path -> provably lossless (greedy byte-identical on/off). Auto-gates: drafts onl
   normal-cache GGUF (qwen2/qwen3) drives `NormalSpeculativeCacheAccess`. CLI `--prompt-lookup-ngram <N>`
   (reuses `--gamma`); server default-OFF (opt-in). Gate test: hanzo-cli/tests/prompt_lookup_lossless.rs (CPU).
 - from-config honours `[runtime] prompt_lookup_ngram` + `gamma` (gamma > 7 refused: DSL verify trail = 8).
+- MEASURED OFF on evo (zen7 Q4_K_M, ROCm, from-config ngram 3 gamma 4, `max_seqs = 8`, 2026-12-15):
+  `bench_serve.py --size 40 --gen 256 --reps 3`, decode tok/s per stream / aggregate. WORDS prompts
+  repeat themselves (favourable); `--corpus README.md` does not (pessimistic).
+
+  | c | WORDS off | WORDS on | corpus off | corpus on |
+  |---|---|---|---|---|
+  | 1 | 40.3 / 40.3 | 28.4 / 28.4 | 34.0 / 34.0 | 27.2 / 27.2 |
+  | 2 | 29.5 / 49.2 | 21.7 / 36.3 | 16.5 / 20.8 | 13.0 / 18.2 |
+  | 4 | 13.9 / 41.2 | 14.5 / 29.0 | 7.9 / 18.3 | 10.2 / 30.2 |
+  | 8 | 10.7 / 35.0 | 7.3 / 32.1 | 4.0 / 17.8 | 3.7 / 18.4 |
+
+  Acceptance was about 4 of 32 drafted tokens (serve_trace); at that rate a 5-row verify costs more
+  than it saves. It also breaks batch invariance on this path: greedy c2/c4/c8 output matched c1 in
+  1/2, 2/4, 4/8 streams (8/8 with it off), because the verify forward runs the multi-row prefill
+  kernels, not the decode ones. Left off on evo.
 - MEASURED (zen-eco-4b Q4 GGUF, CPU, grounded code-repeat prompt): 85% acceptance (mean_accepted 6.83/8),
   byte-identical. ~6 target forwards emitted ~47 tokens vs 48 forwards without = ~8x fewer target forwards.
   Wall-clock ~break-even here (0.85-1.12x across runs) because CPU decode of this small model is

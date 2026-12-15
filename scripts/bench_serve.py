@@ -193,7 +193,8 @@ def measures_of(levels, pre, gpu_time_sec):
 
 
 def sweep(args, model):
-    bh_args = types.SimpleNamespace(url=args.chat_url, gen=args.gen, timestamps=False)
+    bh_args = types.SimpleNamespace(url=args.chat_url, gen=args.gen, timestamps=False,
+                                    corpus=args.corpus)
     bh.run_batch(bh_args, model, args.size, 1, "warmup")  # fills nothing, exercises everything
     levels = {}
     t0 = time.monotonic()
@@ -269,6 +270,7 @@ def main(argv=None):
     ap.add_argument("--concurrency", default="1,4", help="comma list of stream counts")
     ap.add_argument("--gen", type=int, default=256, help="tokens generated per request")
     ap.add_argument("--size", type=int, default=40, help="prompt size, bench_http units (40 ≈ 1.3k tokens)")
+    ap.add_argument("--corpus", metavar="FILE", help="prompt body read in order from FILE, not WORDS")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--quiet-gpu-pct", type=float, default=10.0)
     ap.add_argument("--quiet-load1", type=float, default=8.0)

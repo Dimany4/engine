@@ -32,8 +32,19 @@ TOKEN_FIELDS = ("content", "reasoning", "reasoning_content", "tool_calls")
 SIZES = "4,40,400,4000"
 
 
-def prompt_for(size):
-    return f"Session {uuid.uuid4()}. " + WORDS * size + "\n\nSummarize in one sentence."
+def prompt_for(size, corpus=None):
+    """WORDS repeated `size` times, or with `corpus` (a text file) as many of its words read in
+    order: prose that never repeats, the pessimistic case for a drafter that looks up the prompt."""
+    if corpus is None:
+        body = WORDS * size
+    else:
+        with open(corpus) as f:
+            words = f.read().split()
+        n = len(WORDS.split()) * size
+        if len(words) < n:
+            raise ValueError(f"{corpus} has {len(words)} words, size {size} needs {n}")
+        body = " ".join(words[:n])
+    return f"Session {uuid.uuid4()}. " + body + "\n\nSummarize in one sentence."
 
 
 def base_of(url):
@@ -147,8 +158,8 @@ def run_batch(args, model, size, concurrency, label, on_first=None):
 
     def one(i):
         try:
-            results[i] = stream(args.url, model, prompt_for(size), args.gen, args.timestamps,
-                                on_first)
+            prompt = prompt_for(size, getattr(args, "corpus", None))
+            results[i] = stream(args.url, model, prompt, args.gen, args.timestamps, on_first)
         except Exception as e:  # recorded, never hidden
             errors[i] = f"{type(e).__name__}: {e}"
 
@@ -355,6 +366,7 @@ def main(argv=None):
     ap.add_argument("url", help="chat completions URL, e.g. http://127.0.0.1:30000/v1/chat/completions")
     ap.add_argument("--gen", type=int, default=128)
     ap.add_argument("--sizes", default=SIZES)
+    ap.add_argument("--corpus", metavar="FILE", help="prompt body read in order from FILE, not WORDS")
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--model", help="model id (default: the first id from the chat endpoint's sibling /models)")
     ap.add_argument("--label", default="")
