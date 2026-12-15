@@ -107,6 +107,7 @@ pub mod matformer;
 pub mod memory;
 mod mla;
 mod models;
+pub mod network;
 pub mod zen;
 /// Load a llama-family base model into a `hanzo_train::BaseModel` from an engine-loaded
 /// `Llama`, for engine-backed LoRA training.
