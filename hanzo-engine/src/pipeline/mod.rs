@@ -1058,6 +1058,10 @@ fn announce_forward<P: Pipeline + ?Sized>(
         .map(|&idx| *input_seqs[idx].id())
         .collect();
     pipeline.note_forward_sequences(&ids);
+    let allow_auto_halt = seq_indices
+        .iter()
+        .any(|&idx| input_seqs[idx].auto_passes() && input_seqs[idx].is_prompt());
+    crate::recurrence::begin_step_observation(allow_auto_halt);
     if pipeline.has_hybrid_cache() {
         let verify_len =
             crate::speculative::staging::staged_batch_width(input_seqs).map(|width| width + 1);
@@ -1113,17 +1117,24 @@ impl AtomicForwardStepTelemetry {
 
 fn finish_forward_step<P: Pipeline + ?Sized>(
     pipeline: &P,
-    input_seqs: &[&mut Sequence],
+    input_seqs: &mut [&mut Sequence],
     seq_indices: &[usize],
 ) {
     let telemetry = pipeline.take_forward_step_telemetry();
+    let loop_trace = crate::recurrence::take_step_trace();
     let lsa_cfg = crate::attention::LsaConfig::global();
     for &idx in seq_indices {
-        let seq = &input_seqs[idx];
+        let seq = &mut input_seqs[idx];
         let lsa_active = lsa_cfg
             .as_ref()
             .is_some_and(|cfg| cfg.active_for_seq_len(seq.get_toks().len()));
         seq.record_forward_step_telemetry(telemetry, lsa_active);
+        if let Some(ref trace) = loop_trace {
+            if trace.halted_early && seq.auto_passes() {
+                seq.set_passes(trace.passes_executed);
+            }
+            seq.record_loop_step(trace);
+        }
     }
 }
 

@@ -572,6 +572,8 @@ pub struct Sequence {
     memory_scope: crate::memory::RequestMemoryScope,
     /// Passes of a looped model's span this request runs.
     passes: usize,
+    /// Whether `passes="auto"` convergence halting was requested.
+    auto_passes: bool,
     /// Active SwitchLinear MoE LoRA adapter SKU for this request (e.g. `"zen7-coder"`), if any.
     adapter_sku: Option<String>,
     /// Optional block-aligned prefix length where a hybrid model's paged prefill should
@@ -714,6 +716,7 @@ impl Sequence {
             memory_snapshot: None,
             memory_scope: crate::memory::RequestMemoryScope::none(),
             passes: 1,
+            auto_passes: false,
             adapter_sku: None,
             recurrent_snapshot_target: None,
             suffix,
@@ -948,6 +951,22 @@ impl Sequence {
 
     pub fn passes(&self) -> usize {
         self.passes
+    }
+
+    pub fn set_auto_passes(&mut self, auto: bool) {
+        self.auto_passes = auto;
+    }
+
+    pub fn auto_passes(&self) -> bool {
+        self.auto_passes
+    }
+
+    pub fn record_loop_step(&self, step: &crate::recurrence::StepLapTrace) {
+        let mut group = self.get_mut_group();
+        let entry = group
+            .loop_telemetry
+            .get_or_insert_with(crate::recurrence::LoopTelemetry::default);
+        entry.merge_step(step, self.passes, self.auto_passes);
     }
 
     pub fn set_adapter_sku(&mut self, sku: Option<String>) {
@@ -1856,6 +1875,7 @@ pub struct SequenceGroup {
     pub total_prompt_time: u128,
     pub total_time: u128,
     pub total_completion_time: u128,
+    pub loop_telemetry: Option<crate::recurrence::LoopTelemetry>,
     pub execution_trace: RequestExecutionTrace,
     choices: Vec<Choice>,
     image_choices: Vec<ImageChoice>,
@@ -1903,6 +1923,7 @@ impl SequenceGroup {
             total_prompt_time: 0,
             total_time: 0,
             total_completion_time: 0,
+            loop_telemetry: None,
             execution_trace: RequestExecutionTrace::default(),
             chat_streaming_chunks: Vec::new(),
             completion_streaming_chunks: Vec::new(),
@@ -1972,6 +1993,7 @@ impl SequenceGroup {
             reasoning_tokens: self.total_reasoning_toks,
             draft_tokens: self.total_draft_toks,
             draft_accepted: self.total_draft_accepted,
+            loop_telemetry: self.loop_telemetry.clone(),
         }
     }
 

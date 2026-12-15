@@ -19,7 +19,172 @@
 use hanzo_ml::{DType, Device, Result, Tensor, D};
 use serde::{Deserialize, Serialize};
 
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
+
+/// Default relative L2 state shift (`||s_p - s_{p-1}|| / ||s_p||`) at or below which
+/// `passes="auto"` halts early on prefill. Overridable via `ENGINE_ZEN7_AUTO_HALT_DELTA_RMS`.
+pub const DEFAULT_AUTO_HALT_DELTA_RMS: f32 = 0.08;
+
+/// Active convergence threshold for `passes="auto"` early-exit halting.
+pub fn auto_halt_threshold() -> f32 {
+    std::env::var("ENGINE_ZEN7_AUTO_HALT_DELTA_RMS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(DEFAULT_AUTO_HALT_DELTA_RMS)
+}
+
+/// Per-lap observability statistics for one pass of a looped span.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct LapStat {
+    /// 0-indexed pass number (`0` = stock span pass, `1..` = recurrent refinement laps).
+    pub pass: usize,
+    /// Mean relative L2 state shift `||s_p - s_{p-1}||_2 / (||s_p||_2 + eps)` (`None` for pass 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta_rms: Option<f32>,
+    /// Mean cosine similarity between `s_{p-1}` and `s_p` (`None` for pass 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cosine_sim: Option<f32>,
+    /// Cumulative wall-clock duration spent in this pass across all observed steps (ms).
+    pub duration_ms: f32,
+}
+
+/// Request-scoped per-lap loop telemetry attached to `Usage` and surfaced in `timings.loop`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct LoopTelemetry {
+    /// Pass budget requested (or upper bound when `auto == true`).
+    pub passes_requested: usize,
+    /// Whether `passes="auto"` convergence halting was requested.
+    pub auto: bool,
+    /// Actual passes executed after any convergence halt.
+    pub passes_executed: usize,
+    /// Whether `passes="auto"` halted before reaching `passes_requested`.
+    pub halted_early: bool,
+    /// Convergence threshold used when `auto == true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub halt_threshold: Option<f32>,
+    /// Number of forward steps (prefill + decode) aggregated into `laps`.
+    pub steps: usize,
+    /// Aggregated per-lap metrics (pass 0..passes_executed).
+    pub laps: Vec<LapStat>,
+}
+
+impl LoopTelemetry {
+    /// Merge one forward step's lap trace into this request's cumulative telemetry.
+    pub fn merge_step(&mut self, step: &StepLapTrace, requested: usize, auto: bool) {
+        if self.steps == 0 {
+            self.passes_requested = requested;
+            self.auto = auto;
+            self.halt_threshold = step.halt_threshold;
+        }
+        self.passes_executed = step.passes_executed;
+        self.halted_early |= step.halted_early;
+        let prev_steps = self.steps as f32;
+        self.steps += 1;
+        let new_steps = self.steps as f32;
+
+        for lap in &step.laps {
+            if let Some(existing) = self.laps.iter_mut().find(|l| l.pass == lap.pass) {
+                existing.duration_ms += lap.duration_ms;
+                if let Some(d) = lap.delta_rms {
+                    existing.delta_rms = Some(match existing.delta_rms {
+                        Some(prev) => (prev * prev_steps + d) / new_steps,
+                        None => d,
+                    });
+                }
+                if let Some(c) = lap.cosine_sim {
+                    existing.cosine_sim = Some(match existing.cosine_sim {
+                        Some(prev) => (prev * prev_steps + c) / new_steps,
+                        None => c,
+                    });
+                }
+            } else {
+                self.laps.push(lap.clone());
+            }
+        }
+        self.laps.sort_by_key(|l| l.pass);
+    }
+}
+
+/// Single forward-step lap trace emitted by [`run_observed`] and consumed by `finish_forward_step`.
+#[derive(Clone, Debug, Default)]
+pub struct StepLapTrace {
+    pub passes_requested: usize,
+    pub passes_executed: usize,
+    pub halted_early: bool,
+    pub halt_threshold: Option<f32>,
+    pub laps: Vec<LapStat>,
+}
+
+/// Process-wide Prometheus counters for looped execution and adaptive halting.
+pub struct LapMetrics {
+    laps_executed: AtomicU64,
+    auto_requests: AtomicU64,
+    auto_halted_early: AtomicU64,
+    auto_laps_saved: AtomicU64,
+}
+
+pub static LAP_METRICS: LapMetrics = LapMetrics {
+    laps_executed: AtomicU64::new(0),
+    auto_requests: AtomicU64::new(0),
+    auto_halted_early: AtomicU64::new(0),
+    auto_laps_saved: AtomicU64::new(0),
+};
+
+impl LapMetrics {
+    pub fn record_laps(&self, n: u64) {
+        self.laps_executed.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn record_auto_request(&self) {
+        self.auto_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_early_halt(&self, laps_saved: u64) {
+        self.auto_halted_early.fetch_add(1, Ordering::Relaxed);
+        self.auto_laps_saved.fetch_add(laps_saved, Ordering::Relaxed);
+    }
+
+    /// `[laps_executed, auto_requests, auto_halted_early, auto_laps_saved]`.
+    pub fn snapshot(&self) -> [u64; 4] {
+        [
+            self.laps_executed.load(Ordering::Relaxed),
+            self.auto_requests.load(Ordering::Relaxed),
+            self.auto_halted_early.load(Ordering::Relaxed),
+            self.auto_laps_saved.load(Ordering::Relaxed),
+        ]
+    }
+}
+
+thread_local! {
+    static STEP_AUTO_HALT: Cell<bool> = const { Cell::new(false) };
+    static STEP_LAP_TRACE: RefCell<Option<StepLapTrace>> = const { RefCell::new(None) };
+}
+
+/// Configure whether the current forward step allows `passes="auto"` convergence early exit,
+/// clearing any stale trace from a prior step.
+pub(crate) fn begin_step_observation(allow_auto_halt: bool) {
+    STEP_AUTO_HALT.with(|c| c.set(allow_auto_halt));
+    STEP_LAP_TRACE.with(|t| *t.borrow_mut() = None);
+}
+
+/// Whether the current forward step may halt early under `passes="auto"`.
+pub(crate) fn step_auto_halt() -> bool {
+    STEP_AUTO_HALT.with(|c| c.get())
+}
+
+/// Store the current forward step's lap trace for `finish_forward_step`.
+pub(crate) fn record_step_trace(trace: StepLapTrace) {
+    STEP_LAP_TRACE.with(|t| *t.borrow_mut() = Some(trace));
+}
+
+/// Take the current forward step's lap trace (and reset auto-halt flag).
+pub(crate) fn take_step_trace() -> Option<StepLapTrace> {
+    STEP_AUTO_HALT.with(|c| c.set(false));
+    STEP_LAP_TRACE.with(|t| t.borrow_mut().take())
+}
 
 static SERVED: AtomicUsize = AtomicUsize::new(0);
 
@@ -111,6 +276,25 @@ impl From<Passes> for PassesRepr {
     }
 }
 
+impl Passes {
+    /// Implicit loop pass count derived from `reasoning_effort` when a request does not specify
+    /// an explicit `passes` override:
+    /// - `none` / `off` / `minimal` / `low` -> `1`
+    /// - `medium` -> `2` (clamped to `max_passes`)
+    /// - `high` -> `3` (clamped to `max_passes`)
+    /// - `xhigh` / `max` / `extra high` -> `max_passes` (up to 9x)
+    pub fn from_reasoning_effort(effort: &str, max_passes: usize) -> Option<usize> {
+        let cap = max_passes.max(1);
+        match effort.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "minimal" | "low" => Some(1),
+            "medium" => Some(2.min(cap)),
+            "high" => Some(3.min(cap)),
+            "xhigh" | "max" | "extra high" | "extra_high" => Some(cap),
+            _ => None,
+        }
+    }
+}
+
 impl std::str::FromStr for Passes {
     type Err = String;
     fn from_str(s: &str) -> std::result::Result<Self, String> {
@@ -119,7 +303,7 @@ impl std::str::FromStr for Passes {
             n => n
                 .parse::<usize>()
                 .map(Self::Count)
-                .map_err(|_| format!("`passes` must be 1, 2, 3 or `auto`, got `{s}`")),
+                .map_err(|_| format!("`passes` must be 1..=9 or `auto`, got `{s}`")),
         }
     }
 }
@@ -133,21 +317,51 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The pass count of a request: `request` or the default, within `1..=max`.
-    pub fn resolve(&self, request: Option<Passes>) -> std::result::Result<usize, String> {
+    /// Resolve `(request, reasoning_effort)` into `(passes_budget, is_auto)`.
+    ///
+    /// Precedence:
+    /// 1. Explicit `passes` (`Some(Passes::Count(n))` or `Some(Passes::Auto)`) always overrides.
+    /// 2. Otherwise, if `self.max > 1` and `reasoning_effort` is recognized, map effort implicitly.
+    /// 3. Otherwise, fall back to `self.default`.
+    pub fn resolve_request_with_effort(
+        &self,
+        request: Option<Passes>,
+        reasoning_effort: Option<&str>,
+    ) -> std::result::Result<(usize, bool), String> {
         match request {
-            None => Ok(self.default),
-            Some(Passes::Auto) => Err(
-                "passes=auto is not available: adaptive pass count has no confidence probe yet; \
-                 use 1, 2 or 3"
-                    .into(),
-            ),
-            Some(Passes::Count(n)) if (1..=self.max).contains(&n) => Ok(n),
+            Some(Passes::Auto) => Ok((self.max, true)),
+            Some(Passes::Count(n)) if (1..=self.max).contains(&n) => Ok((n, false)),
             Some(Passes::Count(n)) => Err(format!(
                 "passes={n} is outside 1..={}: this server holds cache for {} pass(es)",
                 self.max, self.max
             )),
+            None => {
+                if self.max > 1 {
+                    if let Some(implicit) =
+                        reasoning_effort.and_then(|e| Passes::from_reasoning_effort(e, self.max))
+                    {
+                        return Ok((implicit, false));
+                    }
+                }
+                Ok((self.default, false))
+            }
         }
+    }
+
+    /// Resolve `request` into `(passes_budget, is_auto)`.
+    ///
+    /// `Passes::Auto` resolves to `(self.max, true)` so the convergence probe may halt early on
+    /// prefill whenever a lap's relative state shift drops below `auto_halt_threshold()`.
+    pub fn resolve_request(
+        &self,
+        request: Option<Passes>,
+    ) -> std::result::Result<(usize, bool), String> {
+        self.resolve_request_with_effort(request, None)
+    }
+
+    /// The pass count of a request: `request` or the default, within `1..=max`.
+    pub fn resolve(&self, request: Option<Passes>) -> std::result::Result<usize, String> {
+        self.resolve_request(request).map(|(n, _)| n)
     }
 }
 
@@ -250,22 +464,55 @@ pub struct Call<'a> {
     pub first: bool,
 }
 
-/// Runs the span for `passes` passes from `anchor` and returns every pass's exit state.
+/// Compute `(delta_rms, cosine_sim)` between the last token's hidden state of `prev` and `curr`.
 ///
-/// `layer` runs one decoder layer. With `passes == 1` only `layer` is called, and the mixer is not
-/// touched.
-pub fn run(
+/// `delta_rms = ||curr - prev||_2 / (||curr||_2 + eps)` and
+/// `cosine_sim = <prev, curr> / (||prev||_2 * ||curr||_2 + eps)`.
+pub fn state_convergence(prev: &Tensor, curr: &Tensor) -> Result<(f32, f32)> {
+    let slice_last = |t: &Tensor| -> Result<Tensor> {
+        let dims = t.dims();
+        if dims.len() >= 2 && dims[1] > 1 {
+            t.narrow(1, dims[1] - 1, 1)?.to_dtype(DType::F32)?.flatten_all()
+        } else {
+            t.to_dtype(DType::F32)?.flatten_all()
+        }
+    };
+    let a = slice_last(prev)?;
+    let b = slice_last(curr)?;
+    let diff = (&b - &a)?;
+    let diff_sq = diff.sqr()?.sum_all()?.to_scalar::<f32>()?;
+    let a_sq = a.sqr()?.sum_all()?.to_scalar::<f32>()?;
+    let b_sq = b.sqr()?.sum_all()?.to_scalar::<f32>()?;
+    let dot = (&a * &b)?.sum_all()?.to_scalar::<f32>()?;
+    let eps = 1e-6f32;
+    let delta_rms = diff_sq.max(0.0).sqrt() / (b_sq.max(0.0).sqrt() + eps);
+    let denom = a_sq.max(0.0).sqrt() * b_sq.max(0.0).sqrt() + eps;
+    let cosine_sim = (dot / denom).clamp(-1.0, 1.0);
+    Ok((delta_rms, cosine_sim))
+}
+
+/// Runs the span for up to `passes` passes from `anchor`, collecting per-lap timing and state
+/// convergence (`delta_rms`, `cosine_sim`) and halting early when `halt_threshold` is met.
+///
+/// With `passes == 1` only pass 0 runs and no convergence reduction is performed.
+pub fn run_observed(
     mixer: Option<&dyn Mixer>,
     unroll: &Unroll,
     passes: usize,
     anchor: Tensor,
+    halt_threshold: Option<f32>,
+    observe: bool,
     mut layer: impl FnMut(Call<'_>, Tensor) -> Result<Tensor>,
-) -> Result<Vec<Tensor>> {
+) -> Result<(Vec<Tensor>, StepLapTrace)> {
     if passes == 0 || passes > unroll.passes {
         hanzo_ml::bail!("{passes} pass(es) requested; {} are cached", unroll.passes);
     }
     let mut states: Vec<Tensor> = Vec::with_capacity(passes);
+    let mut laps: Vec<LapStat> = Vec::with_capacity(passes);
+    let mut halted_early = false;
+
     for pass in 0..passes {
+        let t0 = Instant::now();
         let mut h = if pass == 0 {
             anchor.clone()
         } else {
@@ -297,9 +544,55 @@ pub fn run(
                 h,
             )?;
         }
+        let (delta_rms, cosine_sim) = if pass > 0 && (observe || halt_threshold.is_some()) {
+            let (d, c) = state_convergence(&states[pass - 1], &h)?;
+            (Some(d), Some(c))
+        } else {
+            (None, None)
+        };
+        let duration_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        laps.push(LapStat {
+            pass,
+            delta_rms,
+            cosine_sim,
+            duration_ms,
+        });
         states.push(h);
+        LAP_METRICS.record_laps(1);
+
+        if pass > 0 {
+            if let (Some(thresh), Some(d)) = (halt_threshold, delta_rms) {
+                if d <= thresh && pass + 1 < passes {
+                    halted_early = true;
+                    LAP_METRICS.record_early_halt((passes - (pass + 1)) as u64);
+                    break;
+                }
+            }
+        }
     }
-    Ok(states)
+
+    let trace = StepLapTrace {
+        passes_requested: passes,
+        passes_executed: states.len(),
+        halted_early,
+        halt_threshold,
+        laps,
+    };
+    Ok((states, trace))
+}
+
+/// Runs the span for `passes` passes from `anchor` and returns every pass's exit state.
+///
+/// `layer` runs one decoder layer. With `passes == 1` only `layer` is called, and the mixer is not
+/// touched.
+pub fn run(
+    mixer: Option<&dyn Mixer>,
+    unroll: &Unroll,
+    passes: usize,
+    anchor: Tensor,
+    layer: impl FnMut(Call<'_>, Tensor) -> Result<Tensor>,
+) -> Result<Vec<Tensor>> {
+    run_observed(mixer, unroll, passes, anchor, None, false, layer).map(|(s, _)| s)
 }
 
 /// Per row `b` of `[b, ...]`, the state of pass `passes[b] - 1`. `states[p]` is pass `p`'s exit
@@ -439,8 +732,69 @@ mod tests {
         assert_eq!(lim.resolve(Some(Passes::Count(3))), Ok(3));
         assert!(lim.resolve(Some(Passes::Count(4))).is_err());
         assert!(lim.resolve(Some(Passes::Count(0))).is_err());
-        let err = lim.resolve(Some(Passes::Auto)).unwrap_err();
-        assert!(err.contains("not available"), "{err}");
+        assert_eq!(lim.resolve_request(Some(Passes::Auto)), Ok((3, true)));
+        assert_eq!(lim.resolve(Some(Passes::Auto)), Ok(3));
+    }
+
+    #[test]
+    fn run_observed_tracks_convergence_and_halts_early_on_auto() {
+        struct ConvergingMixer;
+        impl Mixer for ConvergingMixer {
+            fn passes(&self) -> usize {
+                3
+            }
+            fn enter(&self, _anchor: &Tensor, prev: &Tensor, _p: usize) -> Result<Tensor> {
+                Ok(prev.clone())
+            }
+        }
+        let u = Unroll::new(4, 1, 3, 3).unwrap();
+        let anchor = t(&[1.0, 2.0, 3.0, 4.0], &[1, 1, 4]);
+
+        // Identity span -> pass 1 has delta_rms == 0.0 <= 0.08 -> halts after 2 passes (skipping pass 2).
+        let (states, trace) = run_observed(
+            Some(&ConvergingMixer),
+            &u,
+            3,
+            anchor.clone(),
+            Some(0.08),
+            true,
+            |_call, h| Ok(h),
+        )
+        .unwrap();
+        assert_eq!(states.len(), 2);
+        assert!(trace.halted_early);
+        assert_eq!(trace.passes_requested, 3);
+        assert_eq!(trace.passes_executed, 2);
+        assert_eq!(trace.laps.len(), 2);
+        assert!(trace.laps[0].delta_rms.is_none());
+        let d1 = trace.laps[1].delta_rms.unwrap();
+        let c1 = trace.laps[1].cosine_sim.unwrap();
+        assert!(d1 < 1e-5, "expected near-zero delta_rms, got {d1}");
+        assert!(c1 > 0.9999, "expected near-1 cosine_sim, got {c1}");
+
+        // Without halt threshold, all 3 passes execute and telemetry aggregates cleanly.
+        let (states_full, trace_full) = run_observed(
+            Some(&ConvergingMixer),
+            &u,
+            3,
+            anchor,
+            None,
+            true,
+            |call, h| &h + (call.pass as f64 + 1.0) * 0.5,
+        )
+        .unwrap();
+        assert_eq!(states_full.len(), 3);
+        assert!(!trace_full.halted_early);
+        assert_eq!(trace_full.laps.len(), 3);
+        assert!(trace_full.laps[1].delta_rms.unwrap() > 0.05);
+        assert!(trace_full.laps[2].delta_rms.unwrap() > 0.05);
+
+        let mut agg = LoopTelemetry::default();
+        agg.merge_step(&trace_full, 3, false);
+        agg.merge_step(&trace_full, 3, false);
+        assert_eq!(agg.steps, 2);
+        assert_eq!(agg.passes_executed, 3);
+        assert_eq!(agg.laps.len(), 3);
     }
 
     #[test]
@@ -598,5 +952,39 @@ mod tests {
                 .unwrap(),
             0.0
         );
+    }
+
+    #[test]
+    fn reasoning_effort_maps_implicitly_and_explicit_passes_overrides() {
+        let lim9 = Limits { default: 1, max: 9 };
+        assert_eq!(lim9.resolve_request_with_effort(None, None), Ok((1, false)));
+        assert_eq!(lim9.resolve_request_with_effort(None, Some("low")), Ok((1, false)));
+        assert_eq!(lim9.resolve_request_with_effort(None, Some("medium")), Ok((2, false)));
+        assert_eq!(lim9.resolve_request_with_effort(None, Some("high")), Ok((3, false)));
+        assert_eq!(lim9.resolve_request_with_effort(None, Some("xhigh")), Ok((9, false)));
+        assert_eq!(lim9.resolve_request_with_effort(None, Some("max")), Ok((9, false)));
+
+        // Explicit passes always overrides reasoning_effort (both down and up, and auto).
+        assert_eq!(
+            lim9.resolve_request_with_effort(Some(Passes::Count(1)), Some("xhigh")),
+            Ok((1, false))
+        );
+        assert_eq!(
+            lim9.resolve_request_with_effort(Some(Passes::Count(5)), Some("low")),
+            Ok((5, false))
+        );
+        assert_eq!(
+            lim9.resolve_request_with_effort(Some(Passes::Count(9)), Some("low")),
+            Ok((9, false))
+        );
+        assert_eq!(
+            lim9.resolve_request_with_effort(Some(Passes::Auto), Some("low")),
+            Ok((9, true))
+        );
+
+        // Non-looped model (max=1) ignores implicit reasoning effort cleanly.
+        let lim1 = Limits { default: 1, max: 1 };
+        assert_eq!(lim1.resolve_request_with_effort(None, Some("xhigh")), Ok((1, false)));
+        assert!(lim1.resolve_request_with_effort(Some(Passes::Count(2)), None).is_err());
     }
 }

@@ -180,11 +180,21 @@ impl Engine {
             return;
         }
 
-        let passes = match resolve_passes(
+        let req_reasoning_effort = match &request.messages {
+            RequestMessage::Chat {
+                reasoning_effort, ..
+            }
+            | RequestMessage::MultimodalChat {
+                reasoning_effort, ..
+            } => reasoning_effort.map(|e| e.as_str()),
+            _ => None,
+        };
+        let (passes, auto_passes) = match resolve_passes(
             get_mut_arcmutex!(self.pipeline).recurrence(),
             request.passes,
+            req_reasoning_effort,
         ) {
-            Ok(n) => n,
+            Ok(pair) => pair,
             Err(refusal) => {
                 request
                     .response
@@ -194,6 +204,9 @@ impl Engine {
                 return;
             }
         };
+        if auto_passes {
+            crate::recurrence::LAP_METRICS.record_auto_request();
+        }
 
         let images = match request.messages {
             RequestMessage::MultimodalChat { ref images, .. } => Some(images.clone()),
@@ -783,13 +796,16 @@ impl Engine {
                 .and_then(|snap| snap.cache_salt_tag(seq.memory_scope()));
             seq.set_memory_snapshot(pinned_memory_snapshot);
             seq.set_passes(passes);
+            seq.set_auto_passes(auto_passes);
             seq.set_adapter_sku(active_adapter_sku.clone());
             // A prefix block holds the KV of the passes, SwitchLinear adapter, and
             // CompressedDeltaBundle that wrote it, so only equal pass counts, equal adapter SKUs,
             // and equal content-addressed delta bundles share prefix/KV/recurrent cache.
             let salt =
                 crate::memory::combine_cache_salt(request.cache_salt.clone(), memory_salt_tag);
-            let salt = if passes > 1 {
+            let salt = if auto_passes {
+                crate::memory::combine_cache_salt(salt, Some(format!("passes:auto:{passes}")))
+            } else if passes > 1 {
                 crate::memory::combine_cache_salt(salt, Some(format!("passes:{passes}")))
             } else {
                 salt
@@ -1119,11 +1135,12 @@ impl Engine {
 fn resolve_passes(
     limits: Option<crate::recurrence::Limits>,
     request: Option<crate::recurrence::Passes>,
-) -> Result<usize, String> {
+    reasoning_effort: Option<&str>,
+) -> Result<(usize, bool), String> {
     match limits {
-        Some(l) => l.resolve(request),
+        Some(l) => l.resolve_request_with_effort(request, reasoning_effort),
         None => crate::recurrence::Limits { default: 1, max: 1 }
-            .resolve(request)
+            .resolve_request_with_effort(request, reasoning_effort)
             .map_err(|e| format!("{e}; this model has no loop")),
     }
 }

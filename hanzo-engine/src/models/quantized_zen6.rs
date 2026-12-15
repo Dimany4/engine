@@ -662,9 +662,9 @@ impl ModelWeights {
             (None, max) => hanzo_ml::bail!(
                 "ENGINE_ZEN7_MAX_PASSES={max} but the checkpoint has no zen7_loop block"
             ),
-            (Some(lc), max) if max > lc.num_passes => hanzo_ml::bail!(
-                "ENGINE_ZEN7_MAX_PASSES={max} exceeds the {} passes the loop weights hold",
-                lc.num_passes
+            (Some(_), max) if max > crate::models::zen7_loop::MAX_LOOP_PASSES => hanzo_ml::bail!(
+                "ENGINE_ZEN7_MAX_PASSES={max} exceeds the maximum supported {} loop passes",
+                crate::models::zen7_loop::MAX_LOOP_PASSES
             ),
             (Some(lc), _) if (lc.core_start..lc.core_end).contains(&ngram_layer) => {
                 hanzo_ml::bail!("the loop span contains the n-gram layer {ngram_layer}")
@@ -681,7 +681,7 @@ impl ModelWeights {
                     layers: props.block_count,
                     experts: text.num_experts,
                 };
-                let mixer = Zen7Loop::load(&path, lc, shape, &device)?;
+                let mixer = Zen7Loop::load(&path, lc, shape, &device)?.with_max_passes(max);
                 tracing::info!(
                     "zen7 loop: {} passes held of {}, span {}..{}, weights {} sha256 {}",
                     max,
@@ -1415,11 +1415,11 @@ impl ModelWeights {
                 limits.max
             );
         }
-        if limits.max > lc.num_passes {
+        if limits.max > crate::models::zen7_loop::MAX_LOOP_PASSES {
             hanzo_ml::bail!(
-                "ENGINE_ZEN7_MAX_PASSES={} exceeds the {} passes the loop weights hold",
+                "ENGINE_ZEN7_MAX_PASSES={} exceeds the maximum supported {} loop passes",
                 limits.max,
-                lc.num_passes
+                crate::models::zen7_loop::MAX_LOOP_PASSES
             );
         }
         if (lc.core_start..lc.core_end).contains(&self.ngram_layer) {
@@ -1428,7 +1428,7 @@ impl ModelWeights {
                 self.ngram_layer
             );
         }
-        let mixer = Zen7Loop::load(path, lc, shape, &self.device)?;
+        let mixer = Zen7Loop::load(path, lc, shape, &self.device)?.with_max_passes(limits.max);
         let unroll = Unroll::new(props.block_count, lc.core_start, lc.core_end, limits.max)?;
         let cache_layers = unroll.total();
         let attention = |i: usize| matches!(self.layers[i].mix, LayerImpl::FullAttention(_));
@@ -2076,39 +2076,59 @@ impl ModelWeights {
         let resume = step.kv_layer;
         let tokens = (anchor.dim(0)? * anchor.dim(1)?) as u64;
         let top = rows.iter().copied().max().unwrap_or(1);
-        let states = recurrence::run(Some(&lp.mixer), u, top, anchor, |call, mut h| {
-            if call.first && call.pass > 0 {
-                if let Some(f) = first {
-                    let c = u.cache(f, call.pass);
-                    step.kv_layer = order.iter().position(|&o| o == c).ok_or_else(|| {
-                        hanzo_ml::Error::msg("looped attention layer has no cache")
-                    })?;
+        let halt_threshold = if recurrence::step_auto_halt() {
+            Some(recurrence::auto_halt_threshold())
+        } else {
+            None
+        };
+        let (states, trace) = recurrence::run_observed(
+            Some(&lp.mixer),
+            u,
+            top,
+            anchor,
+            halt_threshold,
+            true,
+            |call, mut h| {
+                if call.first && call.pass > 0 {
+                    if let Some(f) = first {
+                        let c = u.cache(f, call.pass);
+                        step.kv_layer = order.iter().position(|&o| o == c).ok_or_else(|| {
+                            hanzo_ml::Error::msg("looped attention layer has no cache")
+                        })?;
+                    }
                 }
-            }
-            recurrence::WORK.add(
-                if call.pass == 0 {
-                    recurrence::Where::Stock
-                } else {
-                    recurrence::Where::Extra
-                },
-                self.kind(call.layer),
-                tokens,
-            );
-            if let Some(ref mapper) = self.mapper {
-                h = mapper.map(h, call.layer)?;
-            }
-            let h = {
-                let layer = &self.layers[call.layer];
-                step.router_bias = call.bias.cloned();
-                let out = layer.forward(call.cache, h, None, step);
-                step.router_bias = None;
-                let (h_out, pend) = out?;
-                crate::models::hyper::flush_pending(h_out, pend)?
-            };
-            Ok(h)
-        })?;
+                recurrence::WORK.add(
+                    if call.pass == 0 {
+                        recurrence::Where::Stock
+                    } else {
+                        recurrence::Where::Extra
+                    },
+                    self.kind(call.layer),
+                    tokens,
+                );
+                if let Some(ref mapper) = self.mapper {
+                    h = mapper.map(h, call.layer)?;
+                }
+                let h = {
+                    let layer = &self.layers[call.layer];
+                    step.router_bias = call.bias.cloned();
+                    let out = layer.forward(call.cache, h, None, step);
+                    step.router_bias = None;
+                    let (h_out, pend) = out?;
+                    crate::models::hyper::flush_pending(h_out, pend)?
+                };
+                Ok(h)
+            },
+        )?;
         step.kv_layer = resume + in_span;
-        recurrence::select(&states, rows)
+        let executed = states.len();
+        recurrence::record_step_trace(trace);
+        if executed < top {
+            let clamped: Vec<usize> = rows.iter().map(|&r| r.min(executed)).collect();
+            recurrence::select(&states, &clamped)
+        } else {
+            recurrence::select(&states, rows)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2339,7 +2359,18 @@ impl ModelWeights {
             hanzo_ml::bail!("hidden-state capture for a draft is unavailable with passes > 1");
         }
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
+        let mut stock_span_t0: Option<std::time::Instant> = None;
+        let stock_span_bounds = if looping.is_none() {
+            self.looped.as_ref().map(|lp| (lp.unroll.start, lp.unroll.end))
+        } else {
+            None
+        };
         for (i, layer) in self.layers.iter().enumerate() {
+            if let Some((span_start, _)) = stock_span_bounds {
+                if i == span_start {
+                    stock_span_t0 = Some(std::time::Instant::now());
+                }
+            }
             if let Some(lp) = looping {
                 if i == lp.unroll.start {
                     x = crate::models::hyper::flush_pending(x, pending.take())?;
@@ -2402,6 +2433,25 @@ impl ModelWeights {
             if tracing::enabled!(tracing::Level::TRACE) {
                 x = crate::models::hyper::flush_pending(x, pending.take())?;
                 trace("layer", i, &x)?;
+            }
+            if let Some((_, span_end)) = stock_span_bounds {
+                if i + 1 == span_end {
+                    if let Some(t0) = stock_span_t0.take() {
+                        recurrence::LAP_METRICS.record_laps(1);
+                        recurrence::record_step_trace(recurrence::StepLapTrace {
+                            passes_requested: 1,
+                            passes_executed: 1,
+                            halted_early: false,
+                            halt_threshold: None,
+                            laps: vec![recurrence::LapStat {
+                                pass: 0,
+                                delta_rms: None,
+                                cosine_sim: None,
+                                duration_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                            }],
+                        });
+                    }
+                }
             }
             // Metal recycles pooled buffers without a completion check; drain large prefill
             // chunks (`seq_len >= 64`) while keeping small speculative verification blocks

@@ -213,9 +213,10 @@ pub async fn metrics(State(state): ExtractedState) -> impl IntoResponse {
     (
         [(CONTENT_TYPE, observe::METRICS_CONTENT_TYPE)],
         format!(
-            "{}{}",
+            "{}{}{}",
             observe::metrics(&totals, &previous, &loads),
-            observe::work_metrics(&hanzo_engine::recurrence::WORK.snapshot())
+            observe::work_metrics(&hanzo_engine::recurrence::WORK.snapshot()),
+            observe::loop_metrics(&hanzo_engine::recurrence::LAP_METRICS.snapshot()),
         ),
     )
 }

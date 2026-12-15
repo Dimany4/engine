@@ -203,6 +203,9 @@ pub fn timings(u: &Usage) -> Value {
         out["draft_n"] = json!(u.draft_tokens);
         out["draft_n_accepted"] = json!(u.draft_accepted);
     }
+    if let Some(ref lt) = u.loop_telemetry {
+        out["loop"] = json!(lt);
+    }
     out
 }
 
@@ -357,6 +360,38 @@ mod tests {
         let idle = timings(&Usage::default());
         assert_eq!(idle["prompt_per_second"], 0.0);
         assert_eq!(idle["predicted_per_second"], 0.0);
+        assert!(idle.get("loop").is_none());
+
+        let looped = Usage {
+            loop_telemetry: Some(hanzo_engine::recurrence::LoopTelemetry {
+                passes_requested: 3,
+                auto: true,
+                passes_executed: 2,
+                halted_early: true,
+                halt_threshold: Some(0.08),
+                steps: 5,
+                laps: vec![
+                    hanzo_engine::recurrence::LapStat {
+                        pass: 0,
+                        delta_rms: None,
+                        cosine_sim: None,
+                        duration_ms: 12.5,
+                    },
+                    hanzo_engine::recurrence::LapStat {
+                        pass: 1,
+                        delta_rms: Some(0.042),
+                        cosine_sim: Some(0.999),
+                        duration_ms: 11.8,
+                    },
+                ],
+            }),
+            ..usage_of(10, 0, 5)
+        };
+        let t_loop = timings(&looped);
+        assert_eq!(t_loop["loop"]["passes_requested"], 3);
+        assert_eq!(t_loop["loop"]["passes_executed"], 2);
+        assert_eq!(t_loop["loop"]["halted_early"], true);
+        assert_eq!(t_loop["loop"]["laps"].as_array().unwrap().len(), 2);
     }
 
     fn call(index: usize, name: &str) -> ToolCallResponse {
