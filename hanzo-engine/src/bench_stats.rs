@@ -119,16 +119,303 @@ pub struct StageContentionRecord {
     pub warnings: Vec<String>,
 }
 
+/// Structured validity status for latency, throughput, and wall-clock performance claims.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PerformanceMeasurementStatus {
+    /// No host contention was detected before or after any monitored stage.
+    Valid,
+    /// Host contention occurred before or after one or more stages; latency/throughput and
+    /// wall-clock-matched claims are invalid, while deterministic greedy answer-quality
+    /// diagnostics remain preserved in the receipt.
+    InvalidMeasurement { reasons: Vec<String> },
+    /// Receipt lacked host contention telemetry (e.g. legacy v2 receipt); performance claims are unverified.
+    Unmonitored,
+}
+
+fn default_unmonitored_perf_status() -> PerformanceMeasurementStatus {
+    PerformanceMeasurementStatus::Unmonitored
+}
+
+impl PerformanceMeasurementStatus {
+    /// Returns `true` only when host contention was actively monitored and remained clean across all stages.
+    pub fn is_valid(&self) -> bool {
+        matches!(self, Self::Valid)
+    }
+
+    /// Returns `true` when host contention explicitly invalidated performance measurements.
+    pub fn is_invalid(&self) -> bool {
+        matches!(self, Self::InvalidMeasurement { .. })
+    }
+
+    /// Returns structured invalidation reasons (empty unless `InvalidMeasurement`).
+    pub fn reasons(&self) -> &[String] {
+        match self {
+            Self::InvalidMeasurement { reasons } => reasons.as_slice(),
+            Self::Valid | Self::Unmonitored => &[],
+        }
+    }
+}
+
 /// Run-level aggregation of host contention captures across all benchmark stages.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HostContentionSummary {
     pub any_contention_detected: bool,
     pub wall_clock_matched_tainted: bool,
+    #[serde(default = "default_unmonitored_perf_status")]
+    pub performance_status: PerformanceMeasurementStatus,
     pub peak_load1: Option<f64>,
     pub min_mem_available_gib: Option<f64>,
     pub contention_invariance_note: String,
     pub warnings: Vec<String>,
     pub stages: Vec<StageContentionRecord>,
+}
+
+/// Compile-time baked git SHA of the `hanzo-engine` crate (set by `hanzo-engine/build.rs`).
+pub const BUILD_GIT_SHA: &str = match option_env!("HANZO_ENGINE_BUILD_GIT_SHA") {
+    Some(v) => v,
+    None => "unknown",
+};
+
+/// Compile-time baked git dirty status (`"true"`, `"false"`, or `"unknown"`).
+pub const BUILD_GIT_DIRTY: &str = match option_env!("HANZO_ENGINE_BUILD_GIT_DIRTY") {
+    Some(v) => v,
+    None => "unknown",
+};
+
+/// Compile-time baked Cargo build profile (e.g. `"release"`, `"debug"`).
+pub const BUILD_PROFILE: &str = match option_env!("HANZO_ENGINE_BUILD_PROFILE") {
+    Some(v) => v,
+    None => "unknown",
+};
+
+/// Compile-time baked `hanzo-ml` dependency revision parsed from workspace `Cargo.lock` / `Cargo.toml`.
+pub const BUILD_HANZO_ML_DEP_REV: &str = match option_env!("HANZO_ML_DEP_REV") {
+    Some(v) => v,
+    None => "unknown",
+};
+
+/// Compute the path and streaming SHA-256 digest of the currently running executable
+/// (`std::env::current_exe()`). Returns `(path, sha256_hex)` where either may be `None` if the
+/// platform cannot resolve or open the binary.
+pub fn current_exe_identity() -> (Option<String>, Option<String>) {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let Ok(raw_exe) = std::env::current_exe() else {
+        return (None, None);
+    };
+    let exe_path = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+    let path_str = exe_path.display().to_string();
+
+    let sha256 = std::fs::File::open(&exe_path).ok().and_then(|file| {
+        let mut reader = std::io::BufReader::with_capacity(1024 * 1024, file);
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(_) => return None,
+            }
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Some(hex)
+    });
+
+    (Some(path_str), sha256)
+}
+
+/// Immutable executable provenance baked into the compiled binary at build time,
+/// paired with the SHA-256 digest of `std::env::current_exe()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildProvenance {
+    pub git_sha: String,
+    pub git_dirty: Option<bool>,
+    pub git_dirty_raw: String,
+    pub build_profile: String,
+    pub hanzo_ml_dep_rev: String,
+    pub crate_version: String,
+    #[serde(default)]
+    pub executable_path: Option<String>,
+    #[serde(default)]
+    pub executable_sha256: Option<String>,
+}
+
+impl BuildProvenance {
+    /// Read immutable provenance baked into the compiled executable via `option_env!()` and
+    /// compute the SHA-256 digest of `std::env::current_exe()`.
+    /// Never shells out to `git` at runtime.
+    pub fn from_compile_env() -> Self {
+        let git_dirty = match BUILD_GIT_DIRTY {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        };
+        let (executable_path, executable_sha256) = current_exe_identity();
+        Self {
+            git_sha: BUILD_GIT_SHA.to_string(),
+            git_dirty,
+            git_dirty_raw: BUILD_GIT_DIRTY.to_string(),
+            build_profile: BUILD_PROFILE.to_string(),
+            hanzo_ml_dep_rev: BUILD_HANZO_ML_DEP_REV.to_string(),
+            crate_version: env!("CARGO_PKG_VERSION").to_string(),
+            executable_path,
+            executable_sha256,
+        }
+    }
+
+    /// Compare an optional runtime working-directory git SHA against this executable's
+    /// compile-time baked `git_sha`. Returns `(mismatch, warning)`.
+    pub fn check_runtime_cwd_sha(&self, runtime_cwd_git_sha: Option<&str>) -> (bool, Option<String>) {
+        match runtime_cwd_git_sha {
+            Some(cwd_sha)
+                if !cwd_sha.is_empty()
+                    && cwd_sha != "unknown"
+                    && self.git_sha != "unknown"
+                    && cwd_sha != self.git_sha =>
+            {
+                (
+                    true,
+                    Some(format!(
+                        "runtime CWD git SHA ({cwd_sha}) differs from compiled executable git SHA ({})",
+                        self.git_sha
+                    )),
+                )
+            }
+            _ => (false, None),
+        }
+    }
+}
+
+/// Aggregate enforceable outcome for a Zen 7 qualification run or rescored receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualificationOutcome {
+    /// All required quality gates passed and performance measurements are valid.
+    Passed,
+    /// One or more quality gates failed or required quality measurements were missing.
+    Failed,
+    /// Quality gates passed, but performance measurements were invalidated by host contention
+    /// (or lacked host contention telemetry).
+    InvalidMeasurement,
+}
+
+impl std::fmt::Display for QualificationOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Passed => write!(f, "Passed"),
+            Self::Failed => write!(f, "Failed"),
+            Self::InvalidMeasurement => write!(f, "InvalidMeasurement"),
+        }
+    }
+}
+
+/// Threshold policy used to compute an enforceable [`QualificationDecision`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QualificationThresholds {
+    /// Required minimum Zen 7 identity suite accuracy (default `Some(1.0)` in mini mode).
+    pub min_identity_acc: Option<f64>,
+    /// Required minimum deterministic tool-calling accuracy (default `Some(1.0)` in mini mode).
+    pub min_tool_calling_acc: Option<f64>,
+    /// Required minimum strict raw-JSON structured output accuracy (default `Some(1.0)` in mini mode).
+    pub min_structured_output_acc: Option<f64>,
+    /// Require `programmable_memory.passed == true` with exact `0.0` unauthorized and rollback diffs.
+    pub require_programmable_memory: bool,
+    /// Require native loop-in-middle activity verification (`loop_verified_active == true`).
+    pub require_loop_active: bool,
+    /// Optional minimum deterministic reasoning accuracy (`--min-reasoning-acc`).
+    pub min_reasoning_acc: Option<f64>,
+    /// Optional minimum external controls overall accuracy (`--min-controls-acc`).
+    pub min_controls_acc: Option<f64>,
+    /// Optional minimum PR #247 neutrality/factuality gate accuracy (`--min-gate-acc`).
+    pub min_gate_acc: Option<f64>,
+    /// Whether `--require-quiet-host` was requested on the CLI.
+    pub require_quiet_host: bool,
+}
+
+impl QualificationThresholds {
+    /// Standard fail-closed thresholds for `mini` qualification mode.
+    pub fn mini_defaults(
+        min_reasoning_acc: Option<f64>,
+        min_controls_acc: Option<f64>,
+        min_gate_acc: Option<f64>,
+        require_quiet_host: bool,
+    ) -> Self {
+        Self {
+            min_identity_acc: Some(1.0),
+            min_tool_calling_acc: Some(1.0),
+            min_structured_output_acc: Some(1.0),
+            require_programmable_memory: true,
+            require_loop_active: false,
+            min_reasoning_acc,
+            min_controls_acc,
+            min_gate_acc,
+            require_quiet_host,
+        }
+    }
+
+    /// Standard fail-closed thresholds for `loop-equal-compute` qualification mode.
+    pub fn loop_equal_compute_defaults(
+        min_reasoning_acc: Option<f64>,
+        min_controls_acc: Option<f64>,
+        min_gate_acc: Option<f64>,
+        require_quiet_host: bool,
+    ) -> Self {
+        Self {
+            min_identity_acc: None,
+            min_tool_calling_acc: None,
+            min_structured_output_acc: None,
+            require_programmable_memory: false,
+            require_loop_active: true,
+            min_reasoning_acc,
+            min_controls_acc,
+            min_gate_acc,
+            require_quiet_host,
+        }
+    }
+}
+
+/// Programmable-memory compatibility measurements evaluated by [`evaluate_qualification_decision`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProgrammableMemoryGateInput {
+    pub passed: bool,
+    pub unauthorized_scope_vs_base_max_logit_diff: f32,
+    pub rollback_vs_base_max_logit_diff: f32,
+}
+
+/// Normalized measurements fed into [`evaluate_qualification_decision`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct QualificationInputs {
+    pub identity: Option<(usize, usize)>,
+    pub tool_calling: Option<(usize, usize)>,
+    /// Strict raw-JSON structured output `(passed, total)`.
+    pub structured_output: Option<(usize, usize)>,
+    /// Whether strict raw-JSON metadata was present (false if legacy receipt omitted `raw_strict_json`).
+    pub structured_output_strict_verified: bool,
+    pub programmable_memory: Option<ProgrammableMemoryGateInput>,
+    pub loop_verified_active: Option<bool>,
+    pub reasoning: Option<(usize, usize)>,
+    pub controls: Option<(usize, usize)>,
+    pub gate: Option<(usize, usize)>,
+    pub performance_status: PerformanceMeasurementStatus,
+}
+
+/// Explicit, enforceable aggregate qualification verdict embedded into receipts and comparator output.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QualificationDecision {
+    pub outcome: QualificationOutcome,
+    pub quality_passed: bool,
+    pub performance_valid: bool,
+    pub reasons: Vec<String>,
+    #[serde(default)]
+    pub missing_measurements: Vec<String>,
+    pub thresholds: QualificationThresholds,
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -880,9 +1167,66 @@ impl HostContentionSummary {
     /// Standard explanation of which metrics remain strictly valid under host contention.
     pub const INVARIANCE_NOTE: &'static str = "Deterministic greedy accuracy (fixed token budget), held-out NLL/perplexity, and exact layer-token matched equal-compute budgets (e.g., 180/128/100) are contention-invariant; wall_clock_matched accuracy and raw latency measurements are tainted when host contention is detected.";
 
+    /// Derive the structured [`PerformanceMeasurementStatus`] from all stage `before` and `after`
+    /// snapshots (also compatible with legacy v3 receipts that omitted `performance_status`).
+    pub fn evaluate_performance_status(&self) -> PerformanceMeasurementStatus {
+        let mut reasons = Vec::new();
+        for s in &self.stages {
+            if s.before.contention_detected {
+                if s.before.warnings.is_empty() {
+                    reasons.push(format!("[{}:before] host contention detected", s.stage));
+                } else {
+                    for w in &s.before.warnings {
+                        reasons.push(format!("[{}:before] {w}", s.stage));
+                    }
+                }
+            }
+            if s.after.contention_detected {
+                if s.after.warnings.is_empty() {
+                    reasons.push(format!("[{}:after] host contention detected", s.stage));
+                } else {
+                    for w in &s.after.warnings {
+                        reasons.push(format!("[{}:after] {w}", s.stage));
+                    }
+                }
+            }
+            if s.contention_detected
+                && !s.before.contention_detected
+                && !s.after.contention_detected
+            {
+                if s.warnings.is_empty() {
+                    reasons.push(format!("[{}] host contention detected", s.stage));
+                } else {
+                    reasons.extend(s.warnings.iter().cloned());
+                }
+            }
+        }
+        if !reasons.is_empty() {
+            return PerformanceMeasurementStatus::InvalidMeasurement { reasons };
+        }
+        if self.any_contention_detected {
+            let fallback = if self.warnings.is_empty() {
+                vec!["host contention detected during run".to_string()]
+            } else {
+                self.warnings.clone()
+            };
+            return PerformanceMeasurementStatus::InvalidMeasurement { reasons: fallback };
+        }
+        if self.stages.is_empty() {
+            return PerformanceMeasurementStatus::Unmonitored;
+        }
+        PerformanceMeasurementStatus::Valid
+    }
+
     /// Aggregate a sequence of per-stage contention records into a run-level summary.
+    ///
+    /// If ANY stage recorded `contention_detected == true` (in `before`, `after`, or stage flag),
+    /// `performance_status` is set to [`PerformanceMeasurementStatus::InvalidMeasurement`],
+    /// blocking any latency/throughput claim while preserving deterministic greedy diagnostics.
     pub fn from_stages(stages: Vec<StageContentionRecord>) -> Self {
-        let any_contention_detected = stages.iter().any(|s| s.contention_detected);
+        let any_contention_detected = stages.iter().any(|s| {
+            s.contention_detected || s.before.contention_detected || s.after.contention_detected
+        });
         let mut peak_load1: Option<f64> = None;
         let mut min_mem_available_gib: Option<f64> = None;
         let mut warnings = Vec::new();
@@ -893,23 +1237,314 @@ impl HostContentionSummary {
                     peak_load1 = Some(peak_load1.map_or(l1, |cur| cur.max(l1)));
                 }
                 if let Some(mem) = snap.mem_available_gib {
-                    min_mem_available_gib = Some(min_mem_available_gib.map_or(mem, |cur| cur.min(mem)));
+                    min_mem_available_gib =
+                        Some(min_mem_available_gib.map_or(mem, |cur| cur.min(mem)));
                 }
             }
             warnings.extend(s.warnings.iter().cloned());
         }
 
-        Self {
+        let mut summary = Self {
             any_contention_detected,
             wall_clock_matched_tainted: any_contention_detected,
+            performance_status: PerformanceMeasurementStatus::Unmonitored,
             peak_load1,
             min_mem_available_gib,
             contention_invariance_note: Self::INVARIANCE_NOTE.to_string(),
             warnings,
             stages,
-        }
+        };
+        summary.performance_status = summary.evaluate_performance_status();
+        summary
     }
 }
+
+fn accuracy_meets_threshold(passed: usize, total: usize, min_acc: f64) -> bool {
+    if total == 0 || !min_acc.is_finite() {
+        return false;
+    }
+    if min_acc >= 1.0 {
+        return passed == total;
+    }
+    (usize_to_f64(passed) / usize_to_f64(total)) + 1e-12 >= min_acc
+}
+
+/// Compute an explicit, fail-closed [`QualificationDecision`] from normalized suite metrics,
+/// programmable-memory checks, optional threshold policies, and host contention telemetry.
+pub fn evaluate_qualification_decision(
+    inputs: &QualificationInputs,
+    thresholds: QualificationThresholds,
+) -> QualificationDecision {
+    let mut quality_passed = true;
+    let mut reasons = Vec::new();
+    let mut missing_measurements = Vec::new();
+
+    // 1. Identity suite
+    match (inputs.identity, thresholds.min_identity_acc) {
+        (Some((passed, total)), Some(min_acc)) => {
+            if !accuracy_meets_threshold(passed, total, min_acc) {
+                quality_passed = false;
+                let acc = if total > 0 {
+                    usize_to_f64(passed) / usize_to_f64(total)
+                } else {
+                    0.0
+                };
+                reasons.push(format!(
+                    "identity failed: {passed}/{total} ({:.1}%) < required {:.1}%",
+                    acc * 100.0,
+                    min_acc * 100.0
+                ));
+            }
+        }
+        (None, Some(_)) => {
+            quality_passed = false;
+            missing_measurements.push("identity".to_string());
+            reasons.push("identity missing (required by qualification policy)".to_string());
+        }
+        (None, None) => {
+            missing_measurements.push("identity".to_string());
+        }
+        (Some(_), None) => {}
+    }
+
+    // 2. Tool calling suite
+    match (inputs.tool_calling, thresholds.min_tool_calling_acc) {
+        (Some((passed, total)), Some(min_acc)) => {
+            if !accuracy_meets_threshold(passed, total, min_acc) {
+                quality_passed = false;
+                let acc = if total > 0 {
+                    usize_to_f64(passed) / usize_to_f64(total)
+                } else {
+                    0.0
+                };
+                reasons.push(format!(
+                    "tool_calling failed: {passed}/{total} ({:.1}%) < required {:.1}%",
+                    acc * 100.0,
+                    min_acc * 100.0
+                ));
+            }
+        }
+        (None, Some(_)) => {
+            quality_passed = false;
+            missing_measurements.push("tool_calling".to_string());
+            reasons.push("tool_calling missing (required by qualification policy)".to_string());
+        }
+        (None, None) => {
+            missing_measurements.push("tool_calling".to_string());
+        }
+        (Some(_), None) => {}
+    }
+
+    // 3. Structured output suite (strict raw JSON)
+    match (
+        inputs.structured_output,
+        thresholds.min_structured_output_acc,
+    ) {
+        (Some((passed, total)), Some(min_acc)) => {
+            if !inputs.structured_output_strict_verified {
+                quality_passed = false;
+                missing_measurements.push("structured_output.raw_strict_json".to_string());
+                reasons.push(
+                    "structured_output missing raw_strict_json telemetry (cannot verify strict raw JSON)".to_string(),
+                );
+            } else if !accuracy_meets_threshold(passed, total, min_acc) {
+                quality_passed = false;
+                let acc = if total > 0 {
+                    usize_to_f64(passed) / usize_to_f64(total)
+                } else {
+                    0.0
+                };
+                reasons.push(format!(
+                    "structured_output (strict raw JSON) failed: {passed}/{total} ({:.1}%) < required {:.1}%",
+                    acc * 100.0,
+                    min_acc * 100.0
+                ));
+            }
+        }
+        (None, Some(_)) => {
+            quality_passed = false;
+            missing_measurements.push("structured_output".to_string());
+            reasons.push("structured_output missing (required by qualification policy)".to_string());
+        }
+        (None, None) => {
+            missing_measurements.push("structured_output".to_string());
+        }
+        (Some(_), None) => {}
+    }
+
+    // 4. Programmable memory compatibility
+    match (
+        inputs.programmable_memory,
+        thresholds.require_programmable_memory,
+    ) {
+        (Some(pm), true) => {
+            if !pm.passed {
+                quality_passed = false;
+                reasons.push("programmable_memory.passed is false".to_string());
+            }
+            if !pm.unauthorized_scope_vs_base_max_logit_diff.is_finite()
+                || pm.unauthorized_scope_vs_base_max_logit_diff != 0.0
+            {
+                quality_passed = false;
+                reasons.push(format!(
+                    "programmable_memory unauthorized_scope_vs_base_max_logit_diff = {} != 0.0",
+                    pm.unauthorized_scope_vs_base_max_logit_diff
+                ));
+            }
+            if !pm.rollback_vs_base_max_logit_diff.is_finite()
+                || pm.rollback_vs_base_max_logit_diff != 0.0
+            {
+                quality_passed = false;
+                reasons.push(format!(
+                    "programmable_memory rollback_vs_base_max_logit_diff = {} != 0.0",
+                    pm.rollback_vs_base_max_logit_diff
+                ));
+            }
+        }
+        (None, true) => {
+            quality_passed = false;
+            missing_measurements.push("programmable_memory".to_string());
+            reasons
+                .push("programmable_memory missing (required by qualification policy)".to_string());
+        }
+        (None, false) => {
+            missing_measurements.push("programmable_memory".to_string());
+        }
+        (Some(_), false) => {}
+    }
+
+    // 5. Native loop-in-middle activity verification (loop-equal-compute mode)
+    if thresholds.require_loop_active {
+        match inputs.loop_verified_active {
+            Some(true) => {}
+            Some(false) => {
+                quality_passed = false;
+                reasons.push("loop_verified_active is false".to_string());
+            }
+            None => {
+                quality_passed = false;
+                missing_measurements.push("loop_verified_active".to_string());
+                reasons.push("loop_verified_active missing".to_string());
+            }
+        }
+    }
+
+    // 6. Optional minimum deterministic reasoning accuracy (--min-reasoning-acc)
+    if let Some(min_acc) = thresholds.min_reasoning_acc {
+        match inputs.reasoning {
+            Some((passed, total)) => {
+                if !accuracy_meets_threshold(passed, total, min_acc) {
+                    quality_passed = false;
+                    let acc = if total > 0 {
+                        usize_to_f64(passed) / usize_to_f64(total)
+                    } else {
+                        0.0
+                    };
+                    reasons.push(format!(
+                        "reasoning failed: {passed}/{total} ({:.1}%) < --min-reasoning-acc {:.1}%",
+                        acc * 100.0,
+                        min_acc * 100.0
+                    ));
+                }
+            }
+            None => {
+                quality_passed = false;
+                missing_measurements.push("reasoning".to_string());
+                reasons.push("reasoning missing (required by --min-reasoning-acc)".to_string());
+            }
+        }
+    }
+
+    // 7. Optional minimum external controls accuracy (--min-controls-acc)
+    if let Some(min_acc) = thresholds.min_controls_acc {
+        match inputs.controls {
+            Some((passed, total)) if total > 0 => {
+                if !accuracy_meets_threshold(passed, total, min_acc) {
+                    quality_passed = false;
+                    let acc = usize_to_f64(passed) / usize_to_f64(total);
+                    reasons.push(format!(
+                        "controls failed: {passed}/{total} ({:.1}%) < --min-controls-acc {:.1}%",
+                        acc * 100.0,
+                        min_acc * 100.0
+                    ));
+                }
+            }
+            _ => {
+                quality_passed = false;
+                missing_measurements.push("controls".to_string());
+                reasons.push("controls missing (required by --min-controls-acc)".to_string());
+            }
+        }
+    } else if inputs.controls.is_none() {
+        missing_measurements.push("controls".to_string());
+    }
+
+    // 8. Optional minimum PR #247 neutrality/factuality gate accuracy (--min-gate-acc)
+    if let Some(min_acc) = thresholds.min_gate_acc {
+        match inputs.gate {
+            Some((passed, total)) if total > 0 => {
+                if !accuracy_meets_threshold(passed, total, min_acc) {
+                    quality_passed = false;
+                    let acc = usize_to_f64(passed) / usize_to_f64(total);
+                    reasons.push(format!(
+                        "controls.gate failed: {passed}/{total} ({:.1}%) < --min-gate-acc {:.1}%",
+                        acc * 100.0,
+                        min_acc * 100.0
+                    ));
+                }
+            }
+            _ => {
+                quality_passed = false;
+                missing_measurements.push("controls.gate".to_string());
+                reasons.push("controls.gate missing (required by --min-gate-acc)".to_string());
+            }
+        }
+    }
+
+    // 9. Performance measurement validity (host contention)
+    let performance_valid = match &inputs.performance_status {
+        PerformanceMeasurementStatus::Valid => true,
+        PerformanceMeasurementStatus::InvalidMeasurement {
+            reasons: perf_reasons,
+        } => {
+            if perf_reasons.is_empty() {
+                reasons.push(
+                    "performance_status=InvalidMeasurement: host contention detected".to_string(),
+                );
+            } else {
+                for r in perf_reasons {
+                    reasons.push(format!("performance_status=InvalidMeasurement: {r}"));
+                }
+            }
+            false
+        }
+        PerformanceMeasurementStatus::Unmonitored => {
+            missing_measurements.push("host_contention".to_string());
+            reasons.push(
+                "performance_status=Unmonitored: host_contention telemetry missing (cannot certify latency/throughput)".to_string(),
+            );
+            false
+        }
+    };
+
+    let outcome = if !quality_passed {
+        QualificationOutcome::Failed
+    } else if !performance_valid {
+        QualificationOutcome::InvalidMeasurement
+    } else {
+        QualificationOutcome::Passed
+    };
+
+    QualificationDecision {
+        outcome,
+        quality_passed,
+        performance_valid,
+        reasons,
+        missing_measurements,
+        thresholds,
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -1099,4 +1734,216 @@ SwapFree:        73400320 kB
             assert!(live.mem_available_gib.is_some());
         }
     }
+
+    fn make_quiet_snap() -> HostContentionSnapshot {
+        let quiet_load = "1.50 1.25 1.10 1/256 1234\n";
+        let quiet_mem = "\
+MemTotal:       134217728 kB
+MemFree:         67108864 kB
+MemAvailable:    83886080 kB
+SwapTotal:       16777216 kB
+SwapFree:        16777216 kB
+";
+        HostContentionSnapshot::from_proc_text(quiet_load, quiet_mem, 20, None, 24.0)
+    }
+
+    fn make_busy_snap() -> HostContentionSnapshot {
+        let busy_load = "32.00 26.00 20.00 10/1024 5678\n";
+        let low_mem = "\
+MemTotal:       134217728 kB
+MemFree:          4194304 kB
+MemAvailable:    16777216 kB
+SwapTotal:       16777216 kB
+SwapFree:         8388608 kB
+";
+        HostContentionSnapshot::from_proc_text(busy_load, low_mem, 20, None, 24.0)
+    }
+
+    fn clean_mini_inputs(perf: PerformanceMeasurementStatus) -> QualificationInputs {
+        QualificationInputs {
+            identity: Some((3, 3)),
+            tool_calling: Some((3, 3)),
+            structured_output: Some((3, 3)),
+            structured_output_strict_verified: true,
+            programmable_memory: Some(ProgrammableMemoryGateInput {
+                passed: true,
+                unauthorized_scope_vs_base_max_logit_diff: 0.0,
+                rollback_vs_base_max_logit_diff: 0.0,
+            }),
+            loop_verified_active: None,
+            reasoning: Some((16, 20)),
+            controls: Some((21, 25)),
+            gate: Some((13, 15)),
+            performance_status: perf,
+        }
+    }
+
+    #[test]
+    fn mid_run_contention_produces_invalid_measurement_while_preserving_quality_diagnostics() {
+        // Stage 1 (startup/model_load): completely clean.
+        let s1 = StageContentionRecord::new("model_load", make_quiet_snap(), make_quiet_snap());
+        assert!(!s1.contention_detected);
+
+        // Stage 2 (latency_L1): quiet before, busy AFTER (mid-run contention!).
+        let s2 = StageContentionRecord::new("latency_L1", make_quiet_snap(), make_busy_snap());
+        assert!(s2.contention_detected);
+
+        // Stage 3 (reasoning): clean again after spike subsides.
+        let s3 = StageContentionRecord::new("reasoning", make_quiet_snap(), make_quiet_snap());
+        assert!(!s3.contention_detected);
+
+        let summary = HostContentionSummary::from_stages(vec![s1, s2, s3]);
+        assert!(summary.any_contention_detected);
+        assert!(summary.wall_clock_matched_tainted);
+        assert!(summary.performance_status.is_invalid());
+        assert!(!summary.performance_status.is_valid());
+        let reasons = summary.performance_status.reasons();
+        assert!(
+            reasons.iter().any(|r| r.contains("[latency_L1:after]")),
+            "expected [latency_L1:after] reason, got {reasons:?}"
+        );
+
+        // Quality gates all pass, yet decision MUST be InvalidMeasurement (blocking perf claims)
+        // while preserving quality_passed == true.
+        let decision = evaluate_qualification_decision(
+            &clean_mini_inputs(summary.performance_status.clone()),
+            QualificationThresholds::mini_defaults(Some(0.75), Some(0.80), Some(0.80), true),
+        );
+        assert_eq!(decision.outcome, QualificationOutcome::InvalidMeasurement);
+        assert!(decision.quality_passed);
+        assert!(!decision.performance_valid);
+        assert!(
+            decision
+                .reasons
+                .iter()
+                .any(|r| r.contains("InvalidMeasurement") && r.contains("latency_L1:after")),
+            "reasons: {:?}",
+            decision.reasons
+        );
+    }
+
+    #[test]
+    fn qualification_decision_fails_closed_on_quality_and_passes_on_clean_run() {
+        // Clean quiet run with all gates satisfied -> Passed
+        let clean_stage =
+            StageContentionRecord::new("latency_L1", make_quiet_snap(), make_quiet_snap());
+        let clean_summary = HostContentionSummary::from_stages(vec![clean_stage]);
+        assert_eq!(
+            clean_summary.performance_status,
+            PerformanceMeasurementStatus::Valid
+        );
+        let pass_dec = evaluate_qualification_decision(
+            &clean_mini_inputs(clean_summary.performance_status.clone()),
+            QualificationThresholds::mini_defaults(Some(0.80), Some(0.80), Some(0.85), true),
+        );
+        assert_eq!(pass_dec.outcome, QualificationOutcome::Passed);
+        assert!(pass_dec.quality_passed);
+        assert!(pass_dec.performance_valid);
+        assert!(pass_dec.reasons.is_empty());
+
+        // Strict structured output 2/3 fails closed
+        let mut bad_json = clean_mini_inputs(PerformanceMeasurementStatus::Valid);
+        bad_json.structured_output = Some((2, 3));
+        let dec = evaluate_qualification_decision(
+            &bad_json,
+            QualificationThresholds::mini_defaults(None, None, None, false),
+        );
+        assert_eq!(dec.outcome, QualificationOutcome::Failed);
+        assert!(!dec.quality_passed);
+        assert!(dec.performance_valid);
+        assert!(dec
+            .reasons
+            .iter()
+            .any(|r| r.contains("structured_output")));
+
+        // Programmable memory unauthorized leakage != 0.0 fails closed even if passed==true
+        let mut bad_mem = clean_mini_inputs(PerformanceMeasurementStatus::Valid);
+        bad_mem.programmable_memory = Some(ProgrammableMemoryGateInput {
+            passed: true,
+            unauthorized_scope_vs_base_max_logit_diff: 1e-4,
+            rollback_vs_base_max_logit_diff: 0.0,
+        });
+        let dec_mem = evaluate_qualification_decision(
+            &bad_mem,
+            QualificationThresholds::mini_defaults(None, None, None, false),
+        );
+        assert_eq!(dec_mem.outcome, QualificationOutcome::Failed);
+        assert!(!dec_mem.quality_passed);
+        assert!(dec_mem
+            .reasons
+            .iter()
+            .any(|r| r.contains("unauthorized_scope_vs_base_max_logit_diff")));
+
+        // Threshold failure (--min-reasoning-acc 0.90 when reasoning is 16/20 = 0.80)
+        let dec_reason = evaluate_qualification_decision(
+            &clean_mini_inputs(PerformanceMeasurementStatus::Valid),
+            QualificationThresholds::mini_defaults(Some(0.90), None, None, false),
+        );
+        assert_eq!(dec_reason.outcome, QualificationOutcome::Failed);
+        assert!(!dec_reason.quality_passed);
+        assert!(dec_reason
+            .reasons
+            .iter()
+            .any(|r| r.contains("--min-reasoning-acc")));
+
+        // Missing controls when --min-controls-acc is requested fails closed
+        let mut missing_ctrl = clean_mini_inputs(PerformanceMeasurementStatus::Valid);
+        missing_ctrl.controls = None;
+        let dec_missing = evaluate_qualification_decision(
+            &missing_ctrl,
+            QualificationThresholds::mini_defaults(None, Some(0.80), None, false),
+        );
+        assert_eq!(dec_missing.outcome, QualificationOutcome::Failed);
+        assert!(dec_missing
+            .missing_measurements
+            .iter()
+            .any(|m| m == "controls"));
+    }
+
+    #[test]
+    fn build_provenance_reads_compile_time_env_and_flags_runtime_cwd_mismatch() {
+        let prov = BuildProvenance::from_compile_env();
+        // Compiled inside git checkout via hanzo-engine/build.rs: must bake 40-char hex git SHA,
+        // build profile, and hanzo-ml dependency rev without shelling out at runtime.
+        assert_eq!(
+            prov.git_sha.len(),
+            40,
+            "expected 40-char baked git SHA, got {:?}",
+            prov.git_sha
+        );
+        assert!(
+            prov.git_sha.chars().all(|c| c.is_ascii_hexdigit()),
+            "git_sha must be hex: {:?}",
+            prov.git_sha
+        );
+        assert_ne!(prov.build_profile, "unknown");
+        assert_ne!(prov.hanzo_ml_dep_rev, "unknown");
+        assert!(prov.git_dirty.is_some());
+
+        // Executable identity (std::env::current_exe() + streaming SHA-256)
+        assert!(
+            prov.executable_path.as_deref().is_some_and(|p| !p.is_empty()),
+            "expected executable_path from current_exe()"
+        );
+        let exe_sha = prov
+            .executable_sha256
+            .as_deref()
+            .expect("expected executable_sha256 from current_exe()");
+        assert_eq!(exe_sha.len(), 64, "expected 64-char SHA-256 hex, got {exe_sha}");
+        assert!(exe_sha.chars().all(|c| c.is_ascii_hexdigit()));
+        let (_, direct_sha) = current_exe_identity();
+        assert_eq!(direct_sha.as_deref(), Some(exe_sha));
+
+        // Matching CWD SHA -> no mismatch
+        let (mismatch_same, warn_same) = prov.check_runtime_cwd_sha(Some(&prov.git_sha));
+        assert!(!mismatch_same);
+        assert!(warn_same.is_none());
+
+        // Different CWD SHA -> mismatch flagged with diagnostic warning
+        let fake_sha = "0000000000000000000000000000000000000000";
+        let (mismatch_diff, warn_diff) = prov.check_runtime_cwd_sha(Some(fake_sha));
+        assert!(mismatch_diff);
+        assert!(warn_diff.as_deref().unwrap_or("").contains(fake_sha));
+    }
 }
+

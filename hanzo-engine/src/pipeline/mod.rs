@@ -1046,16 +1046,46 @@ impl ForwardInputsResult {
 pub(crate) struct FileListCache {
     files: Vec<String>,
 }
-/// Decide whether `passes="auto"` convergence early-halting is allowed for this forward step.
+/// Takes a decode graph that failed to capture out of service.
 ///
-/// Restricted strictly to single-sequence, single-chunk prompt forwards so:
-/// - mixed fixed-pass + Auto batches never shorten a fixed-pass sequence, and
-/// - multi-chunk prefill never changes pass depth mid-prompt across chunk boundaries.
-pub(crate) fn should_allow_auto_halt_step(
-    single_chunk: bool,
-    seq_flags: &[(bool, bool)],
+/// A multi-pass shape fails for reasons of that shape and pass count (the loop's extra laps
+/// change what the capture records), so only its `key` is denied: the graphs already cached and
+/// every other shape, a 1-pass request included, keep replaying. A 1-pass failure is the plain
+/// forward failing, which says nothing about one shape, so graphs are disabled and cleared.
+/// Returns whether graphs were disabled.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn record_capture_failure<K: PartialEq, E>(
+    denied: &mut Vec<K>,
+    disabled: &mut bool,
+    entries: &mut Vec<E>,
+    key: K,
+    passes: usize,
 ) -> bool {
-    single_chunk && seq_flags.len() == 1 && seq_flags[0].0 && seq_flags[0].1
+    if passes > 1 {
+        if !denied.contains(&key) {
+            denied.push(key);
+        }
+        return false;
+    }
+    *disabled = true;
+    entries.clear();
+    true
+}
+
+/// One sequence's part in a forward step, as far as `passes="auto"` halting is concerned.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HaltRow {
+    pub auto: bool,
+    pub prompt: bool,
+}
+
+/// Whether a forward step may halt early on convergence.
+///
+/// A halt clamps every row of the step to the executed lap count, so only a lone Auto prompt row
+/// in a single-chunk prefill may halt: a fixed-pass row batched with it must keep its own count,
+/// and every chunk of a chunked prefill must run the same count so the cache banks stay aligned.
+pub(crate) fn auto_halt_allowed(rows: &[HaltRow], single_chunk: bool) -> bool {
+    single_chunk && matches!(rows, [r] if r.auto && r.prompt)
 }
 
 /// Tell the target what the next forward is: the sequences it runs and, for a hybrid target,
@@ -1071,11 +1101,14 @@ fn announce_forward<P: Pipeline + ?Sized>(
         .map(|&idx| *input_seqs[idx].id())
         .collect();
     pipeline.note_forward_sequences(&ids);
-    let flags: Vec<(bool, bool)> = seq_indices
+    let rows: Vec<HaltRow> = seq_indices
         .iter()
-        .map(|&idx| (input_seqs[idx].auto_passes(), input_seqs[idx].is_prompt()))
+        .map(|&idx| HaltRow {
+            auto: input_seqs[idx].auto_passes(),
+            prompt: input_seqs[idx].is_prompt(),
+        })
         .collect();
-    let allow_auto_halt = should_allow_auto_halt_step(single_chunk, &flags);
+    let allow_auto_halt = auto_halt_allowed(&rows, single_chunk);
     crate::recurrence::begin_step_observation(allow_auto_halt);
     if pipeline.has_hybrid_cache() {
         let verify_len =
@@ -1145,13 +1178,24 @@ fn finish_forward_step<P: Pipeline + ?Sized>(
             .is_some_and(|cfg| cfg.active_for_seq_len(seq.get_toks().len()));
         seq.record_forward_step_telemetry(telemetry, lsa_active);
         if let Some(ref trace) = loop_trace {
-            // Record step telemetry BEFORE updating `seq.passes` so step 0 preserves the original
-            // requested budget (`passes_requested`) even when `passes="auto"` halts early.
-            seq.record_loop_step(trace);
-            if trace.halted_early && seq.auto_passes() {
-                seq.set_passes(trace.passes_executed);
-            }
+            apply_loop_trace(seq, trace);
         }
+    }
+}
+
+/// Folds one forward step's lap trace into a sequence. The telemetry reads the request's budget
+/// before an Auto halt narrows the depth the sequence runs at, so budget, selected depth and
+/// executed laps stay separate.
+fn apply_loop_trace(seq: &mut Sequence, trace: &crate::recurrence::StepLapTrace) {
+    let halted = trace.halted_early && seq.auto_passes();
+    let selected = if halted {
+        trace.passes_executed
+    } else {
+        seq.passes()
+    };
+    seq.record_loop_step(trace, selected);
+    if halted {
+        seq.set_passes(selected);
     }
 }
 
@@ -2496,26 +2540,135 @@ mod tests {
             super::recurrent_prefix_scope_from_parts("zen6-35b", &lora_meta, Some("tenant-1"));
         assert_ne!(s_base, s_lora);
     }
+}
+
+#[cfg(test)]
+mod loop_policy_tests {
+    use super::{auto_halt_allowed, record_capture_failure, HaltRow};
+
+    const AUTO: HaltRow = HaltRow {
+        auto: true,
+        prompt: true,
+    };
+    const FIXED: HaltRow = HaltRow {
+        auto: false,
+        prompt: true,
+    };
 
     #[test]
-    fn auto_halt_step_is_restricted_to_single_sequence_single_chunk_prompt() {
-        // Single-sequence, single-chunk Auto prompt -> allowed.
-        assert!(super::should_allow_auto_halt_step(true, &[(true, true)]));
-        // Mixed batch [Auto prompt, Fixed-9 prompt] -> disallowed (never shorten fixed-pass peer).
-        assert!(!super::should_allow_auto_halt_step(
-            true,
-            &[(true, true), (false, true)]
-        ));
-        // Two Auto prompts batched together -> disallowed (no cross-sequence convergence reduction).
-        assert!(!super::should_allow_auto_halt_step(
-            true,
-            &[(true, true), (true, true)]
-        ));
-        // Multi-chunk prefill (e.g. hybrid block split) -> disallowed (keep consistent depth across chunks).
-        assert!(!super::should_allow_auto_halt_step(false, &[(true, true)]));
-        // Single-sequence decode step -> disallowed (depth locked after prefill).
-        assert!(!super::should_allow_auto_halt_step(true, &[(true, false)]));
-        // Fixed-pass single-sequence prompt -> disallowed.
-        assert!(!super::should_allow_auto_halt_step(true, &[(false, true)]));
+    fn a_lone_auto_prompt_in_one_chunk_may_halt() {
+        assert!(auto_halt_allowed(&[AUTO], true));
+    }
+
+    #[test]
+    fn a_fixed_pass_row_is_never_shortened_by_an_auto_halt() {
+        // passes=9 batched with passes="auto": a halt clamps every row to the executed count.
+        assert!(!auto_halt_allowed(&[AUTO, FIXED], true));
+        assert!(!auto_halt_allowed(&[FIXED, AUTO], true));
+        assert!(!auto_halt_allowed(&[AUTO, AUTO], true));
+        assert!(!auto_halt_allowed(&[FIXED], true));
+    }
+
+    #[test]
+    fn a_chunked_prefill_never_halts() {
+        assert!(!auto_halt_allowed(&[AUTO], false));
+    }
+
+    #[test]
+    fn decode_never_halts() {
+        let decode = HaltRow {
+            prompt: false,
+            ..AUTO
+        };
+        assert!(!auto_halt_allowed(&[decode], true));
+    }
+
+    /// (shape, passes), standing in for `CudaDecodeGraphKey`.
+    type Key = (usize, usize);
+
+    #[test]
+    fn a_failed_multi_pass_capture_denies_only_its_key() {
+        let mut denied: Vec<Key> = Vec::new();
+        let mut disabled = false;
+        let mut entries = vec![(1usize, 1usize)];
+
+        let global = record_capture_failure(&mut denied, &mut disabled, &mut entries, (1, 3), 3);
+
+        assert!(!global);
+        assert!(!disabled, "graphs stay enabled for every other key");
+        assert_eq!(entries, vec![(1, 1)], "cached 1-pass graph survives");
+        assert!(denied.contains(&(1, 3)));
+        assert!(!denied.contains(&(1, 1)), "the 1-pass key is not denied");
+
+        record_capture_failure(&mut denied, &mut disabled, &mut entries, (1, 3), 3);
+        assert_eq!(denied.len(), 1, "a key is denied once");
+    }
+
+    #[test]
+    fn a_failed_single_pass_capture_disables_graphs() {
+        let mut denied: Vec<Key> = Vec::new();
+        let mut disabled = false;
+        let mut entries = vec![(1usize, 1usize), (2, 1)];
+
+        let global = record_capture_failure(&mut denied, &mut disabled, &mut entries, (3, 1), 1);
+
+        assert!(global && disabled);
+        assert!(entries.is_empty());
+        assert!(denied.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod loop_trace_tests {
+    use super::apply_loop_trace;
+    use crate::recurrence::{LapStat, StepLapTrace};
+    use crate::sequence::test_sequence;
+
+    fn halted(executed: usize, budget: usize) -> StepLapTrace {
+        StepLapTrace {
+            passes_requested: budget,
+            passes_executed: executed,
+            halted_early: true,
+            halt_threshold: Some(0.08),
+            trained_passes: Some(3),
+            laps: vec![
+                LapStat::default(),
+                LapStat {
+                    pass: 1,
+                    delta_rms: Some(0.01),
+                    cosine_sim: Some(1.0),
+                    duration_ms: 1.0,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn telemetry_keeps_mode_budget_depth_laps_and_halt_observation_apart() {
+        let mut seq = test_sequence(vec![1, 2, 3], None);
+        seq.set_passes(3);
+        seq.set_auto_passes(true);
+        apply_loop_trace(&mut seq, &halted(2, 3));
+
+        assert_eq!(seq.passes(), 2, "decode runs at the selected depth");
+        let group = seq.get_mut_group();
+        let t = group.loop_telemetry.as_ref().unwrap();
+        assert!(t.auto);
+        assert_eq!(
+            t.passes_requested, 3,
+            "the budget is not the selected depth"
+        );
+        assert_eq!(t.passes_selected, 2);
+        assert_eq!(t.passes_executed, 2);
+        assert!(t.halted_early);
+        assert_eq!(t.halt_delta_rms, Some(0.01));
+    }
+
+    #[test]
+    fn a_fixed_request_is_never_narrowed_by_a_trace() {
+        let mut seq = test_sequence(vec![1, 2, 3], None);
+        seq.set_passes(9);
+        apply_loop_trace(&mut seq, &halted(2, 9));
+        assert_eq!(seq.passes(), 9);
     }
 }

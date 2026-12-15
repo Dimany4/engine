@@ -83,17 +83,23 @@ pub struct LapStat {
 /// Request-scoped per-lap loop telemetry attached to `Usage` and surfaced in `timings.loop`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct LoopTelemetry {
-    /// Pass budget requested (or upper bound when `auto == true`).
+    /// The most passes the request may run: the fixed count, or the Auto ceiling.
     pub passes_requested: usize,
-    /// Whether `passes="auto"` convergence halting was requested.
+    /// Whether the request asked for `passes="auto"` (the requested mode).
     pub auto: bool,
-    /// Actual passes executed after any convergence halt.
+    /// The depth the sequence runs at after the last step: `passes_requested` for a fixed
+    /// request, what Auto settled on after a halt.
+    pub passes_selected: usize,
+    /// Laps the last forward step executed.
     pub passes_executed: usize,
     /// Whether `passes="auto"` halted before reaching `passes_requested`.
     pub halted_early: bool,
     /// Convergence threshold used when `auto == true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub halt_threshold: Option<f32>,
+    /// The `delta_rms` observed on the lap that triggered an Auto halt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub halt_delta_rms: Option<f32>,
     /// Number of trained passes in the attached loop checkpoint (e.g. `3`; passes above this are
     /// fixed-point extrapolations).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,7 +112,13 @@ pub struct LoopTelemetry {
 
 impl LoopTelemetry {
     /// Merge one forward step's lap trace into this request's cumulative telemetry.
-    pub fn merge_step(&mut self, step: &StepLapTrace, requested: usize, auto: bool) {
+    pub fn merge_step(
+        &mut self,
+        step: &StepLapTrace,
+        requested: usize,
+        selected: usize,
+        auto: bool,
+    ) {
         if self.steps == 0 {
             self.passes_requested = requested;
             self.auto = auto;
@@ -115,7 +127,11 @@ impl LoopTelemetry {
         } else if self.trained_passes.is_none() {
             self.trained_passes = step.trained_passes;
         }
+        self.passes_selected = selected;
         self.passes_executed = step.passes_executed;
+        if step.halted_early && self.halt_delta_rms.is_none() {
+            self.halt_delta_rms = step.laps.last().and_then(|l| l.delta_rms);
+        }
         self.halted_early |= step.halted_early;
         let prev_steps = self.steps as f32;
         self.steps += 1;
@@ -181,7 +197,8 @@ impl LapMetrics {
 
     pub fn record_early_halt(&self, laps_saved: u64) {
         self.auto_halted_early.fetch_add(1, Ordering::Relaxed);
-        self.auto_laps_saved.fetch_add(laps_saved, Ordering::Relaxed);
+        self.auto_laps_saved
+            .fetch_add(laps_saved, Ordering::Relaxed);
     }
 
     /// `[laps_executed, auto_requests, auto_halted_early, auto_laps_saved]`.
@@ -556,7 +573,9 @@ pub fn state_convergence(prev: &Tensor, curr: &Tensor) -> Result<(f32, f32)> {
     let slice_last = |t: &Tensor| -> Result<Tensor> {
         let dims = t.dims();
         if dims.len() >= 2 && dims[1] > 1 {
-            t.narrow(1, dims[1] - 1, 1)?.to_dtype(DType::F32)?.flatten_all()
+            t.narrow(1, dims[1] - 1, 1)?
+                .to_dtype(DType::F32)?
+                .flatten_all()
         } else {
             t.to_dtype(DType::F32)?.flatten_all()
         }
@@ -875,8 +894,8 @@ mod tests {
         assert!(trace_full.laps[2].delta_rms.unwrap() > 0.05);
 
         let mut agg = LoopTelemetry::default();
-        agg.merge_step(&trace_full, 3, false);
-        agg.merge_step(&trace_full, 3, false);
+        agg.merge_step(&trace_full, 3, 3, false);
+        agg.merge_step(&trace_full, 3, 3, false);
         assert_eq!(agg.steps, 2);
         assert_eq!(agg.passes_executed, 3);
         assert_eq!(agg.laps.len(), 3);
@@ -1146,7 +1165,7 @@ mod tests {
                 },
             ],
         };
-        tel.merge_step(&step0, 9, true);
+        tel.merge_step(&step0, 9, 2, true);
         let step1 = StepLapTrace {
             passes_requested: 2,
             passes_executed: 2,
@@ -1168,9 +1187,11 @@ mod tests {
                 },
             ],
         };
-        tel.merge_step(&step1, 2, true);
+        tel.merge_step(&step1, 2, 2, true);
         assert_eq!(tel.passes_requested, 9);
+        assert_eq!(tel.passes_selected, 2);
         assert_eq!(tel.passes_executed, 2);
+        assert_eq!(tel.halt_delta_rms, Some(0.05));
         assert_eq!(tel.trained_passes, Some(3));
         assert!(tel.halted_early);
         assert_eq!(tel.steps, 2);

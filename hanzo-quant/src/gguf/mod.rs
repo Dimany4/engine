@@ -104,13 +104,15 @@ impl GgufMatMul {
             unreachable!("uses_fast_mmvq() requires QTensor weights")
         };
 
-        // Batch 1-8: use MMVQ (decode kernel)
-        if (1..=fast_mmvq::MMVQ_MAX_BATCH).contains(&flat_batch) {
+        let mmvq_cap = fast_mmvq::mmvq_max_batch();
+
+        // Batch 1..=mmvq_cap: use MMVQ (decode kernel)
+        if mmvq_cap > 0 && (1..=mmvq_cap).contains(&flat_batch) {
             return Ok(Some(fast_mmvq::plain(q, a)?));
         }
 
-        // Batch > 8: use MMQ (prompt kernel)
-        if flat_batch > fast_mmvq::MMVQ_MAX_BATCH {
+        // Batch > mmvq_cap: use MMQ (prompt kernel)
+        if flat_batch > mmvq_cap {
             return Ok(Some(fast_mmq::plain(q, a)?));
         }
 

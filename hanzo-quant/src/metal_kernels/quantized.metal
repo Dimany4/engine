@@ -4175,7 +4175,7 @@ template <typename T, int group_size, int bits>
 }
 
 // ============================================================================
-// 2-Launch Fused Zen7/Qwen4 Hyper-Connection Decode Kernels
+// 2-Launch Fused Zen 7 Hyper-Connection Decode Kernels
 // Adapted from Apache-2.0 jundot/omlx (hc_fused.py), extended to AFQ bits
 // {3, 4, 6, 8}, group sizes {32, 64}, merged down_inject, and dynamic TG mem.
 // ============================================================================

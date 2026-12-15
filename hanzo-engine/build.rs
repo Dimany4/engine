@@ -248,31 +248,221 @@ fn add_cudnn_link_search() {
 }
 
 fn set_git_revision() {
-    let commit = std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    println!("cargo:rerun-if-changed=build.rs");
+
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let workspace_root = manifest_dir
+        .parent()
+        .filter(|p| p.join("Cargo.toml").is_file())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| manifest_dir.clone());
+
+    let run_git = |args: &[&str]| -> Option<String> {
+        Command::new("git")
+            .args(args)
+            .current_dir(&workspace_root)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    let commit = run_git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
+
+    // Check tracked working-tree modifications without letting untracked scratch files pollute provenance.
+    let git_dirty = match Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .current_dir(&workspace_root)
         .output()
-        .ok()
-        .and_then(|output| {
-            if output.status.success() {
-                String::from_utf8(output.stdout).ok()
+    {
+        Ok(output) if output.status.success() => {
+            if String::from_utf8_lossy(&output.stdout).trim().is_empty() {
+                "false"
             } else {
-                None
+                "true"
             }
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
+        }
+        _ => "unknown",
+    };
+
+    let build_profile = std::env::var("PROFILE").unwrap_or_else(|_| "unknown".to_string());
+    let hanzo_ml_dep_rev = resolve_hanzo_ml_dep_rev(&workspace_root);
 
     println!("cargo:rustc-env=GIT_REVISION={commit}");
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    if let Ok(head) = std::fs::read_to_string(".git/HEAD") {
-        if let Some(ref_path) = head.strip_prefix("ref:") {
-            let ref_path = ref_path.trim();
-            if !ref_path.is_empty() {
-                println!("cargo:rerun-if-changed=.git/{}", ref_path);
+    println!("cargo:rustc-env=HANZO_ENGINE_BUILD_GIT_SHA={commit}");
+    println!("cargo:rustc-env=HANZO_ENGINE_BUILD_GIT_DIRTY={git_dirty}");
+    println!("cargo:rustc-env=HANZO_ENGINE_BUILD_PROFILE={build_profile}");
+    println!("cargo:rustc-env=HANZO_ML_DEP_REV={hanzo_ml_dep_rev}");
+
+    // Emit rerun-if-changed ONLY for paths that actually exist (supporting both normal repos and
+    // git worktrees) so Cargo never triggers spurious rebuilds on non-existent files or .git/index.
+    let resolve_git_path = |raw: &str| -> PathBuf {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            workspace_root.join(p)
+        }
+    };
+
+    let git_dir = run_git(&["rev-parse", "--git-dir"]).map(|s| resolve_git_path(&s));
+    let git_common_dir =
+        run_git(&["rev-parse", "--git-common-dir"]).map(|s| resolve_git_path(&s));
+
+    if let Some(ref gd) = git_dir {
+        let head_path = gd.join("HEAD");
+        if head_path.is_file() {
+            println!("cargo:rerun-if-changed={}", head_path.display());
+            if let Ok(head) = std::fs::read_to_string(&head_path) {
+                if let Some(ref_path) = head.strip_prefix("ref:") {
+                    let ref_path = ref_path.trim();
+                    if !ref_path.is_empty() {
+                        let local_ref = gd.join(ref_path);
+                        if local_ref.is_file() {
+                            println!("cargo:rerun-if-changed={}", local_ref.display());
+                        } else if let Some(ref common) = git_common_dir {
+                            let common_ref = common.join(ref_path);
+                            if common_ref.is_file() {
+                                println!("cargo:rerun-if-changed={}", common_ref.display());
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+    if let Some(ref common) = git_common_dir {
+        let packed_refs = common.join("packed-refs");
+        if packed_refs.is_file() {
+            println!("cargo:rerun-if-changed={}", packed_refs.display());
+        }
+    }
+
+    let lock_path = workspace_root.join("Cargo.lock");
+    if lock_path.is_file() {
+        println!("cargo:rerun-if-changed={}", lock_path.display());
+    }
+    let toml_path = workspace_root.join("Cargo.toml");
+    if toml_path.is_file() {
+        println!("cargo:rerun-if-changed={}", toml_path.display());
+    }
+}
+
+fn extract_quoted_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let idx = line.find(key)?;
+    let rest = line[idx + key.len()..].trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let val = &rest[..end];
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn parse_hanzo_ml_from_cargo_lock(content: &str) -> Option<String> {
+    let mut in_pkg = false;
+    let mut version: Option<String> = None;
+    let mut source: Option<String> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line == "[[package]]" {
+            if in_pkg {
+                break;
+            }
+            continue;
+        }
+        if !in_pkg {
+            if line == r#"name = "hanzo-ml""# {
+                in_pkg = true;
+            }
+            continue;
+        }
+        if let Some(v) = line
+            .strip_prefix(r#"version = ""#)
+            .and_then(|s| s.strip_suffix('"'))
+        {
+            version = Some(v.to_string());
+        } else if let Some(s) = line
+            .strip_prefix(r#"source = ""#)
+            .and_then(|s| s.strip_suffix('"'))
+        {
+            source = Some(s.to_string());
+        }
+    }
+
+    if !in_pkg {
+        return None;
+    }
+    if let Some(src) = source {
+        if let Some((_, rev)) = src.rsplit_once('#') {
+            if !rev.is_empty() {
+                return Some(rev.to_string());
+            }
+        }
+        if let Some((_, after_rev)) = src.split_once("rev=") {
+            let rev = after_rev
+                .split(['#', '&'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !rev.is_empty() {
+                return Some(rev.to_string());
+            }
+        }
+        if let Some(ver) = version {
+            return Some(format!("crates.io:{ver}"));
+        }
+        return Some(src);
+    }
+    version.map(|v| format!("path:{v}"))
+}
+
+fn parse_hanzo_ml_from_cargo_toml(content: &str) -> Option<String> {
+    let mut fallback_version: Option<String> = None;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with("hanzo-ml") {
+            continue;
+        }
+        let after = line["hanzo-ml".len()..].trim_start();
+        if !after.starts_with('=') {
+            continue;
+        }
+        if let Some(rev) = extract_quoted_value(after, "rev") {
+            return Some(rev.to_string());
+        }
+        if fallback_version.is_none() {
+            if let Some(ver) = extract_quoted_value(after, "version") {
+                fallback_version = Some(format!("version:{ver}"));
+            }
+        }
+    }
+    fallback_version
+}
+
+fn resolve_hanzo_ml_dep_rev(workspace_root: &std::path::Path) -> String {
+    if let Ok(lock) = std::fs::read_to_string(workspace_root.join("Cargo.lock")) {
+        if let Some(rev) = parse_hanzo_ml_from_cargo_lock(&lock) {
+            return rev;
+        }
+    }
+    if let Ok(toml) = std::fs::read_to_string(workspace_root.join("Cargo.toml")) {
+        if let Some(rev) = parse_hanzo_ml_from_cargo_toml(&toml) {
+            return rev;
+        }
+    }
+    "unknown".to_string()
 }
 
 #[cfg(feature = "cuda")]

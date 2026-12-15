@@ -24,10 +24,18 @@
 pub mod hierarchical;
 pub mod router;
 pub mod solver;
+pub mod tier_policy;
 
 pub use router::{
     evaluate_contextual_router, train_contextual_router, ContextualRouterConfig,
     ContextualRouterReport, RouterEvalMetrics, RouterSample,
+};
+pub use tier_policy::{
+    MemoryCompilationTier, Tier0StageOutput, Tier1StageOutput, Tier2StageOutput, Tier3Budget,
+    Tier3StepOutput, Tier3StopReason, TierAcceptanceCriteria, TierAttemptRecord,
+    TierDecisionReceipt, TierDecisionStatus, TierEscalationConfig, TierEscalationEngine,
+    TierProbeOutcome, TierProbeVerdict, TierResourceSpend, TierStageRunner,
+    TrainableVariableKind, TrainableVariableManifest, TrainableVariableSpec,
 };
 
 use std::collections::{BTreeMap, HashMap, HashSet};
