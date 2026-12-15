@@ -17,6 +17,6 @@ jobs:
       packages: write
       id-token: write
     with:
-      # The gates compile hanzo-engine's tests and type-check every crate, too slow for a shared 1.5-core slot.
-      class: xl
+      # The gates compile hanzo-engine's tests and type-check every crate, too slow for a shared 1.5-core slot; heavy asks six cores, inside the hanzo LimitRange (8 CPU / 32Gi).
+      class: heavy
     secrets: inherit
