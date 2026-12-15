@@ -19,7 +19,7 @@
 //!   `passed == true`, and `engine_evaluated == true` when `delta.safetensors` is present) before
 //!   mutating any runtime state, with rollback-on-failure to prevent partial activation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
@@ -49,12 +49,10 @@ pub const PROJECT_HMEM_FILE: &str = "project.hmem";
 pub const DELTA_SAFETENSORS_FILE: &str = "delta.safetensors";
 pub const COMPILER_RECEIPT_FILE: &str = "compiler_receipt.json";
 pub const EVAL_RECEIPT_FILE: &str = "eval_receipt.json";
+pub const EVAL_DATASET_MANIFEST_FILE: &str = "eval_dataset_manifest.json";
 pub const CHECKSUMS_FILE: &str = "checksums.sha256";
 
-const FORBIDDEN_PLACEHOLDER_TENSORS: &[&str] = &[
-    "engram.project_memory",
-    "skills.delta_adapter",
-];
+const FORBIDDEN_PLACEHOLDER_TENSORS: &[&str] = &["engram.project_memory", "skills.delta_adapter"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -230,6 +228,9 @@ pub struct ActivateProjectRequest {
     /// Optional explicit path to `eval_receipt.json` (defaults to `<hmem_dir>/eval_receipt.json`).
     #[serde(default)]
     pub eval_receipt_path: Option<String>,
+    /// Optional explicit path to `eval_dataset_manifest.json` (defaults to `<hmem_dir>/eval_dataset_manifest.json` if present).
+    #[serde(default)]
+    pub eval_manifest_path: Option<String>,
     /// Optional explicit path to `checksums.sha256` (defaults to `<hmem_dir>/checksums.sha256`).
     #[serde(default)]
     pub checksums_path: Option<String>,
@@ -323,8 +324,25 @@ pub struct LearningIdentityQuery {
     pub model: Option<String>,
 }
 
+/// Immutable evaluation dataset manifest pinning the exact content hashes and lineage of all
+/// evaluation examples so renamed or duplicated training facts cannot pass qualification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalDatasetManifest {
+    pub schema_version: u32,
+    pub dataset_id: String,
+    /// Dataset classification (e.g. `"independent_release"`, `"project_independent"`).
+    /// `"development"`, `"dev_only"`, or `"training"` classifications are rejected for activation.
+    pub classification: String,
+    /// Canonical lowercase 64-hex SHA-256 hashes of every evaluation example's normalized content.
+    pub example_sha256s: Vec<String>,
+    /// Optional training corpus SHA-256 verified to be disjoint from this dataset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disjoint_from_train_corpus_sha256: Option<String>,
+}
+
 /// Server-verified evaluator-authenticated qualification receipt bound to exact artifact bytes,
-/// model/tokenizer SHA-256, project/org namespace, compiler identity, and evaluation population.
+/// model/tokenizer SHA-256, project/org namespace, compiler identity, immutable evaluation
+/// dataset manifest hash, and example-lineage disjointness.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthenticatedEvalReceipt {
     pub rev: String,
@@ -340,6 +358,19 @@ pub struct AuthenticatedEvalReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_sha256: Option<String>,
     pub eval_population: String,
+    /// Mandatory 64-hex SHA-256 of the immutable evaluation dataset manifest (`eval_dataset_manifest.json`).
+    pub eval_dataset_manifest_sha256: String,
+    /// Mandatory 64-hex SHA-256 over canonicalized sorted evaluation example content hashes.
+    pub example_lineage_sha256: String,
+    /// Training corpus SHA-256 bound to the `.hmem` bank's `provenance.corpus_sha256` when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub train_corpus_sha256: Option<String>,
+    /// Verified overlap count between evaluation examples and training examples; MUST be `0` for activation.
+    pub example_overlap_count: usize,
+    /// Optional diagnostic development-set recall score (keeps dev recall measurable without
+    /// substituting for independent release/preservation controls).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_recall_score: Option<f64>,
     #[serde(alias = "outcome")]
     pub decision: String,
     pub passed: bool,
@@ -521,9 +552,12 @@ pub(crate) fn resolve_request_project_binding(
             ));
         }
         let probe_ns = eval_probe_namespace(&probe_id, caller_org.as_deref(), &caller_project);
-        let guard = runtime()
-            .read()
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "learning runtime lock poisoned".into()))?;
+        let guard = runtime().read().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "learning runtime lock poisoned".into(),
+            )
+        })?;
         if let Some(reason) = guard.blocked_namespaces.get(&probe_ns) {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -533,16 +567,17 @@ pub(crate) fn resolve_request_project_binding(
         return Ok(guard
             .eval_probes_by_namespace
             .get(&probe_ns)
-            .filter(|b| {
-                requested_model.is_none_or(|m| m == "default" || m == b.summary.model_id)
-            })
+            .filter(|b| requested_model.is_none_or(|m| m == "default" || m == b.summary.model_id))
             .cloned());
     }
 
     let prod_ns = project_namespace(caller_org.as_deref(), &caller_project);
-    let guard = runtime()
-        .read()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "learning runtime lock poisoned".into()))?;
+    let guard = runtime().read().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "learning runtime lock poisoned".into(),
+        )
+    })?;
     if let Some(reason) = guard.blocked_namespaces.get(&prod_ns) {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -584,7 +619,11 @@ pub(crate) fn query_activated_project_symbols(
     hits
 }
 
-fn err_resp(status: StatusCode, kind: &str, message: impl Into<String>) -> (StatusCode, Json<Value>) {
+fn err_resp(
+    status: StatusCode,
+    kind: &str,
+    message: impl Into<String>,
+) -> (StatusCode, Json<Value>) {
     (
         status,
         Json(json!({
@@ -665,7 +704,8 @@ pub(crate) fn authorize_project_admin(
         ));
     }
 
-    let local_single_user = is_local_single_user_mode() && req_org.is_none() && caller_org.is_none();
+    let local_single_user =
+        is_local_single_user_mode() && req_org.is_none() && caller_org.is_none();
     match authorized_projects_allowlist(headers) {
         Some(allowlist) => {
             if !allowlist.iter().any(|p| p == target_project) {
@@ -752,7 +792,10 @@ pub(crate) fn filter_active_projects_for_caller(
         .collect()
 }
 
-fn enforce_bank_dir_containment(canon: &Path, display: &Path) -> Result<(), (StatusCode, Json<Value>)> {
+fn enforce_bank_dir_containment(
+    canon: &Path,
+    display: &Path,
+) -> Result<(), (StatusCode, Json<Value>)> {
     if let Ok(root_raw) =
         hanzo_engine::engine_env_var("ENGINE_MEMORY_BANK_DIR", "HANZO_MEMORY_BANK_DIR")
     {
@@ -762,7 +805,10 @@ fn enforce_bank_dir_containment(canon: &Path, display: &Path) -> Result<(), (Sta
                 err_resp(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "server_error",
-                    format!("configured memory bank root '{}' is invalid: {e}", root_trimmed),
+                    format!(
+                        "configured memory bank root '{}' is invalid: {e}",
+                        root_trimmed
+                    ),
                 )
             })?;
             if !canon.starts_with(&root_canon) {
@@ -930,7 +976,11 @@ fn inspect_safetensors_tensors(
                     .collect()
             })
             .unwrap_or_default();
-        entries.push(ChangedTensorEntry { name: name.clone(), dtype, shape });
+        entries.push(ChangedTensorEntry {
+            name: name.clone(),
+            dtype,
+            shape,
+        });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(entries)
@@ -1065,33 +1115,92 @@ pub(crate) fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     hex::encode(outer.finalize())
 }
 
-/// Trusted evaluator HMAC signing key (`ENGINE_EVALUATOR_SECRET` / `HANZO_EVALUATOR_SECRET`,
-/// falling back to `ENGINE_MEMORY_ADMIN_TOKEN` / `HANZO_MEMORY_ADMIN_TOKEN`; fail-closed if unset).
+/// Trusted evaluator HMAC signing key.
+///
+/// Authority separation invariant:
+/// - In **hosted mode** (`ENGINE_GATEWAY_SHARED_SECRET` / `HANZO_GATEWAY_SHARED_SECRET` set),
+///   this STRICTLY requires a dedicated `ENGINE_EVALUATOR_SECRET` / `HANZO_EVALUATOR_SECRET` that
+///   is **distinct** from the administrative bearer token (`ENGINE_MEMORY_ADMIN_TOKEN`), so neither
+///   ordinary Gen clients nor project administrators can forge qualification receipts.
+/// - In **local single-user mode** (no gateway secret configured), it prefers
+///   `ENGINE_EVALUATOR_SECRET` and may fall back to `ENGINE_MEMORY_ADMIN_TOKEN` for local dev.
+/// - Fails closed (`503`) whenever unconfigured or when hosted evaluator & admin secrets collide.
 pub(crate) fn evaluator_signing_key() -> Result<String, (StatusCode, Json<Value>)> {
-    if let Ok(v) = hanzo_engine::engine_env_var("ENGINE_EVALUATOR_SECRET", "HANZO_EVALUATOR_SECRET")
-    {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
+    let hosted = configured_gateway_secret().is_some();
+    let eval_secret =
+        hanzo_engine::engine_env_var("ENGINE_EVALUATOR_SECRET", "HANZO_EVALUATOR_SECRET")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|s| !s.is_empty());
+    let admin_secret =
+        hanzo_engine::engine_env_var("ENGINE_MEMORY_ADMIN_TOKEN", "HANZO_MEMORY_ADMIN_TOKEN")
+            .or_else(|_| hanzo_engine::engine_env_var("ENGINE_ADMIN_TOKEN", "HANZO_ADMIN_TOKEN"))
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+    if hosted {
+        let Some(key) = eval_secret else {
+            return Err(err_resp(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "evaluator_unconfigured",
+                "hosted deployments require a dedicated ENGINE_EVALUATOR_SECRET separate from ENGINE_MEMORY_ADMIN_TOKEN; refusing receipt verification",
+            ));
+        };
+        if let Some(ref adm) = admin_secret {
+            if constant_time_eq(key.as_bytes(), adm.as_bytes()) {
+                return Err(err_resp(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "evaluator_authority_collision",
+                    "ENGINE_EVALUATOR_SECRET must be distinct from ENGINE_MEMORY_ADMIN_TOKEN in hosted mode",
+                ));
+            }
         }
+        return Ok(key);
     }
-    if let Ok(v) = hanzo_engine::engine_env_var("ENGINE_MEMORY_ADMIN_TOKEN", "HANZO_MEMORY_ADMIN_TOKEN")
-        .or_else(|_| hanzo_engine::engine_env_var("ENGINE_ADMIN_TOKEN", "HANZO_ADMIN_TOKEN"))
-    {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
+
+    if let Some(key) = eval_secret.or(admin_secret) {
+        return Ok(key);
     }
     Err(err_resp(
         StatusCode::SERVICE_UNAVAILABLE,
         "evaluator_unconfigured",
-        "evaluator signing key (ENGINE_EVALUATOR_SECRET or ENGINE_MEMORY_ADMIN_TOKEN) is not configured; refusing unauthenticated receipts",
+        "evaluator signing key (ENGINE_EVALUATOR_SECRET) is not configured; refusing unauthenticated receipts",
     ))
 }
 
-/// Canonical deterministic byte representation of all receipt identity & artifact bindings.
-/// Both `receipt_sha256` and `evaluator_hmac_sha256` are independently recomputed over this payload.
+/// Compute a canonical lowercase 64-hex SHA-256 content digest for a single normalized example string.
+pub fn example_content_sha256(text: &str) -> String {
+    let normalized = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    sha256_bytes_hex(normalized.as_bytes())
+}
+
+/// Deterministically hash the sorted, deduplicated set of evaluation example SHA-256 digests into
+/// an immutable `example_lineage_sha256` fingerprint.
+pub fn compute_example_lineage_sha256(example_sha256s: &[String]) -> String {
+    let mut sorted: Vec<String> = example_sha256s
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    sorted.sort();
+    sorted.dedup();
+    let mut h = Sha256::new();
+    h.update(b"hanzo-eval-lineage-v1\n");
+    for dig in &sorted {
+        h.update(dig.as_bytes());
+        h.update(b"\n");
+    }
+    hex::encode(h.finalize())
+}
+
+/// Canonical deterministic byte representation of all receipt identity, artifact, dataset manifest,
+/// and example-lineage bindings. Both `receipt_sha256` and `evaluator_hmac_sha256` are
+/// independently recomputed over this payload.
+#[allow(clippy::too_many_arguments)]
 pub fn canonical_eval_receipt_payload(
     rev: &str,
     project_id: &str,
@@ -1104,18 +1213,31 @@ pub fn canonical_eval_receipt_payload(
     hmem_sha256: &str,
     delta_sha256: Option<&str>,
     eval_population: &str,
+    eval_dataset_manifest_sha256: &str,
+    example_lineage_sha256: &str,
+    train_corpus_sha256: Option<&str>,
+    example_overlap_count: usize,
+    dev_recall_score: Option<f64>,
     decision: &str,
     passed: bool,
     engine_evaluated: bool,
     host_contention_invalidated: bool,
 ) -> String {
     format!(
-        "hanzo-eval-receipt-v1\nrev={rev}\nproject_id={project_id}\norg_id={}\nnamespace={namespace}\nmodel_id={model_id}\nbase_model_sha256={}\ntokenizer_sha256={}\ncompiler_id={compiler_id}\nhmem_sha256={}\ndelta_sha256={}\neval_population={eval_population}\ndecision={}\npassed={passed}\nengine_evaluated={engine_evaluated}\nhost_contention_invalidated={host_contention_invalidated}\n",
+        "hanzo-eval-receipt-v2\nrev={rev}\nproject_id={project_id}\norg_id={}\nnamespace={namespace}\nmodel_id={model_id}\nbase_model_sha256={}\ntokenizer_sha256={}\ncompiler_id={compiler_id}\nhmem_sha256={}\ndelta_sha256={}\neval_population={eval_population}\neval_dataset_manifest_sha256={}\nexample_lineage_sha256={}\ntrain_corpus_sha256={}\nexample_overlap_count={example_overlap_count}\ndev_recall_score={}\ndecision={}\npassed={passed}\nengine_evaluated={engine_evaluated}\nhost_contention_invalidated={host_contention_invalidated}\n",
         org_id.unwrap_or(""),
         base_model_sha256.to_ascii_lowercase(),
         tokenizer_sha256.to_ascii_lowercase(),
         hmem_sha256.to_ascii_lowercase(),
         delta_sha256.map(|s| s.to_ascii_lowercase()).unwrap_or_default(),
+        eval_dataset_manifest_sha256.to_ascii_lowercase(),
+        example_lineage_sha256.to_ascii_lowercase(),
+        train_corpus_sha256
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default(),
+        dev_recall_score
+            .map(|v| format!("{v:.6}"))
+            .unwrap_or_default(),
         decision.to_ascii_lowercase(),
     )
 }
@@ -1135,6 +1257,11 @@ pub fn issue_authenticated_eval_receipt(
     hmem_sha256: &str,
     delta_sha256: Option<&str>,
     eval_population: &str,
+    eval_dataset_manifest_sha256: &str,
+    example_lineage_sha256: &str,
+    train_corpus_sha256: Option<&str>,
+    example_overlap_count: usize,
+    dev_recall_score: Option<f64>,
     decision: &str,
     passed: bool,
     engine_evaluated: bool,
@@ -1152,6 +1279,11 @@ pub fn issue_authenticated_eval_receipt(
         hmem_sha256,
         delta_sha256,
         eval_population,
+        eval_dataset_manifest_sha256,
+        example_lineage_sha256,
+        train_corpus_sha256,
+        example_overlap_count,
+        dev_recall_score,
         decision,
         passed,
         engine_evaluated,
@@ -1171,6 +1303,11 @@ pub fn issue_authenticated_eval_receipt(
         hmem_sha256: hmem_sha256.to_ascii_lowercase(),
         delta_sha256: delta_sha256.map(|s| s.to_ascii_lowercase()),
         eval_population: eval_population.to_string(),
+        eval_dataset_manifest_sha256: eval_dataset_manifest_sha256.to_ascii_lowercase(),
+        example_lineage_sha256: example_lineage_sha256.to_ascii_lowercase(),
+        train_corpus_sha256: train_corpus_sha256.map(|s| s.to_ascii_lowercase()),
+        example_overlap_count,
+        dev_recall_score,
         decision: decision.to_ascii_lowercase(),
         passed,
         engine_evaluated,
@@ -1180,7 +1317,8 @@ pub fn issue_authenticated_eval_receipt(
     }
 }
 
-/// Expected live runtime & artifact identity tuple independently verified against `eval_receipt.json`.
+/// Expected live runtime, artifact, and training-lineage tuple independently verified against
+/// `eval_receipt.json` (and optional on-disk `eval_dataset_manifest.json`).
 pub(crate) struct ExpectedReceiptBinding<'a> {
     pub rev: &'a str,
     pub project_id: &'a str,
@@ -1192,6 +1330,10 @@ pub(crate) struct ExpectedReceiptBinding<'a> {
     pub expected_compiler_id: Option<&'a str>,
     pub actual_hmem_sha256: &'a str,
     pub actual_delta_sha256: Option<&'a str>,
+    pub expected_train_corpus_sha256: Option<&'a str>,
+    pub train_example_hashes: &'a BTreeSet<String>,
+    pub eval_manifest_path: Option<&'a Path>,
+    pub require_manifest_file: bool,
 }
 
 fn is_contaminated_dev_population(pop: &str) -> bool {
@@ -1204,13 +1346,29 @@ fn is_contaminated_dev_population(pop: &str) -> bool {
         || lower.contains("dev_only")
 }
 
-/// Server-side cryptographic & identity verification of `eval_receipt.json` before authorizing
-/// production activation:
-/// 1. Independently verifies HMAC-SHA256 authenticity against the trusted evaluator secret.
-/// 2. Independently recomputes `receipt_sha256` over the canonical binding payload.
+fn is_non_release_classification(cls: &str) -> bool {
+    let lower = cls.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "dev"
+        || lower == "development"
+        || lower == "dev_only"
+        || lower == "training"
+        || lower == "train"
+        || lower.contains("dev_only")
+        || lower.contains("development")
+}
+
+/// Server-side cryptographic, identity, manifest-hash, and example-lineage verification of
+/// `eval_receipt.json` before authorizing production activation:
+/// 1. Independently verifies HMAC-SHA256 authenticity against the dedicated trusted evaluator key.
+/// 2. Independently recomputes `receipt_sha256` over the canonical v2 binding payload.
 /// 3. Strictly binds `rev`, `project_id`, `org_id`, `namespace`, `model_id`, `base_model_sha256`,
 ///    `tokenizer_sha256`, `compiler_id`, actual recomputed `hmem_sha256`, actual recomputed
-///    `delta_sha256`, and a non-contaminated `eval_population`.
+///    `delta_sha256`, immutable `eval_dataset_manifest_sha256`, `example_lineage_sha256`,
+///    `train_corpus_sha256`, and `example_overlap_count == 0`.
+/// 4. When `eval_dataset_manifest.json` is present (or explicitly provided), independently hashes
+///    the manifest, verifies classification, recomputes `example_lineage_sha256`, and checks for
+///    zero content-hash overlap against training examples so renamed/duplicated facts are caught.
 pub(crate) fn verify_server_eval_receipt(
     receipt_path: &Path,
     expected: &ExpectedReceiptBinding<'_>,
@@ -1247,7 +1405,10 @@ pub(crate) fn verify_server_eval_receipt(
         return Err(err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
             "qualification_error",
-            format!("eval_receipt rev '{}' != requested '{}'", receipt.rev, expected.rev),
+            format!(
+                "eval_receipt rev '{}' != requested '{}'",
+                receipt.rev, expected.rev
+            ),
         ));
     }
     if receipt.project_id != expected.project_id
@@ -1261,8 +1422,12 @@ pub(crate) fn verify_server_eval_receipt(
         ));
     }
     if receipt.model_id != expected.model_id
-        || !receipt.base_model_sha256.eq_ignore_ascii_case(expected.base_model_sha256)
-        || !receipt.tokenizer_sha256.eq_ignore_ascii_case(expected.tokenizer_sha256)
+        || !receipt
+            .base_model_sha256
+            .eq_ignore_ascii_case(expected.base_model_sha256)
+        || !receipt
+            .tokenizer_sha256
+            .eq_ignore_ascii_case(expected.tokenizer_sha256)
     {
         return Err(err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1289,14 +1454,20 @@ pub(crate) fn verify_server_eval_receipt(
             ));
         }
     }
-    if !receipt.hmem_sha256.eq_ignore_ascii_case(expected.actual_hmem_sha256) {
+    if !receipt
+        .hmem_sha256
+        .eq_ignore_ascii_case(expected.actual_hmem_sha256)
+    {
         return Err(err_resp(
             StatusCode::UNPROCESSABLE_ENTITY,
             "qualification_error",
             "eval_receipt hmem_sha256 does not match actual project.hmem bytes on disk",
         ));
     }
-    match (receipt.delta_sha256.as_deref(), expected.actual_delta_sha256) {
+    match (
+        receipt.delta_sha256.as_deref(),
+        expected.actual_delta_sha256,
+    ) {
         (Some(r), Some(a)) if r.eq_ignore_ascii_case(a) => {}
         (None, None) => {}
         _ => {
@@ -1304,6 +1475,61 @@ pub(crate) fn verify_server_eval_receipt(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "qualification_error",
                 "eval_receipt delta_sha256 does not match actual delta.safetensors bytes on disk",
+            ));
+        }
+    }
+
+    // 2. Bind evaluation population by immutable content hash & example lineage, not name alone.
+    if !is_valid_sha256_hex(&receipt.eval_dataset_manifest_sha256) {
+        return Err(err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "qualification_error",
+            "eval_receipt missing valid 64-hex eval_dataset_manifest_sha256",
+        ));
+    }
+    if !is_valid_sha256_hex(&receipt.example_lineage_sha256) {
+        return Err(err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "qualification_error",
+            "eval_receipt missing valid 64-hex example_lineage_sha256",
+        ));
+    }
+    if receipt.example_overlap_count > 0 {
+        return Err(err_resp(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "qualification_error",
+            format!(
+                "refusing activation: evaluation dataset overlaps training examples (example_overlap_count={})",
+                receipt.example_overlap_count
+            ),
+        ));
+    }
+    if let Some(exp_train_sha) = expected.expected_train_corpus_sha256 {
+        let Some(ref rec_train_sha) = receipt.train_corpus_sha256 else {
+            return Err(err_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "qualification_error",
+                "eval_receipt missing train_corpus_sha256 lineage binding for compiled artifact",
+            ));
+        };
+        if !rec_train_sha.eq_ignore_ascii_case(exp_train_sha) {
+            return Err(err_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "qualification_error",
+                "eval_receipt train_corpus_sha256 does not match artifact provenance corpus_sha256",
+            ));
+        }
+        if receipt
+            .eval_dataset_manifest_sha256
+            .eq_ignore_ascii_case(exp_train_sha)
+            || receipt
+                .example_lineage_sha256
+                .eq_ignore_ascii_case(exp_train_sha)
+        {
+            return Err(err_resp(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "qualification_error",
+                "refusing activation: evaluation dataset content hash matches training corpus hash (renamed training set)",
             ));
         }
     }
@@ -1317,6 +1543,108 @@ pub(crate) fn verify_server_eval_receipt(
             ),
         ));
     }
+
+    // 3. Independently verify on-disk `eval_dataset_manifest.json` when present (or required).
+    if let Some(manifest_path) = expected.eval_manifest_path {
+        let exists = manifest_path.exists();
+        if exists || expected.require_manifest_file {
+            let m_canon = std::fs::canonicalize(manifest_path).map_err(|e| {
+                err_resp(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "qualification_error",
+                    format!(
+                        "missing or unreadable eval_dataset_manifest.json ('{}'): {e}",
+                        manifest_path.display()
+                    ),
+                )
+            })?;
+            enforce_bank_dir_containment(&m_canon, manifest_path)?;
+            let m_bytes = std::fs::read(&m_canon).map_err(|e| {
+                err_resp(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "qualification_error",
+                    format!("reading eval_dataset_manifest.json: {e}"),
+                )
+            })?;
+            let actual_manifest_sha = sha256_bytes_hex(&m_bytes);
+            if !actual_manifest_sha.eq_ignore_ascii_case(&receipt.eval_dataset_manifest_sha256) {
+                return Err(err_resp(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "qualification_error",
+                    "eval_dataset_manifest.json SHA-256 does not match receipt eval_dataset_manifest_sha256",
+                ));
+            }
+            let manifest: EvalDatasetManifest = serde_json::from_slice(&m_bytes).map_err(|e| {
+                err_resp(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "qualification_error",
+                    format!("invalid eval_dataset_manifest.json schema: {e}"),
+                )
+            })?;
+            if is_non_release_classification(&manifest.classification) {
+                return Err(err_resp(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "qualification_error",
+                    format!(
+                        "refusing activation: eval_dataset_manifest classification '{}' is not eligible for release activation",
+                        manifest.classification
+                    ),
+                ));
+            }
+            if manifest.example_sha256s.is_empty()
+                || manifest
+                    .example_sha256s
+                    .iter()
+                    .any(|h| !is_valid_sha256_hex(h))
+            {
+                return Err(err_resp(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "qualification_error",
+                    "eval_dataset_manifest.json must list non-empty valid 64-hex example_sha256s",
+                ));
+            }
+            let recomputed_lineage = compute_example_lineage_sha256(&manifest.example_sha256s);
+            if !recomputed_lineage.eq_ignore_ascii_case(&receipt.example_lineage_sha256) {
+                return Err(err_resp(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "qualification_error",
+                    "eval_dataset_manifest example_lineage_sha256 mismatch against receipt",
+                ));
+            }
+            if let Some(exp_train_sha) = expected.expected_train_corpus_sha256 {
+                if let Some(ref dis) = manifest.disjoint_from_train_corpus_sha256 {
+                    if !dis.eq_ignore_ascii_case(exp_train_sha) {
+                        return Err(err_resp(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "qualification_error",
+                            "eval_dataset_manifest disjoint_from_train_corpus_sha256 does not match artifact training corpus",
+                        ));
+                    }
+                }
+            }
+            if !expected.train_example_hashes.is_empty() {
+                let overlap = manifest
+                    .example_sha256s
+                    .iter()
+                    .filter(|h| {
+                        expected
+                            .train_example_hashes
+                            .contains(&h.to_ascii_lowercase())
+                    })
+                    .count();
+                if overlap > 0 {
+                    return Err(err_resp(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "qualification_error",
+                        format!(
+                            "refusing activation: eval_dataset_manifest shares {overlap} duplicated/renamed example hash(es) with training corpus"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
     if !receipt.passed
         || !receipt.decision.eq_ignore_ascii_case("passed")
         || receipt.host_contention_invalidated
@@ -1338,7 +1666,7 @@ pub(crate) fn verify_server_eval_receipt(
         ));
     }
 
-    // 2. Independently recompute canonical receipt_sha256 AND evaluator_hmac_sha256!
+    // 4. Independently recompute canonical v2 receipt_sha256 AND evaluator_hmac_sha256!
     let canonical = canonical_eval_receipt_payload(
         &receipt.rev,
         &receipt.project_id,
@@ -1351,6 +1679,11 @@ pub(crate) fn verify_server_eval_receipt(
         &receipt.hmem_sha256,
         receipt.delta_sha256.as_deref(),
         &receipt.eval_population,
+        &receipt.eval_dataset_manifest_sha256,
+        &receipt.example_lineage_sha256,
+        receipt.train_corpus_sha256.as_deref(),
+        receipt.example_overlap_count,
+        receipt.dev_recall_score,
         &receipt.decision,
         receipt.passed,
         receipt.engine_evaluated,
@@ -1372,7 +1705,10 @@ pub(crate) fn verify_server_eval_receipt(
     let expected_hmac = hmac_sha256_hex(signing_key.as_bytes(), canonical.as_bytes());
     if !is_valid_sha256_hex(&receipt.evaluator_hmac_sha256)
         || !constant_time_eq(
-            receipt.evaluator_hmac_sha256.to_ascii_lowercase().as_bytes(),
+            receipt
+                .evaluator_hmac_sha256
+                .to_ascii_lowercase()
+                .as_bytes(),
             expected_hmac.as_bytes(),
         )
     {
@@ -1500,14 +1836,20 @@ pub(crate) fn verify_mandatory_compatibility_hashes(
         ));
     }
 
-    Ok((live_base.to_ascii_lowercase(), live_tok.to_ascii_lowercase()))
+    Ok((
+        live_base.to_ascii_lowercase(),
+        live_tok.to_ascii_lowercase(),
+    ))
 }
 
 fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
-fn write_checksums_manifest(out_dir: &Path, entries: &BTreeMap<String, String>) -> Result<(), String> {
+fn write_checksums_manifest(
+    out_dir: &Path,
+    entries: &BTreeMap<String, String>,
+) -> Result<(), String> {
     let mut content = String::new();
     for (filename, digest) in entries {
         content.push_str(&format!("{digest}  {filename}\n"));
@@ -1618,9 +1960,13 @@ pub async fn submit_compile_job(
         error: None,
     };
     {
-        let mut guard = runtime()
-            .write()
-            .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "lock poisoned"))?;
+        let mut guard = runtime().write().map_err(|_| {
+            err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "lock poisoned",
+            )
+        })?;
         guard.jobs.insert(job_id.clone(), initial);
     }
 
@@ -1862,7 +2208,10 @@ async fn run_compile_job(
                 ));
             }
             if !delta_out.is_file() {
-                return Err("zen7_semantic_compiler succeeded but did not produce delta.safetensors".to_string());
+                return Err(
+                    "zen7_semantic_compiler succeeded but did not produce delta.safetensors"
+                        .to_string(),
+                );
             }
             let d_sha = sha256_file_hex(&delta_out)?;
             let d_bytes = std::fs::metadata(&delta_out)
@@ -2055,9 +2404,8 @@ pub async fn activate_project_revision(
             ),
         ));
     }
-    let actual_hmem_sha = sha256_file_hex(&hmem_canon).map_err(|msg| {
-        err_resp(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
-    })?;
+    let actual_hmem_sha = sha256_file_hex(&hmem_canon)
+        .map_err(|msg| err_resp(StatusCode::BAD_REQUEST, "invalid_request_error", msg))?;
 
     // 3. Enforce MANDATORY verified base_model_sha256 + tokenizer_sha256 across request, `.hmem`, and live Engine.
     let identity = state
@@ -2078,10 +2426,8 @@ pub async fn activate_project_revision(
     // 4. Validate optional `delta.safetensors` BEFORE any runtime mutation.
     let validated_delta = if let Some(ref raw_delta) = req.delta_path {
         let delta_canon = validate_delta_path(raw_delta)?;
-        let tensors =
-            inspect_safetensors_tensors(&delta_canon, Some(&verified_base_sha)).map_err(|msg| {
-                err_resp(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
-            })?;
+        let tensors = inspect_safetensors_tensors(&delta_canon, Some(&verified_base_sha))
+            .map_err(|msg| err_resp(StatusCode::BAD_REQUEST, "invalid_request_error", msg))?;
         if tensors.is_empty() {
             return Err(err_resp(
                 StatusCode::BAD_REQUEST,
@@ -2089,11 +2435,12 @@ pub async fn activate_project_revision(
                 "delta.safetensors contains zero tensors",
             ));
         }
-        let actual_delta_sha = sha256_file_hex(&delta_canon).map_err(|msg| {
-            err_resp(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
-        })?;
+        let actual_delta_sha = sha256_file_hex(&delta_canon)
+            .map_err(|msg| err_resp(StatusCode::BAD_REQUEST, "invalid_request_error", msg))?;
         let sku = match eval_probe_id.as_deref() {
-            Some(pid) => eval_probe_delta_sku(pid, org_id.as_deref(), &project_id, req.revision.trim()),
+            Some(pid) => {
+                eval_probe_delta_sku(pid, org_id.as_deref(), &project_id, req.revision.trim())
+            }
             None => project_delta_sku(org_id.as_deref(), &project_id, req.revision.trim()),
         };
         let spec = hanzo_engine::zen7::CompressedDeltaSpec::from_path(sku.clone(), &delta_canon)
@@ -2101,7 +2448,10 @@ pub async fn activate_project_revision(
                 err_resp(
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
-                    format!("invalid CompressedDeltaBundle '{}': {e}", delta_canon.display()),
+                    format!(
+                        "invalid CompressedDeltaBundle '{}': {e}",
+                        delta_canon.display()
+                    ),
                 )
             })?;
         Some((delta_canon, actual_delta_sha, sku, spec))
@@ -2130,8 +2480,19 @@ pub async fn activate_project_revision(
                 .as_deref()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| rev_dir.join(EVAL_RECEIPT_FILE));
+            let explicit_manifest = req.eval_manifest_path.is_some();
+            let eval_manifest_path = req
+                .eval_manifest_path
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| rev_dir.join(EVAL_DATASET_MANIFEST_FILE));
             let expected_compiler = (!bank.provenance.compiler_version.trim().is_empty())
                 .then_some(bank.provenance.compiler_version.as_str());
+            let train_example_hashes: BTreeSet<String> = bank
+                .symbol_index
+                .values()
+                .map(|v| example_content_sha256(v))
+                .collect();
             verify_server_eval_receipt(
                 &eval_receipt_path,
                 &ExpectedReceiptBinding {
@@ -2144,7 +2505,13 @@ pub async fn activate_project_revision(
                     tokenizer_sha256: &verified_tok_sha,
                     expected_compiler_id: expected_compiler,
                     actual_hmem_sha256: &actual_hmem_sha,
-                    actual_delta_sha256: validated_delta.as_ref().map(|(_, sha, _, _)| sha.as_str()),
+                    actual_delta_sha256: validated_delta
+                        .as_ref()
+                        .map(|(_, sha, _, _)| sha.as_str()),
+                    expected_train_corpus_sha256: bank.provenance.corpus_sha256.as_deref(),
+                    train_example_hashes: &train_example_hashes,
+                    eval_manifest_path: Some(&eval_manifest_path),
+                    require_manifest_file: explicit_manifest,
                 },
             )?;
             true
@@ -2533,7 +2900,9 @@ where
         match unmount_bank() {
             Ok((true, rev)) => (true, rev),
             Ok((false, _)) => {
-                errors.push("PLE memory bank unmount reported removed=false for mounted bank".to_string());
+                errors.push(
+                    "PLE memory bank unmount reported removed=false for mounted bank".to_string(),
+                );
                 (false, 0)
             }
             Err(e) => {
@@ -2691,9 +3060,15 @@ mod tests {
 
         // Org-qualified delta SKUs resolve strictly to each org's own revision via pinned binding.
         let mut h_a = admin_headers(test_auth, None, Some("org-alpha"), Some("shared-proj"));
-        h_a.insert(crate::tenant::PROJECT_HEADER, "shared-proj".parse().unwrap());
+        h_a.insert(
+            crate::tenant::PROJECT_HEADER,
+            "shared-proj".parse().unwrap(),
+        );
         let mut h_b = admin_headers(test_auth, None, Some("org-beta"), Some("shared-proj"));
-        h_b.insert(crate::tenant::PROJECT_HEADER, "shared-proj".parse().unwrap());
+        h_b.insert(
+            crate::tenant::PROJECT_HEADER,
+            "shared-proj".parse().unwrap(),
+        );
 
         let bind_a = resolve_request_project_binding(&h_a, Some("zen7"))
             .unwrap()
@@ -2701,8 +3076,14 @@ mod tests {
         let bind_b = resolve_request_project_binding(&h_b, Some("zen7"))
             .unwrap()
             .expect("org-beta binding");
-        assert_eq!(bind_a.delta_sku_for_model(Some("zen7")).as_deref(), Some(sku_a.as_str()));
-        assert_eq!(bind_b.delta_sku_for_model(Some("zen7")).as_deref(), Some(sku_b.as_str()));
+        assert_eq!(
+            bind_a.delta_sku_for_model(Some("zen7")).as_deref(),
+            Some(sku_a.as_str())
+        );
+        assert_eq!(
+            bind_b.delta_sku_for_model(Some("zen7")).as_deref(),
+            Some(sku_b.as_str())
+        );
 
         let scope_a = RequestMemoryScope::namespaces(["public", ns_a.as_str()]);
         let scope_b = RequestMemoryScope::namespaces(["public", ns_b.as_str()]);
@@ -2719,7 +3100,10 @@ mod tests {
         assert!(!hits_b[0].value.contains("cluster-nova-9"));
 
         let hits_pub = query_activated_project_symbols(&scope_public, "retry backoff", 8);
-        assert!(hits_pub.is_empty(), "public scope must never see private project banks");
+        assert!(
+            hits_pub.is_empty(),
+            "public scope must never see private project banks"
+        );
 
         // Cleanup
         let mut g = runtime().write().unwrap();
@@ -2974,6 +3358,29 @@ mod tests {
         );
         std::fs::write(&hmem_p, b"HMEM-data").unwrap();
 
+        let train_fact_text = "Project Alpha uses port 9443 for telemetry";
+        let train_corpus_sha = sha256_bytes_hex(train_fact_text.as_bytes());
+        let train_example_hashes: BTreeSet<String> = [example_content_sha256(train_fact_text)]
+            .into_iter()
+            .collect();
+
+        let eval_example_hashes = vec![
+            example_content_sha256("Independent holdout prompt 1"),
+            example_content_sha256("Independent holdout prompt 2"),
+        ];
+        let eval_lineage_sha = compute_example_lineage_sha256(&eval_example_hashes);
+        let manifest = EvalDatasetManifest {
+            schema_version: 1,
+            dataset_id: "proj-a-independent-controls-v1".into(),
+            classification: "project_independent".into(),
+            example_sha256s: eval_example_hashes.clone(),
+            disjoint_from_train_corpus_sha256: Some(train_corpus_sha.clone()),
+        };
+        let manifest_p = dir.path().join(EVAL_DATASET_MANIFEST_FILE);
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        std::fs::write(&manifest_p, &manifest_bytes).unwrap();
+        let manifest_sha = sha256_bytes_hex(&manifest_bytes);
+
         let expected = ExpectedReceiptBinding {
             rev: "rev-0001",
             project_id: "proj-a",
@@ -2985,6 +3392,10 @@ mod tests {
             expected_compiler_id: Some("hanzo-engine-1.7.110"),
             actual_hmem_sha256: &hmem_sha,
             actual_delta_sha256: Some(&delta_sha),
+            expected_train_corpus_sha256: Some(&train_corpus_sha),
+            train_example_hashes: &train_example_hashes,
+            eval_manifest_path: Some(&manifest_p),
+            require_manifest_file: true,
         };
         let eval_p = dir.path().join(EVAL_RECEIPT_FILE);
 
@@ -3002,6 +3413,11 @@ mod tests {
             &hmem_sha,
             Some(&delta_sha),
             "project_independent_probes",
+            &manifest_sha,
+            &eval_lineage_sha,
+            Some(&train_corpus_sha),
+            0,
+            Some(0.95),
             "passed",
             true,
             true,
@@ -3009,7 +3425,9 @@ mod tests {
         );
         std::fs::write(&eval_p, serde_json::to_vec(&forged).unwrap()).unwrap();
         assert_eq!(
-            verify_server_eval_receipt(&eval_p, &expected).unwrap_err().0,
+            verify_server_eval_receipt(&eval_p, &expected)
+                .unwrap_err()
+                .0,
             StatusCode::FORBIDDEN
         );
 
@@ -3027,6 +3445,11 @@ mod tests {
             &hmem_sha,
             Some(&delta_sha),
             "zen7_independent_eval_100_dev_20",
+            &manifest_sha,
+            &eval_lineage_sha,
+            Some(&train_corpus_sha),
+            0,
+            None,
             "passed",
             true,
             true,
@@ -3034,7 +3457,9 @@ mod tests {
         );
         std::fs::write(&eval_p, serde_json::to_vec(&dev_contaminated).unwrap()).unwrap();
         assert_eq!(
-            verify_server_eval_receipt(&eval_p, &expected).unwrap_err().0,
+            verify_server_eval_receipt(&eval_p, &expected)
+                .unwrap_err()
+                .0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
 
@@ -3052,6 +3477,11 @@ mod tests {
             &hmem_sha,
             Some(&delta_sha),
             "project_independent_probes",
+            &manifest_sha,
+            &eval_lineage_sha,
+            Some(&train_corpus_sha),
+            0,
+            None,
             "passed",
             true,
             false,
@@ -3059,7 +3489,9 @@ mod tests {
         );
         std::fs::write(&eval_p, serde_json::to_vec(&struct_only).unwrap()).unwrap();
         assert_eq!(
-            verify_server_eval_receipt(&eval_p, &expected).unwrap_err().0,
+            verify_server_eval_receipt(&eval_p, &expected)
+                .unwrap_err()
+                .0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
 
@@ -3077,6 +3509,11 @@ mod tests {
             &"9".repeat(64),
             Some(&delta_sha),
             "project_independent_probes",
+            &manifest_sha,
+            &eval_lineage_sha,
+            Some(&train_corpus_sha),
+            0,
+            None,
             "passed",
             true,
             true,
@@ -3084,11 +3521,67 @@ mod tests {
         );
         std::fs::write(&eval_p, serde_json::to_vec(&wrong_bytes).unwrap()).unwrap();
         assert_eq!(
-            verify_server_eval_receipt(&eval_p, &expected).unwrap_err().0,
+            verify_server_eval_receipt(&eval_p, &expected)
+                .unwrap_err()
+                .0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
 
-        // 5. Authentic evaluator-issued receipt matching EVERY identity & artifact byte -> Ok!
+        // 5. Renamed training dataset caught by content hash & example lineage overlap -> 422!
+        let overlapping_manifest = EvalDatasetManifest {
+            schema_version: 1,
+            dataset_id: "clean-looking-renamed-suite".into(),
+            classification: "project_independent".into(),
+            example_sha256s: vec![
+                example_content_sha256("Independent holdout prompt 1"),
+                example_content_sha256("  PROJECT ALPHA   uses port 9443 for telemetry "),
+            ],
+            disjoint_from_train_corpus_sha256: Some(train_corpus_sha.clone()),
+        };
+        let overlap_manifest_p = dir.path().join("overlap_manifest.json");
+        let overlap_bytes = serde_json::to_vec_pretty(&overlapping_manifest).unwrap();
+        std::fs::write(&overlap_manifest_p, &overlap_bytes).unwrap();
+        let overlap_manifest_sha = sha256_bytes_hex(&overlap_bytes);
+        let overlap_lineage_sha =
+            compute_example_lineage_sha256(&overlapping_manifest.example_sha256s);
+        let renamed_train_receipt = issue_authenticated_eval_receipt(
+            eval_key,
+            "rev-0001",
+            "proj-a",
+            Some("org-alpha"),
+            "org/org-alpha/project/proj-a",
+            "zen7",
+            &good_base,
+            &good_tok,
+            "hanzo-engine-1.7.110",
+            &hmem_sha,
+            Some(&delta_sha),
+            "clean_looking_suite",
+            &overlap_manifest_sha,
+            &overlap_lineage_sha,
+            Some(&train_corpus_sha),
+            0,
+            Some(1.0),
+            "passed",
+            true,
+            true,
+            false,
+        );
+        std::fs::write(&eval_p, serde_json::to_vec(&renamed_train_receipt).unwrap()).unwrap();
+        let expected_overlap = ExpectedReceiptBinding {
+            eval_manifest_path: Some(&overlap_manifest_p),
+            ..expected
+        };
+        assert_eq!(
+            verify_server_eval_receipt(&eval_p, &expected_overlap)
+                .unwrap_err()
+                .0,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "duplicated/renamed training example inside clean-named manifest must be rejected by lineage check"
+        );
+
+        // 6. Authentic evaluator-issued receipt matching EVERY identity, artifact byte, manifest hash,
+        //    and disjoint lineage (while still recording measurable dev_recall_score) -> Ok!
         let authentic = issue_authenticated_eval_receipt(
             eval_key,
             "rev-0001",
@@ -3102,6 +3595,11 @@ mod tests {
             &hmem_sha,
             Some(&delta_sha),
             "project_independent_probes",
+            &manifest_sha,
+            &eval_lineage_sha,
+            Some(&train_corpus_sha),
+            0,
+            Some(0.95),
             "passed",
             true,
             true,
@@ -3111,12 +3609,74 @@ mod tests {
         verify_server_eval_receipt(&eval_p, &expected)
             .expect("authentic evaluator-issued receipt passes");
 
-        // 6. Tampering with receipt_sha256 after issuance -> 422!
+        // 7. Hosted mode strictly separates evaluation authority from administration:
+        //    missing ENGINE_EVALUATOR_SECRET -> 503 even when admin token is configured;
+        //    colliding ENGINE_EVALUATOR_SECRET == ENGINE_MEMORY_ADMIN_TOKEN -> 503;
+        //    admin-signed receipt -> 403; distinct evaluator key -> Ok!
+        std::env::set_var("ENGINE_GATEWAY_SHARED_SECRET", "gw-hosted-check");
+        std::env::set_var("ENGINE_MEMORY_ADMIN_TOKEN", "admin-only-check");
+        std::env::remove_var("ENGINE_EVALUATOR_SECRET");
+        assert_eq!(
+            verify_server_eval_receipt(&eval_p, &expected)
+                .unwrap_err()
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "hosted mode must refuse fallback to ENGINE_MEMORY_ADMIN_TOKEN"
+        );
+        std::env::set_var("ENGINE_EVALUATOR_SECRET", "admin-only-check");
+        assert_eq!(
+            verify_server_eval_receipt(&eval_p, &expected)
+                .unwrap_err()
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "hosted mode must reject evaluator secret colliding with admin bearer token"
+        );
+        std::env::set_var("ENGINE_EVALUATOR_SECRET", eval_key);
+        let admin_signed = issue_authenticated_eval_receipt(
+            "admin-only-check",
+            "rev-0001",
+            "proj-a",
+            Some("org-alpha"),
+            "org/org-alpha/project/proj-a",
+            "zen7",
+            &good_base,
+            &good_tok,
+            "hanzo-engine-1.7.110",
+            &hmem_sha,
+            Some(&delta_sha),
+            "project_independent_probes",
+            &manifest_sha,
+            &eval_lineage_sha,
+            Some(&train_corpus_sha),
+            0,
+            Some(0.95),
+            "passed",
+            true,
+            true,
+            false,
+        );
+        std::fs::write(&eval_p, serde_json::to_vec(&admin_signed).unwrap()).unwrap();
+        assert_eq!(
+            verify_server_eval_receipt(&eval_p, &expected)
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN,
+            "receipt signed with admin token must be rejected in hosted mode"
+        );
+        std::fs::write(&eval_p, serde_json::to_vec(&authentic).unwrap()).unwrap();
+        verify_server_eval_receipt(&eval_p, &expected)
+            .expect("distinct evaluator secret passes in hosted mode");
+        std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
+        std::env::remove_var("ENGINE_MEMORY_ADMIN_TOKEN");
+
+        // 8. Tampering with receipt_sha256 after issuance -> 422!
         let mut tampered_digest = authentic;
         tampered_digest.receipt_sha256 = "f".repeat(64);
         std::fs::write(&eval_p, serde_json::to_vec(&tampered_digest).unwrap()).unwrap();
         assert_eq!(
-            verify_server_eval_receipt(&eval_p, &expected).unwrap_err().0,
+            verify_server_eval_receipt(&eval_p, &expected)
+                .unwrap_err()
+                .0,
             StatusCode::UNPROCESSABLE_ENTITY
         );
 
@@ -3165,7 +3725,10 @@ mod tests {
             .expect("Tier 1 .hmem compile must succeed");
         assert_eq!(receipt.tier_used, CompilerTier::Tier1Hmem);
         assert_eq!(receipt.namespace, "org/acme/project/proj-alpha");
-        assert!(receipt.delta_path.is_none(), "Tier 1 must never emit placeholder safetensors");
+        assert!(
+            receipt.delta_path.is_none(),
+            "Tier 1 must never emit placeholder safetensors"
+        );
         assert!(out_t1.join(PROJECT_HMEM_FILE).is_file());
         assert!(out_t1.join(COMPILER_RECEIPT_FILE).is_file());
         assert!(out_t1.join(CHECKSUMS_FILE).is_file());
@@ -3296,7 +3859,8 @@ mod tests {
                 RowQuant::Int8,
                 MoDEGate::Constant { gain: 1.0 },
             );
-            b.symbol_index.insert("fact:target".into(), fact.to_string());
+            b.symbol_index
+                .insert("fact:target".into(), fact.to_string());
             Arc::new(ActiveProjectBinding {
                 summary: ActiveProjectSummary {
                     project_id: "proj-live".into(),
@@ -3326,7 +3890,13 @@ mod tests {
             );
             g.eval_probes_by_namespace.insert(
                 probe_ns.clone(),
-                make_binding(&probe_ns, "rev-0002", &sku_probe, "CANDIDATE_PROBE_2_ANSWER", true),
+                make_binding(
+                    &probe_ns,
+                    "rev-0002",
+                    &sku_probe,
+                    "CANDIDATE_PROBE_2_ANSWER",
+                    true,
+                ),
             );
         }
 
@@ -3336,14 +3906,20 @@ mod tests {
         normal_hdrs.insert(crate::tenant::GATEWAY_AUTH_HEADER, gw_auth.parse().unwrap());
         normal_hdrs.insert(crate::tenant::ORG_HEADER, "org-iso".parse().unwrap());
         normal_hdrs.insert(crate::tenant::PROJECT_HEADER, "proj-live".parse().unwrap());
-        normal_hdrs.insert(crate::tenant::AUTHORIZED_PROJECTS_HEADER, "proj-live".parse().unwrap());
+        normal_hdrs.insert(
+            crate::tenant::AUTHORIZED_PROJECTS_HEADER,
+            "proj-live".parse().unwrap(),
+        );
 
         let pinned_r1 = resolve_request_project_binding(&normal_hdrs, Some("zen7"))
             .unwrap()
             .expect("normal production request pinned to rev-0001");
         assert!(!pinned_r1.is_eval_probe());
         assert_eq!(pinned_r1.revision(), "rev-0001");
-        assert_eq!(pinned_r1.delta_sku_for_model(Some("zen7")).as_deref(), Some(sku_r1.as_str()));
+        assert_eq!(
+            pinned_r1.delta_sku_for_model(Some("zen7")).as_deref(),
+            Some(sku_r1.as_str())
+        );
         let hits_r1 = pinned_r1.query_symbols("target", 4);
         assert_eq!(hits_r1[0].value, "PROD_REV_1_ANSWER");
 
@@ -3367,7 +3943,10 @@ mod tests {
             .expect("authorized admin eval request sees isolated probe");
         assert!(pinned_probe.is_eval_probe());
         assert_eq!(pinned_probe.namespace(), probe_ns);
-        assert_eq!(pinned_probe.query_symbols("target", 4)[0].value, "CANDIDATE_PROBE_2_ANSWER");
+        assert_eq!(
+            pinned_probe.query_symbols("target", 4)[0].value,
+            "CANDIDATE_PROBE_2_ANSWER"
+        );
 
         // 2. Concurrent promotion of rev-0002 + in-flight request pinning + superseded SKU revocation!
         //    Two concurrent tasks contend for the per-namespace lock and serialize cleanly.
@@ -3406,14 +3985,27 @@ mod tests {
         // Verify strict non-interleaved linearizability!
         let seq = order.lock().unwrap().clone();
         assert!(
-            seq == vec!["promo-1-start", "promo-1-end", "promo-2-start", "promo-2-end"]
-                || seq == vec!["promo-2-start", "promo-2-end", "promo-1-start", "promo-1-end"],
+            seq == vec![
+                "promo-1-start",
+                "promo-1-end",
+                "promo-2-start",
+                "promo-2-end"
+            ] || seq
+                == vec![
+                    "promo-2-start",
+                    "promo-2-end",
+                    "promo-1-start",
+                    "promo-1-end"
+                ],
             "concurrent namespace promotions must never interleave: {seq:?}"
         );
 
         // In-flight `pinned_r1` STILL sees its immutable rev-0001 bank snapshot, while its revoked
         // superseded `sku_r1` is unreachable (`None`), and NEW requests immediately get rev-0002!
-        assert_eq!(pinned_r1.query_symbols("target", 4)[0].value, "PROD_REV_1_ANSWER");
+        assert_eq!(
+            pinned_r1.query_symbols("target", 4)[0].value,
+            "PROD_REV_1_ANSWER"
+        );
         assert_eq!(
             pinned_r1.delta_sku_for_model(Some("zen7")),
             None,
@@ -3423,8 +4015,14 @@ mod tests {
             .unwrap()
             .expect("new request gets rev-0002");
         assert_eq!(new_req.revision(), "rev-0002");
-        assert_eq!(new_req.delta_sku_for_model(Some("zen7")).as_deref(), Some(sku_r2.as_str()));
-        assert_eq!(new_req.query_symbols("target", 4)[0].value, "PROD_REV_2_ANSWER");
+        assert_eq!(
+            new_req.delta_sku_for_model(Some("zen7")).as_deref(),
+            Some(sku_r2.as_str())
+        );
+        assert_eq!(
+            new_req.query_symbols("target", 4)[0].value,
+            "PROD_REV_2_ANSWER"
+        );
 
         // 3. Fail-closed deactivation failure injection + reconciliation routing block!
         //    (a) PLE bank unmount Err -> MUST return Err (never fake success!).

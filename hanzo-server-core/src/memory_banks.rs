@@ -65,9 +65,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-pub(crate) fn authorize_memory_admin(
-    headers: &HeaderMap,
-) -> Result<(), (StatusCode, Json<Value>)> {
+pub(crate) fn authorize_memory_admin(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
     let expected =
         hanzo_engine::engine_env_var("ENGINE_MEMORY_ADMIN_TOKEN", "HANZO_MEMORY_ADMIN_TOKEN")
             .or_else(|_| hanzo_engine::engine_env_var("ENGINE_ADMIN_TOKEN", "HANZO_ADMIN_TOKEN"))
@@ -261,7 +259,10 @@ pub async fn unmount_memory_bank(
     match state.unmount_memory_bank(
         req.model.as_deref(),
         req.bank_id.trim(),
-        req.namespace.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        req.namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
     ) {
         Ok(resp) => Ok(Json(resp)),
         Err(msg) => Err((
@@ -326,7 +327,10 @@ pub(crate) mod tests {
         assert_eq!(err_missing.0, StatusCode::UNAUTHORIZED);
 
         let mut wrong = HeaderMap::new();
-        wrong.insert(AUTHORIZATION, HeaderValue::from_static("Bearer wrong-token"));
+        wrong.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong-token"),
+        );
         let err_wrong = authorize_memory_admin(&wrong).expect_err("wrong bearer must 401");
         assert_eq!(err_wrong.0, StatusCode::UNAUTHORIZED);
 
@@ -343,10 +347,7 @@ pub(crate) mod tests {
     #[test]
     fn live_handle_mount_hotswap_unmount_rollback_and_dir_guard() {
         let _g = ENV_LOCK.lock().unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "hanzo_hmem_live_test_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("hanzo_hmem_live_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -356,11 +357,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&outside).unwrap();
 
         let fp = "deadbeef01234567".to_string();
-        let handle = LiveMemoryOverlayHandle::new(
-            Arc::new(SparseMemoryOverlay::new()),
-            4,
-            fp.clone(),
-        );
+        let handle =
+            LiveMemoryOverlayHandle::new(Arc::new(SparseMemoryOverlay::new()), 4, fp.clone());
 
         let make_bank = |version: u32, val: f32, ple_fp: &str| {
             let mut b = MemoryBank::new(
@@ -386,18 +384,24 @@ pub(crate) mod tests {
 
         make_bank(1, 0.25, &fp).save_hmem(&p_v1).unwrap();
         make_bank(2, 0.50, &fp).save_hmem(&p_v2).unwrap();
-        make_bank(1, 0.25, "ffffffffffffffff").save_hmem(&p_bad_fp).unwrap();
+        make_bank(1, 0.25, "ffffffffffffffff")
+            .save_hmem(&p_bad_fp)
+            .unwrap();
         make_bank(1, 0.25, &fp).save_hmem(&p_outside).unwrap();
         std::fs::write(&p_wrong_ext, b"{}").unwrap();
 
         // Enforce directory containment guard + extension check
         std::env::set_var("HANZO_MEMORY_BANK_DIR", &allowed);
         assert_eq!(
-            validate_mount_path(p_wrong_ext.to_str().unwrap()).unwrap_err().0,
+            validate_mount_path(p_wrong_ext.to_str().unwrap())
+                .unwrap_err()
+                .0,
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            validate_mount_path(p_outside.to_str().unwrap()).unwrap_err().0,
+            validate_mount_path(p_outside.to_str().unwrap())
+                .unwrap_err()
+                .0,
             StatusCode::FORBIDDEN
         );
         let canon_v1 = validate_mount_path(p_v1.to_str().unwrap()).unwrap();
@@ -429,7 +433,9 @@ pub(crate) mod tests {
         assert_eq!(handle.status("zen7").unwrap().banks[0].version, 1);
 
         // Unmount clears to 0 active banks at rev 4
-        let un = handle.unmount("zen7", "hanzo-engine", Some("public")).unwrap();
+        let un = handle
+            .unmount("zen7", "hanzo-engine", Some("public"))
+            .unwrap();
         assert!(un.removed);
         assert_eq!(un.mvcc_rev, 4);
         assert_eq!(un.active_banks, 0);

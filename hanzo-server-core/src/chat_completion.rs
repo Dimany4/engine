@@ -1301,20 +1301,15 @@ pub async fn chatcompletions(
         };
         let mut hits = pinned.query_symbols(&query_text, 16);
         if hits.is_empty() && !pinned.is_eval_probe() {
-            let scope = hanzo_engine::memory::RequestMemoryScope::namespaces(vec![
-                pinned.namespace().to_owned(),
-            ]);
-            hits = state.query_authorized_memory_symbols(
-                model_id.as_deref(),
-                &scope,
-                &query_text,
-                16,
-            );
+            let scope = hanzo_engine::memory::RequestMemoryScope::namespaces(vec![pinned
+                .namespace()
+                .to_owned()]);
+            hits =
+                state.query_authorized_memory_symbols(model_id.as_deref(), &scope, &query_text, 16);
         }
         if !hits.is_empty() {
-            let mut block = String::from(
-                "Verified project memory (authorized for this project scope only):\n",
-            );
+            let mut block =
+                String::from("Verified project memory (authorized for this project scope only):\n");
             for h in &hits {
                 block.push_str("- ");
                 block.push_str(&h.value);
@@ -1360,7 +1355,8 @@ pub async fn chatcompletions(
     if let Some(ref pinned) = pinned_binding {
         if pinned.is_eval_probe() {
             if let Request::Normal(ref mut norm) = request {
-                norm.memory_namespaces = Some(vec!["public".to_owned(), pinned.namespace().to_owned()]);
+                norm.memory_namespaces =
+                    Some(vec!["public".to_owned(), pinned.namespace().to_owned()]);
                 norm.cache_salt = Some(format!("eval_probe:{}", pinned.namespace()));
             }
         }

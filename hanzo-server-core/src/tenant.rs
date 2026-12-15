@@ -184,14 +184,20 @@ pub fn authorized_project(headers: &HeaderMap) -> Option<String> {
 
     if principal_authenticated {
         let allowlist = authorized_projects_allowlist(headers)?;
-        return allowlist.iter().any(|p| p == &requested).then_some(requested);
+        return allowlist
+            .iter()
+            .any(|p| p == &requested)
+            .then_some(requested);
     }
 
     // Strictly separate single-user local mode (never active when hosted gateway auth is set,
     // and never bypasses org-scoped multi-tenant membership).
     if is_local_single_user_mode() && org(headers).is_none() {
         if let Some(allowlist) = authorized_projects_allowlist(headers) {
-            return allowlist.iter().any(|p| p == &requested).then_some(requested);
+            return allowlist
+                .iter()
+                .any(|p| p == &requested)
+                .then_some(requested);
         }
         return Some(requested);
     }
@@ -243,7 +249,10 @@ pub fn eval_probe_delta_sku(
     project_id: &str,
     revision: &str,
 ) -> String {
-    format!("eval:{probe_id}:{}", project_delta_sku(org, project_id, revision))
+    format!(
+        "eval:{probe_id}:{}",
+        project_delta_sku(org, project_id, revision)
+    )
 }
 
 /// Returns `true` if `model` matches an internal private project or eval-probe delta SKU name.
@@ -518,7 +527,10 @@ mod tests {
         let mut h_a = HeaderMap::new();
         h_a.insert(GATEWAY_AUTH_HEADER, gw_cred.parse().unwrap());
         h_a.insert(ORG_HEADER, "org-a".parse().unwrap());
-        h_a.insert(AUTHORIZED_PROJECTS_HEADER, "shared-proj, other".parse().unwrap());
+        h_a.insert(
+            AUTHORIZED_PROJECTS_HEADER,
+            "shared-proj, other".parse().unwrap(),
+        );
         h_a.insert(PROJECT_HEADER, "shared-proj".parse().unwrap());
 
         let mut h_b = HeaderMap::new();
@@ -543,8 +555,14 @@ mod tests {
         assert_eq!(authorized_project(&h_forged_direct), None);
 
         // Identical project_id across distinct organizations maps to disjoint namespaces, salts, and delta SKUs.
-        let ns_a = memory_namespaces_for_project(org(&h_a).as_deref(), authorized_project(&h_a).as_deref());
-        let ns_b = memory_namespaces_for_project(org(&h_b).as_deref(), authorized_project(&h_b).as_deref());
+        let ns_a = memory_namespaces_for_project(
+            org(&h_a).as_deref(),
+            authorized_project(&h_a).as_deref(),
+        );
+        let ns_b = memory_namespaces_for_project(
+            org(&h_b).as_deref(),
+            authorized_project(&h_b).as_deref(),
+        );
         assert!(ns_a.contains(&"org/org-a/project/shared-proj".to_owned()));
         assert!(!ns_a.contains(&"org/org-b/project/shared-proj".to_owned()));
         assert!(!ns_a.contains(&"project/shared-proj".to_owned()));
@@ -556,7 +574,10 @@ mod tests {
         let sku_b = project_delta_sku(Some("org-b"), "shared-proj", "rev-0001");
         let sku_probe = eval_probe_delta_sku("probe-1", Some("org-a"), "shared-proj", "rev-0001");
         assert_ne!(sku_a, sku_b);
-        assert_ne!(sku_a, project_delta_sku(Some("org-a"), "shared-proj", "rev-0002"));
+        assert_ne!(
+            sku_a,
+            project_delta_sku(Some("org-a"), "shared-proj", "rev-0002")
+        );
         assert!(is_internal_project_delta_sku(&sku_a));
         assert!(is_internal_project_delta_sku(&sku_probe));
         assert!(is_internal_project_delta_sku("local:project:p1:rev:r1"));
@@ -568,7 +589,10 @@ mod tests {
         assert!(is_local_single_user_mode());
         let mut h_local = HeaderMap::new();
         h_local.insert(PROJECT_HEADER, "my-local-repo".parse().unwrap());
-        assert_eq!(authorized_project(&h_local).as_deref(), Some("my-local-repo"));
+        assert_eq!(
+            authorized_project(&h_local).as_deref(),
+            Some("my-local-repo")
+        );
         // Even in local mode, sending an org header without authentication does not bypass hosted membership.
         let mut h_local_with_org = h_local.clone();
         h_local_with_org.insert(ORG_HEADER, "org-a".parse().unwrap());
