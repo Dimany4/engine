@@ -145,6 +145,9 @@ struct Args {
     /// Run held-out evaluation through the live `CompressedDeltaPool` path after export.
     #[arg(long, default_value_t = false)]
     eval: bool,
+    /// Skip training and evaluate an already-exported `--out-bundle` through `CompressedDeltaPool`.
+    #[arg(long, default_value_t = false)]
+    eval_only: bool,
     /// Max greedy tokens for held-out fact recall evaluation.
     #[arg(long, default_value_t = 16)]
     eval_max_tokens: usize,
@@ -598,7 +601,18 @@ fn main() -> Result<()> {
         dev, dtype
     );
     let t_load = Instant::now();
-    let mut model: Zen7ModelWeights = if let Some(ref model_dir) = args.model_dir {
+    let mut model: Zen7ModelWeights = if args.eval_only {
+        if let Some(ref model_dir) = args.model_dir {
+            let (m, _experts) = load_zen7_safetensors_for_compile(model_dir, &dev, dtype)?;
+            m
+        } else {
+            let mut paths = vec![args.gguf.clone().unwrap()];
+            if let Some(ref p) = args.ple_gguf {
+                paths.push(p.clone());
+            }
+            load_zen6_gguf_for_compile(&paths, &dev, dtype)?
+        }
+    } else if let Some(ref model_dir) = args.model_dir {
         let (m, _experts) =
             training_scope.load(|| load_zen7_safetensors_for_compile(model_dir, &dev, dtype))?;
         m
@@ -609,6 +623,9 @@ fn main() -> Result<()> {
         }
         training_scope.load(|| load_zen6_gguf_for_compile(&paths, &dev, dtype))?
     };
+    if let Some(dir) = args.gguf.as_deref().and_then(Path::parent) {
+        model.set_base_dir(dir.to_path_buf());
+    }
     let adapter = training_scope.adapter();
     println!(
         "[load] Ready in {:.1}s | layers={} | adapted_modules={} | trainable_params={}",
@@ -618,24 +635,68 @@ fn main() -> Result<()> {
         adapter.trainable_params()
     );
 
-    // Capture frozen base anchor distributions BEFORE any step (B == 0 -> exact frozen base).
-    let mut anchors: Vec<AnchorExample> = Vec::new();
-    if args.lambda_p > 0.0 || args.lambda_r > 0.0 {
-        for &prompt in GENERIC_ANCHOR_PROMPTS {
-            let ids = encode_str(&tok, &format_chat_prompt(prompt))?;
-            anchors.push(AnchorExample::capture(&model, ids, 1.0, &dev)?);
-        }
+    let (
+        trainable_params,
+        modules_exported,
+        skipped_modules,
+        bundle_file_bytes,
+        bundle_content_sha256,
+        parent_base_sha256_out,
+        hmem_path_str,
+        hmem_rows_written,
+        train_elapsed_seconds,
+        loss_curve,
+    ) = if args.eval_only {
+        let meta = std::fs::metadata(&args.out_bundle).with_context(|| {
+            format!(
+                "--eval-only bundle not found at {}",
+                args.out_bundle.display()
+            )
+        })?;
+        let spec_tmp = CompressedDeltaSpec::from_path("zen7-compiled-mem", &args.out_bundle)?;
+        let loaded_meta = hanzo_quant::CompressedDeltaBundle::load(&args.out_bundle, &Device::Cpu)?;
+        let mut mod_names: Vec<String> = loaded_meta
+            .module_names()
+            .map(ToString::to_string)
+            .collect();
+        mod_names.sort();
         println!(
-            "[anchors] Captured {} generic base preservation anchors",
-            anchors.len()
+            "[eval-only] Loaded bundle {} ({} modules, layers={:?}, ple_rows=0, ple_value_proj=0)",
+            args.out_bundle.display(),
+            loaded_meta.len(),
+            loaded_meta.covered_layers()
         );
-    }
+        (
+            0usize,
+            loaded_meta.len(),
+            Vec::new(),
+            meta.len() as usize,
+            spec_tmp.content_sha256,
+            spec_tmp.parent_base_sha256,
+            None,
+            0usize,
+            0.0f64,
+            Vec::new(),
+        )
+    } else {
+        // Capture frozen base anchor distributions BEFORE any step (B == 0 -> exact frozen base).
+        let mut anchors: Vec<AnchorExample> = Vec::new();
+        if args.lambda_p > 0.0 || args.lambda_r > 0.0 {
+            for &prompt in GENERIC_ANCHOR_PROMPTS {
+                let ids = encode_str(&tok, &format_chat_prompt(prompt))?;
+                anchors.push(AnchorExample::capture(&model, ids, 1.0, &dev)?);
+            }
+            println!(
+                "[anchors] Captured {} generic base preservation anchors",
+                anchors.len()
+            );
+        }
 
-    let train_cfg = TrainConfig {
-        schedule: Schedule {
-            peak: args.lr,
-            floor: args.lr_floor,
-            warmup: args.warmup,
+        let train_cfg = TrainConfig {
+            schedule: Schedule {
+                peak: args.lr,
+                floor: args.lr_floor,
+                warmup: args.warmup,
             total: args.steps,
         },
         clip: args.clip,
@@ -797,9 +858,23 @@ fn main() -> Result<()> {
     for f in adapter.modules.values() {
         f.b.set(&Tensor::zeros(f.b.shape(), f.b.dtype(), f.b.device())?)?;
     }
+    (
+        trainable_params,
+        report.modules_exported,
+        report.skipped_modules,
+        report.file_bytes,
+        report.content_sha256,
+        report.parent_base_sha256,
+        hmem_path_str,
+        hmem_rows_written,
+        train_elapsed_seconds,
+        loss_curve,
+    )
+    };
 
     let cspec = CompressedDeltaSpec::from_path("zen7-compiled-mem", &args.out_bundle)?;
-    let (bundle_resident_bytes, eval_summary, eval_elapsed_seconds) = if args.eval {
+    let (bundle_resident_bytes, eval_summary, eval_elapsed_seconds) =
+        if args.eval || args.eval_only {
         let t_eval = Instant::now();
         let probe_ids = encode_str(&tok, &format_chat_prompt(GENERIC_ANCHOR_PROMPTS[0]))?;
         let base_before = eval_single_logits(&model, &probe_ids, None, &dev)?;
@@ -811,13 +886,20 @@ fn main() -> Result<()> {
         let base_while = eval_single_logits(&model, &probe_ids, None, &dev)?;
         let base_while_diff = max_abs_diff(&base_while, &base_before);
 
-        // Held-out English paraphrases
+        // Held-out English paraphrases (development generalization split on the 20 optimized facts)
+        let mut base_en_pass = 0usize;
         let mut en_pass = 0usize;
         let mut en_total = 0usize;
         for f in &facts {
-            for p in &f.heldout_en {
+            for (pi, p) in f.heldout_en.iter().enumerate() {
                 en_total += 1;
                 let ids = encode_str(&tok, &format_chat_prompt(p))?;
+                let base_gen =
+                    greedy_generate(&model, &tok, &ids, args.eval_max_tokens, None, &dev)?;
+                let base_ok = answer_matches(&f.answer, &base_gen);
+                if base_ok {
+                    base_en_pass += 1;
+                }
                 let gen = greedy_generate(
                     &model,
                     &tok,
@@ -826,19 +908,39 @@ fn main() -> Result<()> {
                     Some("zen7-compiled-mem"),
                     &dev,
                 )?;
-                if answer_matches(&f.answer, &gen) {
+                let ok = answer_matches(&f.answer, &gen);
+                if ok {
                     en_pass += 1;
                 }
+                println!(
+                    "  [dev-en] {}#en{} base={} mounted={} | out={:?}",
+                    f.id,
+                    pi,
+                    if base_ok { "PASS" } else { "FAIL" },
+                    if ok { "PASS" } else { "FAIL" },
+                    gen.chars().take(48).collect::<String>()
+                );
             }
         }
+        println!(
+            "[eval-base-vs-mounted] dev_en: base={}/{} -> mounted={}/{}",
+            base_en_pass, en_total, en_pass, en_total
+        );
 
-        // Held-out Multilingual paraphrases
+        // Held-out Multilingual paraphrases (development generalization split on the 20 optimized facts)
+        let mut base_ml_pass = 0usize;
         let mut ml_pass = 0usize;
         let mut ml_total = 0usize;
         for f in &facts {
             for mp in &f.heldout_multilingual {
                 ml_total += 1;
                 let ids = encode_str(&tok, &format_chat_prompt(&mp.prompt))?;
+                let base_gen =
+                    greedy_generate(&model, &tok, &ids, args.eval_max_tokens, None, &dev)?;
+                let base_ok = answer_matches(&f.answer, &base_gen);
+                if base_ok {
+                    base_ml_pass += 1;
+                }
                 let gen = greedy_generate(
                     &model,
                     &tok,
@@ -847,13 +949,24 @@ fn main() -> Result<()> {
                     Some("zen7-compiled-mem"),
                     &dev,
                 )?;
-                if answer_matches(&f.answer, &gen) {
+                let ok = answer_matches(&f.answer, &gen);
+                if ok {
                     ml_pass += 1;
-                } else {
-                    let _ = &mp.lang;
                 }
+                println!(
+                    "  [dev-ml] {}#{} base={} mounted={} | out={:?}",
+                    f.id,
+                    mp.lang,
+                    if base_ok { "PASS" } else { "FAIL" },
+                    if ok { "PASS" } else { "FAIL" },
+                    gen.chars().take(48).collect::<String>()
+                );
             }
         }
+        println!(
+            "[eval-base-vs-mounted] dev_ml: base={}/{} -> mounted={}/{}",
+            base_ml_pass, ml_total, ml_pass, ml_total
+        );
 
         // Controls + PR #247 neutrality/task gate
         let (controls_score, pr247_score) = if !corpus.controls.is_empty() {
@@ -974,13 +1087,13 @@ fn main() -> Result<()> {
         lambda_r: args.lambda_r,
         lambda_q: args.lambda_q,
         trainable_params,
-        modules_exported: report.modules_exported,
-        skipped_modules: report.skipped_modules,
-        bundle_path: report.path.display().to_string(),
-        bundle_file_bytes: report.file_bytes,
+        modules_exported,
+        skipped_modules,
+        bundle_path: args.out_bundle.display().to_string(),
+        bundle_file_bytes,
         bundle_resident_bytes,
-        bundle_content_sha256: report.content_sha256,
-        parent_base_sha256: report.parent_base_sha256,
+        bundle_content_sha256,
+        parent_base_sha256: parent_base_sha256_out,
         hmem_path: hmem_path_str,
         hmem_rows_written,
         peak_rss_bytes: read_peak_rss_bytes(),
