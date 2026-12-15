@@ -37,6 +37,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::memory_banks::{authorize_memory_admin, validate_mount_path};
+use crate::semantic_memory::{
+    retrieve_authorized_symbols, retrieve_authorized_symbols_scored, JepaHashProjector,
+    RetrievalMode, SemanticEncoder,
+};
 use crate::tenant::{
     authorized_project, authorized_projects_allowlist, configured_gateway_secret, constant_time_eq,
     eval_probe_delta_sku, eval_probe_id as header_eval_probe, eval_probe_namespace,
@@ -458,53 +462,43 @@ impl ActiveProjectBinding {
         query_text: &str,
         max_hits: usize,
     ) -> Vec<AuthorizedSymbolHit> {
+        self.query_symbols_with_mode(query_text, max_hits, RetrievalMode::from_env())
+    }
+
+    pub(crate) fn query_symbols_with_mode(
+        &self,
+        query_text: &str,
+        max_hits: usize,
+        mode: RetrievalMode,
+    ) -> Vec<AuthorizedSymbolHit> {
+        self.query_symbols_with_encoder(query_text, max_hits, mode, default_semantic_encoder())
+    }
+
+    pub(crate) fn query_symbols_with_encoder(
+        &self,
+        query_text: &str,
+        max_hits: usize,
+        mode: RetrievalMode,
+        encoder: &dyn SemanticEncoder,
+    ) -> Vec<AuthorizedSymbolHit> {
         let Some(bank) = self.bank.as_ref() else {
             return Vec::new();
         };
-        if max_hits == 0 || bank.symbol_index.is_empty() {
-            return Vec::new();
-        }
-        let query_tokens: std::collections::HashSet<String> = query_text
-            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-            .filter(|t| t.len() >= 2)
-            .map(|t| t.to_ascii_lowercase())
-            .collect();
-
-        let mut scored: Vec<(usize, AuthorizedSymbolHit)> = Vec::new();
-        for (key, value) in &bank.symbol_index {
-            let mut overlap = 0usize;
-            if !query_tokens.is_empty() {
-                let hk = key.to_ascii_lowercase();
-                let hv = value.to_ascii_lowercase();
-                for tok in &query_tokens {
-                    if hk.contains(tok.as_str()) || hv.contains(tok.as_str()) {
-                        overlap += 1;
-                    }
-                }
-            }
-            scored.push((
-                overlap,
-                AuthorizedSymbolHit {
-                    namespace: self.summary.namespace.clone(),
-                    bank_id: bank.bank_id.clone(),
-                    version: bank.version,
-                    key: key.clone(),
-                    value: value.clone(),
-                },
-            ));
-        }
-        scored.sort_by(|(sa, a), (sb, b)| {
-            sb.cmp(sa)
-                .then_with(|| a.namespace.cmp(&b.namespace))
-                .then_with(|| a.bank_id.cmp(&b.bank_id))
-                .then_with(|| a.key.cmp(&b.key))
-        });
-        scored
-            .into_iter()
-            .take(max_hits)
-            .map(|(_, hit)| hit)
-            .collect()
+        retrieve_authorized_symbols(
+            &self.summary.namespace,
+            bank,
+            query_text,
+            max_hits,
+            mode,
+            encoder,
+        )
     }
+}
+
+static DEFAULT_SEMANTIC_ENCODER: OnceLock<JepaHashProjector> = OnceLock::new();
+
+fn default_semantic_encoder() -> &'static JepaHashProjector {
+    DEFAULT_SEMANTIC_ENCODER.get_or_init(JepaHashProjector::default)
 }
 
 struct LearningRuntimeState {
@@ -793,6 +787,26 @@ pub(crate) fn query_activated_project_symbols(
     query_text: &str,
     max_hits: usize,
 ) -> Vec<AuthorizedSymbolHit> {
+    query_activated_project_symbols_inner(scope, query_text, max_hits, RetrievalMode::from_env())
+}
+
+#[cfg(test)]
+fn query_activated_project_symbols_with_mode(
+    scope: &RequestMemoryScope,
+    query_text: &str,
+    max_hits: usize,
+    mode: RetrievalMode,
+) -> Vec<AuthorizedSymbolHit> {
+    query_activated_project_symbols_inner(scope, query_text, max_hits, mode)
+}
+
+#[allow(dead_code)]
+fn query_activated_project_symbols_inner(
+    scope: &RequestMemoryScope,
+    query_text: &str,
+    max_hits: usize,
+    mode: RetrievalMode,
+) -> Vec<AuthorizedSymbolHit> {
     if max_hits == 0 || scope.is_none() {
         return Vec::new();
     }
@@ -802,15 +816,45 @@ pub(crate) fn query_activated_project_symbols(
     if guard.active_by_namespace.is_empty() {
         return Vec::new();
     }
-    let mut hits = Vec::new();
+    let encoder = default_semantic_encoder();
+    let mut scored_hits = Vec::new();
     for (ns, binding) in &guard.active_by_namespace {
-        if guard.blocked_namespaces.contains_key(ns) || !scope.allows(ns) || binding.bank.is_none() {
+        if guard.blocked_namespaces.contains_key(ns) || !scope.allows(ns) {
             continue;
         }
-        hits.extend(binding.query_symbols(query_text, max_hits));
+        let Some(ref bank) = binding.bank else {
+            continue;
+        };
+        scored_hits.extend(retrieve_authorized_symbols_scored(
+            &binding.summary.namespace,
+            bank,
+            query_text,
+            max_hits,
+            mode,
+            encoder,
+        ));
     }
-    hits.truncate(max_hits);
-    hits
+    scored_hits.sort_by(|a, b| {
+        let qa = if a.fused_score.is_finite() {
+            (a.fused_score * 1_000_000.0).round() as i64
+        } else {
+            i64::MIN
+        };
+        let qb = if b.fused_score.is_finite() {
+            (b.fused_score * 1_000_000.0).round() as i64
+        } else {
+            i64::MIN
+        };
+        qb.cmp(&qa)
+            .then_with(|| a.hit.namespace.cmp(&b.hit.namespace))
+            .then_with(|| a.hit.bank_id.cmp(&b.hit.bank_id))
+            .then_with(|| a.hit.key.cmp(&b.hit.key))
+    });
+    scored_hits
+        .into_iter()
+        .take(max_hits)
+        .map(|s| s.hit)
+        .collect()
 }
 
 fn err_resp(
@@ -5061,5 +5105,841 @@ mod tests {
         }
         std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
         std::env::remove_var("HANZO_MEMORY_ADMIN_TOKEN");
+    }
+
+    fn make_test_symbol_binding(
+        org: Option<&str>,
+        project_id: &str,
+        revision: &str,
+        is_eval_probe: bool,
+        ns_override: Option<String>,
+        entries: &[(&str, &str)],
+    ) -> Arc<ActiveProjectBinding> {
+        let ns = ns_override.unwrap_or_else(|| project_namespace(org, project_id));
+        let bank_id = format!("project-{project_id}");
+        let mut bank = MemoryBank::new(
+            bank_id.clone(),
+            ns.clone(),
+            256,
+            RowQuant::Int8,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        for &(k, v) in entries {
+            bank.symbol_index.insert(k.to_string(), v.to_string());
+        }
+        Arc::new(ActiveProjectBinding {
+            summary: ActiveProjectSummary {
+                project_id: project_id.to_string(),
+                org_id: org.map(str::to_string),
+                namespace: ns,
+                bank_id,
+                revision: revision.to_string(),
+                model_id: "zen7".to_string(),
+                artifact_kind: ARTIFACT_KIND_HMEM.to_string(),
+                delta_sku: None,
+                delta_sha256: None,
+                symbol_entries: entries.len(),
+                activated_at: now_rfc3339(),
+            },
+            bank: Some(Arc::new(bank)),
+            hmem_sha256: Some("a".repeat(64)),
+            delta_sha256: None,
+            is_eval_probe,
+            mvcc_rev: 1,
+        })
+    }
+
+    #[test]
+    fn jepa_semantic_paraphrase_multiview_recall_and_exact_symbol_rank() {
+        let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
+        std::env::remove_var(crate::semantic_memory::ENGINE_RETRIEVAL_MODE_ENV);
+        std::env::remove_var(crate::semantic_memory::RETRIEVAL_MODE_ENV);
+
+        let entries: &[(&str, &str)] = &[
+            (
+                "symbol:find_customer_by_email",
+                "fn find_customer_by_email(addr: &str) -> Option<Customer> — locates active customer profile",
+            ),
+            (
+                "api:customers_lookup",
+                "GET /v1/customers?email={addr} -> 200 CustomerRecord (read-only customer query)",
+            ),
+            (
+                "symbol:create_customer",
+                "POST /v1/customers — registers a new customer account with billing profile",
+            ),
+            (
+                "symbol:delete_customer",
+                "DELETE /v1/customers/{id} — permanently removes a customer record and purges contact data",
+            ),
+            (
+                "cfg:retry_backoff",
+                "Outbound RPC client uses exponential jitter backoff with 5 attempts",
+            ),
+            (
+                "cfg:cache_ttl",
+                "Session cache entries expire after 900 seconds of inactivity",
+            ),
+        ];
+
+        let binding = make_test_symbol_binding(
+            Some("org-jepa"),
+            "commerce-api",
+            "rev-0001",
+            false,
+            None,
+            entries,
+        );
+
+        // 1. Paraphrase query with low/zero token overlap surfaces BOTH aligned views
+        //    (`symbol:find_customer_by_email` and `api:customers_lookup`) and excludes CRUD opposites.
+        let hits = binding.query_symbols_with_mode(
+            "look up an existing buyer by mail address",
+            3,
+            RetrievalMode::HybridSemantic,
+        );
+        assert!(
+            !hits.is_empty(),
+            "paraphrase query must retrieve customer lookup facts"
+        );
+        let keys: Vec<&str> = hits.iter().map(|h| h.key.as_str()).collect();
+        assert!(
+            keys.contains(&"symbol:find_customer_by_email"),
+            "expected symbol:find_customer_by_email in {keys:?}"
+        );
+        assert!(
+            keys.contains(&"api:customers_lookup"),
+            "expected multi-view api:customers_lookup in {keys:?}"
+        );
+        assert!(
+            !keys.contains(&"symbol:delete_customer") && !keys.contains(&"symbol:create_customer"),
+            "lookup query must not confuse with create/delete: {keys:?}"
+        );
+
+        // 2. Exact symbol queries always keep the exact symbol at rank 1.
+        for exact in [
+            "find_customer_by_email",
+            "create_customer",
+            "delete_customer",
+        ] {
+            let exact_hits =
+                binding.query_symbols_with_mode(exact, 3, RetrievalMode::HybridSemantic);
+            assert!(
+                !exact_hits.is_empty(),
+                "exact query '{exact}' must return hit"
+            );
+            assert_eq!(
+                exact_hits[0].key,
+                format!("symbol:{exact}"),
+                "exact symbol '{exact}' must rank #1"
+            );
+        }
+
+        // 3. `max_hits` cap is strictly respected (including max_hits == 1 and 0).
+        assert!(binding
+            .query_symbols("find_customer_by_email", 0)
+            .is_empty());
+        assert_eq!(
+            binding
+                .query_symbols("look up an existing buyer by mail address", 1)
+                .len(),
+            1
+        );
+
+        // 4. Env mode toggle cleanly selects A0 (`lexical`) vs A1 (`hybrid`).
+        std::env::set_var(crate::semantic_memory::RETRIEVAL_MODE_ENV, "lexical");
+        assert_eq!(RetrievalMode::from_env(), RetrievalMode::LexicalOnly);
+        let a0_via_env = binding.query_symbols("fetch shopper profile via inbox", 2);
+        assert_eq!(a0_via_env.len(), 2);
+
+        std::env::set_var(crate::semantic_memory::RETRIEVAL_MODE_ENV, "hybrid");
+        assert_eq!(RetrievalMode::from_env(), RetrievalMode::HybridSemantic);
+        let a1_via_env = binding.query_symbols("fetch shopper profile via inbox", 2);
+        assert!(
+            a1_via_env.iter().any(
+                |h| h.key == "symbol:find_customer_by_email" || h.key == "api:customers_lookup"
+            ),
+            "A1 via env must recall customer lookup: {a1_via_env:?}"
+        );
+
+        std::env::remove_var(crate::semantic_memory::RETRIEVAL_MODE_ENV);
+    }
+
+    #[test]
+    fn jepa_semantic_memory_distinguishes_actions_and_pre_post_state_transitions() {
+        let entries: &[(&str, &str)] = &[
+            (
+                "symbol:find_customer_by_email",
+                "GET /v1/customers?email={addr} — locates an active customer record from email.",
+            ),
+            (
+                "symbol:create_customer",
+                "POST /v1/customers — registers a new customer account with email and billing profile.",
+            ),
+            (
+                "symbol:update_customer_email",
+                "PATCH /v1/customers/{id} — modifies an existing customer contact email address.",
+            ),
+            (
+                "symbol:delete_customer",
+                "DELETE /v1/customers/{id} — permanently removes a customer record and purges email.",
+            ),
+            (
+                "fact:order_state_before_capture",
+                "Pre-capture order state: before payment settlement, status is authorized_pending with inventory reserved and card funds held.",
+            ),
+            (
+                "fact:order_state_after_capture",
+                "Post-capture order state: after payment settlement, status transitions to settled_paid with ledger credited and receipt finalized.",
+            ),
+            (
+                "fact:namespace_active_state",
+                "When activation passes verification, the project namespace is active, healthy, and mounted for traffic.",
+            ),
+            (
+                "fact:namespace_blocked_state",
+                "When unmount fails, the project namespace is blocked, inactive, and fails closed with 503 until reconciled.",
+            ),
+        ];
+
+        let binding = make_test_symbol_binding(
+            Some("org-state"),
+            "ledger-svc",
+            "rev-0003",
+            false,
+            None,
+            entries,
+        );
+
+        // Action polarity: Read vs Create vs Update vs Delete on identical customer/email domain.
+        let read_hits = binding.query_symbols_with_mode(
+            "find a customer by email",
+            4,
+            RetrievalMode::HybridSemantic,
+        );
+        assert_eq!(read_hits[0].key, "symbol:find_customer_by_email");
+        assert!(
+            read_hits.iter().all(|h| h.key != "symbol:delete_customer"
+                && h.key != "symbol:create_customer"
+                && h.key != "symbol:update_customer_email"),
+            "READ query must not return CREATE/UPDATE/DELETE collisions: {read_hits:?}"
+        );
+
+        let create_hits = binding.query_symbols_with_mode(
+            "onboard a new shopper account with email",
+            4,
+            RetrievalMode::HybridSemantic,
+        );
+        assert_eq!(create_hits[0].key, "symbol:create_customer");
+        assert!(
+            create_hits
+                .iter()
+                .all(|h| h.key != "symbol:delete_customer"
+                    && h.key != "symbol:find_customer_by_email"),
+            "CREATE query must not return READ/DELETE collisions: {create_hits:?}"
+        );
+
+        let update_hits = binding.query_symbols_with_mode(
+            "modify buyer email address",
+            4,
+            RetrievalMode::HybridSemantic,
+        );
+        assert_eq!(update_hits[0].key, "symbol:update_customer_email");
+        assert!(
+            update_hits
+                .iter()
+                .all(|h| h.key != "symbol:delete_customer" && h.key != "symbol:create_customer"),
+            "UPDATE query must not return CREATE/DELETE collisions: {update_hits:?}"
+        );
+
+        let delete_hits = binding.query_symbols_with_mode(
+            "permanently remove a customer record",
+            4,
+            RetrievalMode::HybridSemantic,
+        );
+        assert_eq!(delete_hits[0].key, "symbol:delete_customer");
+        assert!(
+            delete_hits
+                .iter()
+                .all(|h| h.key != "symbol:create_customer"
+                    && h.key != "symbol:find_customer_by_email"),
+            "DELETE query must not return READ/CREATE collisions: {delete_hits:?}"
+        );
+
+        // Pre-action vs post-action state transition distinction.
+        let pre_hits = binding.query_symbols_with_mode(
+            "what is the order status before payment is captured?",
+            3,
+            RetrievalMode::HybridSemantic,
+        );
+        assert_eq!(pre_hits[0].key, "fact:order_state_before_capture");
+        assert!(
+            pre_hits
+                .iter()
+                .all(|h| h.key != "fact:order_state_after_capture"),
+            "PRE-state query must not collapse onto POST-state entry: {pre_hits:?}"
+        );
+
+        let post_hits = binding.query_symbols_with_mode(
+            "what is the order status after payment settles?",
+            3,
+            RetrievalMode::HybridSemantic,
+        );
+        assert_eq!(post_hits[0].key, "fact:order_state_after_capture");
+        assert!(
+            post_hits
+                .iter()
+                .all(|h| h.key != "fact:order_state_before_capture"),
+            "POST-state query must not collapse onto PRE-state entry: {post_hits:?}"
+        );
+
+        // Outcome polarity: active/healthy vs blocked/failed namespace state.
+        let blocked_hits = binding.query_symbols_with_mode(
+            "what happens when a project namespace fails and is blocked?",
+            2,
+            RetrievalMode::HybridSemantic,
+        );
+        assert_eq!(blocked_hits[0].key, "fact:namespace_blocked_state");
+        assert!(
+            blocked_hits
+                .iter()
+                .all(|h| h.key != "fact:namespace_active_state"),
+            "FAILED/BLOCKED query must not collapse onto ACTIVE state entry: {blocked_hits:?}"
+        );
+    }
+
+    #[test]
+    fn jepa_semantic_retrieval_enforces_tenant_and_revision_pinning_isolation() {
+        let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
+        let test_auth = "jepa-iso-admin";
+        let gw_auth = "jepa-iso-gw";
+        std::env::set_var("HANZO_MEMORY_ADMIN_TOKEN", test_auth);
+        std::env::set_var("ENGINE_GATEWAY_SHARED_SECRET", gw_auth);
+        std::env::remove_var(crate::semantic_memory::ENGINE_RETRIEVAL_MODE_ENV);
+        std::env::remove_var(crate::semantic_memory::RETRIEVAL_MODE_ENV);
+
+        let ns_alpha = project_namespace(Some("org-sem-a"), "billing");
+        let ns_beta = project_namespace(Some("org-sem-b"), "billing");
+        let probe_id = "probe-jepa-r2";
+        let ns_probe = eval_probe_namespace(probe_id, Some("org-sem-a"), "billing");
+
+        let bind_alpha_r1 = make_test_symbol_binding(
+            Some("org-sem-a"),
+            "billing",
+            "rev-0001",
+            false,
+            Some(ns_alpha.clone()),
+            &[(
+                "symbol:find_customer_by_email",
+                "ALPHA_R1: GET /v1/customers?email={addr} — locates customer in Alpha Rev1.",
+            )],
+        );
+        let bind_alpha_r2 = make_test_symbol_binding(
+            Some("org-sem-a"),
+            "billing",
+            "rev-0002",
+            false,
+            Some(ns_alpha.clone()),
+            &[(
+                "symbol:find_customer_by_email",
+                "ALPHA_R2: GET /v1/customers?email={addr} — locates customer in Alpha Rev2.",
+            )],
+        );
+        let bind_probe = make_test_symbol_binding(
+            Some("org-sem-a"),
+            "billing",
+            "rev-0002",
+            true,
+            Some(ns_probe.clone()),
+            &[(
+                "fact:buyer_mail_lookup_probe",
+                "PROBE_ONLY: look up an existing buyer by email address in isolated probe.",
+            )],
+        );
+        let bind_beta = make_test_symbol_binding(
+            Some("org-sem-b"),
+            "billing",
+            "rev-0001",
+            false,
+            Some(ns_beta.clone()),
+            &[(
+                "fact:buyer_mail_lookup_beta",
+                "BETA_SECRET: look up an existing buyer by email address in Org Beta.",
+            )],
+        );
+
+        {
+            let mut g = runtime().write().unwrap();
+            g.active_by_namespace
+                .insert(ns_alpha.clone(), bind_alpha_r1.clone());
+            g.active_by_namespace.insert(ns_beta.clone(), bind_beta);
+            g.eval_probes_by_namespace
+                .insert(ns_probe.clone(), bind_probe);
+        }
+
+        // 1. Cross-org & EvalProbe isolation via `query_activated_project_symbols`:
+        //    Even though Org Beta and EvalProbe have verbatim semantic/lexical matches for
+        //    "look up an existing buyer by email address", Org Alpha's scope MUST ONLY return
+        //    ALPHA_R1 and NEVER leak BETA_SECRET or PROBE_ONLY!
+        let scope_alpha = RequestMemoryScope::namespaces(["public", ns_alpha.as_str()]);
+        let scope_public = RequestMemoryScope::public_only();
+
+        let alpha_hits = query_activated_project_symbols_with_mode(
+            &scope_alpha,
+            "look up an existing buyer by email address",
+            8,
+            RetrievalMode::HybridSemantic,
+        );
+        assert_eq!(alpha_hits.len(), 1);
+        assert!(alpha_hits[0].value.contains("ALPHA_R1"));
+        assert!(!alpha_hits[0].value.contains("BETA_SECRET"));
+        assert!(!alpha_hits[0].value.contains("PROBE_ONLY"));
+
+        let pub_hits = query_activated_project_symbols_with_mode(
+            &scope_public,
+            "look up an existing buyer by email address",
+            8,
+            RetrievalMode::HybridSemantic,
+        );
+        assert!(
+            pub_hits.is_empty(),
+            "public scope must never retrieve private semantic hits"
+        );
+
+        // 2. Revision pinning isolation: pin an in-flight request to rev-0001, promote rev-0002,
+        //    and verify the pinned binding still resolves ONLY rev-0001 via semantic query while
+        //    new requests resolve rev-0002.
+        let mut req_hdrs = HeaderMap::new();
+        req_hdrs.insert(crate::tenant::GATEWAY_AUTH_HEADER, gw_auth.parse().unwrap());
+        req_hdrs.insert(crate::tenant::ORG_HEADER, "org-sem-a".parse().unwrap());
+        req_hdrs.insert(crate::tenant::PROJECT_HEADER, "billing".parse().unwrap());
+        req_hdrs.insert(
+            crate::tenant::AUTHORIZED_PROJECTS_HEADER,
+            "billing".parse().unwrap(),
+        );
+
+        let pinned_r1 = resolve_request_project_binding(&req_hdrs, Some("zen7"))
+            .unwrap()
+            .expect("pinned rev-0001");
+        {
+            let mut g = runtime().write().unwrap();
+            g.active_by_namespace
+                .insert(ns_alpha.clone(), bind_alpha_r2);
+        }
+        let new_r2 = resolve_request_project_binding(&req_hdrs, Some("zen7"))
+            .unwrap()
+            .expect("new rev-0002");
+
+        let pinned_hits = pinned_r1.query_symbols("look up an existing buyer by mail address", 4);
+        assert_eq!(pinned_hits.len(), 1);
+        assert!(pinned_hits[0].value.contains("ALPHA_R1"));
+
+        let new_hits = new_r2.query_symbols("look up an existing buyer by mail address", 4);
+        assert_eq!(new_hits.len(), 1);
+        assert!(new_hits[0].value.contains("ALPHA_R2"));
+
+        // 3. Blocked namespace fails closed for semantic queries too.
+        {
+            let mut g = runtime().write().unwrap();
+            g.blocked_namespaces
+                .insert(ns_alpha.clone(), "pending unmount reconciliation".into());
+        }
+        assert!(
+            query_activated_project_symbols_with_mode(
+                &scope_alpha,
+                "look up an existing buyer by email address",
+                8,
+                RetrievalMode::HybridSemantic,
+            )
+            .is_empty(),
+            "blocked namespace must yield zero semantic hits"
+        );
+
+        // Cleanup
+        {
+            let mut g = runtime().write().unwrap();
+            g.active_by_namespace.remove(&ns_alpha);
+            g.active_by_namespace.remove(&ns_beta);
+            g.eval_probes_by_namespace.remove(&ns_probe);
+            g.blocked_namespaces.remove(&ns_alpha);
+        }
+        std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
+        std::env::remove_var("HANZO_MEMORY_ADMIN_TOKEN");
+    }
+
+    #[test]
+    fn jepa_arm_a0_vs_arm_a1_benchmark_recall_and_precision() {
+        // Realistic 28-entry authorized project memory bank with overlapping entity vocabulary,
+        // multi-view entries, CRUD action siblings, and pre/post state transition pairs.
+        let bank_entries: &[(&str, &str)] = &[
+            (
+                "api:customers_lookup",
+                "GET /v1/customers?email={addr} -> 200 CustomerRecord (read-only customer query)",
+            ),
+            (
+                "cfg:audit_telemetry_retention",
+                "Structured audit spans and metric logs are retained for 90 days in cold storage.",
+            ),
+            (
+                "cfg:background_job_queue",
+                "Asynchronous worker pipeline schedules batch cron jobs with concurrency 32.",
+            ),
+            (
+                "cfg:cache_ttl_policy",
+                "In-memory kv buffer entries hold a 300 second ttl duration before eviction.",
+            ),
+            (
+                "cfg:cluster_mesh_routing",
+                "Regional pod replicas route internal mesh RPC over mTLS port 9630.",
+            ),
+            (
+                "cfg:database_connection_pool",
+                "Primary postgres datastore maintains 64 pooled sql connections per replica.",
+            ),
+            (
+                "cfg:health_readiness_probe",
+                "Kubernetes liveness and readiness heartbeat checks run every 10 seconds.",
+            ),
+            (
+                "cfg:hmem_revision_pinning",
+                "Active project memory banks pin an immutable mvcc snapshot per request.",
+            ),
+            (
+                "cfg:inventory_stock_reservation",
+                "Warehouse catalog locks product sku stock for 15 minutes during checkout.",
+            ),
+            (
+                "cfg:rate_limit_quota",
+                "Per-tenant API traffic cap enforces a 1200 rpm quota budget.",
+            ),
+            (
+                "cfg:rbac_allowlist_policy",
+                "Hosted gateway enforces project membership allowlist and role privilege checks.",
+            ),
+            (
+                "cfg:retry_backoff_policy",
+                "Outbound RPC redrive uses 5 attempts with exponential backoff jitter.",
+            ),
+            (
+                "cfg:secret_hmac_signing",
+                "Qualification receipts require HMAC-SHA256 signature check with evaluator key.",
+            ),
+            (
+                "cfg:tls_certificate_rotation",
+                "Edge ingress rotates TLS certificates automatically 14 days prior to expiration.",
+            ),
+            (
+                "cfg:webhook_delivery_timeout",
+                "Outbound event callback hooks enforce a 5000ms deadline per dispatch.",
+            ),
+            (
+                "fact:order_state_after_capture",
+                "Post-capture order state: after payment settlement, status is settled_paid with ledger credited and receipt finalized.",
+            ),
+            (
+                "fact:order_state_before_capture",
+                "Pre-capture order state: before payment settlement, status is authorized_pending with inventory reserved and card funds held.",
+            ),
+            (
+                "fact:release_active_healthy",
+                "When rollout passes qualification, the release revision is active, verified, and serving traffic.",
+            ),
+            (
+                "fact:release_reverted_failed",
+                "When rollout verification fails, deployment is rolled back, revoked, and blocked from serving.",
+            ),
+            (
+                "schema:api_payload_contract",
+                "Canonical JSON payload struct validates strict snake_case fields for all v1 endpoints.",
+            ),
+            (
+                "symbol:create_customer",
+                "POST /v1/customers — registers a new customer account with email and billing profile.",
+            ),
+            (
+                "symbol:delete_customer",
+                "DELETE /v1/customers/{id} — permanently removes a customer record and purges email.",
+            ),
+            (
+                "symbol:find_customer_by_email",
+                "fn find_customer_by_email(addr: &str) -> Option<Customer> — locates active customer profile via email.",
+            ),
+            (
+                "symbol:inspect_session_claims",
+                "GET /v1/sessions/{id} — reads active jwt session claims and principal scope.",
+            ),
+            (
+                "symbol:issue_login_session",
+                "POST /v1/sessions — creates a new authenticated login session and mints bearer token.",
+            ),
+            (
+                "symbol:promote_release_rollout",
+                "PATCH /v1/releases/{rev} — upgrades and promotes a qualified rollout revision.",
+            ),
+            (
+                "symbol:revoke_expired_session",
+                "DELETE /v1/sessions/{id} — revokes an expired login session and invalidates cookie.",
+            ),
+            (
+                "symbol:update_customer_email",
+                "PATCH /v1/customers/{id} — modifies an existing customer contact email address.",
+            ),
+        ];
+
+        struct BenchCase {
+            name: &'static str,
+            query: &'static str,
+            relevant: &'static [&'static str],
+            /// Forbidden conflicting-action / opposite-state keys that must not be confused.
+            conflicting: &'static [&'static str],
+        }
+
+        let cases: &[BenchCase] = &[
+            BenchCase {
+                name: "paraphrase_buyer_inbox_zero_overlap",
+                query: "look up an existing buyer via inbox",
+                relevant: &["symbol:find_customer_by_email", "api:customers_lookup"],
+                conflicting: &["symbol:create_customer", "symbol:delete_customer"],
+            },
+            BenchCase {
+                name: "paraphrase_shopper_electronic_mail",
+                query: "fetch a shopper profile using electronic mail",
+                relevant: &["symbol:find_customer_by_email", "api:customers_lookup"],
+                conflicting: &["symbol:create_customer", "symbol:delete_customer"],
+            },
+            BenchCase {
+                name: "action_delete_client_zero_overlap",
+                query: "permanently wipe a buyer profile",
+                relevant: &["symbol:delete_customer"],
+                conflicting: &[
+                    "symbol:find_customer_by_email",
+                    "symbol:create_customer",
+                    "symbol:update_customer_email",
+                ],
+            },
+            BenchCase {
+                name: "action_create_purchaser_paraphrase",
+                query: "onboard a new shopper with invoice details",
+                relevant: &["symbol:create_customer"],
+                conflicting: &["symbol:find_customer_by_email", "symbol:delete_customer"],
+            },
+            BenchCase {
+                name: "action_update_buyer_contact",
+                query: "edit an existing buyer inbox contact",
+                relevant: &["symbol:update_customer_email"],
+                conflicting: &["symbol:delete_customer", "symbol:create_customer"],
+            },
+            BenchCase {
+                name: "action_revoke_login_cookie",
+                query: "drop an expired signin bearer",
+                relevant: &["symbol:revoke_expired_session"],
+                conflicting: &[
+                    "symbol:issue_login_session",
+                    "symbol:inspect_session_claims",
+                ],
+            },
+            BenchCase {
+                name: "action_create_bearer_login",
+                query: "spawn a fresh signin jwt",
+                relevant: &["symbol:issue_login_session"],
+                conflicting: &[
+                    "symbol:revoke_expired_session",
+                    "symbol:inspect_session_claims",
+                ],
+            },
+            BenchCase {
+                name: "action_read_session_claims",
+                query: "inspect active login member permissions",
+                relevant: &["symbol:inspect_session_claims"],
+                conflicting: &[
+                    "symbol:revoke_expired_session",
+                    "symbol:issue_login_session",
+                ],
+            },
+            BenchCase {
+                name: "state_pre_capture_purchase",
+                query: "what is the purchase state prior to card settlement?",
+                relevant: &["fact:order_state_before_capture"],
+                conflicting: &["fact:order_state_after_capture"],
+            },
+            BenchCase {
+                name: "state_post_capture_purchase",
+                query: "what is the purchase status after payment completes?",
+                relevant: &["fact:order_state_after_capture"],
+                conflicting: &["fact:order_state_before_capture"],
+            },
+            BenchCase {
+                name: "state_failed_reverted_rollout",
+                query: "what happens when a release fails and is blocked?",
+                relevant: &["fact:release_reverted_failed"],
+                conflicting: &["fact:release_active_healthy"],
+            },
+            BenchCase {
+                name: "infra_paraphrase_retry_zero_overlap",
+                query: "how many reconnect tries for outbound handler?",
+                relevant: &["cfg:retry_backoff_policy"],
+                conflicting: &[],
+            },
+            BenchCase {
+                name: "infra_paraphrase_throttle_zero_overlap",
+                query: "what is the throttle ceiling for a workspace?",
+                relevant: &["cfg:rate_limit_quota"],
+                conflicting: &[],
+            },
+            BenchCase {
+                name: "infra_paraphrase_cache_zero_overlap",
+                query: "how long do memoized items stay before expiry?",
+                relevant: &["cfg:cache_ttl_policy"],
+                conflicting: &[],
+            },
+            BenchCase {
+                name: "exact_symbol_find_customer",
+                query: "find_customer_by_email",
+                relevant: &["symbol:find_customer_by_email"],
+                conflicting: &["symbol:delete_customer", "symbol:create_customer"],
+            },
+        ];
+
+        let binding = make_test_symbol_binding(
+            Some("org-bench"),
+            "jepa-eval",
+            "rev-0001",
+            false,
+            None,
+            bank_entries,
+        );
+
+        #[derive(Default)]
+        struct EvalMetrics {
+            recall_at_1: f64,
+            precision_at_1: f64,
+            recall_at_3: f64,
+            precision_at_3: f64,
+            mrr_at_3: f64,
+            confusion_rate_at_3: f64,
+            exact_symbol_top1: f64,
+        }
+
+        let evaluate = |mode: RetrievalMode| -> EvalMetrics {
+            let mut m = EvalMetrics::default();
+            let mut conflict_eligible = 0usize;
+            let mut conflict_hits = 0usize;
+            for case in cases {
+                let hits = binding.query_symbols_with_mode(case.query, 3, mode);
+                let top1_keys: Vec<&str> = hits.iter().take(1).map(|h| h.key.as_str()).collect();
+                let top3_keys: Vec<&str> = hits.iter().take(3).map(|h| h.key.as_str()).collect();
+
+                let rel_in_1 = top1_keys
+                    .iter()
+                    .filter(|k| case.relevant.contains(k))
+                    .count();
+                let rel_in_3 = top3_keys
+                    .iter()
+                    .filter(|k| case.relevant.contains(k))
+                    .count();
+
+                m.recall_at_1 += rel_in_1 as f64 / case.relevant.len() as f64;
+                m.precision_at_1 += if top1_keys.is_empty() {
+                    0.0
+                } else {
+                    rel_in_1 as f64 / top1_keys.len() as f64
+                };
+                m.recall_at_3 += rel_in_3 as f64 / case.relevant.len() as f64;
+                m.precision_at_3 += if top3_keys.is_empty() {
+                    0.0
+                } else {
+                    rel_in_3 as f64 / top3_keys.len() as f64
+                };
+
+                if let Some(pos) = top3_keys.iter().position(|k| case.relevant.contains(k)) {
+                    m.mrr_at_3 += 1.0 / (pos as f64 + 1.0);
+                }
+                if !case.conflicting.is_empty() {
+                    conflict_eligible += 1;
+                    if top3_keys.iter().any(|k| case.conflicting.contains(k)) {
+                        conflict_hits += 1;
+                    }
+                }
+                if case.name == "exact_symbol_find_customer" && rel_in_1 == 1 {
+                    m.exact_symbol_top1 = 1.0;
+                }
+            }
+            let n = cases.len() as f64;
+            m.recall_at_1 /= n;
+            m.precision_at_1 /= n;
+            m.recall_at_3 /= n;
+            m.precision_at_3 /= n;
+            m.mrr_at_3 /= n;
+            m.confusion_rate_at_3 = if conflict_eligible > 0 {
+                conflict_hits as f64 / conflict_eligible as f64
+            } else {
+                0.0
+            };
+            m
+        };
+
+        let a0 = evaluate(RetrievalMode::LexicalOnly);
+        let a1 = evaluate(RetrievalMode::HybridSemantic);
+
+        println!(
+            "\n=== JEPA Semantic Memory Benchmark (n={} queries, {} bank entries) ===",
+            cases.len(),
+            bank_entries.len()
+        );
+        println!(
+            "Arm A0 (lexical_only)    : R@1={:.3} P@1={:.3} R@3={:.3} P@3={:.3} MRR@3={:.3} Action/StateConfusion@3={:.3} ExactSym@1={:.3}",
+            a0.recall_at_1,
+            a0.precision_at_1,
+            a0.recall_at_3,
+            a0.precision_at_3,
+            a0.mrr_at_3,
+            a0.confusion_rate_at_3,
+            a0.exact_symbol_top1
+        );
+        println!(
+            "Arm A1 (hybrid_semantic) : R@1={:.3} P@1={:.3} R@3={:.3} P@3={:.3} MRR@3={:.3} Action/StateConfusion@3={:.3} ExactSym@1={:.3}",
+            a1.recall_at_1,
+            a1.precision_at_1,
+            a1.recall_at_3,
+            a1.precision_at_3,
+            a1.mrr_at_3,
+            a1.confusion_rate_at_3,
+            a1.exact_symbol_top1
+        );
+
+        assert!(
+            a1.recall_at_1 > a0.recall_at_1 + 0.25,
+            "A1 R@1 ({:.3}) must substantially beat A0 R@1 ({:.3})",
+            a1.recall_at_1,
+            a0.recall_at_1
+        );
+        assert!(
+            a1.recall_at_3 >= 0.90 && a1.recall_at_3 > a0.recall_at_3 + 0.20,
+            "A1 R@3 ({:.3}) must reach >=0.90 and substantially beat A0 R@3 ({:.3})",
+            a1.recall_at_3,
+            a0.recall_at_3
+        );
+        assert!(
+            a1.precision_at_3 > a0.precision_at_3 + 0.20,
+            "A1 P@3 ({:.3}) must substantially beat A0 P@3 ({:.3})",
+            a1.precision_at_3,
+            a0.precision_at_3
+        );
+        assert!(
+            a1.mrr_at_3 >= 0.90 && a1.mrr_at_3 > a0.mrr_at_3 + 0.20,
+            "A1 MRR@3 ({:.3}) must reach >=0.90 and beat A0 ({:.3})",
+            a1.mrr_at_3,
+            a0.mrr_at_3
+        );
+        assert!(
+            a1.confusion_rate_at_3 < a0.confusion_rate_at_3 && a1.confusion_rate_at_3 <= 0.05,
+            "A1 action/state confusion@3 ({:.3}) must be <=0.05 and strictly below A0 ({:.3})",
+            a1.confusion_rate_at_3,
+            a0.confusion_rate_at_3
+        );
+        assert_eq!(
+            a1.exact_symbol_top1, 1.0,
+            "A1 must preserve exact-symbol top-1 hit"
+        );
     }
 }

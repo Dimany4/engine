@@ -257,6 +257,7 @@ pub mod responses_types;
 pub mod route;
 pub mod route_registry;
 pub mod router;
+pub mod semantic_memory;
 pub mod server;
 pub mod shape;
 pub mod speech_generation;
