@@ -237,6 +237,7 @@ hanzo-zap = { version = "0.2.1" }
 # Hanzo native-ML extension crates (federated training, quantization, zen5 inference)
 hex = "0.4.3"
 fd-lock = "4.0.4"
+libloading = "0.8"
 serde_yaml = "0.9.34"
 tempfile = "3.19"
 

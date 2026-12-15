@@ -237,6 +237,7 @@ pub mod chat_completion;
 mod completion_core;
 pub mod completions;
 pub mod controls;
+pub mod decisions;
 pub mod defaults;
 pub mod embeddings;
 pub mod error;

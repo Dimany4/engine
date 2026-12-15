@@ -1,8 +1,10 @@
 //! Server configuration options
 
 use clap::Args;
+use hanzo_server_core::decisions::KaiConfig;
 use hanzo_server_core::defaults::Defaults;
 use serde::Deserialize;
+use std::path::PathBuf;
 
 /// HTTP server configuration
 #[derive(Args, Clone, Deserialize)]
@@ -43,6 +45,66 @@ pub struct ServerOptions {
     #[command(flatten)]
     #[serde(flatten)]
     pub defaults: Defaults,
+
+    /// In-process Kai decision models (comma-separated specs, e.g. `kai=/data/kai-2,kai-1=/data/kai-1`,
+    /// or a checkpoint directory). Loads `libkai` in-process and serves `/v1/decisions` & `/v1/ai/decisions`.
+    /// Env fallback: `HANZO_KAI_MODELS`.
+    #[arg(long, value_delimiter = ',')]
+    #[serde(default)]
+    pub kai_models: Vec<String>,
+
+    /// Directory containing Kai checkpoint(s) (`kai.json` or subdirectories `kai-2/`, `kai-1/`).
+    /// Env fallback: `HANZO_KAI_MODELS_DIR`.
+    #[arg(long)]
+    #[serde(default)]
+    pub kai_models_dir: Option<PathBuf>,
+
+    /// Device for in-process Kai decisions (`gpu`, `cuda`, `metal`, `rocm`, `vulkan`, `cpu`).
+    /// Env fallback: `HANZO_KAI_DEVICE`.
+    #[arg(long)]
+    #[serde(default)]
+    pub kai_device: Option<String>,
+
+    /// Explicit path to `libkai.so` / `libkai.dylib` / `kai.dll` (auto-discovered if omitted).
+    /// Env fallback: `HANZO_KAI_LIB`.
+    #[arg(long)]
+    #[serde(default)]
+    pub kai_lib: Option<PathBuf>,
+
+    /// Optional context token reach override for Kai checkpoints.
+    /// Env fallback: `HANZO_KAI_REACH`.
+    #[arg(long)]
+    #[serde(default)]
+    pub kai_reach: Option<usize>,
+
+    /// Optional Zen7 OpenAI-compatible URL for `zkai-2` causal escalation (defaults to this server).
+    /// Env fallback: `HANZO_ZEN7_URL`.
+    #[arg(long)]
+    #[serde(default)]
+    pub kai_zen7_url: Option<String>,
+
+    /// Optional Zen7 served model ID for `zkai-2` causal escalation.
+    /// Env fallback: `HANZO_ZEN7_MODEL`.
+    #[arg(long)]
+    #[serde(default)]
+    pub kai_zen7_model: Option<String>,
+}
+
+impl ServerOptions {
+    /// Build a [`KaiConfig`] from CLI flags merged with environment variable fallbacks.
+    pub fn to_kai_config(&self) -> KaiConfig {
+        KaiConfig {
+            models: self.kai_models.clone(),
+            models_dir: self.kai_models_dir.clone(),
+            device: self.kai_device.clone(),
+            library: self.kai_lib.clone(),
+            reach: self.kai_reach,
+            zen7_url: self.kai_zen7_url.clone(),
+            zen7_model: self.kai_zen7_model.clone(),
+            ..Default::default()
+        }
+        .with_env_fallbacks()
+    }
 }
 
 impl Default for ServerOptions {
@@ -55,6 +117,13 @@ impl Default for ServerOptions {
             max_tool_rounds: None,
             tool_dispatch_url: None,
             defaults: Defaults::default(),
+            kai_models: Vec::new(),
+            kai_models_dir: None,
+            kai_device: None,
+            kai_lib: None,
+            kai_reach: None,
+            kai_zen7_url: None,
+            kai_zen7_model: None,
         }
     }
 }

@@ -34,6 +34,9 @@ pub const ANTHROPIC_COUNT_TOKENS_ROUTE: RouteInfo =
     RouteInfo::new("/v1/messages/count_tokens", "POST", RouteKind::Anthropic);
 pub const COMPLETIONS_ROUTE: RouteInfo =
     RouteInfo::new("/v1/completions", "POST", RouteKind::OpenAi);
+pub const DECISIONS_ROUTE: RouteInfo = RouteInfo::new("/v1/decisions", "POST", RouteKind::Hanzo);
+pub const AI_DECISIONS_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/ai/decisions", "POST", RouteKind::Hanzo);
 pub const EMBEDDINGS_ROUTE: RouteInfo = RouteInfo::new("/v1/embeddings", "POST", RouteKind::OpenAi);
 pub const MODELS_ROUTE: RouteInfo = RouteInfo::new("/v1/models", "GET", RouteKind::OpenAi);
 pub const AI_MODELS_ROUTE: RouteInfo = RouteInfo::new("/v1/ai/models", "GET", RouteKind::Hanzo);
@@ -182,6 +185,8 @@ pub const API_ROUTES: &[RouteInfo] = &[
     ANTHROPIC_MESSAGES_ROUTE,
     ANTHROPIC_COUNT_TOKENS_ROUTE,
     COMPLETIONS_ROUTE,
+    DECISIONS_ROUTE,
+    AI_DECISIONS_ROUTE,
     EMBEDDINGS_ROUTE,
     IMAGE_GENERATION_ROUTE,
     TRYON_GENERATION_ROUTE,
@@ -266,9 +271,11 @@ mod tests {
         assert!(paths.iter().all(|path| path.starts_with("/v1/")));
         for path in [
             "/v1/ai/chat/completions",
+            "/v1/ai/decisions",
             "/v1/ai/models",
             "/v1/chat/completions",
             "/v1/completions",
+            "/v1/decisions",
             "/v1/messages",
             "/v1/messages/count_tokens",
             "/v1/models",

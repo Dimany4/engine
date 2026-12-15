@@ -48,13 +48,15 @@ uuid = { workspace = true, features = ["v4"] }
 
 accelerate-src = { workspace = true, optional = true }
 intel-mkl-src = { workspace = true, optional = true }
+libloading = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
 
 [features]
-default = ["swagger-ui"]
+default = ["swagger-ui", "kai"]
 swagger-ui = ["dep:utoipa-swagger-ui"]
+kai = ["dep:libloading"]
 cuda = ["hanzo-engine/cuda"]
 vulkan = ["hanzo-engine/vulkan"]
 wgpu = ["hanzo-engine/wgpu"]

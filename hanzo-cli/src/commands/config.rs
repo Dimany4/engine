@@ -5,6 +5,7 @@ use tracing::info;
 
 use hanzo_engine::initialize_logging;
 use hanzo_server_core::{
+    decisions::KaiRuntime,
     router::RouterBuilder,
     server::{ModelConfig, ServerBuilder},
 };
@@ -41,6 +42,7 @@ async fn run_serve_config(cfg: crate::config::ServeConfig) -> Result<()> {
         sandbox,
         models,
         default_model_id,
+        kai,
     } = cfg;
 
     let global = global.to_global_options()?;
@@ -99,7 +101,7 @@ async fn run_serve_config(cfg: crate::config::ServeConfig) -> Result<()> {
         builder = builder.add_model_config(config);
     }
 
-    if let Some(default_model_id) = default_model_id {
+    if let Some(default_model_id) = default_model_id.clone() {
         builder = builder.with_default_model_id(default_model_id);
     }
 
@@ -125,11 +127,31 @@ async fn run_serve_config(cfg: crate::config::ServeConfig) -> Result<()> {
     let hanzo = builder.build().await?;
     let hanzo_for_ui = hanzo.clone();
 
+    let default_zen7_model = default_model_id
+        .clone()
+        .or_else(|| hanzo.get_default_model_id().ok().flatten());
+    let kai_cfg =
+        kai.with_env_fallbacks()
+            .with_server_defaults(cpu, server.port, default_zen7_model);
+    let kai_runtime = if kai_cfg.is_enabled() {
+        let rt = tokio::task::spawn_blocking(move || KaiRuntime::load(&kai_cfg)).await??;
+        let ids: Vec<&str> = rt.models().iter().map(|m| m.id.as_str()).collect();
+        info!(
+            "Kai in-process decisions loaded from {}: [{}]",
+            rt.library_path().display(),
+            ids.join(", ")
+        );
+        Some(rt)
+    } else {
+        None
+    };
+
     let mut app = RouterBuilder::new()
         .with_hanzo(hanzo)
         .with_max_tool_rounds_optional(server.max_tool_rounds)
         .with_tool_dispatch_url_optional(server.tool_dispatch_url.clone())
         .with_defaults(defaults)
+        .with_kai_optional(kai_runtime)
         .build()
         .await?;
 

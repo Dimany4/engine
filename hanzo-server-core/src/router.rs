@@ -19,6 +19,7 @@ use crate::{
     audio_transcription::audio_transcription,
     chat_completion::chatcompletions,
     completions::completions,
+    decisions::{decisions, KaiExtension, KaiRuntime},
     embeddings::embeddings,
     files::{delete_file, get_file, get_file_content, list_files},
     handlers::{
@@ -31,21 +32,22 @@ use crate::{
     responses::{cancel_response, create_response, delete_response, get_response},
     route::{classify_handler, route_handler},
     route_registry::{
-        AGENT_APPROVAL_ROUTE, AI_CHAT_COMPLETIONS_ROUTE, AI_MODELS_ROUTE, ANIMATE_ROUTE,
-        ANTHROPIC_COUNT_TOKENS_ROUTE, ANTHROPIC_MESSAGES_ROUTE, AUDIO_TRANSCRIPTION_ROUTE,
-        CACHE_ROUTE, CANCEL_RESPONSE_ROUTE, CHAT_COMPLETIONS_ROUTE, COMPLETIONS_ROUTE,
-        EMBEDDINGS_ROUTE, FILES_ROUTE, FILE_CONTENT_ROUTE, FILE_ROUTE, HEALTH_ROUTE,
-        IMAGE_GENERATION_ROUTE, LEARNING_ACTIVATE_ROUTE, LEARNING_COMPILE_ROUTE,
-        LEARNING_DEACTIVATE_ROUTE, LEARNING_IDENTITY_ROUTE, LEARNING_JOB_ROUTE, LIPSYNC_ROUTE,
-        LSA_CONFIG_ROUTE, MEMORY_BANKS_MOUNT_ROUTE, MEMORY_BANKS_ROLLBACK_ROUTE,
-        MEMORY_BANKS_ROUTE, MEMORY_BANKS_UNMOUNT_ROUTE, METRICS_ROUTE, MODELS_ROUTE,
-        MODEL_STATUS_ROUTE, MUSIC_GENERATION_ROUTE, RELOAD_MODEL_ROUTE, RESPONSES_ROUTE,
-        RESPONSE_ROUTE, RE_ISQ_ROUTE, ROOT_ROUTE, ROUTE_ROUTE, ROUTING_ROUTE, SESSION_ROUTE,
-        SPEECH_GENERATION_ROUTE, SYSTEM_DOCTOR_ROUTE, SYSTEM_INFO_ROUTE, THREED_CONTENT_ROUTE,
-        THREED_GENERATION_ROUTE, THREED_JOB_ROUTE, TRAINING_CLIENTS_ROUTE, TRAINING_CLIENT_ROUTE,
-        TRAINING_FORWARD_BACKWARD_ROUTE, TRAINING_OPTIM_STEP_ROUTE, TRAINING_SAMPLE_ROUTE,
-        TRAINING_SAVE_WEIGHTS_ROUTE, TRYON_GENERATION_ROUTE, TUNE_MODEL_ROUTE, UNLOAD_MODEL_ROUTE,
-        VIDEO_CONTENT_ROUTE, VIDEO_GENERATION_ROUTE, VIDEO_JOB_ROUTE, WORLDS_INFERENCE_ROUTE,
+        AGENT_APPROVAL_ROUTE, AI_CHAT_COMPLETIONS_ROUTE, AI_DECISIONS_ROUTE, AI_MODELS_ROUTE,
+        ANIMATE_ROUTE, ANTHROPIC_COUNT_TOKENS_ROUTE, ANTHROPIC_MESSAGES_ROUTE,
+        AUDIO_TRANSCRIPTION_ROUTE, CACHE_ROUTE, CANCEL_RESPONSE_ROUTE, CHAT_COMPLETIONS_ROUTE,
+        COMPLETIONS_ROUTE, DECISIONS_ROUTE, EMBEDDINGS_ROUTE, FILES_ROUTE, FILE_CONTENT_ROUTE,
+        FILE_ROUTE, HEALTH_ROUTE, IMAGE_GENERATION_ROUTE, LEARNING_ACTIVATE_ROUTE,
+        LEARNING_COMPILE_ROUTE, LEARNING_DEACTIVATE_ROUTE, LEARNING_IDENTITY_ROUTE,
+        LEARNING_JOB_ROUTE, LIPSYNC_ROUTE, LSA_CONFIG_ROUTE, MEMORY_BANKS_MOUNT_ROUTE,
+        MEMORY_BANKS_ROLLBACK_ROUTE, MEMORY_BANKS_ROUTE, MEMORY_BANKS_UNMOUNT_ROUTE, METRICS_ROUTE,
+        MODELS_ROUTE, MODEL_STATUS_ROUTE, MUSIC_GENERATION_ROUTE, RELOAD_MODEL_ROUTE,
+        RESPONSES_ROUTE, RESPONSE_ROUTE, RE_ISQ_ROUTE, ROOT_ROUTE, ROUTE_ROUTE, ROUTING_ROUTE,
+        SESSION_ROUTE, SPEECH_GENERATION_ROUTE, SYSTEM_DOCTOR_ROUTE, SYSTEM_INFO_ROUTE,
+        THREED_CONTENT_ROUTE, THREED_GENERATION_ROUTE, THREED_JOB_ROUTE, TRAINING_CLIENTS_ROUTE,
+        TRAINING_CLIENT_ROUTE, TRAINING_FORWARD_BACKWARD_ROUTE, TRAINING_OPTIM_STEP_ROUTE,
+        TRAINING_SAMPLE_ROUTE, TRAINING_SAVE_WEIGHTS_ROUTE, TRYON_GENERATION_ROUTE,
+        TUNE_MODEL_ROUTE, UNLOAD_MODEL_ROUTE, VIDEO_CONTENT_ROUTE, VIDEO_GENERATION_ROUTE,
+        VIDEO_JOB_ROUTE, WORLDS_INFERENCE_ROUTE,
     },
     speech_generation::speech_generation,
     threed_generation::{create_3d, get_3d, get_3d_content},
@@ -124,6 +126,8 @@ pub struct RouterBuilder {
     defaults: crate::defaults::Defaults,
     /// Host-owned multi-tenant registry for `/v1/worlds/{world}/inference`
     worlds: WorldRegistry,
+    /// Optional in-process Kai decisions runtime for `/v1/decisions` and `/v1/ai/decisions`
+    kai: KaiExtension,
 }
 
 impl Default for RouterBuilder {
@@ -140,6 +144,7 @@ impl Default for RouterBuilder {
             agentic_defaults: AgenticDefaults::default(),
             defaults: crate::defaults::Defaults::default(),
             worlds: WorldRegistry::new(),
+            kai: KaiExtension::default(),
         }
     }
 }
@@ -260,6 +265,18 @@ impl RouterBuilder {
         self
     }
 
+    /// Attaches an in-process Kai decisions runtime for `/v1/decisions` and `/v1/ai/decisions`.
+    pub fn with_kai(mut self, runtime: KaiRuntime) -> Self {
+        self.kai = KaiExtension(Some(runtime));
+        self
+    }
+
+    /// Attaches an optional in-process Kai decisions runtime.
+    pub fn with_kai_optional(mut self, runtime: Option<KaiRuntime>) -> Self {
+        self.kai = KaiExtension(runtime);
+        self
+    }
+
     /// Builds the configured axum router.
     ///
     /// ### Examples
@@ -285,6 +302,7 @@ impl RouterBuilder {
             self.agentic_defaults,
             self.defaults,
             self.worlds,
+            self.kai,
         )?;
 
         #[cfg(feature = "swagger-ui")]
@@ -312,6 +330,7 @@ fn init_router(
     agentic_defaults: AgenticDefaults,
     defaults: crate::defaults::Defaults,
     worlds: WorldRegistry,
+    kai: KaiExtension,
 ) -> Result<Router> {
     let allow_origin = if let Some(origins) = allowed_origins {
         let parsed_origins: Result<Vec<_>, _> = origins.into_iter().map(|o| o.parse()).collect();
@@ -334,6 +353,10 @@ fn init_router(
             HeaderName::from_static("x-api-key"),
             HeaderName::from_static("anthropic-version"),
             HeaderName::from_static("anthropic-beta"),
+            HeaderName::from_static("x-org-id"),
+            HeaderName::from_static("x-org-capabilities"),
+            HeaderName::from_static("x-capture"),
+            HeaderName::from_static("x-request-id"),
         ])
         .allow_origin(allow_origin);
 
@@ -351,6 +374,8 @@ fn init_router(
             post(crate::anthropic::count_tokens),
         )
         .route(COMPLETIONS_ROUTE.path, post(completions))
+        .route(DECISIONS_ROUTE.path, post(decisions))
+        .route(AI_DECISIONS_ROUTE.path, post(decisions))
         .route(EMBEDDINGS_ROUTE.path, post(embeddings))
         .route(MODELS_ROUTE.path, get(models))
         .route(AI_MODELS_ROUTE.path, get(models))
@@ -462,6 +487,7 @@ fn init_router(
         .layer(Extension(defaults))
         .layer(Extension(TrainingState::default()))
         .layer(Extension(worlds))
+        .layer(Extension(kai))
         .with_state(state);
 
     Ok(router)

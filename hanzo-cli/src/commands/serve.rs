@@ -11,6 +11,7 @@ use hanzo_engine::{
 };
 use hanzo_server_core::{
     approvals::ApprovalBroker,
+    decisions::KaiRuntime,
     route_registry::{RouteInfo, RouteKind, API_ROUTES},
     router::RouterBuilder,
     server::ServerBuilder,
@@ -162,6 +163,30 @@ pub async fn run_server(
     let hanzo_for_ui = hanzo.clone();
     let hanzo_for_mdns = hanzo.clone();
 
+    let default_zen7_model = defaults
+        .served_name
+        .clone()
+        .or_else(|| hanzo.get_default_model_id().ok().flatten());
+    let kai_cfg = server
+        .to_kai_config()
+        .with_server_defaults(cpu, server.port, default_zen7_model);
+    let kai_runtime = if kai_cfg.is_enabled() {
+        let rt = tokio::task::spawn_blocking(move || KaiRuntime::load(&kai_cfg)).await??;
+        let ids: Vec<&str> = rt.models().iter().map(|m| m.id.as_str()).collect();
+        info!(
+            "Kai in-process decisions loaded from {}: [{}]",
+            rt.library_path().display(),
+            ids.join(", ")
+        );
+        Some(rt)
+    } else {
+        None
+    };
+    let kai_model_ids: Vec<String> = kai_runtime
+        .as_ref()
+        .map(|rt| rt.models().iter().map(|m| m.id.clone()).collect())
+        .unwrap_or_default();
+
     // Build and run the server
     let mut app = RouterBuilder::new()
         .with_hanzo(hanzo)
@@ -170,6 +195,7 @@ pub async fn run_server(
         .with_agent_permission(runtime.code_exec_permission.into())
         .with_approval_broker(approval_broker.clone())
         .with_defaults(defaults)
+        .with_kai_optional(kai_runtime)
         .build()
         .await?;
 
@@ -202,7 +228,7 @@ pub async fn run_server(
     info!("Server listening on http://{}:{}", server.host, server.port);
     log_api_surfaces(&server.host, server.port);
 
-    let advertiser = start_advertiser(&server, hanzo_for_mdns);
+    let advertiser = start_advertiser(&server, hanzo_for_mdns, kai_model_ids);
 
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -233,6 +259,7 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
 fn start_advertiser(
     server: &ServerOptions,
     hanzo: hanzo_server_core::types::SharedState,
+    kai_models: Vec<String>,
 ) -> Option<Arc<Advertiser>> {
     if server.no_advertise {
         return None;
@@ -244,11 +271,20 @@ fn start_advertiser(
         );
         return None;
     }
-    let models = hanzo.list_models().unwrap_or_default();
+    let collect_models = move |hanzo: &hanzo_server_core::types::SharedState, kai: &[String]| {
+        let mut models = hanzo.list_models().unwrap_or_default();
+        for id in kai {
+            if !models.contains(id) {
+                models.push(id.clone());
+            }
+        }
+        models
+    };
+    let models = collect_models(&hanzo, &kai_models);
     match Advertiser::start(server.port, &models) {
         Ok(adv) => {
             spawn_model_observer(
-                move || hanzo.list_models().unwrap_or_default(),
+                move || collect_models(&hanzo, &kai_models),
                 adv.clone(),
                 models,
             );

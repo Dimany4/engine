@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use utoipa::ToSchema;
 
 use crate::{
+    decisions::KaiExtension,
     defaults::Defaults,
     observe::{self, Snapshot, ToolFormat},
     openai::{ModelObject, ModelObjects},
@@ -56,6 +57,7 @@ impl From<TuneProfileRequest> for TuneProfile {
 pub async fn models(
     State(state): ExtractedState,
     Extension(defaults): Extension<Defaults>,
+    Extension(kai): Extension<KaiExtension>,
 ) -> Json<ModelObjects> {
     let mut model_objects = Vec::new();
 
@@ -71,6 +73,8 @@ pub async fn models(
             tools_available: None,
             mcp_tools_count: None,
             mcp_servers_connected: None,
+            description: None,
+            backbone: None,
         });
     }
 
@@ -102,7 +106,30 @@ pub async fn models(
             tools_available,
             mcp_tools_count,
             mcp_servers_connected,
+            description: None,
+            backbone: None,
         });
+    }
+
+    // Include in-process Kai decision models (`kai`, `kai-1`, `kai-2`, `zkai-2`, ...) when loaded.
+    if let Some(runtime) = &kai.0 {
+        for km in runtime.models() {
+            if model_objects.iter().any(|existing| existing.id == km.id) {
+                continue;
+            }
+            model_objects.push(ModelObject {
+                id: km.id.clone(),
+                object: "model",
+                created: km.created.unwrap_or_else(|| state.get_creation_time()),
+                owned_by: "hanzo",
+                status: Some("loaded".to_string()),
+                tools_available: None,
+                mcp_tools_count: None,
+                mcp_servers_connected: None,
+                description: km.description.clone(),
+                backbone: km.backbone.clone(),
+            });
+        }
     }
 
     Json(ModelObjects {

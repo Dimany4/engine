@@ -3842,6 +3842,7 @@ dependencies = [
  "indexmap 2.14.0",
  "intel-mkl-src",
  "itertools 0.14.0",
+ "libloading 0.8.9",
  "reqwest 0.13.4",
  "serde",
  "serde_json",
