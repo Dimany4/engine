@@ -93,6 +93,10 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn recurrence(&self) -> Option<crate::recurrence::Limits> {
         None
     }
+    /// The trained pass count of a looped checkpoint (e.g. 3); `None` when unlooped.
+    fn recurrence_trained_passes(&self) -> Option<usize> {
+        None
+    }
     /// Registers a per-expert SwitchLinear MoE LoRA adapter on this model.
     fn register_switch_linear_adapter(
         &mut self,

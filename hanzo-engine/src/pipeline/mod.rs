@@ -1202,6 +1202,11 @@ pub trait Pipeline:
         None
     }
 
+    /// The trained pass count of a looped checkpoint (e.g. 3); `None` when unlooped.
+    fn recurrence_trained_passes(&self) -> Option<usize> {
+        None
+    }
+
     /// Capture an immutable request-pinned snapshot of the model's active programmable memory
     /// overlay (if any) at request admission time.
     fn memory_overlay_snapshot(

@@ -189,8 +189,13 @@ impl Engine {
             } => reasoning_effort.map(|e| e.as_str()),
             _ => None,
         };
+        let (limits, trained_passes) = {
+            let p = get_mut_arcmutex!(self.pipeline);
+            (p.recurrence(), p.recurrence_trained_passes())
+        };
         let (passes, auto_passes) = match resolve_passes(
-            get_mut_arcmutex!(self.pipeline).recurrence(),
+            limits,
+            trained_passes,
             request.passes,
             req_reasoning_effort,
         ) {
@@ -1134,13 +1139,20 @@ impl Engine {
 /// The pass count of a request against what the model holds; the refusal when it asks for more.
 fn resolve_passes(
     limits: Option<crate::recurrence::Limits>,
+    trained_passes: Option<usize>,
     request: Option<crate::recurrence::Passes>,
     reasoning_effort: Option<&str>,
 ) -> Result<(usize, bool), String> {
+    let allow_effort_loops = crate::recurrence::effort_loops_enabled();
     match limits {
-        Some(l) => l.resolve_request_with_effort(request, reasoning_effort),
+        Some(l) => l.resolve_request_with_policy(
+            request,
+            reasoning_effort,
+            trained_passes,
+            allow_effort_loops,
+        ),
         None => crate::recurrence::Limits { default: 1, max: 1 }
-            .resolve_request_with_effort(request, reasoning_effort)
+            .resolve_request_with_policy(request, reasoning_effort, None, allow_effort_loops)
             .map_err(|e| format!("{e}; this model has no loop")),
     }
 }

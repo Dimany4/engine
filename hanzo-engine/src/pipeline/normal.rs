@@ -1777,6 +1777,10 @@ impl Pipeline for NormalPipeline {
         self.model.recurrence()
     }
 
+    fn recurrence_trained_passes(&self) -> Option<usize> {
+        self.model.recurrence_trained_passes()
+    }
+
     fn memory_overlay_snapshot(
         &self,
     ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {

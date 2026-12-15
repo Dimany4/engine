@@ -369,6 +369,7 @@ mod tests {
                 passes_executed: 2,
                 halted_early: true,
                 halt_threshold: Some(0.08),
+                trained_passes: Some(3),
                 steps: 5,
                 laps: vec![
                     hanzo_engine::recurrence::LapStat {
@@ -391,6 +392,7 @@ mod tests {
         assert_eq!(t_loop["loop"]["passes_requested"], 3);
         assert_eq!(t_loop["loop"]["passes_executed"], 2);
         assert_eq!(t_loop["loop"]["halted_early"], true);
+        assert_eq!(t_loop["loop"]["trained_passes"], 3);
         assert_eq!(t_loop["loop"]["laps"].as_array().unwrap().len(), 2);
     }
 

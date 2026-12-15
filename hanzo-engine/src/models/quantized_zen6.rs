@@ -1287,6 +1287,11 @@ impl ModelWeights {
         self.looped.as_ref().map(|l| l.limits)
     }
 
+    /// Number of trained passes in the attached loop checkpoint (e.g. 3), or `None` if unlooped.
+    pub(crate) fn recurrence_trained_passes(&self) -> Option<usize> {
+        self.looped.as_ref().map(|l| l.mixer.trained_passes())
+    }
+
     /// Expanded paged-attention metadata when a loop sidecar is attached (or safetensors load).
     pub(crate) fn paged_meta(
         &self,
@@ -2081,7 +2086,7 @@ impl ModelWeights {
         } else {
             None
         };
-        let (states, trace) = recurrence::run_observed(
+        let (states, mut trace) = recurrence::run_observed(
             Some(&lp.mixer),
             u,
             top,
@@ -2122,6 +2127,7 @@ impl ModelWeights {
         )?;
         step.kv_layer = resume + in_span;
         let executed = states.len();
+        trace.trained_passes = Some(lp.mixer.trained_passes());
         recurrence::record_step_trace(trace);
         if executed < top {
             let clamped: Vec<usize> = rows.iter().map(|&r| r.min(executed)).collect();
@@ -2443,6 +2449,7 @@ impl ModelWeights {
                             passes_executed: 1,
                             halted_early: false,
                             halt_threshold: None,
+                            trained_passes: self.looped.as_ref().map(|l| l.mixer.trained_passes()),
                             laps: vec![recurrence::LapStat {
                                 pass: 0,
                                 delta_rms: None,
@@ -2572,6 +2579,9 @@ impl crate::speculative::SpeculativeTargetMixin for ModelWeights {
 impl crate::pipeline::NormalModel for ModelWeights {
     fn recurrence(&self) -> Option<Limits> {
         self.looped.as_ref().map(|l| l.limits)
+    }
+    fn recurrence_trained_passes(&self) -> Option<usize> {
+        self.looped.as_ref().map(|l| l.mixer.trained_passes())
     }
     fn forward(
         &self,
@@ -3422,10 +3432,16 @@ pub(crate) mod tests {
         assert!(m1.recurrence_limits().is_none());
         assert!(m1.can_use_decode_graph(&[1]));
 
-        // Attach 3 passes onto GGUF model.
+        // Attach 3 passes onto GGUF model (and verify 10 passes is rejected).
+        let mut m10 = model(&bytes)?;
+        assert!(m10
+            .attach_loop_from_dir_with_limits(dir.path(), Limits { default: 1, max: 10 })
+            .is_err());
+
         let mut m = model(&bytes)?;
         assert!(m.attach_loop_from_dir_with_limits(dir.path(), Limits { default: 1, max: 3 })?);
         assert_eq!(m.recurrence_limits(), Some(Limits { default: 1, max: 3 }));
+        assert_eq!(m.recurrence_trained_passes(), Some(3));
         assert!(m.can_use_decode_graph(&[1]));
         assert_eq!(m.effective_decode_passes(&[]), 1);
         assert_eq!(m.effective_decode_passes(&[3]), 3);

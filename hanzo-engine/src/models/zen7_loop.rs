@@ -488,6 +488,10 @@ impl Zen7Loop {
         self
     }
 
+    pub(crate) fn trained_passes(&self) -> usize {
+        self.cfg.num_passes
+    }
+
     pub(crate) fn sha256(&self) -> &str {
         &self.sha256
     }
@@ -1034,5 +1038,10 @@ pub(crate) mod tests {
         let b2 = loop_9x.router_bias(5, 2).unwrap().to_vec1::<f32>().unwrap();
         let b8 = loop_9x.router_bias(5, 8).unwrap().to_vec1::<f32>().unwrap();
         assert_eq!(b2, b8);
+        assert_eq!(loop_9x.trained_passes(), 3);
+
+        // 10 passes is outside 2..=9 and must be rejected by LoopConfig::check.
+        let bad10 = cfg(10, (4, 10), &[5]);
+        assert!(bad10.check(&small()).is_err());
     }
 }

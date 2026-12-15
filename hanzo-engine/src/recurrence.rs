@@ -36,6 +36,35 @@ pub fn auto_halt_threshold() -> f32 {
         .unwrap_or(DEFAULT_AUTO_HALT_DELTA_RMS)
 }
 
+/// Whether `reasoning_effort` implicitly selects a multi-pass loop count when explicit `passes`
+/// is omitted. Defaults to `false` (opt-in via `ENGINE_ZEN7_EFFORT_LOOPS=1`) so external OpenAI
+/// clients sending `reasoning_effort="high"` do not silently incur extra loop decode latency.
+pub fn effort_loops_enabled() -> bool {
+    std::env::var("ENGINE_ZEN7_EFFORT_LOOPS")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Pass cap for `passes="auto"`: defaults to the checkpoint's trained pass count (clamped to
+/// `1..=max`) so auto early-exit never overshoots into untrained extrapolated passes unless
+/// explicitly raised via `ENGINE_ZEN7_AUTO_MAX_PASSES`.
+pub fn auto_max_passes(trained: usize, max: usize) -> usize {
+    let ceiling = max.max(1);
+    let default_cap = trained.clamp(1, ceiling);
+    std::env::var("ENGINE_ZEN7_AUTO_MAX_PASSES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .map(|n| n.min(ceiling))
+        .unwrap_or(default_cap)
+}
+
 /// Per-lap observability statistics for one pass of a looped span.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct LapStat {
@@ -65,6 +94,10 @@ pub struct LoopTelemetry {
     /// Convergence threshold used when `auto == true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub halt_threshold: Option<f32>,
+    /// Number of trained passes in the attached loop checkpoint (e.g. `3`; passes above this are
+    /// fixed-point extrapolations).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trained_passes: Option<usize>,
     /// Number of forward steps (prefill + decode) aggregated into `laps`.
     pub steps: usize,
     /// Aggregated per-lap metrics (pass 0..passes_executed).
@@ -78,6 +111,9 @@ impl LoopTelemetry {
             self.passes_requested = requested;
             self.auto = auto;
             self.halt_threshold = step.halt_threshold;
+            self.trained_passes = step.trained_passes;
+        } else if self.trained_passes.is_none() {
+            self.trained_passes = step.trained_passes;
         }
         self.passes_executed = step.passes_executed;
         self.halted_early |= step.halted_early;
@@ -115,6 +151,7 @@ pub struct StepLapTrace {
     pub passes_executed: usize,
     pub halted_early: bool,
     pub halt_threshold: Option<f32>,
+    pub trained_passes: Option<usize>,
     pub laps: Vec<LapStat>,
 }
 
@@ -317,26 +354,34 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// Resolve `(request, reasoning_effort)` into `(passes_budget, is_auto)`.
+    /// Resolve `(request, reasoning_effort)` with explicit trained-pass ceiling and opt-in policy.
     ///
     /// Precedence:
     /// 1. Explicit `passes` (`Some(Passes::Count(n))` or `Some(Passes::Auto)`) always overrides.
-    /// 2. Otherwise, if `self.max > 1` and `reasoning_effort` is recognized, map effort implicitly.
+    ///    `Passes::Auto` caps at `auto_max_passes(trained_passes, self.max)` so auto mode stays
+    ///    within the trained range (e.g. 1..=3) unless explicitly raised.
+    /// 2. Otherwise, ONLY when `allow_effort_loops` is true (`ENGINE_ZEN7_EFFORT_LOOPS=1`) and
+    ///    `self.max > 1`, map `reasoning_effort` implicitly.
     /// 3. Otherwise, fall back to `self.default`.
-    pub fn resolve_request_with_effort(
+    pub fn resolve_request_with_policy(
         &self,
         request: Option<Passes>,
         reasoning_effort: Option<&str>,
+        trained_passes: Option<usize>,
+        allow_effort_loops: bool,
     ) -> std::result::Result<(usize, bool), String> {
         match request {
-            Some(Passes::Auto) => Ok((self.max, true)),
+            Some(Passes::Auto) => Ok((
+                auto_max_passes(trained_passes.unwrap_or(self.max), self.max),
+                true,
+            )),
             Some(Passes::Count(n)) if (1..=self.max).contains(&n) => Ok((n, false)),
             Some(Passes::Count(n)) => Err(format!(
                 "passes={n} is outside 1..={}: this server holds cache for {} pass(es)",
                 self.max, self.max
             )),
             None => {
-                if self.max > 1 {
+                if allow_effort_loops && self.max > 1 {
                     if let Some(implicit) =
                         reasoning_effort.and_then(|e| Passes::from_reasoning_effort(e, self.max))
                     {
@@ -348,15 +393,21 @@ impl Limits {
         }
     }
 
+    /// Resolve `(request, reasoning_effort)` using process env opt-in (`ENGINE_ZEN7_EFFORT_LOOPS`).
+    pub fn resolve_request_with_effort(
+        &self,
+        request: Option<Passes>,
+        reasoning_effort: Option<&str>,
+    ) -> std::result::Result<(usize, bool), String> {
+        self.resolve_request_with_policy(request, reasoning_effort, None, effort_loops_enabled())
+    }
+
     /// Resolve `request` into `(passes_budget, is_auto)`.
-    ///
-    /// `Passes::Auto` resolves to `(self.max, true)` so the convergence probe may halt early on
-    /// prefill whenever a lap's relative state shift drops below `auto_halt_threshold()`.
     pub fn resolve_request(
         &self,
         request: Option<Passes>,
     ) -> std::result::Result<(usize, bool), String> {
-        self.resolve_request_with_effort(request, None)
+        self.resolve_request_with_policy(request, None, None, false)
     }
 
     /// The pass count of a request: `request` or the default, within `1..=max`.
@@ -576,6 +627,7 @@ pub fn run_observed(
         passes_executed: states.len(),
         halted_early,
         halt_threshold,
+        trained_passes: None,
         laps,
     };
     Ok((states, trace))
@@ -955,36 +1007,72 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_effort_maps_implicitly_and_explicit_passes_overrides() {
+    fn reasoning_effort_is_opt_in_auto_caps_at_trained_and_explicit_overrides() {
         let lim9 = Limits { default: 1, max: 9 };
-        assert_eq!(lim9.resolve_request_with_effort(None, None), Ok((1, false)));
-        assert_eq!(lim9.resolve_request_with_effort(None, Some("low")), Ok((1, false)));
-        assert_eq!(lim9.resolve_request_with_effort(None, Some("medium")), Ok((2, false)));
-        assert_eq!(lim9.resolve_request_with_effort(None, Some("high")), Ok((3, false)));
-        assert_eq!(lim9.resolve_request_with_effort(None, Some("xhigh")), Ok((9, false)));
-        assert_eq!(lim9.resolve_request_with_effort(None, Some("max")), Ok((9, false)));
 
-        // Explicit passes always overrides reasoning_effort (both down and up, and auto).
+        // Default (allow_effort_loops = false): reasoning_effort does NOT silently add loop passes.
         assert_eq!(
-            lim9.resolve_request_with_effort(Some(Passes::Count(1)), Some("xhigh")),
+            lim9.resolve_request_with_policy(None, Some("high"), Some(3), false),
             Ok((1, false))
         );
         assert_eq!(
-            lim9.resolve_request_with_effort(Some(Passes::Count(5)), Some("low")),
+            lim9.resolve_request_with_policy(None, Some("xhigh"), Some(3), false),
+            Ok((1, false))
+        );
+
+        // Opt-in (allow_effort_loops = true): reasoning_effort maps cleanly.
+        assert_eq!(
+            lim9.resolve_request_with_policy(None, None, Some(3), true),
+            Ok((1, false))
+        );
+        assert_eq!(
+            lim9.resolve_request_with_policy(None, Some("low"), Some(3), true),
+            Ok((1, false))
+        );
+        assert_eq!(
+            lim9.resolve_request_with_policy(None, Some("medium"), Some(3), true),
+            Ok((2, false))
+        );
+        assert_eq!(
+            lim9.resolve_request_with_policy(None, Some("high"), Some(3), true),
+            Ok((3, false))
+        );
+        assert_eq!(
+            lim9.resolve_request_with_policy(None, Some("xhigh"), Some(3), true),
+            Ok((9, false))
+        );
+
+        // Passes::Auto caps at trained passes (3) on a 9x server by default.
+        assert_eq!(
+            lim9.resolve_request_with_policy(Some(Passes::Auto), Some("low"), Some(3), false),
+            Ok((3, true))
+        );
+
+        // Explicit passes always overrides both default and opt-in effort mapping; 10 is rejected.
+        assert_eq!(
+            lim9.resolve_request_with_policy(Some(Passes::Count(1)), Some("xhigh"), Some(3), true),
+            Ok((1, false))
+        );
+        assert_eq!(
+            lim9.resolve_request_with_policy(Some(Passes::Count(5)), Some("low"), Some(3), false),
             Ok((5, false))
         );
         assert_eq!(
-            lim9.resolve_request_with_effort(Some(Passes::Count(9)), Some("low")),
+            lim9.resolve_request_with_policy(Some(Passes::Count(9)), Some("low"), Some(3), false),
             Ok((9, false))
         );
-        assert_eq!(
-            lim9.resolve_request_with_effort(Some(Passes::Auto), Some("low")),
-            Ok((9, true))
-        );
+        assert!(lim9
+            .resolve_request_with_policy(Some(Passes::Count(10)), None, Some(3), false)
+            .is_err());
 
         // Non-looped model (max=1) ignores implicit reasoning effort cleanly.
         let lim1 = Limits { default: 1, max: 1 };
-        assert_eq!(lim1.resolve_request_with_effort(None, Some("xhigh")), Ok((1, false)));
-        assert!(lim1.resolve_request_with_effort(Some(Passes::Count(2)), None).is_err());
+        assert_eq!(
+            lim1.resolve_request_with_policy(None, Some("xhigh"), None, true),
+            Ok((1, false))
+        );
+        assert!(lim1
+            .resolve_request_with_policy(Some(Passes::Count(2)), None, None, false)
+            .is_err());
     }
 }
