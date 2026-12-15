@@ -406,10 +406,16 @@ pub fn plain(w: &QTensor, xs: &Tensor) -> Result<Tensor> {
     let quantize = quantize_launcher(ds_layout_for(dtype));
     let launcher = mmq_launcher(dtype).expect("supports() checked");
 
+    // Always accumulate MMQ outputs in F32 (type_dst = 0) before casting once to BF16/F16.
+    // Stream-K splits K across SMs and reloads the last partial sum from `dst` during
+    // `mul_mat_q_stream_k_fixup`; storing intermediate partial sums in BF16/F16 loses up to
+    // 10-17 units under cancellation and causes batch-dependent divergence when tile geometry shifts.
+    const GGML_TYPE_F32: i32 = 0;
+
     match input_ty {
         DType::BF16 => {
             let slice = xs_cuda.as_cuda_slice::<half::bf16>()?;
-            let mut out = unsafe { dev.alloc::<half::bf16>(nrows * b_size)? };
+            let mut out = unsafe { dev.alloc::<f32>(nrows * b_size)? };
             let (xs_ptr, _xs_guard) = slice_ptr(slice, xs_offset);
             let (out_ptr, _out_guard) = slice_ptr_mut_on_stream(&mut out, 0, &stream);
 
@@ -444,16 +450,16 @@ pub fn plain(w: &QTensor, xs: &Tensor) -> Result<Tensor> {
                     di.nsm,
                     di.smpbo,
                     di.warp_size,
-                    type_x,
+                    GGML_TYPE_F32,
                     stream_ptr,
                 );
             }
             drop(_out_guard);
-            Ok(wrap_cuda_output(out, &dev, output_shape(&xs, nrows)))
+            wrap_cuda_output(out, &dev, output_shape(&xs, nrows)).to_dtype(DType::BF16)
         }
         DType::F16 => {
             let slice = xs_cuda.as_cuda_slice::<half::f16>()?;
-            let mut out = unsafe { dev.alloc::<half::f16>(nrows * b_size)? };
+            let mut out = unsafe { dev.alloc::<f32>(nrows * b_size)? };
             let (xs_ptr, _xs_guard) = slice_ptr(slice, xs_offset);
             let (out_ptr, _out_guard) = slice_ptr_mut_on_stream(&mut out, 0, &stream);
 
@@ -488,12 +494,12 @@ pub fn plain(w: &QTensor, xs: &Tensor) -> Result<Tensor> {
                     di.nsm,
                     di.smpbo,
                     di.warp_size,
-                    type_x,
+                    GGML_TYPE_F32,
                     stream_ptr,
                 );
             }
             drop(_out_guard);
-            Ok(wrap_cuda_output(out, &dev, output_shape(&xs, nrows)))
+            wrap_cuda_output(out, &dev, output_shape(&xs, nrows)).to_dtype(DType::F16)
         }
         DType::F32 => {
             let slice = xs_cuda.as_cuda_slice::<f32>()?;
@@ -1100,4 +1106,52 @@ pub fn grouped_pair(
     ));
 
     Ok((gate_tensor, up_tensor))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mmq_bf16_stream_k_cancellation_parity() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        // Large K with opposite-sign halves forces stream-K partial-sum cancellation; prior to
+        // accumulating MMQ outputs in F32 before casting to BF16, BF16 partial-sum truncation
+        // produced 8-18 units of batch-dependent error.
+        let (n, k) = (256usize, 4096usize);
+        let mut w_data = vec![0.0f32; n * k];
+        for r in 0..n {
+            for c in 0..k {
+                let sign = if c < k / 2 { 1.0f32 } else { -1.0f32 };
+                w_data[r * k + c] = sign * (0.25 + ((r + c) % 7) as f32 * 0.01);
+            }
+        }
+        let w_gpu = Tensor::from_vec(w_data, (n, k), &dev)?;
+        let qt = QTensor::quantize(&w_gpu, GgmlDType::Q8_0)?;
+
+        let x_f32 = Tensor::ones((1, 9, k), DType::F32, &dev)?;
+        let x_bf16 = x_f32.to_dtype(DType::BF16)?;
+        let x2_bf16 = Tensor::cat(&[x_bf16.clone(), x_bf16.clone()], 0)?;
+
+        let y1_bf16 = plain(&qt, &x_bf16)?.to_dtype(DType::F32)?;
+        let y2_bf16 = plain(&qt, &x2_bf16)?
+            .narrow(0, 0, 1)?
+            .to_dtype(DType::F32)?;
+        let y_f32 = plain(&qt, &x_f32)?;
+
+        let batch_diff = (&y1_bf16 - &y2_bf16)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        let ref_diff = (&y1_bf16 - &y_f32)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert_eq!(
+            batch_diff, 0.0,
+            "BF16 MMQ batch=1 vs batch=2 drifted by {batch_diff}"
+        );
+        assert!(
+            ref_diff < 1e-2,
+            "BF16 MMQ stream-K cancellation error {ref_diff:.4e} exceeds 1e-2"
+        );
+        Ok(())
+    }
 }

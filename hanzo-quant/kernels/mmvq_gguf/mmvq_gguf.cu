@@ -141,6 +141,7 @@ typedef struct {
 #define QI8_1 (QK8_1 / (4 * QR8_1))
 typedef struct {
   half2 ds;
+  float d_f32;
   int8_t qs[QK8_0];
 } block_q8_1;
 
@@ -329,13 +330,13 @@ vec_dot_q5_1_q8_1_impl(const int *vl, const int *vh, const int *u,
 template <int vdr>
 static __device__ __forceinline__ float
 vec_dot_q8_0_q8_1_impl(const int *v, const int *u, const half &d8_0,
-                       const half &d8_1) {
+                       const float &d8_1) {
   int sumi = 0;
 #pragma unroll
   for (int i = 0; i < vdr; ++i) {
     sumi = ggml_cuda_dp4a(v[i], u[i], sumi);
   }
-  return sumi * __half2float(d8_0) * __half2float(d8_1);
+  return sumi * __half2float(d8_0) * d8_1;
 }
 
 static __device__ __forceinline__ float
@@ -385,7 +386,24 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
     const int *__restrict__ v, const int *__restrict__ u,
     const uint8_t *__restrict__ sc, const uint8_t *__restrict__ m,
-    const half2 &dm4, const float *__restrict__ d8) {
+    const half2 &dm4, const float *__restrict__ d8,
+    const float *__restrict__ s8) {
+#if __CUDA_ARCH__ >= 750
+  const half2 dm = __hmul2(dm4, make_half2(1.0f, -1.0f));
+  float sumf = 0.0f;
+#pragma unroll
+  for (int i = 0; i < QR4_K; ++i) {
+    const int v0i = (v[0] >> (4 * i)) & 0x0F0F0F0F;
+    const int v1i = (v[1] >> (4 * i)) & 0x0F0F0F0F;
+    const int dot1 =
+        ggml_cuda_dp4a(v1i, u[2 * i + 1], ggml_cuda_dp4a(v0i, u[2 * i + 0], 0));
+    const float2 dms = __half22float2(
+        __hmul2(dm, make_half2((float)sc[i], (float)m[i])));
+    sumf += dms.x * d8[i] * dot1;
+    sumf += dms.y * s8[i];
+  }
+  return sumf;
+#else
   float sumf_d = 0.0f;
   float sumf_m = 0.0f;
 #pragma unroll
@@ -394,20 +412,39 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
     const int v1i = (v[1] >> (4 * i)) & 0x0F0F0F0F;
     const int dot1 =
         ggml_cuda_dp4a(v1i, u[2 * i + 1], ggml_cuda_dp4a(v0i, u[2 * i + 0], 0));
-    const int dot2 = ggml_cuda_dp4a(
-        0x01010101, u[2 * i + 1], ggml_cuda_dp4a(0x01010101, u[2 * i + 0], 0));
     sumf_d += d8[i] * (dot1 * sc[i]);
-    sumf_m += d8[i] * (dot2 * m[i]);
+    sumf_m += s8[i] * m[i];
   }
   const float2 dm4f = __half22float2(dm4);
   return dm4f.x * sumf_d - dm4f.y * sumf_m;
+#endif
 }
 
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
     const int *__restrict__ vl, const int *__restrict__ vh,
     const int *__restrict__ u, const uint8_t *__restrict__ sc,
     const uint8_t *__restrict__ m, const half2 &dm5,
-    const float *__restrict__ d8) {
+    const float *__restrict__ d8, const float *__restrict__ s8) {
+#if __CUDA_ARCH__ >= 750
+  const half2 dm = __hmul2(dm5, make_half2(1.0f, -1.0f));
+  float sumf = 0.0f;
+#pragma unroll
+  for (int i = 0; i < QR5_K; ++i) {
+    const int vl0i = (vl[0] >> (4 * i)) & 0x0F0F0F0F;
+    const int vl1i = (vl[1] >> (4 * i)) & 0x0F0F0F0F;
+    const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
+    const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
+    const int v0i = vl0i | vh0i;
+    const int v1i = vl1i | vh1i;
+    const int dot1 =
+        ggml_cuda_dp4a(v0i, u[2 * i + 0], ggml_cuda_dp4a(v1i, u[2 * i + 1], 0));
+    const float2 dms = __half22float2(
+        __hmul2(dm, make_half2((float)sc[i], (float)m[i])));
+    sumf += dms.x * d8[i] * dot1;
+    sumf += dms.y * s8[i];
+  }
+  return sumf;
+#else
   float sumf_d = 0.0f;
   float sumf_m = 0.0f;
 #pragma unroll
@@ -420,13 +457,12 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
     const int v1i = vl1i | vh1i;
     const int dot1 =
         ggml_cuda_dp4a(v0i, u[2 * i + 0], ggml_cuda_dp4a(v1i, u[2 * i + 1], 0));
-    const int dot2 = ggml_cuda_dp4a(
-        0x01010101, u[2 * i + 0], ggml_cuda_dp4a(0x01010101, u[2 * i + 1], 0));
     sumf_d += d8[i] * (dot1 * sc[i]);
-    sumf_m += d8[i] * (dot2 * m[i]);
+    sumf_m += s8[i] * m[i];
   }
   const float2 dm5f = __half22float2(dm5);
   return dm5f.x * sumf_d - dm5f.y * sumf_m;
+#endif
 }
 
 static __device__ __forceinline__ float
@@ -535,7 +571,7 @@ vec_dot_q8_0_q8_1(const void *__restrict__ vbq,
     u[i] = get_int_from_int8_aligned(bq8_1->qs, iqs + i);
   }
   return vec_dot_q8_0_q8_1_impl<VDR_Q8_0_Q8_1_MMVQ>(v, u, bq8_0->d,
-                                                    __low2half(bq8_1->ds));
+                                                    bq8_1->d_f32);
 }
 
 static __device__ __forceinline__ float
@@ -573,7 +609,7 @@ vec_dot_q3_K_q8_1(const void *__restrict__ vbq,
 #pragma unroll
   for (int i = 0; i < QR3_K; ++i) {
     u[i] = get_int_from_int8_aligned(bq8_1[bq8_offset + i].qs, iqs % QI8_1);
-    d8[i] = __low2float(bq8_1[bq8_offset + i].ds);
+    d8[i] = bq8_1[bq8_offset + i].d_f32;
   }
   return vec_dot_q3_K_q8_1_impl_mmvq(vl, vh, u, bq3_K->scales, scale_offset, d,
                                      d8);
@@ -587,9 +623,10 @@ vec_dot_q4_K_q8_1(const void *__restrict__ vbq,
   int v[2];
   int u[2 * QR4_K];
   float d8[QR4_K];
+  float s8[QR4_K];
   const int bq8_offset = QR4_K * ((iqs / 2) / (QI8_1 / 2));
-  const int *q4 =
-      (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
+  const int sub = (iqs / 2) % 4;
+  const int *q4 = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * sub);
   v[0] = q4[0];
   v[1] = q4[4];
   const uint16_t *scales = (const uint16_t *)bq4_K->scales;
@@ -607,11 +644,12 @@ vec_dot_q4_K_q8_1(const void *__restrict__ vbq,
   for (int i = 0; i < QR4_K; ++i) {
     const block_q8_1 *bq8i = bq8_1 + bq8_offset + i;
     d8[i] = __low2float(bq8i->ds);
-    const int *q8 = (const int *)bq8i->qs + ((iqs / 2) % 4);
+    s8[i] = (sub == 0) ? __high2float(bq8i->ds) : 0.0f;
+    const int *q8 = (const int *)bq8i->qs + sub;
     u[2 * i + 0] = q8[0];
     u[2 * i + 1] = q8[4];
   }
-  return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, bq4_K->dm, d8);
+  return vec_dot_q4_K_q8_1_impl_vmmq(v, u, sc, m, bq4_K->dm, d8, s8);
 }
 
 static __device__ __forceinline__ float
@@ -623,10 +661,11 @@ vec_dot_q5_K_q8_1(const void *__restrict__ vbq,
   int vh[2];
   int u[2 * QR5_K];
   float d8[QR5_K];
+  float s8[QR5_K];
   const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
-  const int *ql =
-      (const int *)(bq5_K->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
-  const int *qh = (const int *)(bq5_K->qh + 4 * ((iqs / 2) % 4));
+  const int sub = (iqs / 2) % 4;
+  const int *ql = (const int *)(bq5_K->qs + 16 * bq8_offset + 4 * sub);
+  const int *qh = (const int *)(bq5_K->qh + 4 * sub);
   vl[0] = ql[0];
   vl[1] = ql[4];
   vh[0] = qh[0] >> bq8_offset;
@@ -647,11 +686,12 @@ vec_dot_q5_K_q8_1(const void *__restrict__ vbq,
   for (int i = 0; i < QR5_K; ++i) {
     const block_q8_1 *bq8i = bq8_1 + bq8_offset + i;
     d8[i] = __low2float(bq8i->ds);
-    const int *q8 = (const int *)bq8i->qs + ((iqs / 2) % 4);
+    s8[i] = (sub == 0) ? __high2float(bq8i->ds) : 0.0f;
+    const int *q8 = (const int *)bq8i->qs + sub;
     u[2 * i + 0] = q8[0];
     u[2 * i + 1] = q8[4];
   }
-  return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, m, bq5_K->dm, d8);
+  return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, m, bq5_K->dm, d8, s8);
 }
 
 static __device__ __forceinline__ float
@@ -675,7 +715,7 @@ vec_dot_q6_K_q8_1(const void *__restrict__ vbq,
 #pragma unroll
   for (int i = 0; i < QR6_K; ++i) {
     u[i] = get_int_from_int8_aligned(bq8_1[bq8_offset + 2 * i].qs, iqs % QI8_1);
-    d8[i] = __low2float(bq8_1[bq8_offset + 2 * i].ds);
+    d8[i] = bq8_1[bq8_offset + 2 * i].d_f32;
   }
   return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
 }
@@ -686,7 +726,7 @@ static constexpr __device__ int mmvq_nwarps_plain_for(int ncols_dst) {
   if (ncols_dst == 1) {
     return MMVQ_NWARPS_SINGLE_COL_PLAIN;
   }
-  return (ncols_dst <= 4) ? 4 : 2;
+  return 4;
 }
 
 static constexpr __device__ int mmvq_rows_per_cuda_block_plain_for(int ncols_dst) {
@@ -697,7 +737,7 @@ static constexpr __device__ int mmvq_nwarps_fused_glu_for(int ncols_dst) {
   if (ncols_dst == 1) {
     return MMVQ_NWARPS_SINGLE_COL_FUSED_GLU;
   }
-  return (ncols_dst <= 4) ? 4 : 2;
+  return 4;
 }
 
 static constexpr __device__ int mmvq_rows_per_cuda_block_fused_glu_for(int ncols_dst) {
@@ -708,7 +748,7 @@ static constexpr __device__ int mmvq_nwarps_fused_qkv_for(int ncols_dst) {
   if (ncols_dst == 1) {
     return MMVQ_NWARPS_SINGLE_COL_FUSED_QKV;
   }
-  return (ncols_dst <= 4) ? 4 : 2;
+  return 4;
 }
 
 static constexpr __device__ int mmvq_rows_per_cuda_block_fused_qkv_for(int ncols_dst) {
@@ -1282,16 +1322,17 @@ mmvq_gguf_quantize_q8_1_bf16(const __nv_bfloat16 *__restrict__ x,
   amax = warp_reduce_max_f32(amax);
   sum = warp_reduce_sum_f32(sum);
 
-  const float d = amax / 127.0f;
-  const int8_t q = (amax == 0.0f) ? 0 : (int8_t)roundf(xi / d);
+  const float d_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+  const int8_t q = (amax > 0.0f) ? (int8_t)roundf(xi * d_inv) : 0;
 
   y[ib].qs[iqs] = q;
 
   if (iqs > 0) {
     return;
   }
-  reinterpret_cast<half &>(y[ib].ds.x) = (half)d;
-  reinterpret_cast<half &>(y[ib].ds.y) = (half)sum;
+  const float d = (amax > 0.0f) ? (1.0f / d_inv) : 0.0f;
+  y[ib].ds = make_half2(d, sum);
+  y[ib].d_f32 = d;
 }
 
 extern "C" __global__ void
@@ -1315,16 +1356,17 @@ mmvq_gguf_quantize_q8_1_f16(const half *__restrict__ x, void *__restrict__ vy,
   amax = warp_reduce_max_f32(amax);
   sum = warp_reduce_sum_f32(sum);
 
-  const float d = amax / 127.0f;
-  const int8_t q = (amax == 0.0f) ? 0 : (int8_t)roundf(xi / d);
+  const float d_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+  const int8_t q = (amax > 0.0f) ? (int8_t)roundf(xi * d_inv) : 0;
 
   y[ib].qs[iqs] = q;
 
   if (iqs > 0) {
     return;
   }
-  reinterpret_cast<half &>(y[ib].ds.x) = (half)d;
-  reinterpret_cast<half &>(y[ib].ds.y) = (half)sum;
+  const float d = (amax > 0.0f) ? (1.0f / d_inv) : 0.0f;
+  y[ib].ds = make_half2(d, sum);
+  y[ib].d_f32 = d;
 }
 
 extern "C" __global__ void
@@ -1348,16 +1390,17 @@ mmvq_gguf_quantize_q8_1_f32(const float *__restrict__ x, void *__restrict__ vy,
   amax = warp_reduce_max_f32(amax);
   sum = warp_reduce_sum_f32(sum);
 
-  const float d = amax / 127.0f;
-  const int8_t q = (amax == 0.0f) ? 0 : (int8_t)roundf(xi / d);
+  const float d_inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+  const int8_t q = (amax > 0.0f) ? (int8_t)roundf(xi * d_inv) : 0;
 
   y[ib].qs[iqs] = q;
 
   if (iqs > 0) {
     return;
   }
-  reinterpret_cast<half &>(y[ib].ds.x) = (half)d;
-  reinterpret_cast<half &>(y[ib].ds.y) = (half)sum;
+  const float d = (amax > 0.0f) ? (1.0f / d_inv) : 0.0f;
+  y[ib].ds = make_half2(d, sum);
+  y[ib].d_f32 = d;
 }
 
 // Host-side launchers used by `hanzo-quant/src/gguf/ffi.rs`.
@@ -1370,14 +1413,8 @@ mmvq_gguf_quantize_q8_1_f32(const float *__restrict__ x, void *__restrict__ vy,
         (b_size <= 1) ? MMVQ_ROWS_PER_BLOCK_SINGLE_COL_PLAIN : 2;             \
     const unsigned int nblocks =                                               \
         (unsigned int)((nrows_x + rows_per_block - 1) / rows_per_block);       \
-    unsigned int nwarps;                                                       \
-    if (b_size == 1) {                                                         \
-      nwarps = MMVQ_NWARPS_SINGLE_COL_PLAIN;                                   \
-    } else if (b_size <= 4) {                                                  \
-      nwarps = 4;                                                              \
-    } else {                                                                   \
-      nwarps = 2;                                                              \
-    }                                                                          \
+    const unsigned int nwarps =                                                \
+        (b_size == 1) ? MMVQ_NWARPS_SINGLE_COL_PLAIN : 4;                      \
     dim3 grid(nblocks, 1, 1);                                                  \
     dim3 block(WARP_SIZE, nwarps, 1);                                          \
     cudaStream_t s = static_cast<cudaStream_t>(stream);                        \
@@ -1436,14 +1473,8 @@ mmvq_gguf_quantize_q8_1_f32(const float *__restrict__ x, void *__restrict__ vy,
         (b_size <= 1) ? MMVQ_ROWS_PER_BLOCK_SINGLE_COL_FUSED_GLU : 2;         \
     const unsigned int nblocks =                                               \
         (unsigned int)((nrows_x + rows_per_block - 1) / rows_per_block);       \
-    unsigned int nwarps;                                                       \
-    if (b_size == 1) {                                                         \
-      nwarps = MMVQ_NWARPS_SINGLE_COL_FUSED_GLU;                               \
-    } else if (b_size <= 4) {                                                  \
-      nwarps = 4;                                                              \
-    } else {                                                                   \
-      nwarps = 2;                                                              \
-    }                                                                          \
+    const unsigned int nwarps =                                                \
+        (b_size == 1) ? MMVQ_NWARPS_SINGLE_COL_FUSED_GLU : 4;                  \
     dim3 grid(nblocks, 1, 1);                                                  \
     dim3 block(WARP_SIZE, nwarps, 1);                                          \
     cudaStream_t s = static_cast<cudaStream_t>(stream);                        \
@@ -1515,14 +1546,8 @@ mmvq_gguf_quantize_q8_1_f32(const float *__restrict__ x, void *__restrict__ vy,
     const unsigned int nblocks = use_packed                                    \
         ? q_blocks + k_blocks + v_blocks                                       \
         : (unsigned int)((max_nrows + rows_per_block - 1) / rows_per_block);   \
-    unsigned int nwarps;                                                       \
-    if (b_size == 1) {                                                         \
-      nwarps = MMVQ_NWARPS_SINGLE_COL_FUSED_QKV;                               \
-    } else if (b_size <= 4) {                                                  \
-      nwarps = 4;                                                              \
-    } else {                                                                   \
-      nwarps = 2;                                                              \
-    }                                                                          \
+    const unsigned int nwarps =                                                \
+        (b_size == 1) ? MMVQ_NWARPS_SINGLE_COL_FUSED_QKV : 4;                  \
     dim3 grid(nblocks, use_packed ? 1 : 3, 1);                                 \
     dim3 block(WARP_SIZE, nwarps, 1);                                          \
     cudaStream_t s = static_cast<cudaStream_t>(stream);                        \

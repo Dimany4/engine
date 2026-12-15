@@ -1727,7 +1727,8 @@ pub fn try_fused_quantized_gate_up(
         return Ok(None);
     };
     let flat_batch = batch_dims.iter().product::<usize>();
-    if flat_batch == 0 || flat_batch > gguf::fast_mmvq::MMVQ_MAX_BATCH {
+    let mmvq_cap = gguf::fast_mmvq::mmvq_max_batch();
+    if mmvq_cap == 0 || flat_batch == 0 || flat_batch > mmvq_cap {
         return Ok(None);
     }
     let (_, ncols) = gate_q.shape().dims2()?;
@@ -1772,7 +1773,8 @@ pub fn try_fused_quantized_qkv(
         return Ok(None);
     };
     let flat_batch = batch_dims.iter().product::<usize>();
-    if flat_batch == 0 || flat_batch > gguf::fast_mmvq::MMVQ_MAX_BATCH {
+    let mmvq_cap = gguf::fast_mmvq::mmvq_max_batch();
+    if mmvq_cap == 0 || flat_batch == 0 || flat_batch > mmvq_cap {
         return Ok(None);
     }
     let (_, q_cols) = q_q.shape().dims2()?;

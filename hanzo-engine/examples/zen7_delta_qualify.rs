@@ -15,9 +15,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use hanzo_engine::load_zen6_gguf_for_compile;
 use hanzo_engine::memory::RequestMemoryScope;
 use hanzo_engine::zen7::{CompressedDeltaSpec, Zen7ModelWeights};
-use hanzo_engine::load_zen6_gguf_for_compile;
 use hanzo_ml::{DType, Device, Tensor};
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
@@ -49,6 +49,9 @@ struct Args {
     /// Optional JSON receipt output path.
     #[arg(long)]
     receipt_out: Option<PathBuf>,
+    /// Run dispatch-boundary parity sweep across s=[1,2,4,8,9,14,22], batch=1/2/4, and mixed-SKU permutations.
+    #[arg(long, default_value_t = false)]
+    boundary_sweep: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,6 +80,16 @@ struct ControlScore {
 }
 
 #[derive(Debug, Serialize)]
+struct BoundaryCase {
+    seq_len: usize,
+    batch_size: usize,
+    mode: String,
+    max_diff_vs_b1: f32,
+    max_diff_vs_uniform_batch: f32,
+    top1_match: bool,
+}
+
+#[derive(Debug, Serialize)]
 struct QualReceipt {
     bundle_path: String,
     bundle_file_bytes: u64,
@@ -95,6 +108,8 @@ struct QualReceipt {
     decode_overhead_pct: f64,
     base_controls: Option<ControlScore>,
     delta_controls: Option<ControlScore>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boundary_sweep: Option<Vec<BoundaryCase>>,
 }
 
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
@@ -102,6 +117,14 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .zip(b)
         .map(|(x, y)| (x - y).abs())
         .fold(0.0f32, f32::max)
+}
+
+fn argmax_slice(v: &[f32]) -> usize {
+    v.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
 }
 
 fn eval_single_logits(
@@ -173,6 +196,57 @@ fn eval_batch2_logits(
     let r0: Vec<f32> = batch_f32.narrow(0, 0, 1)?.flatten_all()?.to_vec1()?;
     let r1: Vec<f32> = batch_f32.narrow(0, 1, 1)?.flatten_all()?.to_vec1()?;
     Ok((r0, r1))
+}
+
+fn eval_batch_logits(
+    model: &Zen7ModelWeights,
+    prompts: &[&[u32]],
+    skus: &[Option<&str>],
+    dev: &Device,
+) -> Result<Vec<Vec<f32>>> {
+    let b = prompts.len();
+    assert_eq!(b, skus.len());
+    let len = prompts[0].len();
+    assert!(prompts.iter().all(|p| p.len() == len));
+    {
+        let mut cache = model.cache.hybrid();
+        cache.reset();
+        let mut slots = Vec::with_capacity(b);
+        for _ in 0..b {
+            slots.push(cache.allocate_seq().expect("slot") as u32);
+        }
+        cache.set_state_indices(Some(Tensor::new(slots.as_slice(), dev)?));
+        cache.set_state_indices_host(Some(slots));
+    }
+    let mut flat = Vec::with_capacity(b * len);
+    for p in prompts {
+        flat.extend_from_slice(p);
+    }
+    let batch_ids = Tensor::from_vec(flat, (b, len), dev)?;
+    let empty: Vec<Vec<u32>> = (0..b).map(|_| Vec::new()).collect();
+    let offsets = vec![0usize; b];
+    let ctx_lens = vec![(len - 1, 1); b];
+    let scopes: Vec<RequestMemoryScope> = (0..b).map(|_| RequestMemoryScope::none()).collect();
+    let snaps = vec![None; b];
+    let delta_skus: Vec<Option<String>> = skus.iter().map(|s| s.map(str::to_string)).collect();
+    let batch_logits = model.forward_with_batch_memory_and_adapters(
+        &batch_ids,
+        &empty,
+        &offsets,
+        ctx_lens,
+        None,
+        &scopes,
+        &snaps,
+        &[],
+        &delta_skus,
+    )?;
+    dev.synchronize()?;
+    let f = batch_logits.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+    let mut out = Vec::with_capacity(b);
+    for i in 0..b {
+        out.push(f.narrow(0, i, 1)?.flatten_all()?.to_vec1::<f32>()?);
+    }
+    Ok(out)
 }
 
 fn greedy_generate(
@@ -401,7 +475,9 @@ fn main() -> Result<()> {
     let cache_salt_tag = spec.cache_salt_tag();
     model.register_compressed_delta_bundle(spec)?;
     assert_eq!(
-        model.compressed_delta_cache_tag(Some("zen7-nullspace")).as_deref(),
+        model
+            .compressed_delta_cache_tag(Some("zen7-nullspace"))
+            .as_deref(),
         Some(cache_salt_tag.as_str())
     );
     assert_eq!(model.compressed_delta_cache_tag(None), None);
@@ -438,7 +514,8 @@ fn main() -> Result<()> {
         Some("zen7-nullspace"),
         &dev,
     )?;
-    let (r0, r1) = eval_batch2_logits(&model, &p0_ids, &p1_ids, None, Some("zen7-nullspace"), &dev)?;
+    let (r0, r1) =
+        eval_batch2_logits(&model, &p0_ids, &p1_ids, None, Some("zen7-nullspace"), &dev)?;
     let batch2_vs_batch1_base = max_abs_diff(&base_b2_r0, &base_p0);
     let mixed_r0_diff = max_abs_diff(&r0, &base_b2_r0);
     let mixed_r1_diff = max_abs_diff(&r1, &delta_b2_r1);
@@ -446,6 +523,113 @@ fn main() -> Result<()> {
         "[mixed_batch] row0_vs_batch2_base={:.6e}, row1_vs_batch2_delta={:.6e}, batch2_vs_batch1_base={:.6e}",
         mixed_r0_diff, mixed_r1_diff, batch2_vs_batch1_base
     );
+
+    let boundary_sweep = if args.boundary_sweep {
+        let mut cases = Vec::new();
+        println!(
+            "[boundary_sweep] Running M=1->2, M=8->9, batch=1/2/4, and mixed-SKU permutations"
+        );
+        let max_s = p0_ids.len().min(p1_ids.len());
+        for &s in &[1usize, 2, 4, 8, 9, 14, 22] {
+            if s > max_s {
+                continue;
+            }
+            let a = &p0_ids[..s];
+            let b = &p1_ids[..s];
+            let b1_a = eval_single_logits(&model, a, None, &dev)?;
+            let b1_b = eval_single_logits(&model, b, None, &dev)?;
+            let b1_a_dl = eval_single_logits(&model, a, Some("zen7-nullspace"), &dev)?;
+            let b1_b_dl = eval_single_logits(&model, b, Some("zen7-nullspace"), &dev)?;
+
+            let b2_base = eval_batch_logits(&model, &[a, b], &[None, None], &dev)?;
+            let d_b2 = max_abs_diff(&b2_base[0], &b1_a).max(max_abs_diff(&b2_base[1], &b1_b));
+            let top_b2 = argmax_slice(&b2_base[0]) == argmax_slice(&b1_a)
+                && argmax_slice(&b2_base[1]) == argmax_slice(&b1_b);
+            println!(
+                "  [boundary] s={s:2} b=2 base:          vs_b1={d_b2:.4e} top1_match={top_b2}"
+            );
+            cases.push(BoundaryCase {
+                seq_len: s,
+                batch_size: 2,
+                mode: "base".to_string(),
+                max_diff_vs_b1: d_b2,
+                max_diff_vs_uniform_batch: 0.0,
+                top1_match: top_b2,
+            });
+
+            if matches!(s, 1 | 4 | 8 | 14 | 22) {
+                let b2_dl = eval_batch_logits(
+                    &model,
+                    &[a, b],
+                    &[Some("zen7-nullspace"), Some("zen7-nullspace")],
+                    &dev,
+                )?;
+                let m01 =
+                    eval_batch_logits(&model, &[a, b], &[None, Some("zen7-nullspace")], &dev)?;
+                let m10 =
+                    eval_batch_logits(&model, &[a, b], &[Some("zen7-nullspace"), None], &dev)?;
+                let m01_b1 = max_abs_diff(&m01[0], &b1_a).max(max_abs_diff(&m01[1], &b1_b_dl));
+                let m01_u =
+                    max_abs_diff(&m01[0], &b2_base[0]).max(max_abs_diff(&m01[1], &b2_dl[1]));
+                let m01_top = argmax_slice(&m01[0]) == argmax_slice(&b1_a)
+                    && argmax_slice(&m01[1]) == argmax_slice(&b1_b_dl);
+                println!(
+                    "  [boundary] s={s:2} b=2 mixed[N,D]:    vs_b1={m01_b1:.4e} vs_b2={m01_u:.4e} top1_match={m01_top}"
+                );
+                cases.push(BoundaryCase {
+                    seq_len: s,
+                    batch_size: 2,
+                    mode: "mixed_none_delta".to_string(),
+                    max_diff_vs_b1: m01_b1,
+                    max_diff_vs_uniform_batch: m01_u,
+                    top1_match: m01_top,
+                });
+
+                let m10_b1 = max_abs_diff(&m10[0], &b1_a_dl).max(max_abs_diff(&m10[1], &b1_b));
+                let m10_u =
+                    max_abs_diff(&m10[0], &b2_dl[0]).max(max_abs_diff(&m10[1], &b2_base[1]));
+                let m10_top = argmax_slice(&m10[0]) == argmax_slice(&b1_a_dl)
+                    && argmax_slice(&m10[1]) == argmax_slice(&b1_b);
+                println!(
+                    "  [boundary] s={s:2} b=2 mixed[D,N]:    vs_b1={m10_b1:.4e} vs_b2={m10_u:.4e} top1_match={m10_top}"
+                );
+                cases.push(BoundaryCase {
+                    seq_len: s,
+                    batch_size: 2,
+                    mode: "mixed_delta_none".to_string(),
+                    max_diff_vs_b1: m10_b1,
+                    max_diff_vs_uniform_batch: m10_u,
+                    top1_match: m10_top,
+                });
+            }
+
+            if matches!(s, 4 | 14 | 22) {
+                let b4 = eval_batch_logits(&model, &[a, b, a, b], &[None, None, None, None], &dev)?;
+                let d_b4 = max_abs_diff(&b4[0], &b1_a)
+                    .max(max_abs_diff(&b4[1], &b1_b))
+                    .max(max_abs_diff(&b4[2], &b1_a))
+                    .max(max_abs_diff(&b4[3], &b1_b));
+                let top_b4 = argmax_slice(&b4[0]) == argmax_slice(&b1_a)
+                    && argmax_slice(&b4[1]) == argmax_slice(&b1_b)
+                    && argmax_slice(&b4[2]) == argmax_slice(&b1_a)
+                    && argmax_slice(&b4[3]) == argmax_slice(&b1_b);
+                println!(
+                    "  [boundary] s={s:2} b=4 base:          vs_b1={d_b4:.4e} top1_match={top_b4}"
+                );
+                cases.push(BoundaryCase {
+                    seq_len: s,
+                    batch_size: 4,
+                    mode: "base".to_string(),
+                    max_diff_vs_b1: d_b4,
+                    max_diff_vs_uniform_batch: 0.0,
+                    top1_match: top_b4,
+                });
+            }
+        }
+        Some(cases)
+    } else {
+        None
+    };
 
     // 4. Decode latency with CompressedDeltaBundle active
     let _ = greedy_generate(&model, &tok, &p0_ids, 4, Some("zen7-nullspace"), &dev)?;
@@ -511,6 +695,7 @@ fn main() -> Result<()> {
         decode_overhead_pct: overhead_pct,
         base_controls,
         delta_controls,
+        boundary_sweep,
     };
 
     if let Some(ref out_path) = args.receipt_out {
