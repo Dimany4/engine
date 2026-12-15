@@ -4521,10 +4521,9 @@ impl ModelWeights {
                             gdn.forward(&normed, cache)
                         })?
                     } else {
-                        let indices = state_indices
-                            .as_ref()
-                            .expect("checked above: recurrent indices required");
-                        forward_pooled(pool, PoolSlots::Many(indices), layer_idx, trail, |cache| {
+                        let slots =
+                            PoolSlots::many(state_indices.as_ref(), state_indices_host.as_deref())?;
+                        forward_pooled(pool, slots, layer_idx, trail, |cache| {
                             gdn.forward(&normed, cache)
                         })?
                     }

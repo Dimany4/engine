@@ -267,8 +267,20 @@ pub enum PoolSlots<'a> {
     /// `narrow`/`slice_set` with no device sync, which keeps the decode step capturable by a
     /// CUDA/HIP graph.
     One { slot: usize, offset: usize },
-    /// A batch, gathered and scattered through a device index tensor.
-    Many(&'a Tensor),
+    /// A batch: `device` lists the slots on the pool's device for the gather; `host` is the same
+    /// list, read for the offsets and the scatter so a batched step never waits on the device to
+    /// learn its own slot numbers (a `to_vec1` here stalled every recurrent layer of the step).
+    Many { device: &'a Tensor, host: &'a [u32] },
+}
+
+impl<'a> PoolSlots<'a> {
+    /// The batch's slots from the hybrid cache's device list and its host mirror.
+    pub fn many(device: Option<&'a Tensor>, host: Option<&'a [u32]>) -> Result<Self> {
+        match (device, host) {
+            (Some(device), Some(host)) => Ok(Self::Many { device, host }),
+            _ => hanzo_ml::bail!("missing recurrent state indices"),
+        }
+    }
 }
 
 /// Run `forward` over pooled state: load the batch's slots, let it advance them, write them back.
@@ -283,13 +295,12 @@ pub fn forward_pooled(
 ) -> Result<Tensor> {
     let (slot_ids, start_offsets) = match &slots {
         PoolSlots::One { slot, offset } => (vec![*slot as u32], vec![*offset]),
-        PoolSlots::Many(indices) => {
-            let ids: Vec<u32> = indices.to_vec1()?;
-            let offsets: Vec<usize> = ids
+        PoolSlots::Many { host, .. } => {
+            let offsets: Vec<usize> = host
                 .iter()
                 .map(|&id| pool.get_seqlen_offset(id as usize))
                 .collect();
-            (ids, offsets)
+            (host.to_vec(), offsets)
         }
     };
     let Some(&first_offset) = start_offsets.first() else {
@@ -311,9 +322,9 @@ pub fn forward_pooled(
             pool.conv_state.narrow(0, *slot, 1)?,
             pool.recurrent_state.narrow(0, *slot, 1)?,
         ),
-        PoolSlots::Many(indices) => (
-            pool.gather_conv_state(indices)?,
-            pool.gather_recurrent_state(indices)?,
+        PoolSlots::Many { device, .. } => (
+            pool.gather_conv_state(device)?,
+            pool.gather_recurrent_state(device)?,
         ),
     };
     let mut cache = GdnLayerCache {
@@ -344,12 +355,12 @@ pub fn forward_pooled(
                     .slice_set(&state.contiguous()?, 0, *slot)?;
             }
         }
-        PoolSlots::Many(indices) => {
+        PoolSlots::Many { host, .. } => {
             if conv {
-                pool.scatter_conv_state(indices, &cache.conv_state)?;
+                pool.scatter_conv_state(host, &cache.conv_state)?;
             }
             if recurrent {
-                pool.scatter_recurrent_state(indices, &cache.recurrent_state)?;
+                pool.scatter_recurrent_state(host, &cache.recurrent_state)?;
             }
         }
     }
@@ -1927,9 +1938,11 @@ mod tests {
         };
         let run = |pool: &mut RecurrentStatePool, slots: &[u32], x: &Tensor, trail: bool| {
             let indices = Tensor::from_vec(slots.to_vec(), slots.len(), &dev)?;
-            forward_pooled(pool, PoolSlots::Many(&indices), 0, trail, |cache| {
-                gdn.forward(x, cache)
-            })
+            let slots = PoolSlots::Many {
+                device: &indices,
+                host: slots,
+            };
+            forward_pooled(pool, slots, 0, trail, |cache| gdn.forward(x, cache))
         };
 
         const VERIFY: usize = 4;
@@ -2877,18 +2890,19 @@ mod tests {
         }
 
         // Batched prefill -> speculative verify (trail=true) -> partial rewind.
-        let order = Tensor::from_vec(
-            seqs.iter().map(|&(slot, _, _)| slot).collect::<Vec<_>>(),
-            (2,),
-            &dev,
-        )?;
+        let order_host: Vec<u32> = seqs.iter().map(|&(slot, _, _)| slot).collect();
+        let order = Tensor::from_vec(order_host.clone(), (2,), &dev)?;
+        let batch = || PoolSlots::Many {
+            device: &order,
+            host: &order_host,
+        };
         let prompt_batch = Tensor::cat(&prompts, 0)?;
-        forward_pooled(&mut spec, PoolSlots::Many(&order), 0, false, |c| {
+        forward_pooled(&mut spec, batch(), 0, false, |c| {
             gdn.forward(&prompt_batch, c)
         })?;
 
         let verify_batch = Tensor::cat(&drafts, 0)?;
-        let verify_out = forward_pooled(&mut spec, PoolSlots::Many(&order), 0, true, |c| {
+        let verify_out = forward_pooled(&mut spec, batch(), 0, true, |c| {
             gdn.forward(&verify_batch, c)
         })?;
         for (row, &(slot, _, kept)) in seqs.iter().enumerate() {

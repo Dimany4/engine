@@ -1754,10 +1754,7 @@ impl ModelWeights {
                     offset: 0,
                 })
             } else {
-                state_indices
-                    .as_ref()
-                    .map(PoolSlots::Many)
-                    .ok_or_else(|| hanzo_ml::Error::msg("missing recurrent state indices"))
+                PoolSlots::many(state_indices.as_ref(), state_indices_host.as_deref())
             }
         };
         let mask = CausalMasker.make_causal_mask(
@@ -2270,10 +2267,7 @@ impl ModelWeights {
                     offset,
                 })
             } else {
-                state_indices
-                    .as_ref()
-                    .map(PoolSlots::Many)
-                    .ok_or_else(|| hanzo_ml::Error::msg("missing recurrent state indices"))
+                PoolSlots::many(state_indices.as_ref(), state_indices_host.as_deref())
             }
         };
 

@@ -399,7 +399,8 @@ impl HybridStateContract {
 
         let dev = step.inputs.q.device().clone();
         #[allow(clippy::cast_possible_truncation)]
-        let slot_t = Tensor::from_vec(vec![slot as u32], (1,), &dev)?;
+        let slot_host = [slot as u32];
+        let slot_t = Tensor::from_vec(slot_host.to_vec(), (1,), &dev)?;
         let pool = self
             .cache
             .get_mut(step.layer_idx)
@@ -410,7 +411,10 @@ impl HybridStateContract {
         let conv_k = pool.config().conv_width;
         forward_pooled(
             pool,
-            PoolSlots::Many(&slot_t),
+            PoolSlots::Many {
+                device: &slot_t,
+                host: &slot_host,
+            },
             step.layer_idx,
             step.stage_speculative,
             |cache: &mut GdnLayerCache| {
@@ -607,12 +611,12 @@ impl HybridStateContract {
                 } else {
                     #[allow(clippy::cast_possible_truncation)]
                     let src_t = Tensor::from_vec(vec![src_slot as u32], (1,), pool.device())?;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let dst_t = Tensor::from_vec(vec![dst_slot as u32], (1,), pool.device())?;
                     let c = pool.gather_conv_state(&src_t)?;
                     let r = pool.gather_recurrent_state(&src_t)?;
-                    pool.scatter_conv_state(&dst_t, &c)?;
-                    pool.scatter_recurrent_state(&dst_t, &r)?;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let dst = [dst_slot as u32];
+                    pool.scatter_conv_state(&dst, &c)?;
+                    pool.scatter_recurrent_state(&dst, &r)?;
                     pool.set_seqlen_offset(dst_slot, pool.get_seqlen_offset(src_slot));
                 }
             }
@@ -941,7 +945,8 @@ mod tests {
     ) -> Result<(Tensor, Tensor)> {
         let slot = contract.binding(request_id).unwrap().recurrent_slot;
         let dev = q.device();
-        let slot_t = Tensor::from_vec(vec![slot as u32], (1,), dev)?;
+        let slot_host = [slot as u32];
+        let slot_t = Tensor::from_vec(slot_host.to_vec(), (1,), dev)?;
         let conv_k = 4usize;
 
         // Layer 0: GDN recurrent pool
@@ -953,7 +958,10 @@ mod tests {
                 .expect("layer 0 recurrent");
             forward_pooled(
                 pool,
-                PoolSlots::Many(&slot_t),
+                PoolSlots::Many {
+                    device: &slot_t,
+                    host: &slot_host,
+                },
                 0,
                 record_trail,
                 |cache: &mut GdnLayerCache| {

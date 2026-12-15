@@ -478,6 +478,62 @@ Avoid returning TODOs.
 - **Deferred.** `mtp.` (M3: multi-token prediction) is not read by the native door; the GGUF door
   drafts with the MTP head GGUF published beside the model (`models/quantized_zen6_mtp.rs`).
 
+### Batched decode on ROCm (gfx1151)
+
+- **Cliff root cause (measured, rocprofv3).** At 2+ sequences a zen7 decode step went 28 -> 121 ms.
+  GPU: any `QMatMul` with more than one row went to the prefill `qmmq` WMMA GEMM (behind an
+  f32->f16->f32 cast pair) and dense f32 went to rocBLAS. At 2-8 rows those tiles idle most lanes:
+  62 of 70 ms of GPU per batch-2 step. Host: `PoolSlots::Many` read the slot ids back with
+  `to_vec1` three times per recurrent layer, so a step had 114 blocking `hipMemcpy` (17 at batch 1).
+- **Lever.** hanzo-ml `MMV_ROWS = 8` (hanzoai/ml#135): `matvec_quant`/`dense_gemv` take up to 8 rows
+  (`*_mmv` kernels) and read each weight once. Above 8 rows the path is still `qmmq`/rocBLAS.
+  `PoolSlots::Many { device, host }`: the host mirror (`state_indices_host`) gives the offsets and
+  the scatters, and the device list drives the gather.
+- **Invariants.**
+  - A batched row is bit-identical to the same row alone, for every wired type (`rocm_mmv_tests`).
+  - In-engine, c2/c4 greedy output equals c1 within one process.
+  - All 137 m=1 kernels are bit-identical to the old code object.
+  - Q5_K's partial spells out `fmaf`, because `-ffp-contract` fused a different product per
+    instantiation.
+- **Numerics note.** Hybrid prefill splits at the last 32-token block, so a 2..8-token prompt tail now
+  runs the mmv path instead of `qmmq`.
+- **Comparing builds.** Greedy text is NOT reproducible across engine restarts (old and new builds
+  alike), though it is within one process. Compare builds by in-process batch invariance or by
+  kernel bit compares.
+- **Numbers.** evo, zen7 Q4_K_M, `scripts/bench_serve.py --size 40 --gen 256 --reps 3`, live
+  engine, `max_seqs = 4`. Each cell is decode tok/s per stream / aggregate:
+
+  | c | before | after |
+  |---|---|---|
+  | 1 | 41.2 / 41.2 | 43.3 / 43.3 |
+  | 2 | 12.7 / 24.5 | 26.8 / 44.1 |
+  | 4 | 9.9 / 25.5 | 14.2 / 34.5 |
+  | 8 | 7.8 / 23.2 | 10.7 / 31.8 |
+
+  Decode only (`hanzo-engine bench`, pp1300 tg128), per stream:
+
+  | c | before | after |
+  |---|---|---|
+  | 1 | 41.9 | 42.7 |
+  | 2 | 12.5 | 33.4 |
+  | 4 | 5.9 | 23.2 (92.8 aggregate) |
+  | 8 | not run | 14.0 (112 aggregate) |
+
+- **Dead ends (measured, do not re-chase).**
+  - Decode graphs: Zen6 runs eager at every batch size on ROCm (graphs are CUDA-only for it).
+  - MoE at batch>1: per-slot dp4a, 1.3x time for 2x slots, no sync.
+  - The GDN kernels themselves.
+  - The scheduler splitting the decode batch.
+- **What remains**, ranked by measured share of a c4 decode step (44.6 ms wall, 32.8 ms GPU):
+  - Host idle: 26%. About 2100 launches, plus about 20 synchronous DtoD `hipMemcpy` from
+    `RocmStorage::try_clone` (one `__amd_rocclr_copyBuffer` each); at c1 it is 37%.
+  - MoE expert matvec: 25%.
+  - Dense q4k matvec: 20%, at about 61% of DRAM bandwidth at c1. The hc_* matrices are small.
+  - GDN pool gather/scatter copies: 8%. These are whole-state copies, and they grow with batch.
+  - `gdn_mixer`: 5.5%.
+  - In serving, an un-chunked prefill stalls every decoding stream (c4 inter-token p50 44 ms,
+    max 4.0 s).
+
 ### QSA sparse attention and YaRN (both doors)
 
 - **Context**: the checkpoint's own (the GGUF's `context_length`, the config's

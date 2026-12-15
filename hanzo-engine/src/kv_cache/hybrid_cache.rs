@@ -152,11 +152,10 @@ impl RecurrentStatePool {
         self.recurrent_state.index_select(state_indices, 0)
     }
 
-    /// Scatter conv states back to the pool for the given slot indices
-    pub fn scatter_conv_state(&mut self, state_indices: &Tensor, values: &Tensor) -> Result<()> {
-        let indices: Vec<u32> = state_indices.to_vec1()?;
+    /// Scatter conv states back to the pool: row `b` of `values` into slot `slots[b]`.
+    pub fn scatter_conv_state(&mut self, slots: &[u32], values: &Tensor) -> Result<()> {
         let dt = self.conv_state.dtype();
-        for (batch_idx, &slot_idx) in indices.iter().enumerate() {
+        for (batch_idx, &slot_idx) in slots.iter().enumerate() {
             let value = values
                 .i(batch_idx)?
                 .unsqueeze(0)?
@@ -167,15 +166,10 @@ impl RecurrentStatePool {
         Ok(())
     }
 
-    /// Scatter recurrent states back to the pool for the given slot indices
-    pub fn scatter_recurrent_state(
-        &mut self,
-        state_indices: &Tensor,
-        values: &Tensor,
-    ) -> Result<()> {
-        let indices: Vec<u32> = state_indices.to_vec1()?;
+    /// Scatter recurrent states back to the pool: row `b` of `values` into slot `slots[b]`.
+    pub fn scatter_recurrent_state(&mut self, slots: &[u32], values: &Tensor) -> Result<()> {
         let dt = self.recurrent_state.dtype();
-        for (batch_idx, &slot_idx) in indices.iter().enumerate() {
+        for (batch_idx, &slot_idx) in slots.iter().enumerate() {
             let value = values
                 .i(batch_idx)?
                 .unsqueeze(0)?
@@ -746,9 +740,8 @@ impl HybridCache {
                 if let Some(snap) = snap_iter.next() {
                     let conv = snap.conv_state.to_device(pool.device())?;
                     let recurrent = snap.recurrent_state.to_device(pool.device())?;
-                    let idx_tensor = Tensor::from_vec(vec![slot_idx as u32], (1,), pool.device())?;
-                    pool.scatter_conv_state(&idx_tensor, &conv)?;
-                    pool.scatter_recurrent_state(&idx_tensor, &recurrent)?;
+                    pool.scatter_conv_state(&[slot_idx as u32], &conv)?;
+                    pool.scatter_recurrent_state(&[slot_idx as u32], &recurrent)?;
                     pool.set_seqlen_offset(slot_idx, snap.seqlen_offset);
                     pool.set_trail(None);
                 }
@@ -941,10 +934,13 @@ mod tests {
         let stream = seeded(&[1, prompt + VERIFY, CONV.0], 1)?;
         let wrong = seeded(&[1, VERIFY - kept, CONV.0], 2)?;
         let indices = Tensor::from_vec(vec![slot as u32], 1, &Device::Cpu)?;
+        let host = [slot as u32];
         let run = |pool: &mut RecurrentStatePool, x: &Tensor, trail: bool| {
-            forward_pooled(pool, PoolSlots::Many(&indices), 0, trail, |cache| {
-                conv_only(cache, x)
-            })
+            let slots = PoolSlots::Many {
+                device: &indices,
+                host: &host,
+            };
+            forward_pooled(pool, slots, 0, trail, |cache| conv_only(cache, x))
         };
         let prefilled = || -> Result<RecurrentStatePool> {
             let mut pool =
@@ -1018,7 +1014,7 @@ mod tests {
 
         // Fill slot 3 from f32 values: the conv state keeps them rounded to bf16, the recurrent
         // state keeps them exactly. Then snapshot it, wipe it, and restore it there and into slot 1.
-        let slot = Tensor::from_vec(vec![3u32], 1, &Device::Cpu)?;
+        let slot = [3u32];
         let mut filled = Vec::new();
         for (seed, idx) in [(3, 0), (5, 2)] {
             let pool = cache

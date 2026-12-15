@@ -173,10 +173,10 @@ fn check<T: GgmlType, F: Fn(&mut [u8], usize, usize)>(
     let wst = dev.storage_from_slice(&wq_bytes).expect("upload w");
 
     let y_h = dev
-        .matvec_quant(qt, &wst, &xst_h, n, k)
+        .matvec_quant(qt, &wst, &xst_h, 1, n, k)
         .expect("matvec_quant f16");
     let y_b = dev
-        .matvec_quant(qt, &wst, &xst_b, n, k)
+        .matvec_quant(qt, &wst, &xst_b, 1, n, k)
         .expect("matvec_quant bf16");
     assert_eq!(
         y_b.dtype(),
@@ -889,16 +889,22 @@ fn ab_matvec<F: Fn(&mut [u8], usize, usize)>(
 
     // dp4a path (fallback unset).
     hanzo_ml::set_force_scalar_matvec(false);
-    let dp4a_h = to_f32(&dev.matvec_quant(qt, &wst, &xst_h, n, k).expect("dp4a f16"));
-    let dp4a_b = to_f32(&dev.matvec_quant(qt, &wst, &xst_b, n, k).expect("dp4a bf16"));
+    let dp4a_h = to_f32(
+        &dev.matvec_quant(qt, &wst, &xst_h, 1, n, k)
+            .expect("dp4a f16"),
+    );
+    let dp4a_b = to_f32(
+        &dev.matvec_quant(qt, &wst, &xst_b, 1, n, k)
+            .expect("dp4a bf16"),
+    );
     // scalar path (fallback set) -- the byte-faithful reference core.
     hanzo_ml::set_force_scalar_matvec(true);
     let scal_h = to_f32(
-        &dev.matvec_quant(qt, &wst, &xst_h, n, k)
+        &dev.matvec_quant(qt, &wst, &xst_h, 1, n, k)
             .expect("scalar f16"),
     );
     let scal_b = to_f32(
-        &dev.matvec_quant(qt, &wst, &xst_b, n, k)
+        &dev.matvec_quant(qt, &wst, &xst_b, 1, n, k)
             .expect("scalar bf16"),
     );
     hanzo_ml::set_force_scalar_matvec(false);

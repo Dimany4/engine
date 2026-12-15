@@ -874,6 +874,8 @@ impl Model {
         let mut hybrid_cache = self.kv_cache.hybrid();
         let trail = hybrid_cache.records_trail(x.dim(1)?);
         let state_indices = hybrid_cache.state_indices().cloned();
+        let state_indices_host: Option<Vec<u32>> =
+            hybrid_cache.state_indices_host().map(|s| s.to_vec());
         if self
             .layer_types
             .iter()
@@ -927,16 +929,11 @@ impl Model {
                 LayerImpl::LinearAttention(_) => {
                     if let Some(HybridLayerCache::Recurrent(pool)) = hybrid_cache.get_mut(layer_idx)
                     {
-                        let indices = state_indices.as_ref().expect(
-                            "checked above: linear-attention layers require recurrent indices",
-                        );
-                        x = forward_pooled(
-                            pool,
-                            PoolSlots::Many(indices),
-                            layer_idx,
-                            trail,
-                            |cache| layer.forward_linear(&x, cache),
-                        )?;
+                        let slots =
+                            PoolSlots::many(state_indices.as_ref(), state_indices_host.as_deref())?;
+                        x = forward_pooled(pool, slots, layer_idx, trail, |cache| {
+                            layer.forward_linear(&x, cache)
+                        })?;
                     } else {
                         hanzo_ml::bail!(
                             "Hybrid cache layer {layer_idx} is not recurrent for a linear-attention layer."
