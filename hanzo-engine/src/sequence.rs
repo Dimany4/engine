@@ -961,12 +961,12 @@ impl Sequence {
         self.auto_passes
     }
 
-    pub fn record_loop_step(&self, step: &crate::recurrence::StepLapTrace) {
+    pub fn record_loop_step(&self, step: &crate::recurrence::StepLapTrace, selected: usize) {
         let mut group = self.get_mut_group();
         let entry = group
             .loop_telemetry
             .get_or_insert_with(crate::recurrence::LoopTelemetry::default);
-        entry.merge_step(step, self.passes, self.auto_passes);
+        entry.merge_step(step, self.passes, selected, self.auto_passes);
     }
 
     pub fn set_adapter_sku(&mut self, sku: Option<String>) {

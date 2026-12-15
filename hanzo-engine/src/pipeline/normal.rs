@@ -116,9 +116,9 @@ pub struct NormalPipeline {
 struct CudaDecodeGraphState {
     entries: Vec<CudaDecodeGraphEntry>,
     disabled: bool,
-    /// Multi-pass counts (`> 1`) whose CUDA graph capture failed once; skipped on subsequent
-    /// decode steps without retrying capture or disturbing valid 1-pass graph entries.
-    failed_multi_passes: std::collections::BTreeSet<usize>,
+    /// Keys whose multi-pass capture failed; they decode eagerly while everything else keeps
+    /// its graph.
+    denied: Vec<CudaDecodeGraphKey>,
     captures: u64,
     replays: u64,
     evictions: u64,
@@ -1488,7 +1488,7 @@ impl NormalPipeline {
             .cuda_decode_graph
             .lock()
             .expect("CUDA graph mutex poisoned");
-        if state.disabled || (effective_passes > 1 && state.failed_multi_passes.contains(&effective_passes)) {
+        if state.disabled || state.denied.contains(&key) {
             return Ok(None);
         }
 
@@ -1550,6 +1550,7 @@ impl NormalPipeline {
                 .forward_decode_graph(input_ids, ngram_embed.as_ref(), &mut ctx)?;
         input_ids.device().synchronize()?;
 
+        let capture_key = key.clone();
         let capture_res = {
             let _no_obs = crate::recurrence::suppress_observation_for_capture();
             self.capture_cuda_decode_graph(
@@ -1579,18 +1580,15 @@ impl NormalPipeline {
                 self.forward_telemetry.record_decode_capture();
             }
             Err(err) => {
-                if effective_passes > 1 {
-                    state.failed_multi_passes.insert(effective_passes);
-                    warn!(
-                        "CUDA decode graph capture failed for passes={effective_passes}; caching eager fallback for this pass count and keeping 1-pass graph cache intact: {err}"
-                    );
-                } else {
-                    if !state.disabled {
-                        warn!("CUDA decode graph capture failed; falling back to eager decode: {err}");
-                    }
-                    state.disabled = true;
-                    state.entries.clear();
-                }
+                warn!("CUDA decode graph capture failed (passes={effective_passes}): {err}");
+                let state = &mut *state;
+                crate::pipeline::record_capture_failure(
+                    &mut state.denied,
+                    &mut state.disabled,
+                    &mut state.entries,
+                    capture_key,
+                    effective_passes,
+                );
             }
         }
         Ok(Some(warmup_logits))
