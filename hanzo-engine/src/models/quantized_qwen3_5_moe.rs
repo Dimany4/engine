@@ -1675,8 +1675,9 @@ impl FusedMoe {
                         && ui.bias.is_none()
                         && di.bias.is_none()
                         && hidden_dim.is_multiple_of(512)
-                        && inter.is_multiple_of(512)
+                        && inter.is_multiple_of(di.group_size as usize)
                         && hidden_dim.is_multiple_of(8)
+                        && self.num_experts_per_tok + 1 <= 16
                     {
                         let act = hanzo_quant::afq_moe_gate_up_silu_decode(
                             &xs,

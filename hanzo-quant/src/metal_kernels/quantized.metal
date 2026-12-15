@@ -4063,9 +4063,11 @@ template <typename T, int group_size, int bits>
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
+  // Parallel TOPK (+1 shared) simdgroups per threadgroup (adapted from Apache-2.0
+  // jundot/omlx qwen35_moe_routed_decode.py) with guarded K-tail for any
+  // in_vec_size divisible by group_size (e.g. 512, 640, 768, 1024).
   constexpr int power_of_2_bits = (bits & (bits - 1)) == 0;
   constexpr int packs_per_thread = bits == 2 ? 1 : 2;
-  constexpr int num_simdgroups = 2;
   constexpr int results_per_simdgroup = 4;
   constexpr int pack_factor = bits == 3    ? 8
                               : bits == 6  ? 4
@@ -4076,13 +4078,14 @@ template <typename T, int group_size, int bits>
   constexpr int block_size = values_per_thread * SIMD_SIZE;
   constexpr int scale_step_per_thread = group_size / values_per_thread;
 
-  const int out_row = tid.x * (num_simdgroups * results_per_simdgroup) +
-                      simd_gid * results_per_simdgroup;
+  const int out_row = int(tid.x) * results_per_simdgroup;
   if (out_row >= out_vec_size) {
     return;
   }
 
   const int t = int(tid.y);
+  const int slot = int(simd_gid);
+  const int npart = topk + (has_shared != 0 ? 1 : 0);
   const size_t in_vec_size_w = size_t(in_vec_size) * size_t(bytes_per_pack) / size_t(pack_factor);
   const size_t in_vec_size_g = size_t(in_vec_size) / size_t(group_size);
   const size_t ws_block_step = size_t(block_size) * size_t(bytes_per_pack) / size_t(pack_factor);
@@ -4091,35 +4094,57 @@ template <typename T, int group_size, int bits>
   const size_t lane_s_off = size_t(simd_lid / scale_step_per_thread);
   const size_t lane_x_off = size_t(simd_lid) * size_t(values_per_thread);
 
+  threadgroup float part[16 * results_per_simdgroup];
+
   typedef float U;
   thread U x_thread[values_per_thread];
-  thread U total[results_per_simdgroup] = {0};
+  thread U acc[results_per_simdgroup] = {0};
 
-  for (int slot = 0; slot < topk; ++slot) {
+  float w_factor = 0.0f;
+  const device uint8_t *ws = nullptr;
+  const device T *sc = nullptr;
+  const device T *bi = nullptr;
+  const device T *xp = nullptr;
+  bool active_slot = false;
+
+  if (slot < topk) {
     const size_t assign = size_t(t) * size_t(topk) + size_t(slot);
     const size_t exp_id = size_t(expert_ids[assign]);
-    const float w_slot = topk_weights[assign];
+    w_factor = topk_weights[assign];
+    ws = (const device uint8_t *)w_down +
+         (exp_id * size_t(out_vec_size) + size_t(out_row)) * in_vec_size_w +
+         lane_w_off;
+    sc = s_down +
+         (exp_id * size_t(out_vec_size) + size_t(out_row)) * in_vec_size_g +
+         lane_s_off;
+    bi = b_down +
+         (exp_id * size_t(out_vec_size) + size_t(out_row)) * in_vec_size_g +
+         lane_s_off;
+    xp = act + assign * size_t(in_vec_size) + lane_x_off;
+    active_slot = true;
+  } else if (has_shared != 0 && slot == topk) {
+    w_factor = 1.0f / (1.0f + metal::exp(-float(shared_gate[t])));
+    ws = (const device uint8_t *)sw_down +
+         size_t(out_row) * in_vec_size_w + lane_w_off;
+    sc = ss_down + size_t(out_row) * in_vec_size_g + lane_s_off;
+    bi = sb_down + size_t(out_row) * in_vec_size_g + lane_s_off;
+    xp = shared_act + size_t(t) * size_t(in_vec_size) + lane_x_off;
+    active_slot = true;
+  }
 
-    const device uint8_t *ws = (const device uint8_t *)w_down +
-                               (exp_id * size_t(out_vec_size) + size_t(out_row)) * in_vec_size_w +
-                               lane_w_off;
-    const device T *sc = s_down +
-                         (exp_id * size_t(out_vec_size) + size_t(out_row)) * in_vec_size_g +
-                         lane_s_off;
-    const device T *bi = b_down +
-                         (exp_id * size_t(out_vec_size) + size_t(out_row)) * in_vec_size_g +
-                         lane_s_off;
-    const device T *xp = act + assign * size_t(in_vec_size) + lane_x_off;
-
-    thread U acc[results_per_simdgroup] = {0};
+  if (active_slot) {
     for (int k = 0; k < in_vec_size; k += block_size) {
-      U sum = load_vector<T, U, values_per_thread, bits>(xp, x_thread);
+      if (k + int(lane_x_off) < in_vec_size) {
+        U sum = load_vector<T, U, values_per_thread, bits>(xp, x_thread);
 #pragma clang loop unroll(full)
-      for (int row = 0; row < results_per_simdgroup; ++row) {
-        acc[row] += qdot<U, values_per_thread, bits>(
-            ws + size_t(row) * in_vec_size_w, x_thread,
-            U(sc[size_t(row) * in_vec_size_g]),
-            U(bi[size_t(row) * in_vec_size_g]), sum);
+        for (int row = 0; row < results_per_simdgroup; ++row) {
+          if (out_row + row < out_vec_size) {
+            acc[row] += qdot<U, values_per_thread, bits>(
+                ws + size_t(row) * in_vec_size_w, x_thread,
+                U(sc[size_t(row) * in_vec_size_g]),
+                U(bi[size_t(row) * in_vec_size_g]), sum);
+          }
+        }
       }
       ws += ws_block_step;
       sc += sb_block_step;
@@ -4128,47 +4153,371 @@ template <typename T, int group_size, int bits>
     }
 #pragma clang loop unroll(full)
     for (int row = 0; row < results_per_simdgroup; ++row) {
-      total[row] += w_slot * simd_sum(acc[row]);
-    }
-  }
-
-  if (has_shared != 0) {
-    const float sg_val = 1.0f / (1.0f + metal::exp(-float(shared_gate[t])));
-    const device uint8_t *ws = (const device uint8_t *)sw_down +
-                               size_t(out_row) * in_vec_size_w + lane_w_off;
-    const device T *sc = ss_down + size_t(out_row) * in_vec_size_g + lane_s_off;
-    const device T *bi = sb_down + size_t(out_row) * in_vec_size_g + lane_s_off;
-    const device T *xp = shared_act + size_t(t) * size_t(in_vec_size) + lane_x_off;
-
-    thread U acc[results_per_simdgroup] = {0};
-    for (int k = 0; k < in_vec_size; k += block_size) {
-      U sum = load_vector<T, U, values_per_thread, bits>(xp, x_thread);
-#pragma clang loop unroll(full)
-      for (int row = 0; row < results_per_simdgroup; ++row) {
-        acc[row] += qdot<U, values_per_thread, bits>(
-            ws + size_t(row) * in_vec_size_w, x_thread,
-            U(sc[size_t(row) * in_vec_size_g]),
-            U(bi[size_t(row) * in_vec_size_g]), sum);
+      float s = simd_sum(acc[row]);
+      if (simd_lid == 0) {
+        part[slot * results_per_simdgroup + row] = w_factor * s;
       }
-      ws += ws_block_step;
-      sc += sb_block_step;
-      bi += sb_block_step;
-      xp += block_size;
-    }
-#pragma clang loop unroll(full)
-    for (int row = 0; row < results_per_simdgroup; ++row) {
-      total[row] += sg_val * simd_sum(acc[row]);
     }
   }
 
-  if (simd_lid == 0) {
-    device T *yp = y + size_t(t) * size_t(out_vec_size) + size_t(out_row);
-#pragma clang loop unroll(full)
-    for (int row = 0; row < results_per_simdgroup; ++row) {
-      yp[row] = static_cast<T>(total[row]);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (simd_gid == 0 && int(simd_lid) < results_per_simdgroup) {
+    const int r = int(simd_lid);
+    if (out_row + r < out_vec_size) {
+      float sum = 0.0f;
+      for (int j = 0; j < npart; ++j) {
+        sum += part[j * results_per_simdgroup + r];
+      }
+      y[size_t(t) * size_t(out_vec_size) + size_t(out_row + r)] = static_cast<T>(sum);
     }
   }
 }
+
+// ============================================================================
+// 2-Launch Fused Zen7/Qwen4 Hyper-Connection Decode Kernels
+// Adapted from Apache-2.0 jundot/omlx (hc_fused.py), extended to AFQ bits
+// {3, 4, 6, 8}, group sizes {32, 64}, merged down_inject, and dynamic TG mem.
+// ============================================================================
+
+template <typename T, typename U, int values_per_thread, int bits>
+inline U load_vector_tg(const threadgroup T *x, thread U *x_thread) {
+  U sum = 0;
+  if (bits == 3) {
+    for (int i = 0; i < values_per_thread; i += 8) {
+      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3] + x[i + 4] + x[i + 5] +
+             x[i + 6] + x[i + 7];
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 8.0f;
+      x_thread[i + 2] = x[i + 2] / 64.0f;
+      x_thread[i + 3] = x[i + 3] / 2.0f;
+      x_thread[i + 4] = x[i + 4] / 16.0f;
+      x_thread[i + 5] = x[i + 5] / 128.0f;
+      x_thread[i + 6] = x[i + 6] / 4.0f;
+      x_thread[i + 7] = x[i + 7] / 32.0f;
+    }
+  } else if (bits == 4) {
+    for (int i = 0; i < values_per_thread; i += 4) {
+      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 16.0f;
+      x_thread[i + 2] = x[i + 2] / 256.0f;
+      x_thread[i + 3] = x[i + 3] / 4096.0f;
+    }
+  } else if (bits == 6) {
+    for (int i = 0; i < values_per_thread; i += 4) {
+      sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+      x_thread[i] = x[i];
+      x_thread[i + 1] = x[i + 1] / 64.0f;
+      x_thread[i + 2] = x[i + 2] / 16.0f;
+      x_thread[i + 3] = x[i + 3] / 4.0f;
+    }
+  } else if (bits == 8) {
+    for (int i = 0; i < values_per_thread; ++i) {
+      sum += x[i];
+      x_thread[i] = x[i];
+    }
+  }
+  return sum;
+}
+
+// Launch 1: Optional deferred residual combine + per-stream RMSNorm into TG mem + sliced AFQ down (+ merged inject).
+// Grid: (1, (R / 32 + has_inj) * 4, M), Threadgroup: (32, 8, 1) = 256 threads.
+template <typename T, int group_size, int bits>
+[[kernel]] void hc_ndn_afq(
+    const device T *x [[buffer(0)]],
+    const device float *norm_w [[buffer(1)]],
+    const device uint32_t *down_w [[buffer(2)]],
+    const device T *down_s [[buffer(3)]],
+    const device T *down_b [[buffer(4)]],
+    device T *xn [[buffer(5)]],
+    device float *parts [[buffer(6)]],
+    const constant int &H [[buffer(7)]],
+    const constant int &R [[buffer(8)]],
+    const constant int &has_inj [[buffer(9)]],
+    const constant float &eps [[buffer(10)]],
+    const device T *prev_y [[buffer(11)]],
+    const device float *prev_gate [[buffer(12)]],
+    device T *x_out [[buffer(13)]],
+    const constant int &has_prev [[buffer(14)]],
+    threadgroup T *xs [[threadgroup(0)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int HC = 4;
+  constexpr int RPS = 4;
+  constexpr int ROWS_TG = 8 * RPS;
+  constexpr int power_of_2_bits = (bits & (bits - 1)) == 0;
+  constexpr int pack_factor = bits == 3 ? 8 : bits == 6 ? 4 : 32 / bits;
+  constexpr int bytes_per_pack = power_of_2_bits ? 4 : 3;
+  constexpr int packs_per_thread = 2;
+  constexpr int VPT = pack_factor * packs_per_thread;
+  constexpr int BLOCK = VPT * SIMD_SIZE;
+  constexpr int SCALE_STEP = group_size / VPT;
+
+  const int gy = int(tid.y);
+  const int row = int(tid.z);
+  const int sg = int(simd_gid);
+  const int lane = int(simd_lid);
+  const int t = sg * 32 + lane;
+  const int s = gy & 3;
+  const int g = gy >> 2;
+  const int K = HC * H;
+  const int ndg = R / ROWS_TG;
+  const int num_groups = ndg + (has_inj != 0 ? 1 : 0);
+  const int pr = R + HC;
+  const int per = (H + 255) / 256;
+
+  threadgroup float npart[8];
+  const size_t base = size_t(row) * size_t(K) + size_t(s) * size_t(H);
+  const device T *xp_in = x + base;
+  const device float *wp_in = norm_w + size_t(s) * size_t(H);
+
+  // Cache x (or x + prev_gate * prev_y) in registers so we never read x twice from DRAM.
+  float v[16];
+  float ss = 0.0f;
+  if (has_prev != 0) {
+    const device T *py_in = prev_y + size_t(row) * size_t(H);
+    const float pg = prev_gate[size_t(row) * HC + size_t(s)];
+    for (int i = 0; i < per; ++i) {
+      const int k = i * 256 + t;
+      if (k < H) {
+        T y_t = static_cast<T>(float(xp_in[k]) + float(py_in[k]) * pg);
+        float vf = float(y_t);
+        v[i] = vf;
+        ss += vf * vf;
+      } else {
+        v[i] = 0.0f;
+      }
+    }
+  } else {
+    for (int i = 0; i < per; ++i) {
+      const int k = i * 256 + t;
+      if (k < H) {
+        float vf = float(xp_in[k]);
+        v[i] = vf;
+        ss += vf * vf;
+      } else {
+        v[i] = 0.0f;
+      }
+    }
+  }
+  ss = simd_sum(ss);
+  if (lane == 0) {
+    npart[sg] = ss;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float tot = 0.0f;
+  for (int i = 0; i < 8; ++i) {
+    tot += npart[i];
+  }
+  const float inv = metal::rsqrt(tot / float(H) + eps);
+  for (int i = 0; i < per; ++i) {
+    const int k = i * 256 + t;
+    if (k < H) {
+      xs[k] = static_cast<T>(v[i] * inv * wp_in[k]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const size_t row_bytes = size_t(K) * size_t(bytes_per_pack) / size_t(pack_factor);
+  const size_t groups = size_t(K) / size_t(group_size);
+  const size_t slice_w_off = size_t(s) * size_t(H) * size_t(bytes_per_pack) / size_t(pack_factor);
+  const size_t slice_s_off = size_t(s) * size_t(H) / size_t(group_size);
+  const size_t lane_w_off = size_t(lane) * size_t(packs_per_thread * bytes_per_pack);
+  const size_t lane_s_off = size_t(lane / SCALE_STEP);
+  const size_t lane_x_off = size_t(lane) * size_t(VPT);
+  const size_t block_w_step = size_t(BLOCK) * size_t(bytes_per_pack) / size_t(pack_factor);
+  const size_t block_s_step = size_t(BLOCK) / size_t(group_size);
+
+  device float *pp = parts + (size_t(row) * HC + size_t(s)) * size_t(pr);
+  float xv[VPT];
+
+  if (g < ndg) {
+    const int out_row = g * ROWS_TG + sg * RPS;
+    const device uint8_t *wq = (const device uint8_t *)down_w +
+                               size_t(out_row) * row_bytes + slice_w_off + lane_w_off;
+    const device T *sp = down_s + size_t(out_row) * groups + slice_s_off + lane_s_off;
+    const device T *bp = down_b + size_t(out_row) * groups + slice_s_off + lane_s_off;
+    const threadgroup T *xp = xs + lane_x_off;
+    float res[RPS] = {0.0f};
+    for (int k = 0; k < H; k += BLOCK) {
+      if (k + int(lane_x_off) < H) {
+        float sum = load_vector_tg<T, float, VPT, bits>(xp, xv);
+#pragma clang loop unroll(full)
+        for (int r = 0; r < RPS; ++r) {
+          res[r] += qdot<float, VPT, bits>(
+              wq + size_t(r) * row_bytes, xv,
+              float(sp[size_t(r) * groups]), float(bp[size_t(r) * groups]), sum);
+        }
+      }
+      wq += block_w_step;
+      sp += block_s_step;
+      bp += block_s_step;
+      xp += BLOCK;
+    }
+#pragma clang loop unroll(full)
+    for (int r = 0; r < RPS; ++r) {
+      float vr = simd_sum(res[r]);
+      if (lane == 0) {
+        pp[out_row + r] = vr;
+      }
+    }
+  } else if (has_inj != 0 && sg < HC) {
+    const int out_row = R + sg;
+    const device uint8_t *wq = (const device uint8_t *)down_w +
+                               size_t(out_row) * row_bytes + slice_w_off + lane_w_off;
+    const device T *sp = down_s + size_t(out_row) * groups + slice_s_off + lane_s_off;
+    const device T *bp = down_b + size_t(out_row) * groups + slice_s_off + lane_s_off;
+    const threadgroup T *xp = xs + lane_x_off;
+    float res = 0.0f;
+    for (int k = 0; k < H; k += BLOCK) {
+      if (k + int(lane_x_off) < H) {
+        float sum = load_vector_tg<T, float, VPT, bits>(xp, xv);
+        res += qdot<float, VPT, bits>(wq, xv, float(sp[0]), float(bp[0]), sum);
+      }
+      wq += block_w_step;
+      sp += block_s_step;
+      bp += block_s_step;
+      xp += BLOCK;
+    }
+    float vr = simd_sum(res);
+    if (lane == 0) {
+      pp[R + sg] = vr;
+    }
+  }
+
+  // Write normalized stream strips (and updated residual when fusing prev_write) last.
+  for (int i = g; i < per; i += num_groups) {
+    const int k = i * 256 + t;
+    if (k < H) {
+      xn[base + size_t(k)] = xs[k];
+      if (has_prev != 0) {
+        x_out[base + size_t(k)] = static_cast<T>(v[i]);
+      }
+    }
+  }
+}
+
+// Launch 2: Reduce slice partials -> silu(r/4) + 2*sigmoid(inj/4) + tiled AFQ up + gated mean.
+// Grid: (1, H / 32, M), Threadgroup: (32, 8, 1) = 256 threads.
+template <typename T, int group_size, int bits>
+[[kernel]] void hc_u2_afq(
+    const device float *parts [[buffer(0)]],
+    const device T *xn [[buffer(1)]],
+    const device uint32_t *up_w [[buffer(2)]],
+    const device T *up_s [[buffer(3)]],
+    const device T *up_b [[buffer(4)]],
+    device T *mixed [[buffer(5)]],
+    device float *inj_gate [[buffer(6)]],
+    const constant int &H [[buffer(7)]],
+    const constant int &R [[buffer(8)]],
+    const constant int &has_inj [[buffer(9)]],
+    threadgroup T *acts [[threadgroup(0)]],
+    threadgroup float *q [[threadgroup(1)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int HC = 4;
+  constexpr int TGS = 256;
+  constexpr int NO = 128;
+  constexpr int HB = NO / HC; // 32 hidden channels per threadgroup
+  constexpr int power_of_2_bits = (bits & (bits - 1)) == 0;
+  constexpr int pack_factor = bits == 3 ? 8 : bits == 6 ? 4 : 32 / bits;
+  constexpr int bytes_per_pack = power_of_2_bits ? 4 : 3;
+  constexpr int CH = 2 * pack_factor; // 16 for bits 3/4, 8 for bits 6/8
+  constexpr int CPG = group_size / CH;
+
+  const int t = int(simd_gid) * 32 + int(simd_lid);
+  const int r = int(tid.z);
+  const int h0 = int(tid.y) * HB;
+  const int s = t & 3;
+  const int h = h0 + (t >> 2);
+  const int K = HC * H;
+  const int n = s * H + h;
+  const int pr = R + HC;
+  const int nc = R / CH;
+  const int ncp = nc + 1;
+  const int js = TGS / nc;
+  const size_t row_bytes = size_t(R) * size_t(bytes_per_pack) / size_t(pack_factor);
+  const size_t groups_r = size_t(R) / size_t(group_size);
+
+  const float xnv = (t < NO && h < H) ? float(xn[size_t(r) * size_t(K) + size_t(n)]) : 0.0f;
+  const device float *pp = parts + size_t(r) * HC * size_t(pr);
+
+  for (int i = t; i < R; i += TGS) {
+    float v = (pp[i] + pp[pr + i] + pp[2 * pr + i] + pp[3 * pr + i]) * 0.25f;
+    acts[i] = static_cast<T>(v / (1.0f + metal::exp(-v)));
+  }
+  const bool inj_thread = (has_inj != 0) && (tid.y == 0) && (t < HC);
+  float injv = 0.0f;
+  if (inj_thread) {
+    const int i = R + t;
+    float v = (pp[i] + pp[pr + i] + pp[2 * pr + i] + pp[3 * pr + i]) * 0.25f;
+    injv = 2.0f / (1.0f + metal::exp(-v));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  {
+    const int c = t % nc;
+    const int gq = c / CPG;
+    const int e = c * CH;
+    const size_t w_off = size_t(e) * size_t(bytes_per_pack) / size_t(pack_factor);
+    float xv[CH];
+    float sum = load_vector_tg<T, float, CH, bits>(acts + e, xv);
+    for (int j = t / nc; j < NO; j += js) {
+      const int hh = j % HB;
+      if (h0 + hh < H) {
+        const size_t nj = size_t(j / HB) * size_t(H) + size_t(h0 + hh);
+        const device uint8_t *w = (const device uint8_t *)up_w + nj * row_bytes;
+        const float sc = float(up_s[nj * groups_r + size_t(gq)]);
+        const float bi = float(up_b[nj * groups_r + size_t(gq)]);
+        q[j * ncp + c] = qdot<float, CH, bits>(w + w_off, xv, sc, bi, sum);
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (inj_thread) {
+    inj_gate[size_t(r) * HC + size_t(t)] = injv;
+  }
+  if (t >= NO || h >= H) {
+    return;
+  }
+  const threadgroup float *qp = q + (s * HB + (t >> 2)) * ncp;
+  float acc = 0.0f;
+  for (int c = 0; c < nc; ++c) {
+    acc += qp[c];
+  }
+  float gate = 1.0f / (1.0f + metal::exp(-acc));
+  float v = gate * xnv;
+  v += simd_shuffle_down(v, 1);
+  v += simd_shuffle_down(v, 2);
+  if (s == 0) {
+    mixed[size_t(r) * size_t(H) + size_t(h)] = static_cast<T>(v * 0.25f);
+  }
+}
+
+#define instantiate_hc_fused_kernels(type, group_size, bits)                   \
+  instantiate_kernel("hc_ndn_afq_" #type "_gs_" #group_size "_b_" #bits,       \
+                     hc_ndn_afq, type, group_size, bits)                       \
+      instantiate_kernel("hc_u2_afq_" #type "_gs_" #group_size "_b_" #bits,    \
+                         hc_u2_afq, type, group_size, bits)
+
+#define instantiate_hc_fused_for_type(type)                                    \
+  instantiate_hc_fused_kernels(type, 64, 3)                                    \
+      instantiate_hc_fused_kernels(type, 64, 4)                                \
+          instantiate_hc_fused_kernels(type, 64, 6)                            \
+              instantiate_hc_fused_kernels(type, 64, 8)                        \
+                  instantiate_hc_fused_kernels(type, 32, 3)                    \
+                      instantiate_hc_fused_kernels(type, 32, 4)                \
+                          instantiate_hc_fused_kernels(type, 32, 6)            \
+                              instantiate_hc_fused_kernels(type, 32, 8)
+
+instantiate_hc_fused_for_type(bfloat16_t)
+instantiate_hc_fused_for_type(float16_t)
+instantiate_hc_fused_for_type(float)
 
 #define instantiate_moe_decode_kernels(type, group_size, bits)                 \
   instantiate_kernel("moe_qmv_fast_gate_up_silu_" #type "_gs_" #group_size     \

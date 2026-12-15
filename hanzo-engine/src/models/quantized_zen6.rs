@@ -219,13 +219,21 @@ impl Layer {
         })
     }
 
-    /// This layer over the streams `x` `[b, s, n, h]`.
-    fn forward(&self, i: usize, x: Tensor, step: &mut Step<'_>) -> Result<Tensor> {
+    /// This layer over the streams `x` `[b, s, n, h]`, carrying an optional deferred residual
+    /// write-back from the previous branch.
+    fn forward(
+        &self,
+        i: usize,
+        x: Tensor,
+        mut pending: Option<crate::models::hyper::PendingWrite>,
+        step: &mut Step<'_>,
+    ) -> Result<(Tensor, Option<crate::models::hyper::PendingWrite>)> {
         let prof = zen7_prof::enabled() && x.dim(1)? == 1;
         let phys = self.phys_layer;
         let deltas = step.deltas;
         let mut x = x;
         if let Some(ngram) = &self.ngram {
+            x = crate::models::hyper::flush_pending(x, pending.take())?;
             let t0 = zen7_prof::begin(prof, x.device())?;
             let Some(HybridLayerCache::Recurrent(pool)) = step.cache.get_mut(step.side) else {
                 hanzo_ml::bail!("hybrid cache has no n-gram pool at {}", step.side);
@@ -241,7 +249,7 @@ impl Layer {
             x = (x.to_dtype(DType::F32)? + delta)?.to_dtype(x.dtype())?;
             zen7_prof::end(t0, x.device(), &zen7_prof::NGRAM_NS)?;
         }
-        x = match &self.mix {
+        let (x_mid, pending_mid) = match &self.mix {
             LayerImpl::FullAttention(attn) => match (&self.index, &step.index) {
                 (Some(indexer), Some(index)) => {
                     let ordinal = step.kv_layer;
@@ -274,7 +282,7 @@ impl Layer {
                     };
                     let t_hc = zen7_prof::begin(prof, x.device())?;
                     let capture_slot = step.capture_attn_in.as_mut();
-                    let out = self.attn.apply(&x, |u| {
+                    let out = self.attn.apply_deferred(x, pending, |u| {
                         if let Some(slot) = capture_slot {
                             *slot = Some(u.clone());
                         }
@@ -285,7 +293,7 @@ impl Layer {
                         zen7_prof::end(t_att, r.device(), &zen7_prof::ATTN_NS)?;
                         Ok(r)
                     })?;
-                    zen7_prof::end(t_hc, out.device(), &zen7_prof::ATTN_BRANCH_NS)?;
+                    zen7_prof::end(t_hc, out.0.device(), &zen7_prof::ATTN_BRANCH_NS)?;
                     out
                 }
                 (None, _) => {
@@ -299,7 +307,7 @@ impl Layer {
                     let mask = step.mask.get(x.device());
                     let cos_sin = step.cos_sin;
                     let capture_slot = step.capture_attn_in.as_mut();
-                    self.attn.apply(&x, |u| {
+                    self.attn.apply_deferred(x, pending, |u| {
                         if let Some(slot) = capture_slot {
                             *slot = Some(u.clone());
                         }
@@ -316,7 +324,7 @@ impl Layer {
                 let trail = step.trail;
                 let t_hc = zen7_prof::begin(prof, x.device())?;
                 let capture_slot = step.capture_attn_in.as_mut();
-                let out = self.attn.apply(&x, |u| {
+                let out = self.attn.apply_deferred(x, pending, |u| {
                     if let Some(slot) = capture_slot {
                         *slot = Some(u.clone());
                     }
@@ -327,14 +335,14 @@ impl Layer {
                     zen7_prof::end(t_gdn, r.device(), &zen7_prof::GDN_NS)?;
                     Ok(r)
                 })?;
-                zen7_prof::end(t_hc, out.device(), &zen7_prof::GDN_BRANCH_NS)?;
+                zen7_prof::end(t_hc, out.0.device(), &zen7_prof::GDN_BRANCH_NS)?;
                 out
             }
         };
-        let t_ffn = zen7_prof::begin(prof, x.device())?;
+        let t_ffn = zen7_prof::begin(prof, x_mid.device())?;
         let bias = step.router_bias.clone();
         let adapters = step.adapters;
-        let out = self.ffn.apply(&x, |v| {
+        let out = self.ffn.apply_deferred(x_mid, pending_mid, |v| {
             let t_moe = zen7_prof::begin(prof, v.device())?;
             let r = self
                 .moe
@@ -342,7 +350,7 @@ impl Layer {
             zen7_prof::end(t_moe, r.device(), &zen7_prof::MOE_NS)?;
             Ok(r)
         })?;
-        zen7_prof::end(t_ffn, out.device(), &zen7_prof::FFN_BRANCH_NS)?;
+        zen7_prof::end(t_ffn, out.0.device(), &zen7_prof::FFN_BRANCH_NS)?;
         Ok(out)
     }
 }
@@ -1777,12 +1785,22 @@ impl ModelWeights {
             adapters: &[],
             deltas: &[],
         };
+        let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
             if let Some(ref mapper) = self.mapper {
-                x = mapper.map(x, i)?;
+                if mapper
+                    .device_for(i, false)
+                    .is_some_and(|dev| !dev.same_device(x.device()))
+                {
+                    x = crate::models::hyper::flush_pending(x, pending.take())?;
+                    x = mapper.map(x, i)?;
+                }
             }
-            x = layer.forward(i, x, &mut step)?;
+            let (next_x, next_pending) = layer.forward(i, x, pending, &mut step)?;
+            x = next_x;
+            pending = next_pending;
         }
+        let x = crate::models::hyper::flush_pending(x, pending)?;
         x.to_dtype(DType::F32)?.to_device(&Device::Cpu)
     }
 
@@ -2082,9 +2100,10 @@ impl ModelWeights {
             let h = {
                 let layer = &self.layers[call.layer];
                 step.router_bias = call.bias.cloned();
-                let out = layer.forward(call.cache, h, step);
+                let out = layer.forward(call.cache, h, None, step);
                 step.router_bias = None;
-                out?
+                let (h_out, pend) = out?;
+                crate::models::hyper::flush_pending(h_out, pend)?
             };
             Ok(h)
         })?;
@@ -2319,9 +2338,11 @@ impl ModelWeights {
         if looping.is_some() && !capture_layers.is_empty() {
             hanzo_ml::bail!("hidden-state capture for a draft is unavailable with passes > 1");
         }
+        let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         for (i, layer) in self.layers.iter().enumerate() {
             if let Some(lp) = looping {
                 if i == lp.unroll.start {
+                    x = crate::models::hyper::flush_pending(x, pending.take())?;
                     x = self.run_span(lp, x, &rows, &mut step)?;
                 }
                 if (lp.unroll.start..lp.unroll.end).contains(&i) {
@@ -2334,7 +2355,13 @@ impl ModelWeights {
                 (b_sz * seq_len) as u64,
             );
             if let Some(ref mapper) = self.mapper {
-                x = mapper.map(x, i)?;
+                if mapper
+                    .device_for(i, false)
+                    .is_some_and(|dev| !dev.same_device(x.device()))
+                {
+                    x = crate::models::hyper::flush_pending(x, pending.take())?;
+                    x = mapper.map(x, i)?;
+                }
             }
             // DFlash 2 taps the pre-attention Hyper-Connection block input of layer `l + 1`
             // (`target_layer_ids = [19, 23, 27, 31, 35]` -> layers 20, 24, 28, 32, 36).
@@ -2344,7 +2371,9 @@ impl ModelWeights {
                 let is_attn = matches!(layer.mix, LayerImpl::FullAttention(_));
                 let has_ng = layer.ngram.is_some();
                 let t0 = std::time::Instant::now();
-                x = layer.forward(i, x, &mut step)?;
+                let (next_x, next_pending) = layer.forward(i, x, pending, &mut step)?;
+                x = next_x;
+                pending = next_pending;
                 let _ = x.device().synchronize();
                 let dt = t0.elapsed().as_nanos();
                 if has_ng {
@@ -2356,7 +2385,9 @@ impl ModelWeights {
                 }
                 let _ = &mut t_moe;
             } else {
-                x = layer.forward(i, x, &mut step)?;
+                let (next_x, next_pending) = layer.forward(i, x, pending, &mut step)?;
+                x = next_x;
+                pending = next_pending;
             }
             if want_u {
                 if let Some(Some(tapped)) = step.capture_attn_in.take() {
@@ -2368,7 +2399,10 @@ impl ModelWeights {
                     }
                 }
             }
-            trace("layer", i, &x)?;
+            if tracing::enabled!(tracing::Level::TRACE) {
+                x = crate::models::hyper::flush_pending(x, pending.take())?;
+                trace("layer", i, &x)?;
+            }
             // Metal recycles pooled buffers without a completion check; drain large prefill
             // chunks (`seq_len >= 64`) while keeping small speculative verification blocks
             // (`seq_len = 2..16`) pipelined without 40 host sync bubbles.
@@ -2378,7 +2412,15 @@ impl ModelWeights {
         }
 
         let x = x.to_device(&self.device)?;
-        self.observe(input_ids, &x, seqlen_offsets, &context_lens)?;
+        let pending = match pending {
+            Some(p) if !p.y.device().same_device(&self.device) => Some(
+                crate::models::hyper::PendingWrite {
+                    y: p.y.to_device(&self.device)?,
+                    gate: p.gate.to_device(&self.device)?,
+                },
+            ),
+            other => other,
+        };
         let t_head0 = if prof {
             let _ = self.device.synchronize();
             Some(std::time::Instant::now())
@@ -2386,7 +2428,8 @@ impl ModelWeights {
             None
         };
         let t_qprof_head = zen7_prof::begin(qprof, &self.device)?;
-        let h = self.head.mix(&self.head.norm(&x)?)?;
+        let (h, x_final) = self.head.mix_from_x_deferred(x, pending)?;
+        self.observe(input_ids, &x_final, seqlen_offsets, &context_lens)?;
         if !capture_layers.is_empty() {
             let last_layer = self.layers.len().saturating_sub(1);
             for (slot_idx, &lid) in capture_layers.iter().enumerate() {
@@ -4272,7 +4315,8 @@ pub(crate) mod tests {
                     adapters: &[],
                     deltas: &[],
                 };
-                outs.push(layer.forward(i, xi, &mut step)?);
+                let (xi_out, pend) = layer.forward(i, xi, None, &mut step)?;
+                outs.push(crate::models::hyper::flush_pending(xi_out, pend)?);
                 at += len;
             }
             x = Tensor::cat(&outs, 1)?;

@@ -1074,6 +1074,291 @@ pub fn metal_hc_combine(
     )))
 }
 
+/// 2-launch fused Metal Hyper-Connection decode for AFQ-quantized `down` (+ optional merged `inject`)
+/// and `up` weights, with optional fused deferred residual write-back (`pending = Some((prev_y, prev_gate))`):
+///   Launch 1 (`hc_ndn_afq`): optional `x_out = x + prev_gate * prev_y` + per-stream RMSNorm into TG mem + sliced AFQ down (+ inject).
+///   Launch 2 (`hc_u2_afq`): slice reduce -> silu(r/4) + 2*sigmoid(inj/4) + tiled AFQ up + gated mean.
+/// Returns `Ok(Some((mixed_u, inj_gate_opt, updated_x_opt)))`, or `Ok(None)` when outside the fast contract.
+#[cfg(feature = "metal")]
+#[allow(clippy::too_many_arguments)]
+pub fn metal_hc_fused_decode_afq(
+    x: &Tensor,
+    norm_weight: &Tensor,
+    eps: f32,
+    down: &crate::AfqInner<'_>,
+    up: &crate::AfqInner<'_>,
+    has_inj: bool,
+    pending: Option<(&Tensor, &Tensor)>,
+) -> Result<Option<(Tensor, Option<Tensor>, Option<Tensor>)>> {
+    let (b, s, n, h) = x.dims4()?;
+    let num_tokens = b * s;
+    if n != 4 || num_tokens == 0 || num_tokens > 16 || h == 0 || h > 4096 {
+        return Ok(None);
+    }
+    if down.bias.is_some() || up.bias.is_some() {
+        return Ok(None);
+    }
+    let d_bits = down.bits as usize;
+    let d_gs = down.group_size as usize;
+    let u_bits = up.bits as usize;
+    let u_gs = up.group_size as usize;
+    if !matches!(d_bits, 3 | 4 | 6 | 8)
+        || !matches!(d_gs, 32 | 64)
+        || !matches!(u_bits, 3 | 4 | 6 | 8)
+        || !matches!(u_gs, 32 | 64)
+    {
+        return Ok(None);
+    }
+    let dtype = down.scales.dtype();
+    if up.scales.dtype() != dtype || !matches!(dtype, DType::BF16 | DType::F16 | DType::F32) {
+        return Ok(None);
+    }
+    let down_rows = down.w_q.dim(0)?;
+    let rank = if has_inj {
+        match down_rows.checked_sub(4) {
+            Some(r) => r,
+            None => return Ok(None),
+        }
+    } else {
+        down_rows
+    };
+    let u_pf = match u_bits {
+        3 | 4 => 8,
+        6 | 8 => 4,
+        _ => return Ok(None),
+    };
+    let u_ch = 2 * u_pf;
+    if rank == 0
+        || !rank.is_multiple_of(32)
+        || !rank.is_multiple_of(u_gs)
+        || !rank.is_multiple_of(u_ch)
+        || !h.is_multiple_of(d_gs)
+    {
+        return Ok(None);
+    }
+    let nc = rank / u_ch;
+    if nc == 0 || !256usize.is_multiple_of(nc) {
+        return Ok(None);
+    }
+    // Threadgroup memory check for hc_u2_afq (32 KiB Apple Silicon limit)
+    let smem_u2 = rank * dtype.size_in_bytes() + 128 * (nc + 1) * std::mem::size_of::<f32>();
+    if smem_u2 > 30 * 1024 {
+        return Ok(None);
+    }
+
+    let x_in = if x.dtype() == dtype {
+        x.contiguous()?
+    } else {
+        x.to_dtype(dtype)?.contiguous()?
+    };
+    let w_in = if norm_weight.dtype() == DType::F32 {
+        norm_weight.contiguous()?
+    } else {
+        norm_weight.to_dtype(DType::F32)?.contiguous()?
+    };
+
+    let prev_tensors = if let Some((py, pg)) = pending {
+        let py_c = if py.dtype() == dtype {
+            py.contiguous()?
+        } else {
+            py.to_dtype(dtype)?.contiguous()?
+        };
+        let pg_c = if pg.dtype() == DType::F32 {
+            pg.contiguous()?
+        } else {
+            pg.to_dtype(DType::F32)?.contiguous()?
+        };
+        Some((py_c, pg_c))
+    } else {
+        None
+    };
+
+    let (x_st, x_lo) = x_in.storage_and_layout();
+    let Storage::Metal(x_s) = &*x_st else {
+        return Ok(None);
+    };
+    let (w_st, w_lo) = w_in.storage_and_layout();
+    let Storage::Metal(w_s) = &*w_st else {
+        return Ok(None);
+    };
+    let (dw_st, _) = down.w_q.storage_and_layout();
+    let Storage::Metal(dw_s) = &*dw_st else {
+        return Ok(None);
+    };
+    let (ds_st, _) = down.scales.storage_and_layout();
+    let Storage::Metal(ds_s) = &*ds_st else {
+        return Ok(None);
+    };
+    let (db_st, _) = down.biases.storage_and_layout();
+    let Storage::Metal(db_s) = &*db_st else {
+        return Ok(None);
+    };
+    let (uw_st, _) = up.w_q.storage_and_layout();
+    let Storage::Metal(uw_s) = &*uw_st else {
+        return Ok(None);
+    };
+    let (us_st, _) = up.scales.storage_and_layout();
+    let Storage::Metal(us_s) = &*us_st else {
+        return Ok(None);
+    };
+    let (ub_st, _) = up.biases.storage_and_layout();
+    let Storage::Metal(ub_s) = &*ub_st else {
+        return Ok(None);
+    };
+
+    let device = x_s.device();
+    let xn_buf = device.new_buffer(num_tokens * 4 * h, dtype, "hc-ndn-xn")?;
+    let parts_buf = device.new_buffer(num_tokens * 4 * (rank + 4), DType::F32, "hc-ndn-parts")?;
+    let mixed_buf = device.new_buffer(num_tokens * h, dtype, "hc-u2-mixed")?;
+    let inj_elems = if has_inj { num_tokens * 4 } else { 4 };
+    let inj_buf = device.new_buffer(inj_elems, DType::F32, "hc-u2-inj")?;
+    let x_out_buf = if prev_tensors.is_some() {
+        Some(device.new_buffer(num_tokens * 4 * h, dtype, "hc-ndn-xout")?)
+    } else {
+        None
+    };
+
+    let kernels = crate::metal_kernels::Kernels::new();
+    {
+        let encoder = device.command_encoder()?;
+        encoder.set_label("hc-ndn-afq");
+        if let (Some((py_t, pg_t)), Some(x_out)) = (&prev_tensors, &x_out_buf) {
+            let (py_st, py_lo) = py_t.storage_and_layout();
+            let Storage::Metal(py_s) = &*py_st else {
+                return Ok(None);
+            };
+            let (pg_st, pg_lo) = pg_t.storage_and_layout();
+            let Storage::Metal(pg_s) = &*pg_st else {
+                return Ok(None);
+            };
+            crate::metal_kernels::call_hc_ndn_afq(
+                device.device(),
+                &encoder,
+                &kernels,
+                dtype,
+                d_gs,
+                d_bits,
+                x_s.buffer(),
+                x_lo.start_offset() * dtype.size_in_bytes(),
+                w_s.buffer(),
+                w_lo.start_offset() * DType::F32.size_in_bytes(),
+                dw_s.buffer(),
+                ds_s.buffer(),
+                db_s.buffer(),
+                &xn_buf,
+                &parts_buf,
+                Some((
+                    py_s.buffer(),
+                    py_lo.start_offset() * dtype.size_in_bytes(),
+                    pg_s.buffer(),
+                    pg_lo.start_offset() * DType::F32.size_in_bytes(),
+                    x_out,
+                )),
+                num_tokens,
+                h,
+                rank,
+                has_inj,
+                eps,
+            )
+            .map_err(hanzo_ml::Error::wrap)?;
+        } else {
+            crate::metal_kernels::call_hc_ndn_afq(
+                device.device(),
+                &encoder,
+                &kernels,
+                dtype,
+                d_gs,
+                d_bits,
+                x_s.buffer(),
+                x_lo.start_offset() * dtype.size_in_bytes(),
+                w_s.buffer(),
+                w_lo.start_offset() * DType::F32.size_in_bytes(),
+                dw_s.buffer(),
+                ds_s.buffer(),
+                db_s.buffer(),
+                &xn_buf,
+                &parts_buf,
+                None,
+                num_tokens,
+                h,
+                rank,
+                has_inj,
+                eps,
+            )
+            .map_err(hanzo_ml::Error::wrap)?;
+        }
+    }
+    {
+        let encoder = device.command_encoder()?;
+        encoder.set_label("hc-u2-afq");
+        crate::metal_kernels::call_hc_u2_afq(
+            device.device(),
+            &encoder,
+            &kernels,
+            dtype,
+            u_gs,
+            u_bits,
+            &parts_buf,
+            &xn_buf,
+            uw_s.buffer(),
+            us_s.buffer(),
+            ub_s.buffer(),
+            &mixed_buf,
+            &inj_buf,
+            num_tokens,
+            h,
+            rank,
+            has_inj,
+        )
+        .map_err(hanzo_ml::Error::wrap)?;
+    }
+
+    let mut mixed = Tensor::from((
+        Storage::Metal(MetalStorage::new(
+            mixed_buf,
+            device.clone(),
+            num_tokens * h,
+            dtype,
+        )),
+        Shape::from(vec![b, s, h]),
+    ));
+    if mixed.dtype() != x.dtype() {
+        mixed = mixed.to_dtype(x.dtype())?;
+    }
+    let inj = if has_inj {
+        Some(Tensor::from((
+            Storage::Metal(MetalStorage::new(
+                inj_buf,
+                device.clone(),
+                num_tokens * 4,
+                DType::F32,
+            )),
+            Shape::from(vec![b, s, 4]),
+        )))
+    } else {
+        None
+    };
+    let updated_x = match x_out_buf {
+        Some(buf) => {
+            let mut tx = Tensor::from((
+                Storage::Metal(MetalStorage::new(
+                    buf,
+                    device.clone(),
+                    num_tokens * 4 * h,
+                    dtype,
+                )),
+                Shape::from(vec![b, s, 4, h]),
+            ));
+            if tx.dtype() != x.dtype() {
+                tx = tx.to_dtype(x.dtype())?;
+            }
+            Some(tx)
+        }
+        None => None,
+    };
+    Ok(Some((mixed, inj, updated_x)))
+}
+
 /// Fused AFQ MoE decode `silu(gate(x, e)) * up(x, e)` in a single Metal pass.
 /// `x: [num_tokens, hidden]`, `expert_ids: Option<[num_tokens, topk] U32>`.
 /// Returns `[num_tokens, topk, inter]` when `expert_ids` is `Some`, or `[num_tokens, inter]` when `None`.

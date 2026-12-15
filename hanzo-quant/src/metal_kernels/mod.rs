@@ -2125,15 +2125,160 @@ pub fn call_moe_qmv_fast_down_weighted(
     <i32 as EncoderParam>::set_param(encoder, 14, topk as i32);
     <i32 as EncoderParam>::set_param(encoder, 15, i32::from(shared.is_some()));
 
+    let npart = topk + usize::from(shared.is_some());
     encoder.dispatch_thread_groups(
         MTLSize {
-            width: out_vec_size.div_ceil(8),
+            width: out_vec_size.div_ceil(4),
             height: num_tokens,
             depth: 1,
         },
         MTLSize {
             width: 32,
-            height: 2,
+            height: npart,
+            depth: 1,
+        },
+    );
+    Ok(())
+}
+
+/// Launch 1 of 2-launch fused Hyper-Connection decode:
+/// Optional deferred residual write-back + per-stream RMSNorm into TG mem + sliced AFQ down (+ optional merged inject).
+#[allow(clippy::too_many_arguments)]
+pub fn call_hc_ndn_afq(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    ty: DType,
+    group_size: usize,
+    bits: usize,
+    x: &Buffer,
+    x_offset: usize,
+    norm_w: &Buffer,
+    norm_w_offset: usize,
+    down_w: &Buffer,
+    down_s: &Buffer,
+    down_b: &Buffer,
+    xn_out: &Buffer,
+    parts_out: &Buffer,
+    prev_write: Option<(&Buffer, usize, &Buffer, usize, &Buffer)>,
+    num_tokens: usize,
+    hidden: usize,
+    rank: usize,
+    has_inj: bool,
+    eps: f32,
+) -> Result<(), MetalKernelError> {
+    let type_string = afq_type_str(ty)?;
+    let name = format!("hc_ndn_afq_{type_string}_gs_{group_size}_b_{bits}");
+    let pipeline = kernels.load_pipeline(device, &name)?;
+
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(x), x_offset);
+    encoder.set_input_buffer(1, Some(norm_w), norm_w_offset);
+    encoder.set_input_buffer(2, Some(down_w), 0);
+    encoder.set_input_buffer(3, Some(down_s), 0);
+    encoder.set_input_buffer(4, Some(down_b), 0);
+    encoder.set_output_buffer(5, Some(xn_out), 0);
+    encoder.set_output_buffer(6, Some(parts_out), 0);
+    <i32 as EncoderParam>::set_param(encoder, 7, hidden as i32);
+    <i32 as EncoderParam>::set_param(encoder, 8, rank as i32);
+    <i32 as EncoderParam>::set_param(encoder, 9, i32::from(has_inj));
+    <f32 as EncoderParam>::set_param(encoder, 10, eps);
+    if let Some((py, py_off, pg, pg_off, x_out)) = prev_write {
+        encoder.set_input_buffer(11, Some(py), py_off);
+        encoder.set_input_buffer(12, Some(pg), pg_off);
+        encoder.set_output_buffer(13, Some(x_out), 0);
+        <i32 as EncoderParam>::set_param(encoder, 14, 1i32);
+    } else {
+        encoder.set_input_buffer(11, Some(x), 0);
+        encoder.set_input_buffer(12, Some(norm_w), 0);
+        encoder.set_output_buffer(13, Some(xn_out), 0);
+        <i32 as EncoderParam>::set_param(encoder, 14, 0i32);
+    }
+    encoder.set_threadgroup_memory_length(0, hidden * ty.size_in_bytes());
+
+    let ndg = rank / 32;
+    let num_groups = ndg + usize::from(has_inj);
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: 1,
+            height: num_groups * 4,
+            depth: num_tokens,
+        },
+        MTLSize {
+            width: 32,
+            height: 8,
+            depth: 1,
+        },
+    );
+    Ok(())
+}
+
+/// Launch 2 of 2-launch fused Hyper-Connection decode:
+/// Reduce slice partials -> silu(r/4) + optional 2*sigmoid(inj/4) + tiled AFQ up + gated mean.
+#[allow(clippy::too_many_arguments)]
+pub fn call_hc_u2_afq(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    ty: DType,
+    group_size: usize,
+    bits: usize,
+    parts: &Buffer,
+    xn: &Buffer,
+    up_w: &Buffer,
+    up_s: &Buffer,
+    up_b: &Buffer,
+    mixed_out: &Buffer,
+    inj_out: &Buffer,
+    num_tokens: usize,
+    hidden: usize,
+    rank: usize,
+    has_inj: bool,
+) -> Result<(), MetalKernelError> {
+    let type_string = afq_type_str(ty)?;
+    let name = format!("hc_u2_afq_{type_string}_gs_{group_size}_b_{bits}");
+    let pipeline = kernels.load_pipeline(device, &name)?;
+
+    let pack_factor = match bits {
+        3 | 4 => 8,
+        6 | 8 => 4,
+        _ => {
+            return Err(MetalKernelError::LoadFunctionError(format!(
+                "unsupported bits {bits} for hc_u2_afq"
+            )))
+        }
+    };
+    let ch = 2 * pack_factor;
+    let nc = rank / ch;
+    let ncp = nc + 1;
+
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_input_buffer(0, Some(parts), 0);
+    encoder.set_input_buffer(1, Some(xn), 0);
+    encoder.set_input_buffer(2, Some(up_w), 0);
+    encoder.set_input_buffer(3, Some(up_s), 0);
+    encoder.set_input_buffer(4, Some(up_b), 0);
+    encoder.set_output_buffer(5, Some(mixed_out), 0);
+    encoder.set_output_buffer(6, Some(inj_out), 0);
+    <i32 as EncoderParam>::set_param(encoder, 7, hidden as i32);
+    <i32 as EncoderParam>::set_param(encoder, 8, rank as i32);
+    <i32 as EncoderParam>::set_param(encoder, 9, i32::from(has_inj));
+    encoder.set_threadgroup_memory_length(0, rank * ty.size_in_bytes());
+    encoder.set_threadgroup_memory_length(1, 128 * ncp * std::mem::size_of::<f32>());
+
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: 1,
+            height: hidden.div_ceil(32),
+            depth: num_tokens,
+        },
+        MTLSize {
+            width: 32,
+            height: 8,
             depth: 1,
         },
     );
