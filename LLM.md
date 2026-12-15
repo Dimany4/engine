@@ -534,6 +534,24 @@ Avoid returning TODOs.
   - In serving, an un-chunked prefill stalls every decoding stream (c4 inter-token p50 44 ms,
     max 4.0 s).
 
+### Hybrid prefill forwards (`pipeline::prefill_forwards`)
+
+- **The 500.** "Hybrid layer 0: a new sequence shares a forward with a continuing one." The paged
+  scheduler buckets prompts by uncached length, so a prompt that hit 320 of 352 cached tokens and a
+  fresh 32-token prompt share a bucket. The recurrent layers read one offset per forward (start of
+  sequence zero-pads the conv, a continuation carries it) and refused, failing both requests.
+  Live repro on evo: 3 of 6 paired requests failed.
+- **The rule, in one place.** `prefill_forwards` plans every prompt step's forwards. On a hybrid
+  model a forward holds rows that all start at token 0 or all continue, with equal chunk length:
+  the recurrent layers read no padding, and the inputs processor pads a short row to the longest.
+  Engine-side fallbacks change prefix lengths after the scheduler bucketed, so the scheduler cannot
+  own this; the planner sees the final lengths.
+- **Slots follow the forward.** `bind_recurrent_slots` sets the pool slots from each forward's own
+  rows. They were set once per step for every sequence, so a forward over a subset (a round where
+  one sequence had more chunks) read the first sequence's slot.
+- Test: `hybrid_prefill_never_mixes_new_and_continuing_rows` (the repro case plus 2000 random
+  batches at four chunk sizes: uniform forwards, chunks tile each span in order).
+
 ### QSA sparse attention and YaRN (both doors)
 
 - **Context**: the checkpoint's own (the GGUF's `context_length`, the config's
