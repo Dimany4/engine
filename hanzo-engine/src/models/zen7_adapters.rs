@@ -422,6 +422,29 @@ fn read_safetensors_tensor_shapes(path: &Path) -> std::io::Result<HashMap<String
     Ok(out)
 }
 
+fn read_safetensors_metadata_field(path: &Path, key: &str) -> std::io::Result<Option<String>> {
+    let mut file = File::open(path)?;
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)?;
+    let header_len = u64::from_le_bytes(len_buf) as usize;
+    if header_len == 0 || header_len > 64 * 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid safetensors header length {header_len}"),
+        ));
+    }
+    let mut header = vec![0u8; header_len];
+    file.read_exact(&mut header)?;
+    let root: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&header)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(root
+        .get("__metadata__")
+        .and_then(|m| m.get(key))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string))
+}
+
 /// Low-rank routed-expert delta for one `(layer_idx, projection)` SwitchLinear module.
 ///
 /// Shapes:
@@ -1122,12 +1145,22 @@ impl CompressedDeltaSpec {
             )
         })?;
         let content_sha256 = sha256_file_streaming(&safetensors_path)?;
-        let parent_base_sha256 = safetensors_path
+        let dir_sha = safetensors_path
             .parent()
             .filter(|d| d.is_dir())
             .map(read_adapter_parent_base_sha256)
             .transpose()?
             .flatten();
+        let meta_sha = read_safetensors_metadata_field(&safetensors_path, "parent_base_sha256")?;
+        if let (Some(d), Some(m)) = (&dir_sha, &meta_sha) {
+            if d != m {
+                anyhow::bail!(
+                    "conflicting parent_base_sha256 for {}: manifest={d} vs safetensors __metadata__={m}",
+                    safetensors_path.display()
+                );
+            }
+        }
+        let parent_base_sha256 = meta_sha.or(dir_sha);
         let name = safetensors_path
             .file_stem()
             .and_then(|s| s.to_str())

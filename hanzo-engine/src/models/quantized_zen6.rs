@@ -892,7 +892,16 @@ impl ModelConfig::FromGGUF for ModelWeights {
 
         let t_load_start = std::time::Instant::now();
         let tok_embeddings = ct.tensor("token_embd.weight", device)?.dequantize(device)?;
-        let output = gguf_qmm(ct.tensor("output.weight", device)?)?;
+        let output_qt = ct.tensor("output.weight", device)?;
+        let (output_out, output_in) = output_qt.shape().dims2()?;
+        let output = {
+            let qmm = gguf_qmm(output_qt)?;
+            if hanzo_quant::projection::training() {
+                hanzo_quant::projection::wrap("lm_head", output_in, output_out, qmm)
+            } else {
+                qmm
+            }
+        };
         let head = Mixer::from_gguf(&mut ct, "output_hc", streams, eps, device)?;
         let embed_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -1714,6 +1723,154 @@ impl ModelWeights {
         Ok(())
     }
 
+    /// Index of the decoder layer carrying the PLE hashed n-gram memory block.
+    pub fn ple_layer_index(&self) -> usize {
+        self.ngram_layer
+    }
+
+    /// Returns `Some((num_k_heads, num_v_heads, head_v_dim))` when linear-attention `out_proj`
+    /// columns are stored in tiled GGUF/native order rather than HF grouped order.
+    pub fn gdn_tiled_v_heads(&self) -> Option<(usize, usize, usize)> {
+        self.layers.iter().find_map(|l| match &l.mix {
+            LayerImpl::LinearAttention(gdn) => gdn.tiled_v_heads(),
+            LayerImpl::FullAttention(_) => None,
+        })
+    }
+
+    /// Builds the differentiable PLE embedding `e_base + scatter_add(ple_rows.deltas)` (`[1, seq, embed_dim]`)
+    /// on `self.device` so first-order autograd flows directly into sparse trainable PLE rows.
+    pub fn ple_embed_with_deltas(
+        &self,
+        input_ids: &Tensor,
+        ple_rows: &crate::models::zen7_train::PleRowTable,
+    ) -> Result<Tensor> {
+        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
+            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
+        };
+        let toks = input_ids.to_vec2::<u32>()?;
+        if toks.len() != 1 {
+            hanzo_ml::bail!("ple_embed_with_deltas expects batch size 1, got {}", toks.len());
+        }
+        let seq = toks[0].len();
+        let e_base = ngram.embed_selected(&[Vec::new()], &toks, &self.device, None)?;
+        let rows = ngram.hash_rows(&[], &toks[0]);
+        let total_slots = rows.len();
+        let head_width = ngram.head_width()?;
+        let embed_dim = total_slots / seq.max(1) * head_width;
+
+        let mut hit_pos: Vec<u32> = Vec::new();
+        let mut hit_slots: Vec<u32> = Vec::new();
+        for (idx, &row_id) in rows.iter().enumerate() {
+            if let Some(slot) = ple_rows.slot_of(row_id) {
+                hit_pos.push(idx as u32);
+                hit_slots.push(slot as u32);
+            }
+        }
+        if hit_pos.is_empty() {
+            return Ok(e_base);
+        }
+        let dev = ple_rows.deltas.device();
+        let pos_t = Tensor::new(hit_pos, dev)?;
+        let slot_t = Tensor::new(hit_slots, dev)?;
+        let picked = ple_rows.deltas.as_tensor().index_select(&slot_t, 0)?;
+        let zeros = Tensor::zeros((total_slots, head_width), DType::F32, dev)?;
+        let delta = zeros
+            .index_add(&pos_t, &picked, 0)?
+            .reshape((1, seq, embed_dim))?;
+        let delta = if delta.device().same_device(&self.device) {
+            delta
+        } else {
+            delta.to_device(&self.device)?
+        };
+        (e_base.to_dtype(DType::F32)? + delta)?.to_dtype(e_base.dtype())
+    }
+
+    /// Differentiable per-token mean PLE gate `[1, seq]` (F32) entering `ngram_layer`, for
+    /// discriminative MoDE / PLE routing loss (`L_routing`).
+    pub fn ple_gate_differentiable(
+        &self,
+        input_ids: &Tensor,
+        ple_rows: Option<&crate::models::zen7_train::PleRowTable>,
+    ) -> Result<Tensor> {
+        let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
+            hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
+        };
+        let (b_sz, seq_len) = input_ids.dims2()?;
+        let e_ple = match ple_rows {
+            Some(tbl) => self.ple_embed_with_deltas(input_ids, tbl)?,
+            None => ngram.embed_selected(
+                &[Vec::new()],
+                &input_ids.to_vec2::<u32>()?,
+                &self.device,
+                None,
+            )?,
+        };
+        self.reset_single_slot_cache()?;
+        let emb = self.tok_embeddings.forward(input_ids)?;
+        let mut x = expand(&emb, self.streams)?;
+        let mut hybrid_cache = self.cache.hybrid();
+        let trail = hybrid_cache.records_trail(seq_len);
+        let state_indices = hybrid_cache.state_indices().cloned();
+        let state_indices_host: Option<Vec<u32>> =
+            hybrid_cache.state_indices_host().map(|s| s.to_vec());
+        let slots = || -> Result<PoolSlots<'_>> {
+            if b_sz == 1 {
+                let slot = state_indices_host
+                    .as_ref()
+                    .and_then(|s| s.first().copied())
+                    .ok_or_else(|| hanzo_ml::Error::msg("missing host recurrent state index"))?;
+                Ok(PoolSlots::One {
+                    slot: slot as usize,
+                    offset: 0,
+                })
+            } else {
+                state_indices
+                    .as_ref()
+                    .map(PoolSlots::Many)
+                    .ok_or_else(|| hanzo_ml::Error::msg("missing recurrent state indices"))
+            }
+        };
+        let mask = CausalMasker.make_causal_mask(
+            input_ids,
+            &*hybrid_cache as &dyn PastKvLenCache,
+            self.dtype,
+            &CausalMaskConfig::gguf(),
+        )?;
+        let mask = if let Some(ref mapper) = self.mapper {
+            DeviceMappedMask::new(mask, &**mapper)?
+        } else {
+            DeviceMappedMask::from_single(mask)
+        };
+        let cos_sin = text_mrope(&self.rotary, &self.device, &[0], seq_len, emb.dtype(), None)?;
+        let side = self.cache_layers;
+        let mut step = Step {
+            cache: &mut *hybrid_cache,
+            slots: &slots,
+            trail,
+            mask: &mask,
+            cos_sin: &cos_sin,
+            paged: None,
+            kv_layer: 0,
+            ngram: None,
+            side,
+            index: None,
+            capture_attn_in: None,
+            tap_mid: None,
+            tap_block: None,
+            overlay_selection: None,
+            router_bias: None,
+            adapters: &[],
+            deltas: &[],
+        };
+        for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
+            if let Some(ref mapper) = self.mapper {
+                x = mapper.map(x, i)?;
+            }
+            x = layer.forward(i, x, &mut step)?;
+        }
+        ngram.differentiable_gate(&x, &e_ple)
+    }
+
     /// The gradients of `loss(logits)` to `vars` for one sequence, with only each layer's input
     /// kept: the layers are recomputed last to first. Returns the loss and one gradient per var.
     pub fn checkpointed_grads(
@@ -1722,16 +1879,43 @@ impl ModelWeights {
         vars: &[hanzo_ml::Var],
         loss: impl Fn(&Tensor) -> Result<Tensor>,
     ) -> Result<(Tensor, Vec<Option<Tensor>>)> {
+        self.checkpointed_grads_with_ple_rows(input_ids, vars, None, loss)
+    }
+
+    /// [`Self::checkpointed_grads`] with optional differentiable sparse PLE row deltas injected
+    /// into `ngram_layer`.
+    pub fn checkpointed_grads_with_ple_rows(
+        &self,
+        input_ids: &Tensor,
+        vars: &[hanzo_ml::Var],
+        ple_rows: Option<&crate::models::zen7_train::PleRowTable>,
+        loss: impl Fn(&Tensor) -> Result<Tensor>,
+    ) -> Result<(Tensor, Vec<Option<Tensor>>)> {
         let seq = input_ids.dim(1)?;
-        let run = || -> Result<Tensor> {
+        let run = |ngram_override: Option<&Tensor>| -> Result<Tensor> {
             self.reset_single_slot_cache()?;
-            self.forward(input_ids, &[vec![]], &[0], vec![(0, seq)], None)
+            self.forward_inner(
+                input_ids,
+                &[vec![]],
+                ngram_override,
+                &[0],
+                vec![(0, seq)],
+                None,
+                false,
+                &[],
+                &[],
+                &[],
+                &[],
+            )
         };
+        let e_fwd = ple_rows
+            .map(|tbl| self.ple_embed_with_deltas(input_ids, tbl))
+            .transpose()?;
         *self.ckpt.lock().expect("ckpt") = Some(Ckpt::Forward {
             inputs: Vec::new(),
             last: None,
         });
-        let logits = run();
+        let logits = run(e_fwd.as_ref());
         let held = self.ckpt.lock().expect("ckpt").take();
         let (
             logits,
@@ -1749,13 +1933,16 @@ impl ModelWeights {
             .get(last.as_tensor())
             .ok_or_else(|| hanzo_ml::Error::msg("the head has no gradient to the last layer"))?
             .clone();
+        let e_bwd = ple_rows
+            .map(|tbl| self.ple_embed_with_deltas(input_ids, tbl))
+            .transpose()?;
         *self.ckpt.lock().expect("ckpt") = Some(Ckpt::Backward {
             inputs,
             cotangent,
             vars: vars.to_vec(),
             sink: vec![None; vars.len()],
         });
-        let again = run();
+        let again = run(e_bwd.as_ref());
         let held = self.ckpt.lock().expect("ckpt").take();
         again?;
         let Some(Ckpt::Backward { sink, .. }) = held else {
@@ -1766,9 +1953,34 @@ impl ModelWeights {
 
     /// Logits `[1, seq, vocab]` for every position of one sequence from a clean state, for training.
     pub fn forward_train(&self, input_ids: &Tensor) -> Result<Tensor> {
+        self.forward_train_with_ple_rows(input_ids, None)
+    }
+
+    /// [`Self::forward_train`] with optional differentiable sparse PLE row deltas injected into
+    /// `ngram_layer`.
+    pub fn forward_train_with_ple_rows(
+        &self,
+        input_ids: &Tensor,
+        ple_rows: Option<&crate::models::zen7_train::PleRowTable>,
+    ) -> Result<Tensor> {
         let seq = input_ids.dim(1)?;
+        let e_override = ple_rows
+            .map(|tbl| self.ple_embed_with_deltas(input_ids, tbl))
+            .transpose()?;
         self.reset_single_slot_cache()?;
-        self.forward(input_ids, &[vec![]], &[0], vec![(0, seq)], None)
+        self.forward_inner(
+            input_ids,
+            &[vec![]],
+            e_override.as_ref(),
+            &[0],
+            vec![(0, seq)],
+            None,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+        )
     }
 
     /// [`Self::forward_train`], also returning every layer's output `[1, seq, streams, hidden]`
@@ -7548,6 +7760,530 @@ pub(crate) mod tests {
         assert!(!m.has_compressed_delta_bundle("zen7-nullspace"));
         assert_eq!(m.compressed_delta_cache_tag(Some("zen7-nullspace")), None);
         assert_eq!(run_single(&m, &p1, Some("zen7-nullspace"))?, base_p1);
+        Ok(())
+    }
+
+    /// Exact AdamW optimizer-state save/resume parity: training 3 steps -> checkpoint -> fresh
+    /// Trainer -> resume -> 3 more steps matches 6 uninterrupted steps within `< 1e-6`.
+    #[test]
+    fn checkpoint_resume_matches_uninterrupted_training() -> Result<()> {
+        use crate::models::zen7_lora::Training;
+        use crate::models::zen7_train::Trainer;
+
+        let dev = Device::Cpu;
+        let batch = examples();
+
+        // Run A: 6 uninterrupted steps
+        let train_a = Training::new(
+            lora_spec(1..=2),
+            tiny_config().text().num_experts,
+            dev.clone(),
+        );
+        let (model_a, _, _dir_a) = train_a.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter_a = train_a.adapter();
+        seed_adapter(&adapter_a, &dev)?;
+        let init_vals = flat(&adapter_a.params())?;
+        let mut trainer_a = Trainer::new(&model_a, adapter_a.clone(), train_config(10))?;
+        let mut losses_a = Vec::new();
+        for _ in 0..6 {
+            losses_a.push(trainer_a.train_step(&batch)?.loss);
+        }
+        let final_a = flat(&adapter_a.params())?;
+
+        // Run B: 3 steps -> checkpoint -> drop -> resume in fresh Trainer C -> 3 steps
+        let train_b = Training::new(
+            lora_spec(1..=2),
+            tiny_config().text().num_experts,
+            dev.clone(),
+        );
+        let (model_b, _, _dir_b) = train_b.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter_b = train_b.adapter();
+        for (v, vals) in adapter_b.params().iter().zip(&init_vals) {
+            v.set(&Tensor::from_vec(vals.clone(), v.shape().clone(), &dev)?)?;
+        }
+        let ckpt_dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let mut losses_b = Vec::new();
+        {
+            let mut trainer_b = Trainer::new(&model_b, adapter_b.clone(), train_config(10))?;
+            for _ in 0..3 {
+                losses_b.push(trainer_b.train_step(&batch)?.loss);
+            }
+            trainer_b.checkpoint(ckpt_dir.path())?;
+        }
+        // Zero adapter weights before resuming so resume must restore both weights and moments.
+        for v in adapter_b.params() {
+            v.set(&Tensor::zeros(v.shape(), v.dtype(), &dev)?)?;
+        }
+        let mut trainer_c = Trainer::new(&model_b, adapter_b.clone(), train_config(10))?;
+        trainer_c.resume(ckpt_dir.path())?;
+        assert_eq!(trainer_c.step_count(), 3);
+        for _ in 0..3 {
+            losses_b.push(trainer_c.train_step(&batch)?.loss);
+        }
+        assert_eq!(trainer_c.step_count(), 6);
+        let final_b = flat(&adapter_b.params())?;
+
+        for (step, (la, lb)) in losses_a.iter().zip(&losses_b).enumerate() {
+            assert!(
+                (la - lb).abs() < 1e-6,
+                "step {step} loss diverged after resume: uninterrupted={la} vs resumed={lb}"
+            );
+        }
+        let mut max_param_diff = 0.0f32;
+        for (va, vb) in final_a.iter().zip(&final_b) {
+            for (x, y) in va.iter().zip(vb) {
+                max_param_diff = max_param_diff.max((x - y).abs());
+            }
+        }
+        assert!(
+            max_param_diff < 1e-6,
+            "resumed AdamW final params diverged from uninterrupted by {max_param_diff:e}"
+        );
+        Ok(())
+    }
+
+    /// End-to-end semantic memory compiler parity test:
+    /// 1) Trains dense `zen7_lora` on tiny Zen 7 fixture with activation checkpointing (`checkpoint: true`)
+    ///    and full composite loss (`L_answer + lambda_p L_preservation + lambda_i L_interference + lambda_r L_routing + lambda_q L_quantization`),
+    /// 2) Exports to both BF16 and INT8 `CompressedDeltaBundle` with `parent_base_sha256` provenance,
+    /// 3) Loads via `CompressedDeltaBundle::load` & mounts via `CompressedDeltaPool`,
+    /// 4) Proves mounted forward matches live LoRA forward (`< 1e-3`) while unmounted base is bit-exact (`0.0`).
+    #[test]
+    fn semantic_compiler_checkpointed_lora_to_compressed_delta_pool_parity() -> Result<()> {
+        use crate::models::zen7_adapters::CompressedDeltaSpec;
+        use crate::models::zen7_lora::{
+            export_lora_to_compressed_delta_bundle, fake_quantize_factor,
+            CompressedDeltaExportOptions, LoraSpec, Training,
+        };
+        use crate::models::zen7_train::{AnchorExample, CompositeWeights, Trainer};
+        use hanzo_quant::{CompressedDeltaBundle, FactorEncoding};
+
+        let mut configs = vec![(Device::Cpu, DType::F32)];
+        if let Ok(cuda) = Device::new_cuda(0) {
+            configs.push((cuda, DType::BF16));
+        }
+
+        for (dev, dtype) in configs {
+            let spec = LoraSpec {
+                rank: 2,
+                alpha: 4.0,
+                layers: 2..=3,
+                attention: true,
+                shared: true,
+                routed: false,
+            };
+            let train = Training::new(spec, tiny_config().text().num_experts, dev.clone())
+                .with_linear_attn_out(true);
+            let (trained, _, _src_dir) = train.load(|| tiny_model(&dev, dtype))?;
+            let adapter = train.adapter();
+            assert!(!adapter.modules.is_empty());
+
+            // Capture anchor before training (when B=0 so model == frozen base).
+            let anchor = AnchorExample::capture(&trained, vec![2, 4, 6, 8], 1.0, &dev)?;
+            seed_adapter(&adapter, &dev)?;
+
+            let mut cfg = train_config(8);
+            cfg.checkpoint = true;
+            let mut trainer = Trainer::new(&trained, adapter.clone(), cfg)?;
+            let batch = examples();
+            let comp_weights = CompositeWeights {
+                lambda_p: 0.05,
+                lambda_i: 0.01,
+                lambda_r: 0.05,
+                lambda_q: 0.05,
+                quant_encoding: FactorEncoding::Bf16,
+            };
+            let first = trainer.train_step_composite(
+                &batch,
+                &[anchor.clone()],
+                &[],
+                &[3, 6, 11],
+                &comp_weights,
+            )?;
+            let mut last = first;
+            for _ in 1..4 {
+                last = trainer.train_step_composite(
+                    &batch,
+                    &[anchor.clone()],
+                    &[],
+                    &[3, 6, 11],
+                    &comp_weights,
+                )?;
+            }
+            assert!(
+                last.loss_answer < first.loss_answer,
+                "{dev:?} ({dtype:?}): answer loss did not fall: {} -> {}",
+                first.loss_answer,
+                last.loss_answer
+            );
+
+            let tmp = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+            let base_sha = crate::models::zen7_adapters::compute_canonical_base_sha256(
+                _src_dir.path(),
+            )
+            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
+            let toks = [1u32, 5, 9, 3, 7, 2, 11];
+            let ids = Tensor::new(&toks[..], &dev)?.unsqueeze(0)?;
+
+            for (enc, label, tol) in [
+                (FactorEncoding::Bf16, "bf16", 1e-3f32),
+                (FactorEncoding::Int8PerRow, "int8", 1e-3f32),
+            ] {
+                let bundle_path = tmp.path().join(format!("compiled_{label}.safetensors"));
+                let opts = CompressedDeltaExportOptions {
+                    encoding: enc,
+                    parent_base_sha256: Some(base_sha.clone()),
+                    base_model: Some("zen7-tiny-test".into()),
+                    gdn_tiled_v_heads: trained.gdn_tiled_v_heads(),
+                };
+                let report =
+                    export_lora_to_compressed_delta_bundle(&adapter, &bundle_path, &opts)?;
+                assert_eq!(report.modules_exported, adapter.modules.len());
+                assert!(report.skipped_modules.is_empty());
+                assert_eq!(report.parent_base_sha256.as_deref(), Some(base_sha.as_str()));
+
+                // Verify direct CompressedDeltaBundle::load works with zero dense materialization.
+                let loaded_bundle = CompressedDeltaBundle::load(&bundle_path, &dev)?;
+                assert_eq!(loaded_bundle.len(), adapter.modules.len());
+                assert!(loaded_bundle.resident_bytes() > 0);
+
+                // Verify CompressedDeltaSpec recovers parent_base_sha256 from __metadata__.
+                let cspec = CompressedDeltaSpec::from_path("zen7-mem", &bundle_path)
+                    .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
+                assert_eq!(cspec.parent_base_sha256.as_deref(), Some(base_sha.as_str()));
+
+                // Snapshot original F32 factors, temporarily apply quantized factors to trained
+                // model so live LoRA forward uses the exact exported factor values.
+                let saved_factors: Vec<(Tensor, Tensor)> = adapter
+                    .modules
+                    .values()
+                    .map(|f| {
+                        Ok((
+                            f.a.as_tensor().detach().copy()?,
+                            f.b.as_tensor().detach().copy()?,
+                        ))
+                    })
+                    .collect::<Result<_>>()?;
+                let scale = adapter.spec.scale();
+                for f in adapter.modules.values() {
+                    let a_q = fake_quantize_factor(f.a.as_tensor(), enc)?.detach();
+                    let b_q = (fake_quantize_factor(&(f.b.as_tensor() * scale)?, enc)? / scale)?
+                        .detach();
+                    f.a.set(&a_q)?;
+                    f.b.set(&b_q)?;
+                }
+                let want = trained
+                    .forward_train(&ids)?
+                    .narrow(1, toks.len() - 1, 1)?
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                for (f, (orig_a, orig_b)) in adapter.modules.values().zip(saved_factors) {
+                    f.a.set(&orig_a)?;
+                    f.b.set(&orig_b)?;
+                }
+
+                // Clean un-adapted serving model + CompressedDeltaPool mount.
+                // Use `new_with_adapter_layers(&[0..=3])` so NVFP4 layers use the same 3-bank
+                // kernel as the training load rather than comparing fused vs 3-bank FP4 rounding.
+                let served_dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+                let served_files = tiny_checkpoint(served_dir.path())?;
+                let (served_vb, _) = Recorder::over(&served_files, dtype, &dev)?;
+                let mut served = ModelWeights::new_with_adapter_layers(
+                    &tiny_config(),
+                    served_vb,
+                    &served_files,
+                    Box::new(DummyDeviceMapper {
+                        nm_device: dev.clone(),
+                    }),
+                    AttentionImplementation::Eager,
+                    dtype,
+                    &[0..=3],
+                )?;
+                served.reset_single_slot_cache()?;
+                // Verify fail-closed lineage rejection on mismatched parent_base_sha256.
+                let bad_spec = cspec.clone().with_parent_base_sha256("f".repeat(64));
+                assert!(
+                    served.register_compressed_delta_bundle(bad_spec).is_err(),
+                    "mismatched parent_base_sha256 must fail closed"
+                );
+                let run = |m: &ModelWeights, sku: Option<&str>| -> Result<Vec<f32>> {
+                    m.reset_single_slot_cache()?;
+                    m.forward_with_batch_memory_and_adapters(
+                        &ids,
+                        &[Vec::new()],
+                        &[0],
+                        vec![(toks.len() - 1, 1)],
+                        None,
+                        &[crate::memory::RequestMemoryScope::none()],
+                        &[],
+                        &[],
+                        &[sku.map(str::to_string)],
+                    )?
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()
+                };
+                let base_before = run(&served, None)?;
+                served
+                    .register_compressed_delta_bundle(cspec)
+                    .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
+
+                let mounted = run(&served, Some("zen7-mem"))?;
+                let base_while_mounted = run(&served, None)?;
+                assert_eq!(
+                    base_while_mounted, base_before,
+                    "{dev:?} ({label}): base logits mutated while CompressedDeltaBundle mounted"
+                );
+
+                let max_diff = |a: &[f32], b: &[f32]| {
+                    a.iter()
+                        .zip(b)
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0f32, f32::max)
+                };
+                let rms = (want.iter().map(|v| v * v).sum::<f32>() / want.len() as f32)
+                    .sqrt()
+                    .max(1e-6);
+                let rel_mount = max_diff(&mounted, &want) / rms;
+                let rel_base = max_diff(&base_before, &want) / rms;
+                // F32 (CPU & CUDA) matches within < 1e-3 (~1e-6); BF16 (7-bit mantissa) within < 3e-2.
+                let eff_tol = if dtype == DType::BF16 { 3e-2 } else { tol };
+                eprintln!(
+                    "SEMANTIC_COMPILER {dev:?} ({label}, {dtype:?}): rel_mount={rel_mount:e}, rel_base={rel_base:e}"
+                );
+                assert!(
+                    rel_base > 5.0 * rel_mount,
+                    "{dev:?} ({label}, {dtype:?}): adapter must shift logits: rel_base={rel_base:e} vs rel_mount={rel_mount:e}"
+                );
+                assert!(
+                    rel_mount < eff_tol,
+                    "{dev:?} ({label}, {dtype:?}): mounted CompressedDeltaPool logits diverged from live LoRA by {rel_mount:e} (tol={eff_tol:e})"
+                );
+
+                // Unmount rollback must be bit-exact 0.0 diff and 0 resident bytes.
+                assert!(served.unmount_compressed_delta_bundle("zen7-mem"));
+                assert_eq!(served.compressed_delta_resident_bytes(), 0);
+                let after_unmount = run(&served, Some("zen7-mem"))?;
+                assert_eq!(
+                    after_unmount, base_before,
+                    "{dev:?} ({label}): unmount did not restore bit-exact base logits"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Direct first-order autograd on sparse Layer-1 PLE rows (`PleRowTable`) + Layer-1
+    /// `ple.value_proj` LoRA with activation checkpointing enabled and backbone frozen.
+    #[test]
+    fn ple_rows_and_layer1_value_lora_autograd_compile_and_export() -> Result<()> {
+        use crate::memory::{MemoryBank, RowQuant};
+        use crate::models::zen7_lora::{
+            export_ple_value_lora_to_low_rank_delta, LoraSpec, Training,
+        };
+        use crate::models::zen7_train::{AnchorExample, CompositeWeights, PleRowTable, Trainer};
+
+        let dev = Device::Cpu;
+        let spec = LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers: 3..=3,
+            attention: false,
+            shared: false,
+            routed: false,
+        };
+        let train = Training::new(spec, tiny_config().text().num_experts, dev.clone())
+            .with_ple_value(true);
+        let (model, _, _dir) = train.load(|| tiny_model(&dev, DType::F32))?;
+        let adapter = train.adapter();
+        assert_eq!(adapter.modules.len(), 1);
+        assert!(adapter.modules.keys().next().unwrap().ends_with(".ple.value_proj"));
+
+        let batch = examples();
+        let mut target_rows = Vec::new();
+        for ex in &batch {
+            target_rows.extend(model.ple_hash_rows(&[], &ex.ids)?);
+        }
+        let ple_rows = PleRowTable::new(target_rows, model.ple_head_width()?, &dev)?;
+        let anchor = AnchorExample::capture(&model, vec![2, 4, 6, 8], 1.0, &dev)?;
+
+        let mut cfg = train_config(12);
+        cfg.checkpoint = true;
+        cfg.schedule.peak = 2e-2;
+        let mut trainer = Trainer::new(&model, adapter.clone(), cfg)?.with_ple_rows(ple_rows)?;
+
+        let cue_positions: Vec<Vec<usize>> = batch.iter().map(|_| vec![1, 2]).collect();
+        let weights = CompositeWeights {
+            lambda_p: 0.02,
+            lambda_i: 0.005,
+            lambda_r: 0.05,
+            lambda_q: 0.0,
+            quant_encoding: hanzo_quant::FactorEncoding::Bf16,
+        };
+        let first = trainer.train_step_composite(
+            &batch,
+            &[anchor.clone()],
+            &cue_positions,
+            &[3, 6, 11],
+            &weights,
+        )?;
+        let mut last = first;
+        for _ in 1..6 {
+            last = trainer.train_step_composite(
+                &batch,
+                &[anchor.clone()],
+                &cue_positions,
+                &[3, 6, 11],
+                &weights,
+            )?;
+        }
+        assert!(
+            last.loss_answer < first.loss_answer,
+            "PLE row + value_proj autograd did not lower answer loss: {} -> {}",
+            first.loss_answer,
+            last.loss_answer
+        );
+
+        let mut bank = MemoryBank::new(
+            "ple-autograd-test",
+            "test",
+            model.ple_head_width()?,
+            RowQuant::Int8,
+            crate::memory::MoDEGate::Constant { gain: 1.0 },
+        );
+        let rows_written = trainer
+            .ple_rows()
+            .unwrap()
+            .export_to_memory_bank(&mut bank)?;
+        assert!(rows_written > 0, "expected non-zero learned PLE rows");
+        let lr_delta = export_ple_value_lora_to_low_rank_delta(&adapter)?
+            .expect("ple.value_proj low-rank delta");
+        assert_eq!(lr_delta.rank, 2);
+        bank.value_proj_delta = Some(lr_delta);
+        bank.validate()?;
+        Ok(())
+    }
+
+    /// GGUF training-hook integration: `ModelWeights::from_gguf` inside `zen7_lora::Training`
+    /// trains with checkpointing, exports to `CompressedDeltaBundle`, and matches live
+    /// `CompressedDeltaPool` logits on a clean GGUF `ModelWeights` with `0.0` base rollback.
+    #[test]
+    fn gguf_training_hook_autograd_and_compressed_delta_parity() -> Result<()> {
+        use crate::models::zen7_adapters::CompressedDeltaSpec;
+        use crate::models::zen7_lora::{
+            export_lora_to_compressed_delta_bundle, fake_quantize_factor,
+            CompressedDeltaExportOptions, LoraSpec, Training,
+        };
+        use crate::models::zen7_train::Trainer;
+        use hanzo_quant::FactorEncoding;
+
+        let dev = Device::Cpu;
+        let bytes = gguf(77)?;
+        let spec = LoraSpec {
+            rank: 2,
+            alpha: 4.0,
+            layers: 2..=3,
+            attention: true,
+            shared: true,
+            routed: false,
+        };
+        let train = Training::new(spec, EXPERTS, dev.clone()).with_linear_attn_out(true);
+        let trained = train.load(|| model(&bytes))?;
+        let adapter = train.adapter();
+        assert!(!adapter.modules.is_empty());
+        seed_adapter(&adapter, &dev)?;
+
+        let mut cfg = train_config(6);
+        cfg.checkpoint = true;
+        let mut trainer = Trainer::new(&trained, adapter.clone(), cfg)?;
+        let batch = examples();
+        let first = trainer.train_step(&batch)?;
+        let mut last = first;
+        for _ in 1..3 {
+            last = trainer.train_step(&batch)?;
+        }
+        assert!(
+            last.loss < first.loss,
+            "GGUF training loss did not fall: {} -> {}",
+            first.loss,
+            last.loss
+        );
+
+        let tmp = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let bundle_path = tmp.path().join("gguf_compiled.safetensors");
+        let opts = CompressedDeltaExportOptions {
+            encoding: FactorEncoding::Bf16,
+            parent_base_sha256: None,
+            base_model: Some("zen7-tiny-gguf".into()),
+            gdn_tiled_v_heads: trained.gdn_tiled_v_heads(),
+        };
+        let report = export_lora_to_compressed_delta_bundle(&adapter, &bundle_path, &opts)?;
+        assert_eq!(report.modules_exported, adapter.modules.len());
+
+        // Apply BF16 rounding to live adapter factors to match exported BF16 bundle exactly.
+        let scale = adapter.spec.scale();
+        for f in adapter.modules.values() {
+            let a_q = fake_quantize_factor(f.a.as_tensor(), FactorEncoding::Bf16)?;
+            let b_q = (fake_quantize_factor(&(f.b.as_tensor() * scale)?, FactorEncoding::Bf16)?
+                / scale)?;
+            f.a.set(&a_q)?;
+            f.b.set(&b_q)?;
+        }
+        let toks = [1u32, 5, 9, 3, 7, 2, 11];
+        let ids = Tensor::new(&toks[..], &dev)?.unsqueeze(0)?;
+        let want = trained
+            .forward_train(&ids)?
+            .narrow(1, toks.len() - 1, 1)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+        let mut served = model(&bytes)?;
+        let run = |m: &ModelWeights, sku: Option<&str>| -> Result<Vec<f32>> {
+            m.reset_single_slot_cache()?;
+            m.forward_with_batch_memory_and_adapters(
+                &ids,
+                &[Vec::new()],
+                &[0],
+                vec![(toks.len() - 1, 1)],
+                None,
+                &[crate::memory::RequestMemoryScope::none()],
+                &[],
+                &[],
+                &[sku.map(str::to_string)],
+            )?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()
+        };
+        let base_before = run(&served, None)?;
+        let cspec = CompressedDeltaSpec::from_path("zen7-gguf-mem", &bundle_path)
+            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
+        served
+            .register_compressed_delta_bundle(cspec)
+            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
+        let mounted = run(&served, Some("zen7-gguf-mem"))?;
+        assert_eq!(run(&served, None)?, base_before);
+
+        let max_diff = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let rms = (want.iter().map(|v| v * v).sum::<f32>() / want.len() as f32)
+            .sqrt()
+            .max(1e-6);
+        let rel_mount = max_diff(&mounted, &want) / rms;
+        assert!(
+            rel_mount < 1e-3,
+            "GGUF mounted CompressedDeltaPool diverged from live LoRA by {rel_mount:e}"
+        );
+        assert!(served.unmount_compressed_delta_bundle("zen7-gguf-mem"));
+        assert_eq!(run(&served, Some("zen7-gguf-mem"))?, base_before);
         Ok(())
     }
 }

@@ -1817,11 +1817,13 @@ impl Qwen3VLRotaryEmbedding {
         k_weight: &Tensor,
         eps: f64,
     ) -> Result<(Tensor, Tensor)> {
-        if let (Some(q_out), Some(k_out)) = (
-            hanzo_ml::zen6::try_qk_norm_partial_rope(q, q_weight, cos, sin, eps as f32)?,
-            hanzo_ml::zen6::try_qk_norm_partial_rope(k, k_weight, cos, sin, eps as f32)?,
-        ) {
-            return Ok((q_out, k_out));
+        if !q.track_op() && !k.track_op() {
+            if let (Some(q_out), Some(k_out)) = (
+                hanzo_ml::zen6::try_qk_norm_partial_rope(q, q_weight, cos, sin, eps as f32)?,
+                hanzo_ml::zen6::try_qk_norm_partial_rope(k, k_weight, cos, sin, eps as f32)?,
+            ) {
+                return Ok((q_out, k_out));
+            }
         }
         let one = |x: &Tensor, w: &Tensor| -> Result<Tensor> {
             let dtype = x.dtype();

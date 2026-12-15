@@ -70,7 +70,7 @@ impl QuantMethod for UnquantLinear {
 
         // Try custom GEMV for single-token decode (batch_size=1)
         #[cfg(feature = "cuda")]
-        if crate::gemv::should_use_gemv(a, &self.w) {
+        if !a.track_op() && !self.w.track_op() && crate::gemv::should_use_gemv(a, &self.w) {
             return crate::gemv::gemv(a, &self.w, self.b.as_ref());
         }
 
@@ -92,24 +92,25 @@ impl QuantMethod for UnquantLinear {
             match a.device().location() {
                 DeviceLocation::Cuda { .. } => {
                     // Try to use cublaslt, otherwise fallback to gemm
-                    if let (Device::Cuda(_), Some(cublaslt)) =
-                        (a.device(), CUBLASLT_CONTROLLER.get_for_device(a.device()))
-                    {
-                        cublaslt
-                            .batch_matmul(
-                                a,
-                                &w,
-                                Some(&b.t()?.contiguous()?),
-                                None,
-                                Some(1.0),
-                                None,
-                                None,
-                            )?
-                            .t()
-                    } else {
-                        let matmul_result = a.matmul(&w.t()?)?;
-                        matmul_result.broadcast_add(&b)
+                    if !a.track_op() && !w.track_op() && !b.track_op() {
+                        if let (Device::Cuda(_), Some(cublaslt)) =
+                            (a.device(), CUBLASLT_CONTROLLER.get_for_device(a.device()))
+                        {
+                            return cublaslt
+                                .batch_matmul(
+                                    a,
+                                    &w,
+                                    Some(&b.t()?.contiguous()?),
+                                    None,
+                                    Some(1.0),
+                                    None,
+                                    None,
+                                )?
+                                .t();
+                        }
                     }
+                    let matmul_result = a.matmul(&w.t()?)?;
+                    matmul_result.broadcast_add(&b)
                 }
                 DeviceLocation::Metal { .. } => {
                     let matmul_result = a.matmul(&w.t()?)?;
@@ -152,20 +153,19 @@ impl QuantMethod for UnquantLinear {
         } else {
             match a.device().location() {
                 DeviceLocation::Cuda { .. } => {
-                    if let (Device::Cuda(_), Some(cublaslt)) =
-                        (a.device(), CUBLASLT_CONTROLLER.get_for_device(a.device()))
-                    {
-                        // cuBLAS batch_matmul requires 3D tensors, fall back to regular matmul for 2D.
-                        if a.rank() >= 3 && w.rank() >= 3 {
-                            cublaslt
-                                .batch_matmul(a, &w, None, None, None, None, None)?
-                                .t()
-                        } else {
-                            a.matmul(&w.t()?)
+                    if !a.track_op() && !w.track_op() {
+                        if let (Device::Cuda(_), Some(cublaslt)) =
+                            (a.device(), CUBLASLT_CONTROLLER.get_for_device(a.device()))
+                        {
+                            // cuBLAS batch_matmul requires 3D tensors, fall back to regular matmul for 2D.
+                            if a.rank() >= 3 && w.rank() >= 3 {
+                                return cublaslt
+                                    .batch_matmul(a, &w, None, None, None, None, None)?
+                                    .t();
+                            }
                         }
-                    } else {
-                        a.matmul(&w.t()?)
                     }
+                    a.matmul(&w.t()?)
                 }
                 DeviceLocation::Metal { .. } => a.matmul(&w.t()?),
                 #[cfg(feature = "rocm")]

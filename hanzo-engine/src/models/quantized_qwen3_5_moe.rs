@@ -698,18 +698,63 @@ impl FusedMoe {
         let up_experts = ct.tensor(&format!("{prefix}.ffn_up_exps.weight"), dev)?;
         let down_experts = ct.tensor(&format!("{prefix}.ffn_down_exps.weight"), dev)?;
         let shared_gate = ct.tensor(&format!("{prefix}.ffn_gate_inp_shexp.weight"), dev)?;
-        let shared_gate_proj =
-            gguf_qmm(ct.tensor(&format!("{prefix}.ffn_gate_shexp.weight"), dev)?)?;
-        let shared_up_proj = gguf_qmm(ct.tensor(&format!("{prefix}.ffn_up_shexp.weight"), dev)?)?;
-        let shared_down_proj =
-            gguf_qmm(ct.tensor(&format!("{prefix}.ffn_down_shexp.weight"), dev)?)?;
+        let sh_gate_t = ct.tensor(&format!("{prefix}.ffn_gate_shexp.weight"), dev)?;
+        let sh_up_t = ct.tensor(&format!("{prefix}.ffn_up_shexp.weight"), dev)?;
+        let sh_down_t = ct.tensor(&format!("{prefix}.ffn_down_shexp.weight"), dev)?;
+        let layer = prefix
+            .rsplit('.')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        let training = hanzo_quant::projection::training();
+        let wrap_2d = |name: &str, q: QTensor| -> Result<Arc<dyn QuantMethod>> {
+            let (out_dim, in_dim) = q.shape().dims2()?;
+            let qmm = gguf_qmm(q)?;
+            if training {
+                Ok(hanzo_quant::projection::wrap(
+                    &format!("layers.{layer}.{name}"),
+                    in_dim,
+                    out_dim,
+                    qmm,
+                ))
+            } else {
+                Ok(qmm)
+            }
+        };
+        let shared_gate_proj = wrap_2d("mlp.shared_expert.gate_proj", sh_gate_t)?;
+        let shared_up_proj = wrap_2d("mlp.shared_expert.up_proj", sh_up_t)?;
+        let shared_down_proj = wrap_2d("mlp.shared_expert.down_proj", sh_down_t)?;
+        let (gate_gemm, banks) = if training {
+            let wrap_3d = |proj: &str, q: QTensor| -> Result<Arc<dyn QuantMethod>> {
+                let (_, out_dim, in_dim) = q.shape().dims3()?;
+                Ok(hanzo_quant::projection::wrap(
+                    &format!("layers.{layer}.mlp.switch_mlp.{proj}"),
+                    in_dim,
+                    out_dim,
+                    gguf_qmm(q)?,
+                ))
+            };
+            (
+                Gemm::Quant(wrap_2d("mlp.gate", gate)?),
+                Banks::Quant([
+                    wrap_3d("gate_proj", gate_experts)?,
+                    wrap_3d("up_proj", up_experts)?,
+                    wrap_3d("down_proj", down_experts)?,
+                ]),
+            )
+        } else {
+            (
+                Gemm::Gguf(QMatMul::from_qtensor(gate)?),
+                Banks::Gguf([
+                    QMatMul::from_qtensor(gate_experts)?,
+                    QMatMul::from_qtensor(up_experts)?,
+                    QMatMul::from_qtensor(down_experts)?,
+                ]),
+            )
+        };
         Ok(Self {
-            gate: Gemm::Gguf(QMatMul::from_qtensor(gate)?),
-            banks: Banks::Gguf([
-                QMatMul::from_qtensor(gate_experts)?,
-                QMatMul::from_qtensor(up_experts)?,
-                QMatMul::from_qtensor(down_experts)?,
-            ]),
+            gate: gate_gemm,
+            banks,
             // ffn_gate_inp_shexp is a hidden->1 shared-expert gate stored 1D [hidden]; the
             // matmul needs 2D, so dequantize and reshape to [1, hidden].
             shared_gate: Gemm::Gguf({
@@ -721,11 +766,7 @@ impl FusedMoe {
             shared_down_proj,
             norm_topk_prob: true,
             num_experts_per_tok,
-            layer: prefix
-                .rsplit('.')
-                .next()
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0),
+            layer,
             router_dtype: DType::F32,
             gate_exps_had: None,
             up_exps_had: None,
@@ -936,10 +977,12 @@ impl FusedMoe {
     /// `(ids [t, k], weights [t, k] f32)`: softmax in f32 over the logits, the top k by
     /// probability (ties to the lower index), renormalized in f32.
     pub(crate) fn route(&self, logits: &Tensor) -> Result<(Tensor, Tensor)> {
-        if let Some((indices, scores)) =
-            hanzo_ml::zen6::try_moe_route(logits, self.num_experts_per_tok, self.norm_topk_prob)?
-        {
-            return Ok((indices, scores));
+        if !logits.track_op() {
+            if let Some((indices, scores)) =
+                hanzo_ml::zen6::try_moe_route(logits, self.num_experts_per_tok, self.norm_topk_prob)?
+            {
+                return Ok((indices, scores));
+            }
         }
         let routing_weights = hanzo_nn::ops::softmax_last_dim(&logits.to_dtype(DType::F32)?)?;
         let TopKOutput {
@@ -1388,10 +1431,17 @@ impl FusedMoe {
             Some(sh) => Some(sh.to_dtype(routed.dtype())?),
             None => None,
         };
-        if let Some(combined) =
-            hanzo_ml::zen6::try_moe_weighted_combine(&routed, weights, shared_matched.as_ref())?
-        {
-            return Ok(combined);
+        let tracks_grad = routed.track_op()
+            || weights.track_op()
+            || shared_matched.as_ref().is_some_and(Tensor::track_op);
+        if !tracks_grad {
+            if let Some(combined) = hanzo_ml::zen6::try_moe_weighted_combine(
+                &routed,
+                weights,
+                shared_matched.as_ref(),
+            )? {
+                return Ok(combined);
+            }
         }
         let mut combined = routed
             .to_dtype(DType::F32)?
@@ -2093,11 +2143,34 @@ impl GatedFullAttention {
         device: &Device,
         dtype: DType,
     ) -> Result<Self> {
+        let training = hanzo_quant::projection::training();
+        let layer = prefix
+            .rsplit('.')
+            .next()
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0);
+        let wrap = |name: &str, q: QTensor| -> Result<Arc<dyn QuantMethod>> {
+            let (out_dim, in_dim) = q.shape().dims2()?;
+            let qmm = gguf_qmm(q)?;
+            if training {
+                Ok(hanzo_quant::projection::wrap(
+                    &format!("layers.{layer}.self_attn.{name}"),
+                    in_dim,
+                    out_dim,
+                    qmm,
+                ))
+            } else {
+                Ok(qmm)
+            }
+        };
         Ok(Self {
-            attn_q: gguf_qmm(ct.tensor(&format!("{prefix}.attn_q.weight"), device)?)?,
-            attn_k: gguf_qmm(ct.tensor(&format!("{prefix}.attn_k.weight"), device)?)?,
-            attn_v: gguf_qmm(ct.tensor(&format!("{prefix}.attn_v.weight"), device)?)?,
-            attn_o: gguf_qmm(ct.tensor(&format!("{prefix}.attn_output.weight"), device)?)?,
+            attn_q: wrap("q_proj", ct.tensor(&format!("{prefix}.attn_q.weight"), device)?)?,
+            attn_k: wrap("k_proj", ct.tensor(&format!("{prefix}.attn_k.weight"), device)?)?,
+            attn_v: wrap("v_proj", ct.tensor(&format!("{prefix}.attn_v.weight"), device)?)?,
+            attn_o: wrap(
+                "o_proj",
+                ct.tensor(&format!("{prefix}.attn_output.weight"), device)?,
+            )?,
             q_norm: QRmsNorm::new(
                 ct.tensor(&format!("{prefix}.attn_q_norm.weight"), device)?,
                 props.rms_norm_eps,
@@ -2125,7 +2198,7 @@ impl GatedFullAttention {
             v_had: None,
             o_had: None,
             presigned_input: false,
-            stateless: false,
+            stateless: training,
         })
     }
 
@@ -2485,7 +2558,7 @@ impl GatedFullAttention {
         use hanzo_quant::CompressedDeltaTarget;
 
         let y = prof::timed(y.device(), &prof::FULL_ATTN_NS, || {
-            if self.o_had.is_none() {
+            if self.o_had.is_none() && !y.track_op() && !gate.track_op() {
                 if let Some(out) = hanzo_ml::zen6::try_mul_sigmoid(y, gate)? {
                     return Ok(out);
                 }
@@ -2576,25 +2649,45 @@ impl QGatedDeltaNet {
         props: &PropsGGUF,
         dev: &Device,
     ) -> Result<Self> {
+        let training = hanzo_quant::projection::training();
+        let layer = prefix
+            .rsplit('.')
+            .next()
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0);
+        let wrap = |name: &str, q: QTensor| -> Result<Arc<dyn QuantMethod>> {
+            let (out_dim, in_dim) = q.shape().dims2()?;
+            let qmm = gguf_qmm(q)?;
+            if training {
+                Ok(hanzo_quant::projection::wrap(
+                    &format!("layers.{layer}.linear_attn.{name}"),
+                    in_dim,
+                    out_dim,
+                    qmm,
+                ))
+            } else {
+                Ok(qmm)
+            }
+        };
         let qkv_gate_name = format!("{prefix}.attn_qkv_gate.weight");
         let qkv_gate = if ct.has_tensor(&qkv_gate_name) {
-            QkvGateProj::Merged(gguf_qmm(ct.tensor(&qkv_gate_name, dev)?)?)
+            QkvGateProj::Merged(wrap("in_proj_qkvz", ct.tensor(&qkv_gate_name, dev)?)?)
         } else {
             QkvGateProj::Split {
-                qkv: gguf_qmm(ct.tensor(&format!("{prefix}.attn_qkv.weight"), dev)?)?,
-                z: gguf_qmm(ct.tensor(&format!("{prefix}.attn_gate.weight"), dev)?)?,
+                qkv: wrap("in_proj_qkv", ct.tensor(&format!("{prefix}.attn_qkv.weight"), dev)?)?,
+                z: wrap("in_proj_z", ct.tensor(&format!("{prefix}.attn_gate.weight"), dev)?)?,
             }
         };
         let beta_alpha_name = format!("{prefix}.ssm_beta_alpha.weight");
         let beta_alpha = if ct.has_tensor(&beta_alpha_name) {
-            BetaAlphaProj::Merged(gguf_qmm(ct.tensor(&beta_alpha_name, dev)?)?)
+            BetaAlphaProj::Merged(wrap("in_proj_ba", ct.tensor(&beta_alpha_name, dev)?)?)
         } else {
             BetaAlphaProj::Split {
-                b: gguf_qmm(ct.tensor(&format!("{prefix}.ssm_beta.weight"), dev)?)?,
-                a: gguf_qmm(ct.tensor(&format!("{prefix}.ssm_alpha.weight"), dev)?)?,
+                b: wrap("in_proj_b", ct.tensor(&format!("{prefix}.ssm_beta.weight"), dev)?)?,
+                a: wrap("in_proj_a", ct.tensor(&format!("{prefix}.ssm_alpha.weight"), dev)?)?,
             }
         };
-        let out_proj = gguf_qmm(ct.tensor(&format!("{prefix}.ssm_out.weight"), dev)?)?;
+        let out_proj = wrap("out_proj", ct.tensor(&format!("{prefix}.ssm_out.weight"), dev)?)?;
 
         // conv1d / dt / a are small f32 params kept dequantized.
         let mut conv1d_weight = ct
@@ -2901,6 +2994,13 @@ impl QGatedDeltaNet {
         })
     }
 
+    /// Returns `Some((num_k_heads, num_v_heads, head_v_dim))` when `out_proj` columns are stored
+    /// in tiled `[v_per_group, num_k_heads, head_v_dim]` order rather than HF grouped order.
+    pub(crate) fn tiled_v_heads(&self) -> Option<(usize, usize, usize)> {
+        (!self.out_v_grouped && self.num_v_heads > self.num_k_heads)
+            .then_some((self.num_k_heads, self.num_v_heads, self.head_v_dim))
+    }
+
     /// Gate the output norm with sigmoid(z), `output_gate_type = "sigmoid"`.
     pub(crate) fn sigmoid(self) -> Self {
         Self {
@@ -2955,7 +3055,8 @@ impl QGatedDeltaNet {
             }
         };
         let rd = x.dtype();
-        let fast_cuda = !is_probed && (x.device().is_cuda() || x.device().is_metal());
+        let fast_cuda =
+            !is_probed && !x.track_op() && (x.device().is_cuda() || x.device().is_metal());
         let store = |t: Tensor| -> Result<Tensor> {
             if fast_cuda {
                 if t.dtype() == DType::F32 {

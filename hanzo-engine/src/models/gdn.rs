@@ -425,7 +425,13 @@ pub fn gated_delta_rule_recurrence(
     beta: &Tensor,
     state: &mut Tensor,
 ) -> Result<Tensor> {
-    if gdn_force_portable() {
+    let tracks_grad = q.track_op()
+        || k.track_op()
+        || v.track_op()
+        || g.track_op()
+        || beta.track_op()
+        || state.track_op();
+    if gdn_force_portable() || tracks_grad {
         return recurrence_portable(q, k, v, g, beta, state);
     }
     if let Some(out) = hanzo_ml::gdn::try_recurrence(q, k, v, g, beta, state, true)? {

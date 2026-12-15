@@ -299,6 +299,10 @@ pub struct Training {
     experts: usize,
     device: Device,
     exact: bool,
+    linear_attn_out: bool,
+    moe_gate: bool,
+    ple_value: bool,
+    ple_key: bool,
     modules: Rc<RefCell<BTreeMap<String, Factors>>>,
     bases: Rc<RefCell<BTreeMap<String, Tensor>>>,
 }
@@ -310,6 +314,10 @@ impl Training {
             experts,
             device,
             exact: false,
+            linear_attn_out: false,
+            moe_gate: false,
+            ple_value: false,
+            ple_key: false,
             modules: Rc::default(),
             bases: Rc::default(),
         }
@@ -322,10 +330,43 @@ impl Training {
         self
     }
 
+    /// Also adapt `layers.{L}.linear_attn.out_proj` inside `spec.layers` (dense target supported
+    /// directly by [`hanzo_quant::CompressedDeltaBundle`]).
+    pub fn with_linear_attn_out(mut self, enabled: bool) -> Self {
+        self.linear_attn_out = enabled;
+        self
+    }
+
+    /// Also adapt `layers.{L}.mlp.gate` inside `spec.layers` (dense target supported directly by
+    /// [`hanzo_quant::CompressedDeltaBundle`]).
+    pub fn with_moe_gate(mut self, enabled: bool) -> Self {
+        self.moe_gate = enabled;
+        self
+    }
+
+    /// Also adapt the Layer-1 PLE `ple.value_proj` projection directly via autograd so trained
+    /// low-rank factors can be exported directly into a [`crate::memory::MemoryBank`].
+    pub fn with_ple_value(mut self, enabled: bool) -> Self {
+        self.ple_value = enabled;
+        self
+    }
+
+    /// Also adapt the Layer-1 PLE `ple.key_proj` projection directly via autograd.
+    pub fn with_ple_key(mut self, enabled: bool) -> Self {
+        self.ple_key = enabled;
+        self
+    }
+
     /// Runs `load` with every projection wrapped: adapted ones get factors, the rest pass gradients.
     pub fn load<R>(&self, load: impl FnOnce() -> R) -> R {
         let (spec, experts, device) = (self.spec.clone(), self.experts, self.device.clone());
         let (modules, exact, bases) = (self.modules.clone(), self.exact, self.bases.clone());
+        let (linear_attn_out, moe_gate, ple_value, ple_key) = (
+            self.linear_attn_out,
+            self.moe_gate,
+            self.ple_value,
+            self.ple_key,
+        );
         let hook: Hook = Rc::new(move |prefix, in_dim, out_dim, base| {
             let base = if exact && base.unquant_weight_bias().is_none() {
                 let w = base
@@ -349,12 +390,17 @@ impl Training {
                 let (l, module) = rest.split_once('.')?;
                 let l: usize = l.parse().ok()?;
                 let switch = module.starts_with("mlp.switch_mlp.");
-                let on = spec.covers(l)
+                let in_mask = spec.covers(l);
+                let on = (in_mask
                     && ((spec.attention
                         && module.starts_with("self_attn.")
                         && module.ends_with("_proj"))
+                        || (linear_attn_out && module == "linear_attn.out_proj")
                         || (spec.shared && module.starts_with("mlp.shared_expert."))
-                        || (spec.routed && switch));
+                        || (moe_gate && module == "mlp.gate")
+                        || (spec.routed && switch)))
+                    || (ple_value && module == "ple.value_proj")
+                    || (ple_key && module == "ple.key_proj");
                 on.then(|| (format!("layers.{l}.{module}"), switch))
             });
             match adapted {
@@ -394,6 +440,369 @@ impl Training {
     }
 }
 
+/// Options controlling zero-materialization [`hanzo_quant::CompressedDeltaBundle`] export.
+#[derive(Clone, Debug)]
+pub struct CompressedDeltaExportOptions {
+    /// Target on-disk factor encoding (`FactorEncoding::Bf16` or `FactorEncoding::Int8PerRow`).
+    pub encoding: hanzo_quant::FactorEncoding,
+    /// Optional 64-hex SHA-256 of the parent base checkpoint embedded in safetensors `__metadata__`.
+    pub parent_base_sha256: Option<String>,
+    /// Optional human-readable base model identifier embedded in `__metadata__`.
+    pub base_model: Option<String>,
+    /// When `linear_attn.out_proj` was trained on a GGUF checkpoint (`out_v_grouped == false`),
+    /// supply `(num_k_heads, num_v_heads, head_v_dim)` so exported `V` columns are transposed from
+    /// tiled GGUF order into HuggingFace grouped V-head order expected by `CompressedDeltaBundle`.
+    pub gdn_tiled_v_heads: Option<(usize, usize, usize)>,
+}
+
+impl Default for CompressedDeltaExportOptions {
+    fn default() -> Self {
+        Self {
+            encoding: hanzo_quant::FactorEncoding::Bf16,
+            parent_base_sha256: None,
+            base_model: None,
+            gdn_tiled_v_heads: None,
+        }
+    }
+}
+
+/// Receipt returned by [`export_lora_to_compressed_delta_bundle`].
+#[derive(Clone, Debug)]
+pub struct CompressedDeltaExportReport {
+    pub path: std::path::PathBuf,
+    pub modules_exported: usize,
+    pub skipped_modules: Vec<String>,
+    pub file_bytes: usize,
+    pub encoding: hanzo_quant::FactorEncoding,
+    pub content_sha256: String,
+    pub parent_base_sha256: Option<String>,
+}
+
+/// Symmetric per-row INT8 quantization matching `hanzo_quant::compressed_delta::decode_factor`
+/// (`val ≈ q_i8 * f16_scale`), returning `(raw_i8_as_u8, scales_f16)`.
+pub fn quantize_factor_per_row_i8(
+    vals: &[f32],
+    rows: usize,
+    cols: usize,
+) -> (Vec<u8>, Vec<half::f16>) {
+    let mut q_out = Vec::with_capacity(rows * cols);
+    let mut scales = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let row = &vals[r * cols..(r + 1) * cols];
+        let max_abs = row.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let raw_scale = if max_abs > 0.0 { max_abs / 127.0 } else { 0.0 };
+        let scale_f16 = half::f16::from_f32(raw_scale);
+        let eff_scale = scale_f16.to_f32();
+        scales.push(scale_f16);
+        if eff_scale <= 0.0 {
+            q_out.resize(q_out.len() + cols, 0u8);
+        } else {
+            let inv = 1.0 / eff_scale;
+            for &v in row {
+                let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                q_out.push(q as u8);
+            }
+        }
+    }
+    (q_out, scales)
+}
+
+/// Detached quantization-aware target tensor `Q(t)` in F32 on `t.device()` matching `encoding`,
+/// used by `L_quantization = ||t - stop_grad(Q(t))||^2`.
+pub fn fake_quantize_factor(t: &Tensor, encoding: hanzo_quant::FactorEncoding) -> Result<Tensor> {
+    let det = t.detach().to_dtype(DType::F32)?;
+    match encoding {
+        hanzo_quant::FactorEncoding::Bf16 => det.to_dtype(DType::BF16)?.to_dtype(DType::F32),
+        hanzo_quant::FactorEncoding::Int8PerRow => {
+            let (rows, cols) = det.dims2()?;
+            let dev = det.device().clone();
+            let host = det.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+            let (q, scales) = quantize_factor_per_row_i8(&host, rows, cols);
+            let mut dq = Vec::with_capacity(rows * cols);
+            for r in 0..rows {
+                let sc = scales[r].to_f32();
+                let row = &q[r * cols..(r + 1) * cols];
+                for &b in row {
+                    dq.push(f32::from(b as i8) * sc);
+                }
+            }
+            Tensor::from_vec(dq, (rows, cols), &dev)
+        }
+        hanzo_quant::FactorEncoding::Fp8E4M3PerRow => {
+            det.to_dtype(DType::BF16)?.to_dtype(DType::F32)
+        }
+    }
+}
+
+/// Permutes `V` (`[rank, value_dim]`) columns from GGUF tiled `[v_per_group, num_k_heads, head_v_dim]`
+/// into HuggingFace grouped `[num_k_heads, v_per_group, head_v_dim]` order.
+fn reorder_gdn_tiled_to_grouped(
+    v: &[f32],
+    rank: usize,
+    num_k_heads: usize,
+    num_v_heads: usize,
+    head_v_dim: usize,
+) -> Result<Vec<f32>> {
+    let value_dim = num_v_heads * head_v_dim;
+    if v.len() != rank * value_dim || num_k_heads == 0 || !num_v_heads.is_multiple_of(num_k_heads) {
+        hanzo_ml::bail!(
+            "invalid GDN V-head reorder shape: len={}, rank={rank}, k={num_k_heads}, v={num_v_heads}, d={head_v_dim}",
+            v.len()
+        );
+    }
+    let v_per_group = num_v_heads / num_k_heads;
+    if v_per_group == 1 {
+        return Ok(v.to_vec());
+    }
+    let mut out = vec![0.0f32; v.len()];
+    for r in 0..rank {
+        let src_row = &v[r * value_dim..(r + 1) * value_dim];
+        let dst_row = &mut out[r * value_dim..(r + 1) * value_dim];
+        for kh in 0..num_k_heads {
+            for g in 0..v_per_group {
+                let src_h = g * num_k_heads + kh;
+                let dst_h = kh * v_per_group + g;
+                dst_row[dst_h * head_v_dim..(dst_h + 1) * head_v_dim]
+                    .copy_from_slice(&src_row[src_h * head_v_dim..(src_h + 1) * head_v_dim]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Converts a trained Zen 7 LoRA [`Adapter`] directly into a zero-materialization
+/// [`hanzo_quant::CompressedDeltaBundle`] `.safetensors` file (`U = scale * B` `[N, r]`,
+/// `V = A` `[r, K]`) with `parent_base_sha256` provenance in `__metadata__`.
+///
+/// Supports both `FactorEncoding::Bf16` and `FactorEncoding::Int8PerRow`. Only dense projections
+/// recognized by [`hanzo_quant::CompressedDeltaTarget`] (`self_attn.*_proj`,
+/// `linear_attn.out_proj`, `mlp.shared_expert.*`, `mlp.gate`) are exported; any routed-expert or
+/// PLE modules are listed in [`CompressedDeltaExportReport::skipped_modules`].
+pub fn export_lora_to_compressed_delta_bundle(
+    adapter: &Adapter,
+    out_path: &Path,
+    opts: &CompressedDeltaExportOptions,
+) -> Result<CompressedDeltaExportReport> {
+    use ::safetensors::tensor::{Dtype as StDtype, TensorView};
+    use half::bf16;
+    use sha2::{Digest, Sha256};
+
+    if matches!(opts.encoding, hanzo_quant::FactorEncoding::Fp8E4M3PerRow) {
+        hanzo_ml::bail!(
+            "export_lora_to_compressed_delta_bundle supports Bf16 and Int8PerRow encodings"
+        );
+    }
+
+    let scale = adapter.spec.scale() as f32;
+    let mut owned: Vec<(String, StDtype, Vec<usize>, Vec<u8>)> = Vec::new();
+    let mut exported = 0usize;
+    let mut skipped = Vec::new();
+
+    for (key, factors) in &adapter.modules {
+        if factors.experts().is_some() {
+            skipped.push(key.clone());
+            continue;
+        }
+        let Some((_layer_idx, target)) = hanzo_quant::CompressedDeltaTarget::parse_module_name(key)
+        else {
+            skipped.push(key.clone());
+            continue;
+        };
+
+        let a_t = factors.a.as_tensor().to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+        let b_t = factors.b.as_tensor().to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+        let (rank_a, k_in) = a_t.dims2()?;
+        let (n_out, rank_b) = b_t.dims2()?;
+        if rank_a != rank_b || rank_a == 0 {
+            hanzo_ml::bail!(
+                "export_lora_to_compressed_delta_bundle: rank mismatch in {key}: A=({rank_a},{k_in}), B=({n_out},{rank_b})"
+            );
+        }
+
+        // Exact zero-materialization algebraic identity:
+        // LoRA delta(x) = scale * (x @ A^T) @ B^T = (x @ V^T) @ U^T where U = scale * B, V = A.
+        let u_vals: Vec<f32> = b_t
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .into_iter()
+            .map(|v| v * scale)
+            .collect();
+        let mut v_vals: Vec<f32> = a_t.flatten_all()?.to_vec1::<f32>()?;
+        if target == hanzo_quant::CompressedDeltaTarget::LinearAttnOut {
+            if let Some((nk, nv, hd)) = opts.gdn_tiled_v_heads {
+                v_vals = reorder_gdn_tiled_to_grouped(&v_vals, rank_a, nk, nv, hd)?;
+            }
+        }
+
+        let mod_prefix = format!("model.{key}.delta");
+        match opts.encoding {
+            hanzo_quant::FactorEncoding::Bf16 => {
+                let to_bf16 = |src: &[f32]| -> Vec<u8> {
+                    let mut bytes = Vec::with_capacity(src.len() * 2);
+                    for &x in src {
+                        bytes.extend_from_slice(&bf16::from_f32(x).to_le_bytes());
+                    }
+                    bytes
+                };
+                owned.push((
+                    format!("{mod_prefix}.u.data"),
+                    StDtype::BF16,
+                    vec![n_out, rank_a],
+                    to_bf16(&u_vals),
+                ));
+                owned.push((
+                    format!("{mod_prefix}.v.data"),
+                    StDtype::BF16,
+                    vec![rank_a, k_in],
+                    to_bf16(&v_vals),
+                ));
+            }
+            hanzo_quant::FactorEncoding::Int8PerRow => {
+                let to_f16_bytes = |src: &[half::f16]| -> Vec<u8> {
+                    let mut bytes = Vec::with_capacity(src.len() * 2);
+                    for &s in src {
+                        bytes.extend_from_slice(&s.to_le_bytes());
+                    }
+                    bytes
+                };
+                let (u_q, u_sc) = quantize_factor_per_row_i8(&u_vals, n_out, rank_a);
+                let (v_q, v_sc) = quantize_factor_per_row_i8(&v_vals, rank_a, k_in);
+                owned.push((
+                    format!("{mod_prefix}.u.q"),
+                    StDtype::I8,
+                    vec![n_out, rank_a],
+                    u_q,
+                ));
+                owned.push((
+                    format!("{mod_prefix}.u.scale"),
+                    StDtype::F16,
+                    vec![n_out],
+                    to_f16_bytes(&u_sc),
+                ));
+                owned.push((
+                    format!("{mod_prefix}.v.q"),
+                    StDtype::I8,
+                    vec![rank_a, k_in],
+                    v_q,
+                ));
+                owned.push((
+                    format!("{mod_prefix}.v.scale"),
+                    StDtype::F16,
+                    vec![rank_a],
+                    to_f16_bytes(&v_sc),
+                ));
+            }
+            hanzo_quant::FactorEncoding::Fp8E4M3PerRow => unreachable!(),
+        }
+        exported += 1;
+    }
+
+    if exported == 0 {
+        hanzo_ml::bail!(
+            "export_lora_to_compressed_delta_bundle: adapter has no dense CompressedDeltaTarget modules (skipped: {:?})",
+            skipped
+        );
+    }
+
+    let mut metadata: HashMap<String, String> = HashMap::new();
+    metadata.insert("format".into(), "hanzo-compressed-delta-v1".into());
+    metadata.insert(
+        "encoding".into(),
+        match opts.encoding {
+            hanzo_quant::FactorEncoding::Bf16 => "bf16".into(),
+            hanzo_quant::FactorEncoding::Int8PerRow => "int8_per_row".into(),
+            hanzo_quant::FactorEncoding::Fp8E4M3PerRow => "fp8_e4m3_per_row".into(),
+        },
+    );
+    metadata.insert("rank".into(), adapter.spec.rank.to_string());
+    metadata.insert("alpha".into(), format!("{}", adapter.spec.alpha));
+    metadata.insert("scale".into(), format!("{}", adapter.spec.scale()));
+    metadata.insert(
+        "adapted_layer_range".into(),
+        format!(
+            "L{}..L{}",
+            adapter.spec.layers.start(),
+            adapter.spec.layers.end()
+        ),
+    );
+    if let Some(ref sha) = opts.parent_base_sha256 {
+        metadata.insert("parent_base_sha256".into(), sha.clone());
+    }
+    if let Some(ref bm) = opts.base_model {
+        metadata.insert("base_model".into(), bm.clone());
+    }
+
+    let views: Vec<(&str, TensorView<'_>)> = owned
+        .iter()
+        .map(|(k, dt, sh, data)| {
+            Ok((
+                k.as_str(),
+                TensorView::new(*dt, sh.clone(), data).map_err(hanzo_ml::Error::msg)?,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    let bytes = ::safetensors::serialize(views, Some(metadata)).map_err(hanzo_ml::Error::msg)?;
+
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(hanzo_ml::Error::msg)?;
+    }
+    std::fs::write(out_path, &bytes).map_err(hanzo_ml::Error::msg)?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let content_sha256 = hex::encode(hasher.finalize());
+
+    Ok(CompressedDeltaExportReport {
+        path: out_path.to_path_buf(),
+        modules_exported: exported,
+        skipped_modules: skipped,
+        file_bytes: bytes.len(),
+        encoding: opts.encoding,
+        content_sha256,
+        parent_base_sha256: opts.parent_base_sha256.clone(),
+    })
+}
+
+/// Converts any trained Layer-1 `ple.value_proj` LoRA factors in `adapter` into a
+/// [`crate::memory::LowRankWeightDelta`] (`u: [d_out, r]`, `v: [d_in, r]`) mountable onto a
+/// [`crate::memory::MemoryBank`] (`.hmem`).
+pub fn export_ple_value_lora_to_low_rank_delta(
+    adapter: &Adapter,
+) -> Result<Option<crate::memory::LowRankWeightDelta>> {
+    let Some((_, factors)) = adapter
+        .modules
+        .iter()
+        .find(|(k, _)| k.ends_with(".ple.value_proj"))
+    else {
+        return Ok(None);
+    };
+    let scale = adapter.spec.scale() as f32;
+    let a = factors.a.as_tensor().to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+    let b = factors.b.as_tensor().to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+    let (rank, embed_dim) = a.dims2()?;
+    let (hidden, rank_b) = b.dims2()?;
+    if rank != rank_b || rank == 0 {
+        hanzo_ml::bail!("ple.value_proj rank mismatch: A=({rank},{embed_dim}), B=({hidden},{rank_b})");
+    }
+    let u: Vec<f32> = b
+        .flatten_all()?
+        .to_vec1::<f32>()?
+        .into_iter()
+        .map(|x| x * scale)
+        .collect();
+    // LowRankWeightDelta expects V row-major [d_in, rank] (= A^T).
+    let v = a.t()?.contiguous()?.flatten_all()?.to_vec1::<f32>()?;
+    let lr = crate::memory::LowRankWeightDelta {
+        d_out: hidden,
+        d_in: embed_dim,
+        rank,
+        u,
+        v,
+    };
+    lr.validate()?;
+    Ok(Some(lr))
+}
+
 /// Trained modules keyed `layers.{L}.{module}`, e.g. `layers.24.mlp.switch_mlp.down_proj`.
 #[derive(Debug, Clone)]
 pub struct Adapter {
@@ -411,6 +820,16 @@ impl Adapter {
 
     pub fn trainable_params(&self) -> usize {
         self.params().iter().map(|v| v.elem_count()).sum()
+    }
+
+    /// Exports dense modules of this adapter directly into a zero-materialization
+    /// [`hanzo_quant::CompressedDeltaBundle`] safetensors file.
+    pub fn export_compressed_delta_bundle(
+        &self,
+        out_path: &Path,
+        opts: &CompressedDeltaExportOptions,
+    ) -> Result<CompressedDeltaExportReport> {
+        export_lora_to_compressed_delta_bundle(self, out_path, opts)
     }
 
     /// Writes BF16 `adapters.safetensors` and an mlx_lm-shaped `adapter_config.json`.

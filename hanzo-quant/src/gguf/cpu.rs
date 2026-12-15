@@ -55,7 +55,16 @@ pub fn cpu_indexed_moe_forward(qmatmul: &QMatMul, x: &Tensor, ids: &Tensor) -> R
         // round-trip that tanks ROCm decode and makes HIP-graph capture illegal). On ROCm the 3D bank
         // is a `QTensor` (from_arc keeps a wired 3D bank quantized rather than as `RocmQuant`), so this
         // is the arm the FFN hits. CPU has no resident-buffer win, so it stays on dequantize-then-gather.
-        QMatMul::QTensor(qtensor) if qtensor.device().is_metal() || qtensor.device().is_rocm() => {
+        QMatMul::QTensor(qtensor)
+            if qtensor.device().is_metal()
+                || qtensor.device().is_rocm()
+                || !matches!(
+                    qtensor.dtype(),
+                    hanzo_ml::quantized::GgmlDType::F32
+                        | hanzo_ml::quantized::GgmlDType::F16
+                        | hanzo_ml::quantized::GgmlDType::BF16
+                ) =>
+        {
             qmatmul.indexed_moe_forward(x, ids)
         }
         QMatMul::QTensor(qtensor) => qtensor_indexed_moe_forward(qtensor, x, ids),

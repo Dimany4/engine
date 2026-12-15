@@ -79,8 +79,10 @@ impl Norm {
     }
 
     pub(crate) fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        if let Some(out) = hanzo_ml::zen6::try_hyper_rms_norm(x, &self.weight, self.eps)? {
-            return Ok(out);
+        if !x.track_op() {
+            if let Some(out) = hanzo_ml::zen6::try_hyper_rms_norm(x, &self.weight, self.eps)? {
+                return Ok(out);
+            }
         }
         let x32 = x.to_dtype(DType::F32)?.contiguous()?;
         hanzo_nn::ops::rms_norm(&x32, &self.unit, self.eps)?
@@ -105,10 +107,25 @@ impl Mixer {
         eps: f32,
         dev: &Device,
     ) -> Result<Self> {
+        let training = hanzo_quant::projection::training();
+        let wrap = |suffix: &str, q: hanzo_ml::quantized::QTensor| -> Result<Arc<dyn QuantMethod>> {
+            let (out_dim, in_dim) = q.shape().dims2()?;
+            let qmm = gguf_qmm(q)?;
+            if training {
+                Ok(hanzo_quant::projection::wrap(
+                    &format!("{prefix}.{suffix}"),
+                    in_dim,
+                    out_dim,
+                    qmm,
+                ))
+            } else {
+                Ok(qmm)
+            }
+        };
         Ok(Self {
             norm: Norm::from_gguf(ct, &format!("{prefix}_norm.weight"), n, eps, dev)?,
-            down: gguf_qmm(ct.tensor(&format!("{prefix}_down.weight"), dev)?)?,
-            up: gguf_qmm(ct.tensor(&format!("{prefix}_up.weight"), dev)?)?,
+            down: wrap("down", ct.tensor(&format!("{prefix}_down.weight"), dev)?)?,
+            up: wrap("up", ct.tensor(&format!("{prefix}_up.weight"), dev)?)?,
         })
     }
 
@@ -279,12 +296,27 @@ impl Branch {
         eps: f32,
         dev: &Device,
     ) -> Result<Self> {
+        let training = hanzo_quant::projection::training();
+        let wrap = |suffix: &str, q: hanzo_ml::quantized::QTensor| -> Result<Arc<dyn QuantMethod>> {
+            let (out_dim, in_dim) = q.shape().dims2()?;
+            let qmm = gguf_qmm(q)?;
+            if training {
+                Ok(hanzo_quant::projection::wrap(
+                    &format!("{prefix}.{suffix}"),
+                    in_dim,
+                    out_dim,
+                    qmm,
+                ))
+            } else {
+                Ok(qmm)
+            }
+        };
         let merged = format!("{prefix}_down_inject.weight");
         if ct.has_tensor(&merged) {
             let mixer = Mixer {
                 norm: Norm::from_gguf(ct, &format!("{prefix}_norm.weight"), n, eps, dev)?,
-                down: gguf_qmm(ct.tensor(&merged, dev)?)?,
-                up: gguf_qmm(ct.tensor(&format!("{prefix}_up.weight"), dev)?)?,
+                down: wrap("down_inject", ct.tensor(&merged, dev)?)?,
+                up: wrap("up", ct.tensor(&format!("{prefix}_up.weight"), dev)?)?,
             };
             Ok(Self {
                 mixer,
@@ -293,7 +325,8 @@ impl Branch {
         } else {
             Ok(Self {
                 mixer: Mixer::from_gguf(ct, prefix, n, eps, dev)?,
-                inject: Some(gguf_qmm(
+                inject: Some(wrap(
+                    "inject",
                     ct.tensor(&format!("{prefix}_inject.weight"), dev)?,
                 )?),
             })
@@ -328,22 +361,29 @@ impl Branch {
                     "merged down_inject width {total} smaller than stream count {n}"
                 ))
             })?;
-            if let Some((r_act, inj_gate)) = hanzo_ml::zen6::try_hyper_split_silu_inj(&di, rank, n)?
-            {
-                let g = self.mixer.up.forward(&r_act)?.reshape((b, s, n, h))?;
-                let u = mean(&xn, &g)?;
-                let y = f(&u)?;
-                if let Some(out) = hanzo_ml::zen6::try_hyper_combine_gated(x, &y, &inj_gate)? {
-                    return Ok(out);
+            if !di.track_op() {
+                if let Some((r_act, inj_gate)) =
+                    hanzo_ml::zen6::try_hyper_split_silu_inj(&di, rank, n)?
+                {
+                    let g = self.mixer.up.forward(&r_act)?.reshape((b, s, n, h))?;
+                    let u = mean(&xn, &g)?;
+                    let y = f(&u)?;
+                    if !x.track_op() && !y.track_op() && !inj_gate.track_op() {
+                        if let Some(out) =
+                            hanzo_ml::zen6::try_hyper_combine_gated(x, &y, &inj_gate)?
+                        {
+                            return Ok(out);
+                        }
+                    }
+                    let y_e = y
+                        .to_dtype(DType::F32)?
+                        .unsqueeze(2)?
+                        .broadcast_mul(&inj_gate.to_dtype(DType::F32)?.unsqueeze(3)?)?;
+                    return x
+                        .to_dtype(DType::F32)?
+                        .broadcast_add(&y_e)?
+                        .to_dtype(x.dtype());
                 }
-                let y_e = y
-                    .to_dtype(DType::F32)?
-                    .unsqueeze(2)?
-                    .broadcast_mul(&inj_gate.to_dtype(DType::F32)?.unsqueeze(3)?)?;
-                return x
-                    .to_dtype(DType::F32)?
-                    .broadcast_add(&y_e)?
-                    .to_dtype(x.dtype());
             }
             let r = di.narrow(2, 0, rank)?;
             let inj = di.narrow(2, rank, n)?;
@@ -371,8 +411,10 @@ pub(crate) fn expand(e: &Tensor, n: usize) -> Result<Tensor> {
 
 /// `silu(r / n)` in f32, rounded once.
 fn silu(r: &Tensor, n: usize) -> Result<Tensor> {
-    if let Some(out) = hanzo_ml::zen6::try_hyper_silu_div(r, n)? {
-        return Ok(out);
+    if !r.track_op() {
+        if let Some(out) = hanzo_ml::zen6::try_hyper_silu_div(r, n)? {
+            return Ok(out);
+        }
     }
     (r.to_dtype(DType::F32)? / n as f64)?
         .silu()?
@@ -381,8 +423,10 @@ fn silu(r: &Tensor, n: usize) -> Result<Tensor> {
 
 /// `(1/n) Σ_s σ(g_s) ⊙ xn_s` over `[b, s, n, h]`, accumulated in f32 and rounded once.
 fn mean(xn: &Tensor, g: &Tensor) -> Result<Tensor> {
-    if let Some(out) = hanzo_ml::zen6::try_hyper_mean(xn, g)? {
-        return Ok(out);
+    if !xn.track_op() && !g.track_op() {
+        if let Some(out) = hanzo_ml::zen6::try_hyper_mean(xn, g)? {
+            return Ok(out);
+        }
     }
     let n = xn.dim(2)?;
     let gated = (sigmoid(&g.to_dtype(DType::F32)?)? * xn.to_dtype(DType::F32)?)?;
@@ -392,8 +436,10 @@ fn mean(xn: &Tensor, g: &Tensor) -> Result<Tensor> {
 /// `x_s + 2σ(inj_s / n) · y` for `x` `[b, s, n, h]`, `y` `[b, s, h]` and `inj` `[b, s, n]`, in
 /// f32 and rounded once.
 pub(crate) fn combine(x: &Tensor, y: &Tensor, inj: &Tensor) -> Result<Tensor> {
-    if let Some(out) = hanzo_ml::zen6::try_hyper_combine(x, y, inj)? {
-        return Ok(out);
+    if !x.track_op() && !y.track_op() && !inj.track_op() {
+        if let Some(out) = hanzo_ml::zen6::try_hyper_combine(x, y, inj)? {
+            return Ok(out);
+        }
     }
     let n = x.dim(2)?;
     let gate = (sigmoid(&(inj.to_dtype(DType::F32)? / n as f64)?)? * 2.0)?;

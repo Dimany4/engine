@@ -112,7 +112,7 @@ pub use models::llama_train::load_llama_base_for_training;
 pub use models::ngram::ModeServingSession;
 pub use models::quantized_zen6::ModelWeights as Zen6ModelWeights;
 pub use models::replay_gdn;
-pub use models::{zen5, zen7, zen_family};
+pub use models::{zen5, zen7, zen7_lora, zen7_merge, zen7_train, zen_family};
 
 /// Load a Zen 7 GGUF model (optionally split across main + PLE GGUF files) with an
 /// eager single-slot hybrid cache for offline Stage-1/Stage-2 programmable memory compilation.
@@ -142,6 +142,66 @@ pub fn load_zen6_gguf_for_compile(
     )?;
     model.reset_single_slot_cache()?;
     Ok(model)
+}
+
+/// Load a Zen 7 Safetensors / NVFP4 checkpoint directory with an eager single-slot hybrid cache
+/// for first-order LoRA / semantic memory compilation, returning `(model, num_experts)`.
+pub fn load_zen7_safetensors_for_compile(
+    model_dir: &std::path::Path,
+    device: &hanzo_ml::Device,
+    dtype: hanzo_ml::DType,
+) -> hanzo_ml::Result<(Zen6ModelWeights, usize)> {
+    let cfg_path = model_dir.join("config.json");
+    let cfg_raw = std::fs::read_to_string(&cfg_path).map_err(hanzo_ml::Error::msg)?;
+    let cfg: models::zen6::Config =
+        serde_json::from_str(&cfg_raw).map_err(hanzo_ml::Error::msg)?;
+    let num_experts = cfg.text().num_experts;
+    let mut shards: Vec<std::path::PathBuf> = std::fs::read_dir(model_dir)
+        .map_err(hanzo_ml::Error::msg)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension().and_then(|s| s.to_str()) == Some("safetensors")
+                && !p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| {
+                        n.contains(".bak")
+                            || n == "adapters.safetensors"
+                            || n == "zen7_loop_weights.safetensors"
+                    })
+        })
+        .collect();
+    shards.sort();
+    if shards.is_empty() {
+        hanzo_ml::bail!(
+            "no model *.safetensors shards found in {}",
+            model_dir.display()
+        );
+    }
+    let vb = unsafe {
+        hanzo_quant::ShardedSafeTensors::sharded(
+            &shards,
+            dtype,
+            device,
+            None,
+            std::sync::Arc::new(|_| true),
+        )?
+    };
+    let mapper: Box<dyn crate::device_map::DeviceMapper + Send + Sync> =
+        Box::new(crate::device_map::DummyDeviceMapper {
+            nm_device: device.clone(),
+        });
+    let model = Zen6ModelWeights::new(
+        &cfg,
+        vb,
+        &shards,
+        mapper,
+        crate::paged_attention::AttentionImplementation::Eager,
+        dtype,
+    )?;
+    model.reset_single_slot_cache()?;
+    Ok((model, num_experts))
 }
 mod paged_attention;
 mod perf_flags;

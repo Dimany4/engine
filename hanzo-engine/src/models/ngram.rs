@@ -904,9 +904,24 @@ impl Ngram {
         }
         let overlay = load_env_memory_overlay(head_width, &hash);
         let mut get = |name: &str| ct.tensor(&format!("blk.{layer}.ple_{name}.weight"), dev);
+        let training = hanzo_quant::projection::training();
+        let wrap = |name: &str, q: QTensor| -> Result<Arc<dyn QuantMethod>> {
+            let (out_dim, in_dim) = q.shape().dims2()?;
+            let qmm = gguf_qmm(q)?;
+            if training {
+                Ok(hanzo_quant::projection::wrap(
+                    &format!("layers.{layer}.ple.{name}"),
+                    in_dim,
+                    out_dim,
+                    qmm,
+                ))
+            } else {
+                Ok(qmm)
+            }
+        };
         Ok(Self {
-            key: gguf_qmm(get("key")?)?,
-            value: gguf_qmm(get("value")?)?,
+            key: wrap("key_proj", get("key")?)?,
+            value: wrap("value_proj", get("value")?)?,
             norm_query: get("norm_query")?.dequantize(dev)?,
             norm_key: get("norm_key")?.dequantize(dev)?,
             norm_conv: get("norm_conv")?.dequantize(dev)?,
@@ -1325,6 +1340,27 @@ impl Ngram {
         self.forward_inner(x, e, cache, probe, None)
     }
 
+    /// Differentiable per-token mean PLE gate `[b, s]` in F32 (averaged across residual streams),
+    /// matching the exact gate formula in [`Self::forward_inner`] for discriminative routing loss.
+    pub(crate) fn differentiable_gate(&self, x: &Tensor, e: &Tensor) -> Result<Tensor> {
+        let (b, s, n, h) = x.dims4()?;
+        let dtype = x.dtype();
+        let e = e.to_dtype(dtype)?;
+        let key = self
+            .key
+            .forward(&e)?
+            .to_dtype(DType::F32)?
+            .reshape((b, s, n, h))?;
+        let kn = norm_f32(&key, &self.norm_key, self.eps)?;
+        let qn = norm_f32(&x.to_dtype(DType::F32)?, &self.norm_query, self.eps)?;
+        let scale = (1.0 / (h as f64).sqrt()) as f32;
+        let score = (kn * qn)?
+            .sum_keepdim(D::Minus1)?
+            .affine(f64::from(scale), 0.0)?;
+        let gate = sigmoid(&(score.sign()? * score.abs()?.maximum(1e-6)?.sqrt()?)?)?;
+        gate.squeeze(D::Minus1)?.mean(D::Minus1)
+    }
+
     fn forward_inner(
         &self,
         x: &Tensor,
@@ -1369,7 +1405,10 @@ impl Ngram {
         } else {
             None
         };
-        if no_probe && !x.device().is_cpu() {
+        let tracks_grad = x.track_op()
+            || e.track_op()
+            || value_overlay_delta.as_ref().is_some_and(Tensor::track_op);
+        if no_probe && !tracks_grad && !x.device().is_cpu() {
             let key_q = self
                 .key
                 .forward(&e)?
