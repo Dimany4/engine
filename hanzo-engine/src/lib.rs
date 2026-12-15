@@ -115,6 +115,12 @@ pub use models::llama_train::load_llama_base_for_training;
 pub use models::ngram::ModeServingSession;
 pub use models::quantized_zen6::ModelWeights as Zen6ModelWeights;
 pub use models::replay_gdn;
+pub use models::zen7_loop::{
+    is_verbal_self_confidence_metric, AdaptiveRecurrencePolicy, EscalationBudget,
+    EscalationDecision, EscalationOutcome, EscalationRunResult, EscalationTelemetryRecord,
+    MeasurableEscalationSignal, DEFAULT_ADAPTIVE_PASSES, ENV_ZEN7_ADAPTIVE_L2,
+    ENV_ZEN7_ADAPTIVE_L3_EXPERIMENTAL, MAX_ADAPTIVE_EXPERIMENTAL_PASSES,
+};
 pub use models::{zen5, zen7, zen_family};
 
 /// Load a Zen 7 GGUF model (optionally split across main + PLE GGUF files) with an

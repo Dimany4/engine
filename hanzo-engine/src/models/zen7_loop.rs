@@ -499,6 +499,598 @@ impl Zen7Loop {
     pub(crate) fn span(&self) -> (usize, usize) {
         (self.cfg.core_start, self.cfg.core_end)
     }
+
+    /// Number of decoder layers inside the looped core span (`core_end - core_start`).
+    pub(crate) fn span_layers(&self) -> usize {
+        self.cfg.core_end.saturating_sub(self.cfg.core_start)
+    }
+
+    /// Estimate additional decoder layer-tokens required to escalate from `from_passes` to
+    /// `to_passes` across `tokens` tokens.
+    pub(crate) fn estimate_extra_layer_tokens(
+        &self,
+        tokens: usize,
+        from_passes: usize,
+        to_passes: usize,
+    ) -> u64 {
+        let extra_passes = to_passes.saturating_sub(from_passes) as u64;
+        extra_passes
+            .saturating_mul(self.span_layers() as u64)
+            .saturating_mul(tokens as u64)
+    }
+
+    /// Evaluate an adaptive recurrence escalation request against this loaded Zen 7 loop
+    /// checkpoint, automatically enforcing the checkpoint's `trained_passes()` ceiling and
+    /// span layer-token estimate.
+    pub(crate) fn plan_adaptive_escalation(
+        &self,
+        policy: &AdaptiveRecurrencePolicy,
+        from_passes: usize,
+        requested_to_passes: usize,
+        signal: &MeasurableEscalationSignal,
+        tokens: usize,
+        estimated_extra_latency_ms: Option<f64>,
+    ) -> EscalationDecision {
+        let est_layer_tokens =
+            self.estimate_extra_layer_tokens(tokens, from_passes, requested_to_passes);
+        policy.plan_escalation(
+            from_passes,
+            requested_to_passes,
+            signal,
+            self.trained_passes(),
+            est_layer_tokens,
+            estimated_extra_latency_ms,
+        )
+    }
+}
+
+// =============================================================================
+// Conservative Selective Adaptive Recurrence (Zen 7)
+//
+// Strictly separate from:
+// 1. Convergence-based early stopping (`Passes::Auto` / `auto_halt_threshold` in
+//    `crate::recurrence`), which runs a multi-pass forward and halts early when
+//    hidden-state `delta_rms` converges. Selective adaptive recurrence instead
+//    ALWAYS starts at `L = 1` (`Passes::Count(1)`), detects a measurable operational
+//    signal, allocates `L = 2` (or experimental `L = 3 <= trained_passes`) within
+//    an explicit `EscalationBudget`, decides whether to retain the escalated result
+//    or fall back to `L = 1`, and records a complete `EscalationTelemetryRecord`
+//    (why, extra work, answer changed, measurable check improved, fallback).
+// 2. Memory compilation tier escalation (`crate::memory::tier_policy`).
+// =============================================================================
+
+/// Conservative baseline pass count for all normal Zen 7 inference (`L = 1`).
+pub const DEFAULT_ADAPTIVE_PASSES: usize = 1;
+
+/// Maximum pass count permitted under experimental adaptive escalation (`L = 3`).
+/// Always further capped at the checkpoint's `trained_passes`.
+pub const MAX_ADAPTIVE_EXPERIMENTAL_PASSES: usize = 3;
+
+/// Environment opt-in gate enabling selective `L = 2` escalation on measurable operational
+/// signals (defaults to `false`).
+pub const ENV_ZEN7_ADAPTIVE_L2: &str = "ENGINE_ZEN7_ADAPTIVE_L2";
+
+/// Environment opt-in gate enabling experimental `L = 3` escalation (defaults to `false`;
+/// still capped at `<= trained_passes`).
+pub const ENV_ZEN7_ADAPTIVE_L3_EXPERIMENTAL: &str = "ENGINE_ZEN7_ADAPTIVE_L3_EXPERIMENTAL";
+
+fn env_flag_enabled(var: &str) -> bool {
+    std::env::var(var)
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Returns `true` if `metric_name` refers to uncalibrated verbal / self-reported model
+/// confidence, which is NEVER permitted to trigger adaptive recurrence escalation.
+pub fn is_verbal_self_confidence_metric(metric_name: &str) -> bool {
+    let lower = metric_name.trim().to_ascii_lowercase();
+    const FORBIDDEN: [&str; 10] = [
+        "verbal",
+        "self_confidence",
+        "self-confidence",
+        "self_report",
+        "self-report",
+        "stated_confidence",
+        "stated-confidence",
+        "subjective",
+        "prose_confidence",
+        "llm_confidence",
+    ];
+    FORBIDDEN.iter().any(|tok| lower.contains(tok))
+}
+
+/// Measurable operational trigger that may justify gated selective adaptive recurrence.
+///
+/// Verbal model self-confidence strings are explicitly excluded and rejected.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum MeasurableEscalationSignal {
+    /// Strict JSON, grammar, or tool-call schema validation failure.
+    FailedSchemaValidation { detail: String },
+    /// Executable verification failure (unit test, compiler, arithmetic/symbolic verifier).
+    FailedExecutableCheck { detail: String },
+    /// Conflicting retrieved evidence sources that remain unresolved at baseline `L = 1`.
+    UnresolvedEvidenceConflict { detail: String },
+    /// Separately calibrated numerical uncertainty metric (e.g. calibrated logit margin or
+    /// calibrated token entropy) where `value >= threshold` indicates an active trigger.
+    /// Uncalibrated verbal self-confidence metrics are explicitly rejected.
+    CalibratedUncertainty {
+        metric_name: String,
+        value: f64,
+        threshold: f64,
+    },
+}
+
+impl MeasurableEscalationSignal {
+    /// Canonical signal category name for logs and telemetry.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::FailedSchemaValidation { .. } => "failed_schema_validation",
+            Self::FailedExecutableCheck { .. } => "failed_executable_check",
+            Self::UnresolvedEvidenceConflict { .. } => "unresolved_evidence_conflict",
+            Self::CalibratedUncertainty { .. } => "calibrated_uncertainty",
+        }
+    }
+
+    /// Validate that this signal is well-formed and operationally measurable (rejecting empty
+    /// details, non-finite values, and any verbal self-confidence metric).
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        match self {
+            Self::FailedSchemaValidation { detail }
+            | Self::FailedExecutableCheck { detail }
+            | Self::UnresolvedEvidenceConflict { detail } => {
+                if detail.trim().is_empty() {
+                    return Err(format!(
+                        "measurable signal `{}` requires a non-empty operational detail",
+                        self.kind_name()
+                    ));
+                }
+                Ok(())
+            }
+            Self::CalibratedUncertainty {
+                metric_name,
+                value,
+                threshold,
+            } => {
+                if metric_name.trim().is_empty() {
+                    return Err(
+                        "CalibratedUncertainty requires a non-empty calibrated metric_name"
+                            .to_string(),
+                    );
+                }
+                if is_verbal_self_confidence_metric(metric_name) {
+                    return Err(format!(
+                        "rejected verbal self-confidence signal `{metric_name}`: adaptive recurrence requires a separately calibrated operational metric"
+                    ));
+                }
+                if !value.is_finite() || !threshold.is_finite() {
+                    return Err(format!(
+                        "CalibratedUncertainty `{metric_name}` has non-finite value/threshold ({value}, {threshold})"
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns `true` if this signal currently meets its operational trigger condition.
+    pub fn is_triggered(&self) -> bool {
+        if self.validate().is_err() {
+            return false;
+        }
+        match self {
+            Self::FailedSchemaValidation { .. }
+            | Self::FailedExecutableCheck { .. }
+            | Self::UnresolvedEvidenceConflict { .. } => true,
+            Self::CalibratedUncertainty {
+                value, threshold, ..
+            } => value >= threshold,
+        }
+    }
+}
+
+/// Hard compute and latency ceiling governing selective adaptive recurrence beyond `L = 1`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EscalationBudget {
+    /// Maximum extra decoder layer-tokens (`extra_passes * span_layers * tokens`) permitted.
+    pub max_extra_layer_tokens: u64,
+    /// Maximum extra wall-clock latency in milliseconds permitted.
+    pub max_extra_latency_ms: f64,
+}
+
+impl Default for EscalationBudget {
+    fn default() -> Self {
+        Self {
+            max_extra_layer_tokens: 262_144,
+            max_extra_latency_ms: 250.0,
+        }
+    }
+}
+
+impl EscalationBudget {
+    /// Validate that budget limits are finite and non-negative.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if !self.max_extra_latency_ms.is_finite() || self.max_extra_latency_ms < 0.0 {
+            return Err(format!(
+                "invalid max_extra_latency_ms: {}",
+                self.max_extra_latency_ms
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn within_layer_token_budget(&self, extra_layer_tokens: u64) -> bool {
+        extra_layer_tokens <= self.max_extra_layer_tokens
+    }
+
+    #[inline]
+    pub fn within_latency_budget(&self, extra_wall_ms: f64) -> bool {
+        extra_wall_ms.is_finite()
+            && extra_wall_ms >= 0.0
+            && extra_wall_ms <= self.max_extra_latency_ms
+    }
+
+    #[inline]
+    pub fn within_budget(&self, extra_layer_tokens: u64, extra_wall_ms: f64) -> bool {
+        self.within_layer_token_budget(extra_layer_tokens)
+            && self.within_latency_budget(extra_wall_ms)
+    }
+}
+
+/// Conservative selective adaptive recurrence policy for Zen 7.
+///
+/// Defaults:
+/// - `L = 1` for all normal inference (independent of prompt length).
+/// - `allow_l2_escalation = false` (opt-in gated escalation on measurable triggers only).
+/// - `allow_l3_experimental = false` (experimental only; always capped at `<= trained_passes`).
+/// - `fallback_to_l1_if_no_improvement = true` (cleanly restores the `L = 1` answer whenever
+///   an escalated pass fails to improve the measurable check or exceeds [`EscalationBudget`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AdaptiveRecurrencePolicy {
+    pub budget: EscalationBudget,
+    /// Gate enabling `L = 2` selective escalation on measurable operational signals.
+    pub allow_l2_escalation: bool,
+    /// Experimental opt-in gate enabling `L = 3` escalation (capped at `<= trained_passes`).
+    pub allow_l3_experimental: bool,
+    /// Fall back cleanly to the `L = 1` baseline answer when an escalated pass fails to
+    /// improve the measurable check or blows the budget.
+    pub fallback_to_l1_if_no_improvement: bool,
+}
+
+impl Default for AdaptiveRecurrencePolicy {
+    fn default() -> Self {
+        Self {
+            budget: EscalationBudget::default(),
+            allow_l2_escalation: false,
+            allow_l3_experimental: false,
+            fallback_to_l1_if_no_improvement: true,
+        }
+    }
+}
+
+/// Pre-flight escalation planning decision returned by [`AdaptiveRecurrencePolicy::plan_escalation`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EscalationDecision {
+    /// Escalation approved within gates, `trained_passes`, and [`EscalationBudget`].
+    Escalate {
+        from_passes: usize,
+        to_passes: usize,
+        reason: String,
+    },
+    /// Escalation blocked; remain at `passes` (`L = 1` baseline).
+    StayAtBaseline { passes: usize, reason: String },
+}
+
+/// Telemetry record emitted for every selective adaptive recurrence escalation attempt.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EscalationTelemetryRecord {
+    pub request_id: String,
+    pub trigger: MeasurableEscalationSignal,
+    pub from_passes: usize,
+    pub to_passes: usize,
+    pub extra_layer_tokens_used: u64,
+    pub extra_wall_ms: f64,
+    pub answer_changed: bool,
+    pub improved_scored_check: Option<bool>,
+    pub fell_back_to_baseline: bool,
+    pub decision_reason: String,
+}
+
+/// Output returned by the caller-provided escalated pass execution closure.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EscalationRunResult<T> {
+    pub candidate_answer: T,
+    pub extra_layer_tokens_used: u64,
+    pub extra_wall_ms: f64,
+    pub improved_scored_check: Option<bool>,
+}
+
+/// Final resolved answer and telemetry produced by [`AdaptiveRecurrencePolicy`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct EscalationOutcome<T> {
+    pub selected_answer: T,
+    pub selected_passes: usize,
+    pub telemetry: EscalationTelemetryRecord,
+}
+
+impl AdaptiveRecurrencePolicy {
+    /// Build a policy from process environment opt-in flags (`ENGINE_ZEN7_ADAPTIVE_L2`,
+    /// `ENGINE_ZEN7_ADAPTIVE_L3_EXPERIMENTAL`), keeping all conservative defaults when unset.
+    pub fn from_env() -> Self {
+        Self {
+            budget: EscalationBudget::default(),
+            allow_l2_escalation: env_flag_enabled(ENV_ZEN7_ADAPTIVE_L2),
+            allow_l3_experimental: env_flag_enabled(ENV_ZEN7_ADAPTIVE_L3_EXPERIMENTAL),
+            fallback_to_l1_if_no_improvement: true,
+        }
+    }
+
+    /// Initial pass selection for normal inference.
+    ///
+    /// Always returns `L = 1` regardless of `prompt_tokens` — prompt length alone NEVER
+    /// triggers extra recurrent passes.
+    #[inline]
+    pub fn select_initial_passes(&self, _prompt_tokens: usize) -> usize {
+        DEFAULT_ADAPTIVE_PASSES
+    }
+
+    /// Initial [`crate::recurrence::Passes`] parameter for selective adaptive recurrence.
+    ///
+    /// Strictly returns `Passes::Count(1)` — NEVER `Passes::Auto` — keeping selective
+    /// `L=1 -> L=2` escalation completely separate from convergence-based early stopping.
+    #[inline]
+    pub fn select_initial_request_passes(&self, prompt_tokens: usize) -> crate::recurrence::Passes {
+        crate::recurrence::Passes::Count(self.select_initial_passes(prompt_tokens))
+    }
+
+    /// Decide whether a measurable operational signal may escalate from `from_passes` to
+    /// `requested_to_passes` given `trained_passes` and pre-flight cost estimates.
+    pub fn plan_escalation(
+        &self,
+        from_passes: usize,
+        requested_to_passes: usize,
+        signal: &MeasurableEscalationSignal,
+        trained_passes: usize,
+        estimated_extra_layer_tokens: u64,
+        estimated_extra_latency_ms: Option<f64>,
+    ) -> EscalationDecision {
+        let stay = |reason: String| EscalationDecision::StayAtBaseline {
+            passes: from_passes,
+            reason,
+        };
+
+        if let Err(err) = self.budget.validate() {
+            return stay(format!("invalid escalation budget: {err}"));
+        }
+        if let Err(err) = signal.validate() {
+            return stay(err);
+        }
+        if !signal.is_triggered() {
+            return stay(format!(
+                "signal `{}` did not exceed operational threshold",
+                signal.kind_name()
+            ));
+        }
+        if requested_to_passes <= from_passes {
+            return stay(format!(
+                "requested target passes ({requested_to_passes}) is not greater than baseline ({from_passes})"
+            ));
+        }
+        if requested_to_passes > MAX_ADAPTIVE_EXPERIMENTAL_PASSES {
+            return stay(format!(
+                "adaptive escalation target L={requested_to_passes} exceeds experimental ceiling L={MAX_ADAPTIVE_EXPERIMENTAL_PASSES}"
+            ));
+        }
+        if requested_to_passes > trained_passes {
+            return stay(format!(
+                "requested L={requested_to_passes} exceeds checkpoint trained_passes={trained_passes}"
+            ));
+        }
+        if requested_to_passes == 2 && !self.allow_l2_escalation {
+            return stay(
+                "L=2 escalation disabled by default policy (set allow_l2_escalation=true to opt in)"
+                    .to_string(),
+            );
+        }
+        if requested_to_passes == 3 && !self.allow_l3_experimental {
+            return stay(
+                "L=3 escalation is experimental only (requires allow_l3_experimental=true and <= trained_passes)"
+                    .to_string(),
+            );
+        }
+        if !self
+            .budget
+            .within_layer_token_budget(estimated_extra_layer_tokens)
+        {
+            return stay(format!(
+                "estimated extra_layer_tokens ({estimated_extra_layer_tokens}) exceeds max_extra_layer_tokens ({})",
+                self.budget.max_extra_layer_tokens
+            ));
+        }
+        if let Some(est_ms) = estimated_extra_latency_ms {
+            if !self.budget.within_latency_budget(est_ms) {
+                return stay(format!(
+                    "estimated extra latency ({est_ms:.2} ms) exceeds max_extra_latency_ms ({:.2} ms)",
+                    self.budget.max_extra_latency_ms
+                ));
+            }
+        }
+
+        EscalationDecision::Escalate {
+            from_passes,
+            to_passes: requested_to_passes,
+            reason: format!(
+                "approved selective escalation L={from_passes}->L={requested_to_passes} on `{}` within budget (est_layer_tokens={estimated_extra_layer_tokens}, trained_passes={trained_passes})",
+                signal.kind_name()
+            ),
+        }
+    }
+
+    /// Evaluate an executed escalation pass against the `L = 1` baseline, applying automatic
+    /// fallback if the measurable check did not improve or the budget was exceeded, and
+    /// emitting a complete [`EscalationTelemetryRecord`].
+    pub fn finalize_escalation<T: PartialEq>(
+        &self,
+        request_id: impl Into<String>,
+        trigger: MeasurableEscalationSignal,
+        from_passes: usize,
+        to_passes: usize,
+        baseline_answer: T,
+        run: EscalationRunResult<T>,
+    ) -> EscalationOutcome<T> {
+        let request_id = request_id.into();
+        let answer_changed = run.candidate_answer != baseline_answer;
+
+        let token_overrun = !self
+            .budget
+            .within_layer_token_budget(run.extra_layer_tokens_used);
+        let latency_overrun = !self.budget.within_latency_budget(run.extra_wall_ms);
+
+        if token_overrun || latency_overrun {
+            let reason = format!(
+                "budget exceeded (extra_layer_tokens={}/{}, extra_wall_ms={:.2}/{:.2}); fell back cleanly to L={from_passes} baseline",
+                run.extra_layer_tokens_used,
+                self.budget.max_extra_layer_tokens,
+                run.extra_wall_ms,
+                self.budget.max_extra_latency_ms
+            );
+            return EscalationOutcome {
+                selected_answer: baseline_answer,
+                selected_passes: from_passes,
+                telemetry: EscalationTelemetryRecord {
+                    request_id,
+                    trigger,
+                    from_passes,
+                    to_passes,
+                    extra_layer_tokens_used: run.extra_layer_tokens_used,
+                    extra_wall_ms: run.extra_wall_ms,
+                    answer_changed,
+                    improved_scored_check: run.improved_scored_check,
+                    fell_back_to_baseline: true,
+                    decision_reason: reason,
+                },
+            };
+        }
+
+        let improved = run.improved_scored_check == Some(true);
+        if !improved && self.fallback_to_l1_if_no_improvement {
+            let reason = format!(
+                "L={to_passes} did not improve measurable check ({:?}); fell back cleanly to L={from_passes} baseline",
+                run.improved_scored_check
+            );
+            return EscalationOutcome {
+                selected_answer: baseline_answer,
+                selected_passes: from_passes,
+                telemetry: EscalationTelemetryRecord {
+                    request_id,
+                    trigger,
+                    from_passes,
+                    to_passes,
+                    extra_layer_tokens_used: run.extra_layer_tokens_used,
+                    extra_wall_ms: run.extra_wall_ms,
+                    answer_changed,
+                    improved_scored_check: run.improved_scored_check,
+                    fell_back_to_baseline: true,
+                    decision_reason: reason,
+                },
+            };
+        }
+
+        let reason = if improved {
+            format!(
+                "accepted L={to_passes} escalation on `{}`: measurable check improved within budget",
+                trigger.kind_name()
+            )
+        } else {
+            format!(
+                "kept L={to_passes} escalation on `{}` (fallback_to_l1_if_no_improvement=false)",
+                trigger.kind_name()
+            )
+        };
+        EscalationOutcome {
+            selected_answer: run.candidate_answer,
+            selected_passes: to_passes,
+            telemetry: EscalationTelemetryRecord {
+                request_id,
+                trigger,
+                from_passes,
+                to_passes,
+                extra_layer_tokens_used: run.extra_layer_tokens_used,
+                extra_wall_ms: run.extra_wall_ms,
+                answer_changed,
+                improved_scored_check: run.improved_scored_check,
+                fell_back_to_baseline: false,
+                decision_reason: reason,
+            },
+        }
+    }
+
+    /// End-to-end helper: plans escalation, executes `run_escalated` ONLY if approved, and
+    /// applies fallback + telemetry recording.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_escalation<T: PartialEq, F>(
+        &self,
+        request_id: impl Into<String>,
+        trigger: MeasurableEscalationSignal,
+        from_passes: usize,
+        requested_to_passes: usize,
+        trained_passes: usize,
+        estimated_extra_layer_tokens: u64,
+        estimated_extra_latency_ms: Option<f64>,
+        baseline_answer: T,
+        run_escalated: F,
+    ) -> EscalationOutcome<T>
+    where
+        F: FnOnce(usize) -> EscalationRunResult<T>,
+    {
+        let request_id = request_id.into();
+        match self.plan_escalation(
+            from_passes,
+            requested_to_passes,
+            &trigger,
+            trained_passes,
+            estimated_extra_layer_tokens,
+            estimated_extra_latency_ms,
+        ) {
+            EscalationDecision::StayAtBaseline { passes, reason } => EscalationOutcome {
+                selected_answer: baseline_answer,
+                selected_passes: passes,
+                telemetry: EscalationTelemetryRecord {
+                    request_id,
+                    trigger,
+                    from_passes,
+                    to_passes: passes,
+                    extra_layer_tokens_used: 0,
+                    extra_wall_ms: 0.0,
+                    answer_changed: false,
+                    improved_scored_check: None,
+                    fell_back_to_baseline: false,
+                    decision_reason: reason,
+                },
+            },
+            EscalationDecision::Escalate {
+                from_passes,
+                to_passes,
+                ..
+            } => {
+                let run = run_escalated(to_passes);
+                self.finalize_escalation(
+                    request_id,
+                    trigger,
+                    from_passes,
+                    to_passes,
+                    baseline_answer,
+                    run,
+                )
+            }
+        }
+    }
 }
 
 /// `x / rms(x) * w` per stream, `w` = `1 + weight` `[n, h]`, in f32.
@@ -1043,5 +1635,271 @@ pub(crate) mod tests {
         // 10 passes is outside 2..=9 and must be rejected by LoopConfig::check.
         let bad10 = cfg(10, (4, 10), &[5]);
         assert!(bad10.check(&small()).is_err());
+    }
+
+    #[test]
+    fn adaptive_default_policy_selects_l1_even_with_high_prompt_length() {
+        let policy = AdaptiveRecurrencePolicy::default();
+        assert!(!policy.allow_l2_escalation);
+        assert!(!policy.allow_l3_experimental);
+        assert!(policy.fallback_to_l1_if_no_improvement);
+
+        // High prompt length alone must never escalate beyond L=1, and selective
+        // escalation strictly starts at Passes::Count(1) (never Passes::Auto).
+        for prompt_tokens in [1, 1024, 32_768, 131_072, 1_000_000] {
+            assert_eq!(policy.select_initial_passes(prompt_tokens), 1);
+            assert_eq!(
+                policy.select_initial_request_passes(prompt_tokens),
+                crate::recurrence::Passes::Count(1)
+            );
+        }
+
+        // Even with a valid measurable signal, default policy blocks L=2 until explicitly gated on.
+        let sig = MeasurableEscalationSignal::FailedSchemaValidation {
+            detail: "missing required tool_call field `path`".to_string(),
+        };
+        let decision = policy.plan_escalation(1, 2, &sig, 3, 16_384, Some(40.0));
+        assert!(
+            matches!(decision, EscalationDecision::StayAtBaseline { passes: 1, .. }),
+            "default policy must block L=2 escalation: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn adaptive_measurable_signals_gate_l2_and_l3_respecting_budget_and_trained_passes() {
+        let signals = [
+            MeasurableEscalationSignal::FailedSchemaValidation {
+                detail: "invalid JSON object at column 14".to_string(),
+            },
+            MeasurableEscalationSignal::FailedExecutableCheck {
+                detail: "cargo test failed: expected 42, got 41".to_string(),
+            },
+            MeasurableEscalationSignal::UnresolvedEvidenceConflict {
+                detail: "source A says 2024-01-01 while source B says 2025-06-15".to_string(),
+            },
+            MeasurableEscalationSignal::CalibratedUncertainty {
+                metric_name: "calibrated_logit_entropy".to_string(),
+                value: 0.82,
+                threshold: 0.70,
+            },
+        ];
+
+        // 1. Gated L=2 enabled, within budget -> all four measurable signals escalate to L=2.
+        let policy_l2 = AdaptiveRecurrencePolicy {
+            budget: EscalationBudget {
+                max_extra_layer_tokens: 65_536,
+                max_extra_latency_ms: 120.0,
+            },
+            allow_l2_escalation: true,
+            allow_l3_experimental: false,
+            fallback_to_l1_if_no_improvement: true,
+        };
+        for sig in &signals {
+            let dec = policy_l2.plan_escalation(1, 2, sig, 3, 32_768, Some(80.0));
+            assert!(
+                matches!(
+                    dec,
+                    EscalationDecision::Escalate {
+                        from_passes: 1,
+                        to_passes: 2,
+                        ..
+                    }
+                ),
+                "expected L=2 escalation for {sig:?}, got {dec:?}"
+            );
+        }
+
+        // 2. Verbal self-confidence strings MUST be rejected even when L=2 is enabled.
+        for bad_metric in [
+            "verbal_self_confidence",
+            "self-confidence",
+            "model_self_report",
+            "stated_confidence_score",
+        ] {
+            let verbal = MeasurableEscalationSignal::CalibratedUncertainty {
+                metric_name: bad_metric.to_string(),
+                value: 0.99,
+                threshold: 0.10,
+            };
+            let dec = policy_l2.plan_escalation(1, 2, &verbal, 3, 4096, Some(10.0));
+            assert!(
+                matches!(dec, EscalationDecision::StayAtBaseline { passes: 1, ref reason } if reason.contains("verbal self-confidence")),
+                "verbal confidence `{bad_metric}` must be rejected: {dec:?}"
+            );
+        }
+
+        // 3. CalibratedUncertainty below threshold does NOT trigger escalation.
+        let low_unc = MeasurableEscalationSignal::CalibratedUncertainty {
+            metric_name: "calibrated_logit_margin_uncertainty".to_string(),
+            value: 0.25,
+            threshold: 0.65,
+        };
+        assert!(matches!(
+            policy_l2.plan_escalation(1, 2, &low_unc, 3, 4096, Some(10.0)),
+            EscalationDecision::StayAtBaseline { passes: 1, .. }
+        ));
+
+        // 4. Budget ceilings block L=2 escalation pre-flight.
+        assert!(matches!(
+            policy_l2.plan_escalation(1, 2, &signals[0], 3, 100_000, Some(50.0)),
+            EscalationDecision::StayAtBaseline { passes: 1, .. }
+        ));
+        assert!(matches!(
+            policy_l2.plan_escalation(1, 2, &signals[0], 3, 16_384, Some(200.0)),
+            EscalationDecision::StayAtBaseline { passes: 1, .. }
+        ));
+
+        // 5. L=3 is blocked without allow_l3_experimental.
+        assert!(matches!(
+            policy_l2.plan_escalation(1, 3, &signals[1], 3, 32_768, Some(80.0)),
+            EscalationDecision::StayAtBaseline { passes: 1, .. }
+        ));
+
+        // 6. With allow_l3_experimental = true, L=3 is STILL blocked if trained_passes < 3,
+        //    and allowed when trained_passes >= 3 (including through Zen7Loop checkpoint helper).
+        let policy_l3 = AdaptiveRecurrencePolicy {
+            allow_l3_experimental: true,
+            ..policy_l2.clone()
+        };
+        let c2 = cfg(2, (4, 10), &[5]);
+        let loop_2p = load(&c2, &file(&c2, &small(), false)).unwrap();
+        assert_eq!(loop_2p.trained_passes(), 2);
+        let dec_2p = loop_2p.plan_adaptive_escalation(
+            &policy_l3,
+            1,
+            3,
+            &signals[1],
+            512,
+            Some(60.0),
+        );
+        assert!(
+            matches!(dec_2p, EscalationDecision::StayAtBaseline { passes: 1, ref reason } if reason.contains("trained_passes=2")),
+            "L=3 must be blocked on a 2-pass checkpoint: {dec_2p:?}"
+        );
+
+        let c3 = cfg(3, (4, 10), &[5]);
+        let loop_3p = load(&c3, &file(&c3, &small(), false)).unwrap().with_max_passes(9);
+        assert_eq!(loop_3p.trained_passes(), 3);
+        let dec_3p = loop_3p.plan_adaptive_escalation(
+            &policy_l3,
+            1,
+            3,
+            &signals[1],
+            512,
+            Some(60.0),
+        );
+        assert!(
+            matches!(
+                dec_3p,
+                EscalationDecision::Escalate {
+                    from_passes: 1,
+                    to_passes: 3,
+                    ..
+                }
+            ),
+            "L=3 should be approved on a 3-pass trained checkpoint within budget: {dec_3p:?}"
+        );
+        // L=4 is never allowed by adaptive recurrence even on a 9x extrapolated server.
+        assert!(matches!(
+            loop_3p.plan_adaptive_escalation(&policy_l3, 1, 4, &signals[1], 64, Some(10.0)),
+            EscalationDecision::StayAtBaseline { passes: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn adaptive_fallback_restores_l1_when_l2_fails_to_improve_and_records_exact_telemetry() {
+        let policy = AdaptiveRecurrencePolicy {
+            budget: EscalationBudget {
+                max_extra_layer_tokens: 65_536,
+                max_extra_latency_ms: 150.0,
+            },
+            allow_l2_escalation: true,
+            allow_l3_experimental: false,
+            fallback_to_l1_if_no_improvement: true,
+        };
+        let trigger = MeasurableEscalationSignal::FailedExecutableCheck {
+            detail: "arithmetic verifier: expected 1729".to_string(),
+        };
+
+        // Case A: L=2 produces a different answer, but the measurable check did NOT improve ->
+        // must cleanly restore L=1 baseline and emit exact EscalationTelemetryRecord.
+        let outcome_fallback = policy.execute_escalation(
+            "req-fallback-01",
+            trigger.clone(),
+            1,
+            2,
+            3,
+            16_384,
+            Some(45.0),
+            "baseline_l1_answer".to_string(),
+            |passes| {
+                assert_eq!(passes, 2);
+                EscalationRunResult {
+                    candidate_answer: "unimproved_l2_answer".to_string(),
+                    extra_layer_tokens_used: 16_384,
+                    extra_wall_ms: 42.5,
+                    improved_scored_check: Some(false),
+                }
+            },
+        );
+        assert_eq!(outcome_fallback.selected_answer, "baseline_l1_answer");
+        assert_eq!(outcome_fallback.selected_passes, 1);
+        let t = &outcome_fallback.telemetry;
+        assert_eq!(t.request_id, "req-fallback-01");
+        assert_eq!(t.trigger, trigger);
+        assert_eq!(t.from_passes, 1);
+        assert_eq!(t.to_passes, 2);
+        assert_eq!(t.extra_layer_tokens_used, 16_384);
+        assert_eq!(t.extra_wall_ms, 42.5);
+        assert!(t.answer_changed);
+        assert_eq!(t.improved_scored_check, Some(false));
+        assert!(t.fell_back_to_baseline);
+        assert!(t.decision_reason.contains("fell back cleanly to L=1"));
+
+        // Case B: L=2 blows post-flight latency budget even though check improved ->
+        // must still fall back cleanly to L=1 baseline!
+        let outcome_overrun = policy.execute_escalation(
+            "req-budget-overrun-02",
+            trigger.clone(),
+            1,
+            2,
+            3,
+            16_384,
+            Some(45.0),
+            "baseline_l1_answer".to_string(),
+            |_| EscalationRunResult {
+                candidate_answer: "slow_l2_answer".to_string(),
+                extra_layer_tokens_used: 16_384,
+                extra_wall_ms: 210.0, // exceeds 150.0 ms ceiling
+                improved_scored_check: Some(true),
+            },
+        );
+        assert_eq!(outcome_overrun.selected_answer, "baseline_l1_answer");
+        assert_eq!(outcome_overrun.selected_passes, 1);
+        assert!(outcome_overrun.telemetry.fell_back_to_baseline);
+        assert!(outcome_overrun.telemetry.decision_reason.contains("budget exceeded"));
+
+        // Case C: L=2 improves the measurable check within budget -> accepted!
+        let outcome_accept = policy.execute_escalation(
+            "req-improved-03",
+            trigger.clone(),
+            1,
+            2,
+            3,
+            16_384,
+            Some(45.0),
+            "baseline_l1_answer".to_string(),
+            |_| EscalationRunResult {
+                candidate_answer: "verified_l2_answer".to_string(),
+                extra_layer_tokens_used: 16_384,
+                extra_wall_ms: 38.0,
+                improved_scored_check: Some(true),
+            },
+        );
+        assert_eq!(outcome_accept.selected_answer, "verified_l2_answer");
+        assert_eq!(outcome_accept.selected_passes, 2);
+        assert!(!outcome_accept.telemetry.fell_back_to_baseline);
+        assert!(outcome_accept.telemetry.answer_changed);
+        assert_eq!(outcome_accept.telemetry.improved_scored_check, Some(true));
     }
 }
