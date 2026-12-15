@@ -1251,7 +1251,7 @@ pub async fn chatcompletions(
     // Extract model_id for routing before parsing; if the caller sent an authorized x-project-id
     // with an activated project CompressedDeltaBundle SKU, route transparently to that project SKU.
     let caller_org = crate::tenant::org(&headers);
-    let caller_project = crate::tenant::project(&headers);
+    let caller_project = crate::tenant::authorized_project(&headers);
     let requested_model_id = if oairequest.model == "default" {
         None
     } else {

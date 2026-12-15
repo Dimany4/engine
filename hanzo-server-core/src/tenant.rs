@@ -6,9 +6,14 @@ use hanzo_engine::Request;
 /// The caller's org, set by the gateway in front of the engine from the validated principal.
 pub const ORG_HEADER: &str = "x-org-id";
 
-/// The caller's project scope (`[A-Za-z0-9._-]`, 1..=64 chars), isolating per-project learned
-/// `.hmem` banks, compressed delta SKUs, and prefix-cache partitions across projects.
+/// The caller's requested project scope (`[A-Za-z0-9._-]`, 1..=64 chars).
+/// Never trusted on its own: [`authorized_project`] binds it to an authenticated principal
+/// (`x-org-id` / valid admin bearer / gateway-injected `x-hanzo-authorized-projects` allowlist).
 pub const PROJECT_HEADER: &str = "x-project-id";
+
+/// Comma-separated list of project IDs authorized for the authenticated principal (set by the
+/// gateway from verified membership). When present, `x-project-id` must be an exact member.
+pub const AUTHORIZED_PROJECTS_HEADER: &str = "x-hanzo-authorized-projects";
 
 /// The caller's org, which owns whatever the request stores and is the only org that can read it.
 pub fn org(headers: &HeaderMap) -> Option<String> {
@@ -20,7 +25,8 @@ pub fn org(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Validated project identifier from `x-project-id` (rejects path separators and traversal).
+/// Syntactically validated `x-project-id` header value (does NOT check principal authorization;
+/// use [`authorized_project`] for request routing and memory scope authorization).
 pub fn project(headers: &HeaderMap) -> Option<String> {
     headers
         .get(PROJECT_HEADER)
@@ -28,6 +34,48 @@ pub fn project(headers: &HeaderMap) -> Option<String> {
         .map(str::trim)
         .filter(|p| is_valid_project_id(p))
         .map(str::to_owned)
+}
+
+/// Parse the gateway-injected `x-hanzo-authorized-projects` allowlist (if present).
+pub fn authorized_projects_allowlist(headers: &HeaderMap) -> Option<Vec<String>> {
+    headers
+        .get(AUTHORIZED_PROJECTS_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|p| is_valid_project_id(p))
+                .map(str::to_owned)
+                .collect()
+        })
+}
+
+/// Resolve the caller's **authorized** project scope (fail-closed):
+///
+/// 1. `x-project-id` must pass strict syntax validation ([`is_valid_project_id`]).
+/// 2. If `x-hanzo-authorized-projects` is present, `x-project-id` MUST appear in that allowlist
+///    (spoofed project IDs outside membership are rejected even for authenticated orgs).
+/// 3. Otherwise, an authenticated principal (`x-org-id`, or a valid memory-admin bearer token) or
+///    explicit local single-user opt-in (`ENGINE_ALLOW_LOCAL_PROJECT_HEADER=1`) is required.
+/// 4. Unauthenticated callers with a raw `x-project-id` fail closed to `None` (`["public"]` only).
+pub fn authorized_project(headers: &HeaderMap) -> Option<String> {
+    let requested = project(headers)?;
+    if let Some(allowlist) = authorized_projects_allowlist(headers) {
+        return allowlist.iter().any(|p| p == &requested).then_some(requested);
+    }
+    let has_org = org(headers).is_some();
+    let has_admin = crate::memory_banks::authorize_memory_admin(headers).is_ok();
+    let local_opt_in = hanzo_engine::engine_env_var(
+        "ENGINE_ALLOW_LOCAL_PROJECT_HEADER",
+        "HANZO_ALLOW_LOCAL_PROJECT_HEADER",
+    )
+    .ok()
+    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    if has_org || has_admin || local_opt_in {
+        Some(requested)
+    } else {
+        None
+    }
 }
 
 /// Strictly validate a project ID (`[A-Za-z0-9._-]`, 1..=64 chars, no `..`).
@@ -42,7 +90,8 @@ pub fn is_valid_project_id(id: &str) -> bool {
 
 /// Canonical private namespace for a project's `.hmem` memory bank.
 ///
-/// Always private by default — never `"public"`.
+/// Always private by default — never `"public"`. Identical project IDs across distinct
+/// organizations map to disjoint namespaces (`org/<o>/project/<p>`).
 pub fn project_namespace(org: Option<&str>, project_id: &str) -> String {
     match org.map(str::trim).filter(|o| !o.is_empty()) {
         Some(o) => format!("org/{o}/project/{project_id}"),
@@ -50,10 +99,23 @@ pub fn project_namespace(org: Option<&str>, project_id: &str) -> String {
     }
 }
 
-/// The cache salt for a request: its caller's org, then the salt the request asked for within
-/// that org. Both parts are encoded together so a requested salt can never equal another org's.
+/// Organization-qualified, revision-specific virtual SKU identifier for a project's
+/// `CompressedDeltaBundle`, preventing collisions across organizations with identical project IDs
+/// and across concurrent revisions during atomic hot-swap/rollback.
+pub fn project_delta_sku(org: Option<&str>, project_id: &str, revision: &str) -> String {
+    match org.map(str::trim).filter(|o| !o.is_empty()) {
+        Some(o) => format!("org:{o}:project:{project_id}:rev:{revision}"),
+        None => format!("local:project:{project_id}:rev:{revision}"),
+    }
+}
+
+/// The cache salt for a request: its caller's org, authorized project, then the requested salt.
 pub fn cache_salt(headers: &HeaderMap, requested: Option<String>) -> Option<String> {
-    salt_for_project(org(headers).as_deref(), project(headers).as_deref(), requested)
+    salt_for_project(
+        org(headers).as_deref(),
+        authorized_project(headers).as_deref(),
+        requested,
+    )
 }
 
 /// [`cache_salt`] for an org already read with [`org`].
@@ -130,15 +192,15 @@ pub fn partition_for_org(request: &mut Request, org: Option<&str>, requested_sal
     }
 }
 
-/// Convenience wrapper reading `x-org-id` and `x-project-id` from `headers` to partition both
-/// prefix-cache salt and authorized programmable memory namespaces.
+/// Convenience wrapper reading `x-org-id` and principal-verified [`authorized_project`] from
+/// `headers` to partition both prefix-cache salt and authorized programmable memory namespaces.
 pub fn partition_for_headers(
     request: &mut Request,
     headers: &HeaderMap,
     requested_salt: Option<String>,
 ) {
     let caller_org = org(headers);
-    let caller_project = project(headers);
+    let caller_project = authorized_project(headers);
     if let Request::Normal(req) = request {
         req.cache_salt = salt_for_project(
             caller_org.as_deref(),
@@ -260,32 +322,55 @@ mod tests {
 
     #[test]
     fn project_headers_isolate_memory_namespaces_and_cache_salt() {
+        // 1. Unauthenticated spoofed `x-project-id` fails closed (returns None, public-only).
+        let mut h_spoof = HeaderMap::new();
+        h_spoof.insert(PROJECT_HEADER, "proj-alpha".parse().unwrap());
+        assert_eq!(authorized_project(&h_spoof), None);
+        assert_eq!(cache_salt(&h_spoof, None), None);
+
+        // 2. Authenticated org + allowlist rejects spoofed project outside membership.
+        let mut h_org_spoof = HeaderMap::new();
+        h_org_spoof.insert(ORG_HEADER, "acme".parse().unwrap());
+        h_org_spoof.insert(AUTHORIZED_PROJECTS_HEADER, "proj-beta".parse().unwrap());
+        h_org_spoof.insert(PROJECT_HEADER, "proj-alpha".parse().unwrap());
+        assert_eq!(authorized_project(&h_org_spoof), None);
+
+        // 3. Authenticated org + allowlist authorizes exact member only.
         let mut h_a = HeaderMap::new();
-        h_a.insert(PROJECT_HEADER, "proj-alpha".parse().unwrap());
+        h_a.insert(ORG_HEADER, "org-a".parse().unwrap());
+        h_a.insert(AUTHORIZED_PROJECTS_HEADER, "shared-proj, other".parse().unwrap());
+        h_a.insert(PROJECT_HEADER, "shared-proj".parse().unwrap());
+
         let mut h_b = HeaderMap::new();
-        h_b.insert(PROJECT_HEADER, "proj-beta".parse().unwrap());
+        h_b.insert(ORG_HEADER, "org-b".parse().unwrap());
+        h_b.insert(AUTHORIZED_PROJECTS_HEADER, "shared-proj".parse().unwrap());
+        h_b.insert(PROJECT_HEADER, "shared-proj".parse().unwrap());
+
         let mut h_bad = HeaderMap::new();
+        h_bad.insert(ORG_HEADER, "org-a".parse().unwrap());
         h_bad.insert(PROJECT_HEADER, "../escape".parse().unwrap());
+        assert_eq!(authorized_project(&h_bad), None);
 
-        assert_eq!(project(&h_a).as_deref(), Some("proj-alpha"));
-        assert_eq!(project(&h_bad), None);
+        assert_eq!(authorized_project(&h_a).as_deref(), Some("shared-proj"));
+        assert_eq!(authorized_project(&h_b).as_deref(), Some("shared-proj"));
 
-        let ns_a = memory_namespaces_for_project(None, project(&h_a).as_deref());
-        let ns_b = memory_namespaces_for_project(None, project(&h_b).as_deref());
-        assert!(ns_a.contains(&"project/proj-alpha".to_owned()));
-        assert!(!ns_a.contains(&"project/proj-beta".to_owned()));
-        assert!(ns_b.contains(&"project/proj-beta".to_owned()));
-        assert!(!ns_b.contains(&"project/proj-alpha".to_owned()));
+        // Identical project_id across distinct organizations maps to disjoint namespaces, salts, and delta SKUs.
+        let ns_a = memory_namespaces_for_project(org(&h_a).as_deref(), authorized_project(&h_a).as_deref());
+        let ns_b = memory_namespaces_for_project(org(&h_b).as_deref(), authorized_project(&h_b).as_deref());
+        assert!(ns_a.contains(&"org/org-a/project/shared-proj".to_owned()));
+        assert!(!ns_a.contains(&"org/org-b/project/shared-proj".to_owned()));
+        assert!(!ns_a.contains(&"project/shared-proj".to_owned()));
+        assert!(ns_b.contains(&"org/org-b/project/shared-proj".to_owned()));
+        assert!(!ns_b.contains(&"org/org-a/project/shared-proj".to_owned()));
 
-        let salt_a = cache_salt(&h_a, None);
-        let salt_b = cache_salt(&h_b, None);
-        assert!(salt_a.is_some());
-        assert_ne!(salt_a, salt_b);
-        assert_ne!(salt_a, cache_salt(&HeaderMap::new(), None));
-
-        // Org-scoped projects are nested under org/{org}/project/{proj}.
-        let ns_org_a = memory_namespaces_for_project(Some("acme"), Some("proj-alpha"));
-        assert!(ns_org_a.contains(&"org/acme/project/proj-alpha".to_owned()));
-        assert!(!ns_org_a.contains(&"project/proj-alpha".to_owned()));
+        assert_ne!(cache_salt(&h_a, None), cache_salt(&h_b, None));
+        assert_ne!(
+            project_delta_sku(Some("org-a"), "shared-proj", "rev-0001"),
+            project_delta_sku(Some("org-b"), "shared-proj", "rev-0001")
+        );
+        assert_ne!(
+            project_delta_sku(Some("org-a"), "shared-proj", "rev-0001"),
+            project_delta_sku(Some("org-a"), "shared-proj", "rev-0002")
+        );
     }
 }

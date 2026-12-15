@@ -298,7 +298,7 @@ pub async fn rollback_memory_banks(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
@@ -307,7 +307,7 @@ mod tests {
         LiveMemoryOverlayHandle, MemoryBank, MoDEGate, RowQuant, SparseMemoryOverlay,
     };
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn memory_admin_auth_is_fail_closed_and_validates_bearer() {
