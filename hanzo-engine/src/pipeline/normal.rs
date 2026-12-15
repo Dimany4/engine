@@ -1547,20 +1547,24 @@ impl NormalPipeline {
                 .forward_decode_graph(input_ids, ngram_embed.as_ref(), &mut ctx)?;
         input_ids.device().synchronize()?;
 
-        match self.capture_cuda_decode_graph(
-            key,
-            input_ids,
-            ngram_embed.as_ref(),
-            &warmup_logits,
-            seqlen_offsets,
-            context_lens,
-            position_ids,
-            kv_cache,
-            metadata,
-            flash_meta,
-            cache_config.block_size,
-            passes,
-        ) {
+        let capture_res = {
+            let _no_obs = crate::recurrence::suppress_observation_for_capture();
+            self.capture_cuda_decode_graph(
+                key,
+                input_ids,
+                ngram_embed.as_ref(),
+                &warmup_logits,
+                seqlen_offsets,
+                context_lens,
+                position_ids,
+                kv_cache,
+                metadata,
+                flash_meta,
+                cache_config.block_size,
+                passes,
+            )
+        };
+        match capture_res {
             Ok(entry) => {
                 if state.entries.len() >= CUDA_DECODE_GRAPH_CACHE_CAPACITY {
                     state.entries.remove(0);
@@ -1572,11 +1576,17 @@ impl NormalPipeline {
                 self.forward_telemetry.record_decode_capture();
             }
             Err(err) => {
-                if !state.disabled {
-                    warn!("CUDA decode graph capture failed; falling back to eager decode: {err}");
+                if effective_passes > 1 {
+                    warn!(
+                        "CUDA decode graph capture failed for passes={effective_passes}; keeping 1-pass graph cache intact: {err}"
+                    );
+                } else {
+                    if !state.disabled {
+                        warn!("CUDA decode graph capture failed; falling back to eager decode: {err}");
+                    }
+                    state.disabled = true;
+                    state.entries.clear();
                 }
-                state.disabled = true;
-                state.entries.clear();
             }
         }
         Ok(Some(warmup_logits))

@@ -1052,15 +1052,21 @@ fn announce_forward<P: Pipeline + ?Sized>(
     pipeline: &P,
     input_seqs: &[&mut Sequence],
     seq_indices: &[usize],
+    single_chunk: bool,
 ) {
     let ids: Vec<usize> = seq_indices
         .iter()
         .map(|&idx| *input_seqs[idx].id())
         .collect();
     pipeline.note_forward_sequences(&ids);
-    let allow_auto_halt = seq_indices
-        .iter()
-        .any(|&idx| input_seqs[idx].auto_passes() && input_seqs[idx].is_prompt());
+    // Only allow `passes="auto"` convergence early-halting for a single-sequence, single-chunk
+    // prompt forward. Mixed fixed/Auto batches must never shorten a fixed-pass sequence, and
+    // multi-chunk prefill must keep identical pass counts across all chunks so KV/GDN cache banks
+    // stay aligned across chunk boundaries.
+    let allow_auto_halt = single_chunk
+        && seq_indices.len() == 1
+        && input_seqs[seq_indices[0]].auto_passes()
+        && input_seqs[seq_indices[0]].is_prompt();
     crate::recurrence::begin_step_observation(allow_auto_halt);
     if pipeline.has_hybrid_cache() {
         let verify_len =
@@ -1130,10 +1136,12 @@ fn finish_forward_step<P: Pipeline + ?Sized>(
             .is_some_and(|cfg| cfg.active_for_seq_len(seq.get_toks().len()));
         seq.record_forward_step_telemetry(telemetry, lsa_active);
         if let Some(ref trace) = loop_trace {
+            // Record step telemetry BEFORE updating `seq.passes` so step 0 preserves the original
+            // requested budget (`passes_requested`) even when `passes="auto"` halts early.
+            seq.record_loop_step(trace);
             if trace.halted_early && seq.auto_passes() {
                 seq.set_passes(trace.passes_executed);
             }
-            seq.record_loop_step(trace);
         }
     }
 }
@@ -1337,7 +1345,7 @@ pub trait Pipeline:
                         }
                     }
 
-                    announce_forward(self, input_seqs, &seq_indices);
+                    announce_forward(self, input_seqs, &seq_indices, len_inputs == 1);
                     let start = Instant::now();
                     let raw_logits = self.forward_inputs(inputs, return_raw_logits)?;
                     let end = Instant::now();
@@ -1786,7 +1794,7 @@ pub trait Pipeline:
                             seq_indices,
                         } = inputs.map_err(hanzo_ml::Error::msg)?;
 
-                        announce_forward(self, input_seqs, &seq_indices);
+                        announce_forward(self, input_seqs, &seq_indices, len_inputs == 1);
                         let start = Instant::now();
                         let raw_logits = self.forward_inputs(inputs, return_raw_logits)?;
                         let end = Instant::now();

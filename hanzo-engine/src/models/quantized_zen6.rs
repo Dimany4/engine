@@ -2092,7 +2092,7 @@ impl ModelWeights {
             top,
             anchor,
             halt_threshold,
-            true,
+            recurrence::step_observe(),
             |call, mut h| {
                 if call.first && call.pass > 0 {
                     if let Some(f) = first {

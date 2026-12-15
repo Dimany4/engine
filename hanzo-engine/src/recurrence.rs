@@ -197,13 +197,46 @@ impl LapMetrics {
 
 thread_local! {
     static STEP_AUTO_HALT: Cell<bool> = const { Cell::new(false) };
+    static STEP_OBSERVE: Cell<bool> = const { Cell::new(true) };
     static STEP_LAP_TRACE: RefCell<Option<StepLapTrace>> = const { RefCell::new(None) };
+}
+
+/// RAII guard that disables per-lap host readbacks (`state_convergence`) during CUDA graph
+/// capture so stream capture never fails on DtoH scalar syncs, restoring the prior state on drop.
+pub(crate) struct CaptureObserveGuard {
+    prev_observe: bool,
+    prev_auto_halt: bool,
+}
+
+impl Drop for CaptureObserveGuard {
+    fn drop(&mut self) {
+        STEP_OBSERVE.with(|c| c.set(self.prev_observe));
+        STEP_AUTO_HALT.with(|c| c.set(self.prev_auto_halt));
+    }
+}
+
+/// Suppress host-side lap convergence observations and auto-halting for the duration of a CUDA
+/// graph capture call.
+pub(crate) fn suppress_observation_for_capture() -> CaptureObserveGuard {
+    let prev_observe = STEP_OBSERVE.with(|c| c.replace(false));
+    let prev_auto_halt = STEP_AUTO_HALT.with(|c| c.replace(false));
+    CaptureObserveGuard {
+        prev_observe,
+        prev_auto_halt,
+    }
+}
+
+/// Whether per-lap host convergence observations (`delta_rms`, `cosine_sim`) are permitted in the
+/// current forward step (`false` during CUDA graph capture).
+pub(crate) fn step_observe() -> bool {
+    STEP_OBSERVE.with(|c| c.get())
 }
 
 /// Configure whether the current forward step allows `passes="auto"` convergence early exit,
 /// clearing any stale trace from a prior step.
 pub(crate) fn begin_step_observation(allow_auto_halt: bool) {
     STEP_AUTO_HALT.with(|c| c.set(allow_auto_halt));
+    STEP_OBSERVE.with(|c| c.set(true));
     STEP_LAP_TRACE.with(|t| *t.borrow_mut() = None);
 }
 
@@ -1074,5 +1107,72 @@ mod tests {
         assert!(lim1
             .resolve_request_with_policy(Some(Passes::Count(2)), None, None, false)
             .is_err());
+    }
+
+    #[test]
+    fn capture_guard_suppresses_observations_and_telemetry_preserves_requested_budget() {
+        begin_step_observation(true);
+        assert!(step_observe());
+        assert!(step_auto_halt());
+        {
+            let _guard = suppress_observation_for_capture();
+            assert!(!step_observe());
+            assert!(!step_auto_halt());
+        }
+        assert!(step_observe());
+        assert!(step_auto_halt());
+
+        // Step 0 halts early at 2 of 9 requested; subsequent decode step runs 2.
+        // passes_requested must preserve the original budget (9), not mutate to 2.
+        let mut tel = LoopTelemetry::default();
+        let step0 = StepLapTrace {
+            passes_requested: 9,
+            passes_executed: 2,
+            halted_early: true,
+            halt_threshold: Some(0.08),
+            trained_passes: Some(3),
+            laps: vec![
+                LapStat {
+                    pass: 0,
+                    delta_rms: None,
+                    cosine_sim: None,
+                    duration_ms: 10.0,
+                },
+                LapStat {
+                    pass: 1,
+                    delta_rms: Some(0.05),
+                    cosine_sim: Some(0.998),
+                    duration_ms: 12.0,
+                },
+            ],
+        };
+        tel.merge_step(&step0, 9, true);
+        let step1 = StepLapTrace {
+            passes_requested: 2,
+            passes_executed: 2,
+            halted_early: false,
+            halt_threshold: None,
+            trained_passes: Some(3),
+            laps: vec![
+                LapStat {
+                    pass: 0,
+                    delta_rms: None,
+                    cosine_sim: None,
+                    duration_ms: 8.0,
+                },
+                LapStat {
+                    pass: 1,
+                    delta_rms: Some(0.04),
+                    cosine_sim: Some(0.999),
+                    duration_ms: 9.0,
+                },
+            ],
+        };
+        tel.merge_step(&step1, 2, true);
+        assert_eq!(tel.passes_requested, 9);
+        assert_eq!(tel.passes_executed, 2);
+        assert_eq!(tel.trained_passes, Some(3));
+        assert!(tel.halted_early);
+        assert_eq!(tel.steps, 2);
     }
 }
