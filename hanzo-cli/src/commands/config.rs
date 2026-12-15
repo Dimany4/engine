@@ -57,6 +57,7 @@ pub(crate) async fn start_serve_config(
     }
     apply_agent_mode(&mut runtime);
     validate_agent_options(&runtime)?;
+    let (prompt_lookup_ngram, gamma) = prompt_lookup(&runtime)?;
     log_agent_runtime(&runtime, server.max_tool_rounds);
 
     let (
@@ -98,6 +99,7 @@ pub(crate) async fn start_serve_config(
         .with_paged_ctxt_len_optional(paged_ctxt_len)
         .with_paged_attn_block_size_optional(paged_attn_block_size)
         .with_mtp_config_optional(runtime.mtp_config())
+        .with_prompt_lookup_optional(prompt_lookup_ngram, gamma)
         .with_paged_attn_cache_type(paged_cache_type);
 
     for config in model_configs {
@@ -219,6 +221,7 @@ async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {
     let global = global.to_global_options()?;
     apply_agent_mode(&mut runtime);
     validate_agent_options(&runtime)?;
+    let (prompt_lookup_ngram, gamma) = prompt_lookup(&runtime)?;
     log_agent_runtime(&runtime, None);
 
     let (
@@ -260,6 +263,7 @@ async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {
         .with_paged_ctxt_len_optional(paged_ctxt_len)
         .with_paged_attn_block_size_optional(paged_attn_block_size)
         .with_mtp_config_optional(runtime.mtp_config())
+        .with_prompt_lookup_optional(prompt_lookup_ngram, gamma)
         .with_paged_attn_cache_type(paged_cache_type);
 
     for config in model_configs {
@@ -304,6 +308,24 @@ async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {
     .await;
 
     Ok(())
+}
+
+/// Most draft tokens one verify step may carry: the step feeds the last accepted token plus
+/// `gamma` drafts, and the DSL verify trail (`DSL_GDN_VERIFY_MAX_TOKENS`) holds 8.
+const MAX_GAMMA: usize = 7;
+
+/// The prompt-lookup drafter `[runtime]` asks for, as the `(prompt_lookup_ngram, gamma)` pair
+/// `--prompt-lookup-ngram N --gamma G` hands the builder. A gamma past [`MAX_GAMMA`] is refused.
+fn prompt_lookup(runtime: &RuntimeOptions) -> Result<(Option<usize>, usize)> {
+    let gamma = runtime.gamma();
+    if gamma > MAX_GAMMA {
+        anyhow::bail!(
+            "[runtime] gamma = {gamma} exceeds {MAX_GAMMA}: a verify step carries the last accepted \
+             token plus gamma drafts, and the DSL verify trail holds {} tokens",
+            MAX_GAMMA + 1
+        );
+    }
+    Ok((runtime.prompt_lookup_ngram, gamma))
 }
 
 async fn build_model_configs(
@@ -378,4 +400,44 @@ async fn build_model_configs(
     }
 
     Ok((configs, cpu))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::DEFAULT_GAMMA;
+    use crate::config::CliConfig;
+
+    fn runtime_of(runtime: &str) -> RuntimeOptions {
+        let text = format!(
+            "command = \"serve\"\n\n[runtime]\n{runtime}\n\n[[models]]\nkind = \"text\"\nmodel_id = \"/data/models/zen7-gguf\"\n"
+        );
+        let CliConfig::Serve(cfg) = toml::from_str(&text).expect("TOML must parse") else {
+            panic!("expected serve config");
+        };
+        cfg.runtime
+    }
+
+    #[test]
+    fn prompt_lookup_ngram_sets_the_drafter() {
+        let runtime = runtime_of("prompt_lookup_ngram = 3");
+        assert_eq!(
+            prompt_lookup(&runtime).expect("default gamma is in range"),
+            (Some(3), DEFAULT_GAMMA)
+        );
+        assert_eq!(
+            prompt_lookup(&runtime_of("")).unwrap(),
+            (None, DEFAULT_GAMMA)
+        );
+    }
+
+    #[test]
+    fn gamma_past_the_verify_trail_is_refused() {
+        let runtime = runtime_of("prompt_lookup_ngram = 3\ngamma = 7");
+        assert_eq!(prompt_lookup(&runtime).unwrap(), (Some(3), 7));
+
+        let err = prompt_lookup(&runtime_of("prompt_lookup_ngram = 3\ngamma = 9"))
+            .expect_err("gamma = 9 must be refused");
+        assert!(err.to_string().contains("gamma = 9 exceeds 7"), "{err}");
+    }
 }
