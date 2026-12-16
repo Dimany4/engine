@@ -344,9 +344,13 @@ impl Layer {
         let adapters = step.adapters;
         let out = self.ffn.apply_deferred(x_mid, pending_mid, |v| {
             let t_moe = zen7_prof::begin(prof, v.device())?;
-            let r = self
-                .moe
-                .forward_biased_with_adapters_and_deltas(v, bias.as_ref(), phys, adapters, deltas)?;
+            let r = self.moe.forward_biased_with_adapters_and_deltas(
+                v,
+                bias.as_ref(),
+                phys,
+                adapters,
+                deltas,
+            )?;
             zen7_prof::end(t_moe, r.device(), &zen7_prof::MOE_NS)?;
             Ok(r)
         })?;
@@ -2361,7 +2365,9 @@ impl ModelWeights {
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         let mut stock_span_t0: Option<std::time::Instant> = None;
         let stock_span_bounds = if looping.is_none() {
-            self.looped.as_ref().map(|lp| (lp.unroll.start, lp.unroll.end))
+            self.looped
+                .as_ref()
+                .map(|lp| (lp.unroll.start, lp.unroll.end))
         } else {
             None
         };
@@ -2464,12 +2470,12 @@ impl ModelWeights {
 
         let x = x.to_device(&self.device)?;
         let pending = match pending {
-            Some(p) if !p.y.device().same_device(&self.device) => Some(
-                crate::models::hyper::PendingWrite {
+            Some(p) if !p.y.device().same_device(&self.device) => {
+                Some(crate::models::hyper::PendingWrite {
                     y: p.y.to_device(&self.device)?,
                     gate: p.gate.to_device(&self.device)?,
-                },
-            ),
+                })
+            }
             other => other,
         };
         let t_head0 = if prof {
@@ -3432,7 +3438,13 @@ pub(crate) mod tests {
         // Attach 3 passes onto GGUF model (and verify 10 passes is rejected).
         let mut m10 = model(&bytes)?;
         assert!(m10
-            .attach_loop_from_dir_with_limits(dir.path(), Limits { default: 1, max: 10 })
+            .attach_loop_from_dir_with_limits(
+                dir.path(),
+                Limits {
+                    default: 1,
+                    max: 10
+                }
+            )
             .is_err());
 
         let mut m = model(&bytes)?;
@@ -3561,8 +3573,14 @@ pub(crate) mod tests {
         let p2 = passes_logits(&m, &LOOP_TOKS, &[7], &[2])?;
         m.reset_single_slot_cache()?;
         let p3 = passes_logits(&m, &LOOP_TOKS, &[7], &[3])?;
-        assert!(worst(&p2, &p1) > 1e-4, "explicit file T=2 must diverge from T=1");
-        assert!(worst(&p3, &p2) > 1e-4, "explicit file T=3 must diverge from T=2");
+        assert!(
+            worst(&p2, &p1) > 1e-4,
+            "explicit file T=2 must diverge from T=1"
+        );
+        assert!(
+            worst(&p3, &p2) > 1e-4,
+            "explicit file T=3 must diverge from T=2"
+        );
         Ok(())
     }
 
@@ -4050,7 +4068,10 @@ pub(crate) mod tests {
         // yields the same logits.
         for legacy in crate::legacy::spellings::ARCHITECTURES {
             let legacy_logits = run_variant(legacy, false)?;
-            assert_eq!(modelopt_logits, legacy_logits, "{legacy} must load identically");
+            assert_eq!(
+                modelopt_logits, legacy_logits,
+                "{legacy} must load identically"
+            );
         }
         assert!(modelopt_logits.iter().all(|v| v.is_finite()));
         assert!(ct_logits.iter().all(|v| v.is_finite()));
@@ -6201,8 +6222,8 @@ pub(crate) mod tests {
         // Zen 7 dense projection targets across GDN (layer 2) and FullAttention (layer 3).
         let delta_path = tmp.path().join("zen7_nullspace_compact.safetensors");
         {
-            use half::bf16;
             use ::safetensors::tensor::{Dtype as StDtype, TensorView};
+            use half::bf16;
             let specs: &[(&str, usize, usize, usize, usize)] = &[
                 (
                     "model.layers.2.linear_attn.out_proj.delta",
@@ -6429,7 +6450,8 @@ pub(crate) mod tests {
         assert!(m.has_compressed_delta_bundle("zen7-nullspace"));
         assert!(!m.has_compressed_delta_bundle("zen7"));
         assert_eq!(
-            m.compressed_delta_cache_tag(Some("zen7-nullspace")).as_deref(),
+            m.compressed_delta_cache_tag(Some("zen7-nullspace"))
+                .as_deref(),
             Some(expected_tag.as_str())
         );
         assert_eq!(m.compressed_delta_cache_tag(None), None);
