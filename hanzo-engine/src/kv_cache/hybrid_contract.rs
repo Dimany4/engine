@@ -1175,7 +1175,8 @@ mod tests {
             false,
             block_size,
         )?;
-        let tol = if dtype == DType::F32 { 1e-4 } else { 5e-3 };
+        // BF16 has 7 mantissa bits (1 ULP = 2^-7 = 7.8125e-3); keep F32 strict at 1e-4.
+        let tol = if dtype == DType::F32 { 1e-4 } else { 8e-3 };
         let eg = rel_err(&yg6, &ground_gdn_steps[2])?;
         let ea = rel_err(&ya6, &ground_attn_steps[2])?;
         assert!(eg <= tol, "post-rollback GDN mismatch: {eg:.2e}");
@@ -1873,7 +1874,8 @@ mod tests {
         // Verify original prefix checkpoint remained untouched (COW integrity)
         assert_eq!(ckpt_prefix.token_len, 4);
 
-        let tol = if dtype == DType::F32 { 1e-4 } else { 5e-3 };
+        // BF16 has 7 mantissa bits (1 ULP = 2^-7 = 7.8125e-3); keep F32 strict at 1e-4.
+        let tol = if dtype == DType::F32 { 1e-4 } else { 8e-3 };
         for (idx, (got, want)) in [(&yb0, &gt_b[0]), (&yb1, &gt_b[1]), (&yb2, &gt_b[2])]
             .into_iter()
             .enumerate()
