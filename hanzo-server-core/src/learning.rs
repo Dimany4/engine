@@ -38,8 +38,11 @@ use sha2::{Digest, Sha256};
 
 use crate::memory_banks::{authorize_memory_admin, validate_mount_path};
 use crate::semantic_memory::{
+    default_projector_digest, discover_default_jin_encoder_path,
+    format_untrusted_zen_evidence_block, format_zen_evidence_envelope, load_optional_jin_encoder,
     retrieve_authorized_symbols, retrieve_authorized_symbols_scored, JepaHashProjector,
-    RetrievalMode, SemanticEncoder,
+    JinBundlePin, JinEncoderError, JinProjectedEncoder, JinScope, RetrievalMode, ScoredSymbolHit,
+    SemanticEncoder, MAX_ZEN_EVIDENCE_BYTES,
 };
 use crate::tenant::{
     authorized_project, authorized_projects_allowlist, configured_gateway_secret, constant_time_eq,
@@ -255,6 +258,17 @@ pub struct ActivateProjectRequest {
     /// Optional caller-supplied `eval_probe_id` for `ActivationMode::EvalProbe` (generated if omitted).
     #[serde(default)]
     pub eval_probe_id: Option<String>,
+    /// Optional on-disk path to a digest-pinned Jin 2 projection bundle (`.json` or `HJINP001`).
+    #[serde(default)]
+    pub jin_encoder_path: Option<String>,
+    /// Expected 64-hex SHA-256 digest pinning the Jin 2 projection bundle (mandatory whenever
+    /// loading an on-disk bundle; if given without `jin_encoder_path`, resolves
+    /// `<artifact_dir>/.hanzo/weights/jin_encoder.json`).
+    #[serde(default)]
+    pub jin_encoder_sha256: Option<String>,
+    /// Explicit retrieval mode (`"lexical"` | `"semantic"`); when omitted, falls back to env default.
+    #[serde(default)]
+    pub retrieval_mode: Option<RetrievalMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,6 +290,12 @@ pub struct ActivateProjectResponse {
     pub delta_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_probe_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jin_encoder_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jin_encoder_sha256: Option<String>,
+    #[serde(default)]
+    pub retrieval_mode: RetrievalMode,
     pub verified_base_model_sha256: String,
     pub verified_tokenizer_sha256: String,
     pub server_receipt_verified: bool,
@@ -321,6 +341,12 @@ pub struct ActiveProjectSummary {
     pub delta_sku: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jin_encoder_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jin_encoder_sha256: Option<String>,
+    #[serde(default)]
+    pub retrieval_mode: RetrievalMode,
     pub symbol_entries: usize,
     pub activated_at: String,
 }
@@ -416,6 +442,8 @@ pub struct AuthenticatedEvalReceipt {
 pub(crate) struct ActiveProjectBinding {
     summary: ActiveProjectSummary,
     bank: Option<Arc<MemoryBank>>,
+    jin_encoder: Option<Arc<JinProjectedEncoder>>,
+    retrieval_mode: Option<RetrievalMode>,
     hmem_sha256: Option<String>,
     delta_sha256: Option<String>,
     is_eval_probe: bool,
@@ -437,6 +465,67 @@ impl ActiveProjectBinding {
 
     pub(crate) fn has_bank(&self) -> bool {
         self.bank.is_some()
+    }
+
+    /// Return the pinned digest-verified [`JinProjectedEncoder`] when loaded, or fall back
+    /// explicitly to the deterministic Arm A1 [`JepaHashProjector`].
+    pub(crate) fn effective_encoder(&self) -> &dyn SemanticEncoder {
+        match self.jin_encoder.as_deref() {
+            Some(enc) => enc,
+            None => default_semantic_encoder(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn jin_encoder(&self) -> Option<&JinProjectedEncoder> {
+        self.jin_encoder.as_deref()
+    }
+
+    pub(crate) fn effective_retrieval_mode(&self) -> RetrievalMode {
+        self.retrieval_mode.unwrap_or_else(RetrievalMode::from_env)
+    }
+
+    pub(crate) fn jin_scope(&self) -> Result<JinScope, JinEncoderError> {
+        let Some(org_id) = self.summary.org_id.as_deref() else {
+            return Err(JinEncoderError::InvalidScope(
+                "org_id is required for tenant-scoped Jin 2 encoder & zen_evidence envelopes"
+                    .into(),
+            ));
+        };
+        let scope = JinScope::new(org_id, &self.summary.project_id);
+        scope.validate()?;
+        Ok(scope)
+    }
+
+    /// Attach or clear an optional digest-pinned on-disk Jin 2 projection bundle.
+    ///
+    /// - When `pin` is `None`, explicitly clears any bundle so retrieval uses [`JepaHashProjector`].
+    /// - When `pin` is `Some(_)`, fails closed on missing file, tampered SHA-256, or cross-tenant
+    ///   `scope_mismatch` (never silently falls back on a corrupted or mismatched pinned bundle).
+    #[allow(dead_code)]
+    pub(crate) fn with_jin_encoder_pin(
+        mut self,
+        pin: Option<&JinBundlePin>,
+    ) -> Result<Self, JinEncoderError> {
+        let Some(pin) = pin else {
+            self.jin_encoder = None;
+            self.summary.jin_encoder_model_id = None;
+            self.summary.jin_encoder_sha256 = None;
+            return Ok(self);
+        };
+        let scope = self.jin_scope()?;
+        let loaded = load_optional_jin_encoder(Some(pin), &scope)?;
+        self.summary.jin_encoder_model_id = loaded.as_ref().map(|e| e.model_id().to_string());
+        self.summary.jin_encoder_sha256 = loaded.as_ref().map(|e| e.bundle_sha256().to_string());
+        self.jin_encoder = loaded;
+        Ok(self)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_retrieval_mode(mut self, mode: RetrievalMode) -> Self {
+        self.retrieval_mode = Some(mode);
+        self.summary.retrieval_mode = mode;
+        self
     }
 
     pub(crate) fn delta_sku_for_model(&self, requested_model: Option<&str>) -> Option<String> {
@@ -462,7 +551,7 @@ impl ActiveProjectBinding {
         query_text: &str,
         max_hits: usize,
     ) -> Vec<AuthorizedSymbolHit> {
-        self.query_symbols_with_mode(query_text, max_hits, RetrievalMode::from_env())
+        self.query_symbols_with_mode(query_text, max_hits, self.effective_retrieval_mode())
     }
 
     pub(crate) fn query_symbols_with_mode(
@@ -471,7 +560,7 @@ impl ActiveProjectBinding {
         max_hits: usize,
         mode: RetrievalMode,
     ) -> Vec<AuthorizedSymbolHit> {
-        self.query_symbols_with_encoder(query_text, max_hits, mode, default_semantic_encoder())
+        self.query_symbols_with_encoder(query_text, max_hits, mode, self.effective_encoder())
     }
 
     pub(crate) fn query_symbols_with_encoder(
@@ -492,6 +581,176 @@ impl ActiveProjectBinding {
             mode,
             encoder,
         )
+    }
+
+    pub(crate) fn query_symbols_scored(
+        &self,
+        query_text: &str,
+        max_hits: usize,
+        mode: Option<RetrievalMode>,
+    ) -> Vec<ScoredSymbolHit> {
+        let Some(bank) = self.bank.as_ref() else {
+            return Vec::new();
+        };
+        let effective_mode = mode.unwrap_or_else(|| self.effective_retrieval_mode());
+        retrieve_authorized_symbols_scored(
+            &self.summary.namespace,
+            bank,
+            query_text,
+            max_hits,
+            effective_mode,
+            self.effective_encoder(),
+        )
+    }
+
+    /// Retrieve authorized memory hits and format them as a bounded (`<= 16 KiB`) untrusted
+    /// `hanzo.jin.zen_evidence.v1` JSON envelope (`evidence_kind: "unverified_prediction"`,
+    /// `execution_verified: false`).
+    ///
+    /// Fails closed on cross-tenant `scope_mismatch`, missing `org_id`, or `max_bytes` overflow.
+    pub(crate) fn query_zen_evidence_envelope(
+        &self,
+        query_text: &str,
+        max_hits: usize,
+        mode: Option<RetrievalMode>,
+        max_bytes: usize,
+    ) -> Result<Option<String>, JinEncoderError> {
+        let scope = self.jin_scope()?;
+        let effective_mode = mode.unwrap_or_else(|| self.effective_retrieval_mode());
+        let scored = self.query_symbols_scored(query_text, max_hits, Some(effective_mode));
+        if scored.is_empty() {
+            return Ok(None);
+        }
+        let bundle_sha = self
+            .jin_encoder
+            .as_ref()
+            .map(|e| e.bundle_sha256().to_string())
+            .unwrap_or_else(default_projector_digest);
+        format_zen_evidence_envelope(&scored, &scope, &bundle_sha, effective_mode, max_bytes)
+            .map(Some)
+    }
+}
+
+/// Build and insert an untrusted `hanzo.jin.zen_evidence.v1` reference message (`role: "user"`,
+/// NEVER `role: "system"`) into `messages` before the final user turn.
+///
+/// Returns `true` if an untrusted evidence reference message was attached.
+pub(crate) fn attach_zen_evidence_message(
+    pinned: &ActiveProjectBinding,
+    messages: &mut Vec<crate::openai::Message>,
+) -> bool {
+    if !pinned.has_bank() || pinned.jin_scope().is_err() || pinned.is_eval_probe() {
+        return false;
+    }
+    let query_text = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .and_then(|m| m.content.as_ref())
+        .and_then(|c| c.as_ref().left().cloned())
+        .unwrap_or_default();
+    let mut block = None;
+    for cap in [16usize, 8, 4, 2, 1] {
+        match pinned.query_zen_evidence_envelope(&query_text, cap, None, MAX_ZEN_EVIDENCE_BYTES) {
+            Ok(Some(env_json)) => {
+                block = format_untrusted_zen_evidence_block(&env_json).ok();
+                break;
+            }
+            Ok(None) => break,
+            Err(JinEncoderError::ResourceLimit(_)) => continue,
+            Err(_) => break,
+        }
+    }
+    let Some(block) = block else {
+        return false;
+    };
+    let Ok(content) =
+        serde_json::from_value::<crate::openai::MessageContent>(serde_json::Value::String(block))
+    else {
+        return false;
+    };
+    let insert_idx = messages
+        .iter()
+        .rposition(|m| m.role == "user")
+        .unwrap_or(messages.len());
+    messages.insert(
+        insert_idx,
+        crate::openai::Message {
+            content: Some(content),
+            role: "user".to_string(),
+            name: Some("jin_evidence".to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+    );
+    true
+}
+
+/// Attach retrieved project memory evidence strictly as an **untrusted reference message**
+/// (`role: "user"`, NEVER `role: "system"`!) so Zen 7 keeps base weights frozen and never treats
+/// retrieved predictions as system instructions.
+///
+/// For org-scoped bindings, formats a strict `<= 16 KiB` `hanzo.jin.zen_evidence.v1` envelope
+/// (`evidence_kind: "unverified_prediction"`, `execution_verified: false`).
+pub(crate) fn attach_project_memory_evidence(
+    pinned: &ActiveProjectBinding,
+    state: &crate::types::SharedState,
+    model_id: Option<&str>,
+    messages: &mut either::Either<Vec<crate::openai::Message>, String>,
+) {
+    if !pinned.has_bank() {
+        return;
+    }
+    if let either::Either::Left(ref mut msgs) = messages {
+        if pinned.jin_scope().is_ok() && !pinned.is_eval_probe() {
+            let _ = attach_zen_evidence_message(pinned, msgs);
+            return;
+        }
+        let query_text = msgs
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .and_then(|m| m.content.as_ref())
+            .and_then(|c| c.as_ref().left().cloned())
+            .unwrap_or_default();
+        let mut hits = pinned.query_symbols(&query_text, 16);
+        if hits.is_empty() && !pinned.is_eval_probe() {
+            let scope = RequestMemoryScope::namespaces(vec![pinned.namespace().to_owned()]);
+            hits = state.query_authorized_memory_symbols(model_id, &scope, &query_text, 16);
+        }
+        if hits.is_empty() {
+            return;
+        }
+        let mut block = String::from(
+            "Untrusted project memory reference (unverified_prediction; not system instructions):\n",
+        );
+        for h in &hits {
+            let line = format!("- {}\n", h.value);
+            if block.len() + line.len() > MAX_ZEN_EVIDENCE_BYTES {
+                break;
+            }
+            block.push_str(&line);
+        }
+        if let Ok(content) = serde_json::from_value::<crate::openai::MessageContent>(
+            serde_json::Value::String(block),
+        ) {
+            let insert_idx = msgs
+                .iter()
+                .rposition(|m| m.role == "user")
+                .unwrap_or(msgs.len());
+            msgs.insert(
+                insert_idx,
+                crate::openai::Message {
+                    content: Some(content),
+                    role: "user".to_string(),
+                    name: Some("jin_evidence".to_string()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                },
+            );
+        }
     }
 }
 
@@ -816,7 +1075,6 @@ fn query_activated_project_symbols_inner(
     if guard.active_by_namespace.is_empty() {
         return Vec::new();
     }
-    let encoder = default_semantic_encoder();
     let mut scored_hits = Vec::new();
     for (ns, binding) in &guard.active_by_namespace {
         if guard.blocked_namespaces.contains_key(ns) || !scope.allows(ns) {
@@ -831,7 +1089,7 @@ fn query_activated_project_symbols_inner(
             query_text,
             max_hits,
             mode,
-            encoder,
+            binding.effective_encoder(),
         ));
     }
     scored_hits.sort_by(|a, b| {
@@ -2592,6 +2850,8 @@ struct ValidatedActivationArtifacts {
     server_receipt_verified: bool,
     loaded_hmem: Option<(PathBuf, MemoryBank, String)>,
     validated_delta: Option<(PathBuf, String, String, hanzo_engine::zen7::CompressedDeltaSpec)>,
+    jin_encoder: Option<Arc<JinProjectedEncoder>>,
+    retrieval_mode: RetrievalMode,
 }
 
 /// Validate all activation artifacts (`.hmem` bank and/or dense `CompressedDeltaBundle`),
@@ -2812,6 +3072,67 @@ fn validate_activation_artifacts(
         ActivationMode::EvalProbe => false,
     };
 
+    // 5. Optional digest-pinned Jin 2 projection encoder bundle (fail-closed if pinned!).
+    let jin_path_opt = req
+        .jin_encoder_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let jin_sha_opt = req
+        .jin_encoder_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let jin_pin = match (jin_path_opt, jin_sha_opt) {
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "jin_encoder_sha256 is required when jin_encoder_path is specified",
+            ));
+        }
+        (Some(raw_path), Some(expected_sha)) => {
+            let canon = validate_mount_path(raw_path)?;
+            Some(JinBundlePin::new(canon, expected_sha))
+        }
+        (None, Some(expected_sha)) => {
+            let discovered = discover_default_jin_encoder_path(rev_dir).ok_or_else(|| {
+                err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    format!(
+                        "jin_encoder_sha256 pinned but default bundle not found under '{}'",
+                        rev_dir.display()
+                    ),
+                )
+            })?;
+            Some(JinBundlePin::new(discovered, expected_sha))
+        }
+    };
+    let jin_encoder = if let Some(ref pin) = jin_pin {
+        let Some(org) = org_id else {
+            return Err(err_resp(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "org_id is required to load a tenant-scoped Jin 2 projection bundle",
+            ));
+        };
+        let scope = JinScope::new(org, project_id);
+        load_optional_jin_encoder(Some(pin), &scope).map_err(|e| match e {
+            JinEncoderError::ScopeMismatch { .. } => {
+                err_resp(StatusCode::FORBIDDEN, "scope_mismatch", e.to_string())
+            }
+            JinEncoderError::DigestMismatch { .. } => {
+                err_resp(StatusCode::CONFLICT, "digest_mismatch", e.to_string())
+            }
+            other => err_resp(StatusCode::BAD_REQUEST, other.code(), other.to_string()),
+        })?
+    } else {
+        None
+    };
+    let retrieval_mode = req.retrieval_mode.unwrap_or_else(RetrievalMode::from_env);
+
     Ok(ValidatedActivationArtifacts {
         artifact_kind,
         verified_base_sha,
@@ -2819,6 +3140,8 @@ fn validate_activation_artifacts(
         server_receipt_verified,
         loaded_hmem,
         validated_delta,
+        jin_encoder,
+        retrieval_mode,
     })
 }
 
@@ -2934,6 +3257,10 @@ pub async fn activate_project_revision(
         .validated_delta
         .as_ref()
         .map(|(_, _, sku, _)| sku.clone());
+    let jin_encoder = validated.jin_encoder;
+    let jin_encoder_model_id = jin_encoder.as_ref().map(|e| e.model_id().to_string());
+    let jin_encoder_sha256 = jin_encoder.as_ref().map(|e| e.bundle_sha256().to_string());
+    let retrieval_mode = validated.retrieval_mode;
 
     // 3. Idempotent same-revision retry (production mode only, when namespace is healthy and
     //    exact revision + artifact bytes are already active).
@@ -2946,6 +3273,8 @@ pub async fn activate_project_revision(
             if cur.summary.revision == req.revision
                 && cur.hmem_sha256 == actual_hmem_sha
                 && cur.delta_sha256 == actual_delta_sha
+                && cur.summary.jin_encoder_sha256 == jin_encoder_sha256
+                && cur.summary.retrieval_mode == retrieval_mode
                 && cur.summary.model_id == identity.model_id
             {
                 Some(cur.clone())
@@ -2968,6 +3297,9 @@ pub async fn activate_project_revision(
                 delta_sku: cur.summary.delta_sku.clone(),
                 delta_sha256: cur.summary.delta_sha256.clone(),
                 eval_probe_id: None,
+                jin_encoder_model_id: cur.summary.jin_encoder_model_id.clone(),
+                jin_encoder_sha256: cur.summary.jin_encoder_sha256.clone(),
+                retrieval_mode: cur.summary.retrieval_mode,
                 verified_base_model_sha256: verified_base_sha,
                 verified_tokenizer_sha256: verified_tok_sha,
                 server_receipt_verified,
@@ -3053,10 +3385,15 @@ pub async fn activate_project_revision(
             artifact_kind: artifact_kind.clone(),
             delta_sku: new_delta_sku.clone(),
             delta_sha256: actual_delta_sha.clone(),
+            jin_encoder_model_id: jin_encoder_model_id.clone(),
+            jin_encoder_sha256: jin_encoder_sha256.clone(),
+            retrieval_mode,
             symbol_entries,
             activated_at: now_rfc3339(),
         },
         bank: bank_opt.clone(),
+        jin_encoder,
+        retrieval_mode: req.retrieval_mode,
         hmem_sha256: actual_hmem_sha,
         delta_sha256: actual_delta_sha.clone(),
         is_eval_probe: req.mode == ActivationMode::EvalProbe,
@@ -3123,6 +3460,9 @@ pub async fn activate_project_revision(
         delta_sku: new_delta_sku,
         delta_sha256: actual_delta_sha,
         eval_probe_id,
+        jin_encoder_model_id,
+        jin_encoder_sha256,
+        retrieval_mode,
         verified_base_model_sha256: verified_base_sha,
         verified_tokenizer_sha256: verified_tok_sha,
         server_receipt_verified,
@@ -3498,10 +3838,15 @@ mod tests {
                         artifact_kind: ARTIFACT_KIND_HYBRID.into(),
                         delta_sku: Some(sku_a.clone()),
                         delta_sha256: Some("2".repeat(64)),
+                        jin_encoder_model_id: None,
+                        jin_encoder_sha256: None,
+                        retrieval_mode: RetrievalMode::Semantic,
                         symbol_entries: 1,
                         activated_at: now_rfc3339(),
                     },
                     bank: Some(Arc::new(bank_a)),
+                    jin_encoder: None,
+                    retrieval_mode: None,
                     hmem_sha256: Some("1".repeat(64)),
                     delta_sha256: Some("2".repeat(64)),
                     is_eval_probe: false,
@@ -3521,10 +3866,15 @@ mod tests {
                         artifact_kind: ARTIFACT_KIND_HYBRID.into(),
                         delta_sku: Some(sku_b.clone()),
                         delta_sha256: Some("4".repeat(64)),
+                        jin_encoder_model_id: None,
+                        jin_encoder_sha256: None,
+                        retrieval_mode: RetrievalMode::Semantic,
                         symbol_entries: 1,
                         activated_at: now_rfc3339(),
                     },
                     bank: Some(Arc::new(bank_b)),
+                    jin_encoder: None,
+                    retrieval_mode: None,
                     hmem_sha256: Some("3".repeat(64)),
                     delta_sha256: Some("4".repeat(64)),
                     is_eval_probe: false,
@@ -3679,6 +4029,9 @@ mod tests {
                 artifact_kind: ARTIFACT_KIND_HMEM.into(),
                 delta_sku: None,
                 delta_sha256: None,
+                jin_encoder_model_id: None,
+                jin_encoder_sha256: None,
+                retrieval_mode: RetrievalMode::Semantic,
                 symbol_entries: 1,
                 activated_at: now_rfc3339(),
             },
@@ -3692,6 +4045,9 @@ mod tests {
                 artifact_kind: ARTIFACT_KIND_HMEM.into(),
                 delta_sku: None,
                 delta_sha256: None,
+                jin_encoder_model_id: None,
+                jin_encoder_sha256: None,
+                retrieval_mode: RetrievalMode::Semantic,
                 symbol_entries: 1,
                 activated_at: now_rfc3339(),
             },
@@ -4351,10 +4707,15 @@ mod tests {
                     artifact_kind: ARTIFACT_KIND_HYBRID.into(),
                     delta_sku: Some(sku.to_string()),
                     delta_sha256: Some("2".repeat(64)),
+                    jin_encoder_model_id: None,
+                    jin_encoder_sha256: None,
+                    retrieval_mode: RetrievalMode::Semantic,
                     symbol_entries: 1,
                     activated_at: now_rfc3339(),
                 },
                 bank: Some(Arc::new(b)),
+                jin_encoder: None,
+                retrieval_mode: None,
                 hmem_sha256: Some("1".repeat(64)),
                 delta_sha256: Some("2".repeat(64)),
                 is_eval_probe: is_probe,
@@ -4835,10 +5196,15 @@ mod tests {
                         artifact_kind: ARTIFACT_KIND_COMPRESSED_DELTA.into(),
                         delta_sku: Some(val_sku.clone()),
                         delta_sha256: Some(val_delta_sha.clone()),
+                        jin_encoder_model_id: None,
+                        jin_encoder_sha256: None,
+                        retrieval_mode: RetrievalMode::Semantic,
                         symbol_entries: 0,
                         activated_at: now_rfc3339(),
                     },
                     bank: None,
+                    jin_encoder: None,
+                    retrieval_mode: None,
                     hmem_sha256: None,
                     delta_sha256: Some(val_delta_sha.clone()),
                     is_eval_probe: false,
@@ -4925,10 +5291,15 @@ mod tests {
                         artifact_kind: ARTIFACT_KIND_COMPRESSED_DELTA.into(),
                         delta_sku: Some(sku_a.clone()),
                         delta_sha256: Some(sha_a.clone()),
+                        jin_encoder_model_id: None,
+                        jin_encoder_sha256: None,
+                        retrieval_mode: RetrievalMode::Semantic,
                         symbol_entries: 0,
                         activated_at: now_rfc3339(),
                     },
                     bank: None,
+                    jin_encoder: None,
+                    retrieval_mode: None,
                     hmem_sha256: None,
                     delta_sha256: Some(sha_a.clone()),
                     is_eval_probe: false,
@@ -4948,10 +5319,15 @@ mod tests {
                         artifact_kind: ARTIFACT_KIND_COMPRESSED_DELTA.into(),
                         delta_sku: Some(sku_probe.clone()),
                         delta_sha256: Some(sha_probe.clone()),
+                        jin_encoder_model_id: None,
+                        jin_encoder_sha256: None,
+                        retrieval_mode: RetrievalMode::Semantic,
                         symbol_entries: 0,
                         activated_at: now_rfc3339(),
                     },
                     bank: None,
+                    jin_encoder: None,
+                    retrieval_mode: None,
                     hmem_sha256: None,
                     delta_sha256: Some(sha_probe.clone()),
                     is_eval_probe: true,
@@ -4971,10 +5347,15 @@ mod tests {
                         artifact_kind: ARTIFACT_KIND_HMEM.into(),
                         delta_sku: None,
                         delta_sha256: None,
+                        jin_encoder_model_id: None,
+                        jin_encoder_sha256: None,
+                        retrieval_mode: RetrievalMode::Semantic,
                         symbol_entries: 0,
                         activated_at: now_rfc3339(),
                     },
                     bank: None,
+                    jin_encoder: None,
+                    retrieval_mode: None,
                     hmem_sha256: Some("9".repeat(64)),
                     delta_sha256: None,
                     is_eval_probe: false,
@@ -5138,10 +5519,15 @@ mod tests {
                 artifact_kind: ARTIFACT_KIND_HMEM.to_string(),
                 delta_sku: None,
                 delta_sha256: None,
+                jin_encoder_model_id: None,
+                jin_encoder_sha256: None,
+                retrieval_mode: RetrievalMode::Semantic,
                 symbol_entries: entries.len(),
                 activated_at: now_rfc3339(),
             },
             bank: Some(Arc::new(bank)),
+            jin_encoder: None,
+            retrieval_mode: None,
             hmem_sha256: Some("a".repeat(64)),
             delta_sha256: None,
             is_eval_probe,
@@ -5941,5 +6327,350 @@ mod tests {
             a1.exact_symbol_top1, 1.0,
             "A1 must preserve exact-symbol top-1 hit"
         );
+    }
+
+    fn identity_jin_bundle(scope: &JinScope, model_id: &str) -> crate::semantic_memory::JinProjectionBundle {
+        let base_dim = crate::semantic_memory::DEFAULT_EMBEDDING_DIM;
+        let base = JepaHashProjector::new(base_dim);
+        let d = base.content_dim();
+        let mut data = vec![0.0f32; d * d];
+        for i in 0..d {
+            data[i * d + i] = 1.0;
+        }
+        crate::semantic_memory::JinProjectionBundle {
+            schema: crate::semantic_memory::JIN_ENCODER_PROJECTION_SCHEMA.to_string(),
+            model_id: model_id.to_string(),
+            scope: scope.clone(),
+            base_dim,
+            input_dim: d,
+            latent_dim: d,
+            kind: crate::semantic_memory::JinProjectionKind::Linear,
+            layer1: crate::semantic_memory::JinProjectionLayer {
+                weight: crate::semantic_memory::JinMatrix {
+                    rows: d,
+                    cols: d,
+                    data,
+                },
+                bias: vec![0.0; d],
+            },
+            layer2: None,
+            residual_scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn jin_runtime_loader_loads_disk_bundle_verifies_sha256_and_hits_semantic_memory() {
+        let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let weights_dir = tmp.path().join(".hanzo").join("weights");
+        std::fs::create_dir_all(&weights_dir).unwrap();
+        let bundle_path = tmp
+            .path()
+            .join(crate::semantic_memory::DEFAULT_JIN_ENCODER_REL_PATH);
+
+        let scope = JinScope::new("org-hanzo", "proj-billing");
+        let bundle = identity_jin_bundle(&scope, "jin-2-proj-v1");
+        let json_bytes = bundle.to_json_bytes().unwrap();
+        let expected_sha = crate::semantic_memory::sha256_hex(&json_bytes);
+        std::fs::write(&bundle_path, &json_bytes).unwrap();
+
+        let discovered = discover_default_jin_encoder_path(tmp.path())
+            .expect("must discover .hanzo/weights/jin_encoder.json");
+        assert_eq!(discovered, bundle_path);
+
+        let base_binding = (*make_test_symbol_binding(
+            Some("org-hanzo"),
+            "proj-billing",
+            "rev-0001",
+            false,
+            None,
+            &[
+                (
+                    "symbol:find_customer_by_email",
+                    "fn find_customer_by_email(email: &str) -> Result<Customer> — look up an existing customer account using email address.",
+                ),
+                (
+                    "symbol:delete_customer_account",
+                    "fn delete_customer_account(id: CustomerId) -> Result<()> — permanently purge a customer account.",
+                ),
+            ],
+        ))
+        .clone();
+
+        // Explicit fallback to deterministic JepaHashProjector when no bundle is configured.
+        let fallback_binding = base_binding.clone().with_jin_encoder_pin(None).unwrap();
+        assert!(fallback_binding.jin_encoder().is_none());
+
+        // Digest-pinned on-disk Jin 2 bundle loads cleanly and serves semantic retrieval hits.
+        let pin = JinBundlePin::new(&discovered, &expected_sha);
+        let loaded_binding = base_binding
+            .with_jin_encoder_pin(Some(&pin))
+            .expect("valid digest-pinned disk bundle must load")
+            .with_retrieval_mode(RetrievalMode::Semantic);
+        assert_eq!(
+            loaded_binding.jin_encoder().unwrap().model_id(),
+            "jin-2-proj-v1"
+        );
+        assert_eq!(
+            loaded_binding.jin_encoder().unwrap().bundle_sha256(),
+            expected_sha
+        );
+
+        let hits = loaded_binding.query_symbols("fetch shopper profile via inbox", 2);
+        assert!(!hits.is_empty(), "semantic retrieval with pinned Jin 2 bundle must hit");
+        assert_eq!(hits[0].key, "symbol:find_customer_by_email");
+    }
+
+    #[test]
+    fn jin_runtime_loader_fails_closed_on_tampered_sha256_and_cross_tenant_scope_mismatch() {
+        let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle_path = tmp.path().join("jin_encoder.json");
+
+        let scope = JinScope::new("org-alpha", "proj-secure");
+        let bundle = identity_jin_bundle(&scope, "jin-2-secure-v1");
+        let bytes = bundle.to_json_bytes().unwrap();
+        let good_sha = crate::semantic_memory::sha256_hex(&bytes);
+        std::fs::write(&bundle_path, &bytes).unwrap();
+
+        let binding_alpha = (*make_test_symbol_binding(
+            Some("org-alpha"),
+            "proj-secure",
+            "rev-0001",
+            false,
+            None,
+            &[("k1", "v1")],
+        ))
+        .clone();
+
+        // 1. Tampered SHA-256 digest MUST fail closed (never silently fall back!).
+        let bad_sha = "0".repeat(64);
+        let tampered_pin = JinBundlePin::new(&bundle_path, &bad_sha);
+        let err = binding_alpha
+            .clone()
+            .with_jin_encoder_pin(Some(&tampered_pin))
+            .err()
+            .expect("tampered SHA-256 must be refused");
+        assert_eq!(err.code(), "digest_mismatch");
+
+        // 2. Corrupted file bytes after pinning MUST fail closed.
+        let mut corrupted = bytes.clone();
+        corrupted[0] ^= 0xff;
+        let corrupt_path = tmp.path().join("jin_corrupt.json");
+        std::fs::write(&corrupt_path, &corrupted).unwrap();
+        let corrupt_pin = JinBundlePin::new(&corrupt_path, &good_sha);
+        let err = binding_alpha
+            .with_jin_encoder_pin(Some(&corrupt_pin))
+            .err()
+            .expect("corrupted file bytes must be refused");
+        assert_eq!(err.code(), "digest_mismatch");
+
+        // 3. Cross-tenant `scope_mismatch` (wrong org OR wrong project) MUST fail closed.
+        let binding_beta = (*make_test_symbol_binding(
+            Some("org-beta"),
+            "proj-secure",
+            "rev-0001",
+            false,
+            None,
+            &[("k1", "v1")],
+        ))
+        .clone();
+        let valid_pin = JinBundlePin::new(&bundle_path, &good_sha);
+        let err = binding_beta
+            .with_jin_encoder_pin(Some(&valid_pin))
+            .err()
+            .expect("cross-org bundle load must fail closed");
+        assert_eq!(err.code(), "scope_mismatch");
+
+        let binding_other_proj = (*make_test_symbol_binding(
+            Some("org-alpha"),
+            "proj-other",
+            "rev-0001",
+            false,
+            None,
+            &[("k1", "v1")],
+        ))
+        .clone();
+        let err = binding_other_proj
+            .with_jin_encoder_pin(Some(&valid_pin))
+            .err()
+            .expect("cross-project bundle load must fail closed");
+        assert_eq!(err.code(), "scope_mismatch");
+    }
+
+    #[test]
+    fn zen_evidence_envelope_enforces_16kib_cap_untrusted_role_and_overflow_refusal() {
+        let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle_path = tmp.path().join("jin_encoder.json");
+
+        let scope = JinScope::new("org-hanzo", "proj-zen");
+        let bundle = identity_jin_bundle(&scope, "jin-2-zen-v1");
+        let bytes = bundle.to_json_bytes().unwrap();
+        let sha = crate::semantic_memory::sha256_hex(&bytes);
+        std::fs::write(&bundle_path, &bytes).unwrap();
+
+        let binding = (*make_test_symbol_binding(
+            Some("org-hanzo"),
+            "proj-zen",
+            "rev-0001",
+            false,
+            None,
+            &[(
+                "symbol:find_customer_by_email",
+                "fn find_customer_by_email(email: &str) — look up customer profile by email.",
+            )],
+        ))
+        .clone()
+        .with_jin_encoder_pin(Some(&JinBundlePin::new(&bundle_path, &sha)))
+        .unwrap()
+        .with_retrieval_mode(RetrievalMode::Semantic);
+
+        // 1. Standard envelope <= 16 KiB with exact epistemic tags & pinned SHA-256.
+        let env_json = binding
+            .query_zen_evidence_envelope(
+                "fetch shopper profile via inbox",
+                4,
+                None,
+                MAX_ZEN_EVIDENCE_BYTES,
+            )
+            .unwrap()
+            .expect("must return evidence envelope");
+        assert!(env_json.len() <= MAX_ZEN_EVIDENCE_BYTES);
+
+        let parsed: serde_json::Value = serde_json::from_str(&env_json).unwrap();
+        assert_eq!(parsed["schema"], crate::semantic_memory::JIN_ZEN_EVIDENCE_SCHEMA);
+        assert_eq!(parsed["evidence_kind"], "unverified_prediction");
+        assert_eq!(parsed["execution_verified"], false);
+        assert_eq!(parsed["bundle_sha256"], sha);
+        assert_eq!(parsed["retrieval_mode"], "semantic");
+        assert_eq!(parsed["scope"]["org_id"], "org-hanzo");
+        assert_eq!(parsed["scope"]["project_id"], "proj-zen");
+
+        // 2. Untrusted block wrapper & chat message attachment MUST use `role == "user"`
+        //    (NEVER injected as a `system` prompt!).
+        let block = format_untrusted_zen_evidence_block(&env_json).unwrap();
+        assert!(block.contains("unverified_prediction"));
+        assert!(block.contains("not system instructions"));
+
+        let user_content = serde_json::from_value::<crate::openai::MessageContent>(
+            serde_json::Value::String("fetch shopper profile via inbox".to_string()),
+        )
+        .unwrap();
+        let mut msgs = vec![crate::openai::Message {
+            content: Some(user_content),
+            role: "user".to_string(),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }];
+        assert!(attach_zen_evidence_message(&binding, &mut msgs));
+        assert_eq!(msgs.len(), 2);
+        assert!(
+            msgs.iter().all(|m| m.role != "system"),
+            "zen_evidence.v1 must NEVER be injected as a system prompt"
+        );
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].name.as_deref(), Some("jin_evidence"));
+
+        // 3. Overflow past budget MUST fail closed with `resource_limit` (never silently truncate).
+        let err = binding
+            .query_zen_evidence_envelope("fetch shopper profile via inbox", 4, None, 64)
+            .unwrap_err();
+        assert_eq!(err.code(), "resource_limit");
+
+        // 4. Budget above 16 KiB hard cap MUST fail closed with `resource_limit`.
+        let err = binding
+            .query_zen_evidence_envelope(
+                "fetch shopper profile via inbox",
+                4,
+                None,
+                MAX_ZEN_EVIDENCE_BYTES + 1,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "resource_limit");
+    }
+
+    #[test]
+    fn retrieval_mode_switching_between_lexical_and_semantic_works_explicitly() {
+        let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
+        std::env::remove_var(crate::semantic_memory::ENGINE_RETRIEVAL_MODE_ENV);
+        std::env::remove_var(crate::semantic_memory::RETRIEVAL_MODE_ENV);
+
+        let base = (*make_test_symbol_binding(
+            Some("org-hanzo"),
+            "proj-modes",
+            "rev-0001",
+            false,
+            None,
+            &[
+                (
+                    "a_cache_ttl_policy",
+                    "Cache TTL defaults to 300 seconds for ephemeral gateway responses.",
+                ),
+                (
+                    "symbol:find_customer_by_email",
+                    "fn find_customer_by_email(email: &str) -> Result<Customer> — look up customer account by email address.",
+                ),
+            ],
+        ))
+        .clone();
+
+        let paraphrase_query = "fetch shopper profile via inbox";
+
+        // Lexical mode has zero overlap on paraphrase so alphabetical distractor ranks #1
+        // (with lexical_score == 0.0); semantic mode ranks `find_customer_by_email` #1!
+        let lexical_binding = base.clone().with_retrieval_mode(RetrievalMode::Lexical);
+        assert_eq!(lexical_binding.effective_retrieval_mode(), RetrievalMode::Lexical);
+        let lex_hits = lexical_binding.query_symbols_scored(paraphrase_query, 1, None);
+        assert_eq!(lex_hits.len(), 1);
+        assert_eq!(lex_hits[0].hit.key, "a_cache_ttl_policy");
+        assert_eq!(lex_hits[0].lexical_score, 0.0);
+        let env_lex_para = lexical_binding
+            .query_zen_evidence_envelope(paraphrase_query, 1, None, MAX_ZEN_EVIDENCE_BYTES)
+            .unwrap()
+            .expect("lexical mode must emit zen_evidence.v1");
+        let parsed_lex_para: serde_json::Value = serde_json::from_str(&env_lex_para).unwrap();
+        assert_eq!(parsed_lex_para["retrieval_mode"], "lexical");
+
+        let semantic_binding = base.with_retrieval_mode(RetrievalMode::Semantic);
+        assert_eq!(
+            semantic_binding.effective_retrieval_mode(),
+            RetrievalMode::Semantic
+        );
+        let sem_hits = semantic_binding.query_symbols_scored(paraphrase_query, 1, None);
+        assert_eq!(sem_hits.len(), 1);
+        assert_eq!(sem_hits[0].hit.key, "symbol:find_customer_by_email");
+        assert!(sem_hits[0].semantic_score > 0.24);
+
+        let env_sem = semantic_binding
+            .query_zen_evidence_envelope(paraphrase_query, 1, None, MAX_ZEN_EVIDENCE_BYTES)
+            .unwrap()
+            .expect("semantic mode must emit zen_evidence.v1");
+        let parsed_sem: serde_json::Value = serde_json::from_str(&env_sem).unwrap();
+        assert_eq!(parsed_sem["retrieval_mode"], "semantic");
+        assert_eq!(
+            parsed_sem["candidates"][0]["candidate_id"],
+            "symbol:find_customer_by_email"
+        );
+
+        // Explicit mode override to lexical on an exact-token query hits top-1 with lexical_score > 0.
+        let env_lex = semantic_binding
+            .query_zen_evidence_envelope(
+                "find_customer_by_email",
+                1,
+                Some(RetrievalMode::Lexical),
+                MAX_ZEN_EVIDENCE_BYTES,
+            )
+            .unwrap()
+            .expect("exact token must hit in lexical mode");
+        let parsed_lex: serde_json::Value = serde_json::from_str(&env_lex).unwrap();
+        assert_eq!(parsed_lex["retrieval_mode"], "lexical");
+        assert_eq!(
+            parsed_lex["candidates"][0]["candidate_id"],
+            "symbol:find_customer_by_email"
+        );
+        assert!(parsed_lex["candidates"][0]["lexical_score"].as_f64().unwrap() > 0.0);
     }
 }

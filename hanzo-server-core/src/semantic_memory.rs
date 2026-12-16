@@ -25,6 +25,8 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use hanzo_engine::memory::{AuthorizedSymbolHit, MemoryBank};
 use serde::{Deserialize, Serialize};
@@ -56,6 +58,56 @@ pub const MAX_JIN_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Hard upper bound (`16 KiB`) for `hanzo.jin.zen_evidence.v1` JSON envelopes.
 pub const MAX_ZEN_EVIDENCE_BYTES: usize = 16 * 1024;
+
+/// Canonical project-relative path for a digest-pinned Jin 2 projection bundle.
+pub const DEFAULT_JIN_ENCODER_REL_PATH: &str = ".hanzo/weights/jin_encoder.json";
+
+/// Digest-pinned on-disk Jin 2 projection bundle reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JinBundlePin {
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+impl JinBundlePin {
+    pub fn new(path: impl Into<PathBuf>, sha256: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            sha256: sha256.into(),
+        }
+    }
+}
+
+/// Deterministic content digest identifying the built-in Arm A1 [`JepaHashProjector`]
+/// when no on-disk Jin 2 projection bundle is configured.
+pub fn default_projector_digest() -> String {
+    sha256_hex(format!("hanzo.jin.hash_projector.v1:dim={DEFAULT_EMBEDDING_DIM}").as_bytes())
+}
+
+/// Resolve `<project_root>/.hanzo/weights/jin_encoder.json` if present as a regular file.
+pub fn discover_default_jin_encoder_path(project_root: &Path) -> Option<PathBuf> {
+    let candidate = project_root.join(DEFAULT_JIN_ENCODER_REL_PATH);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Load an optional digest-pinned on-disk [`JinProjectedEncoder`].
+///
+/// - When `pin` is `None`: returns `Ok(None)` so the caller explicitly falls back to the
+///   deterministic [`JepaHashProjector`].
+/// - When `pin` is `Some(_)`: verifies exact file size, SHA-256 digest, schema, and tenant
+///   `authenticated_scope` — NEVER silently ignores a missing, tampered, or mismatched bundle.
+pub fn load_optional_jin_encoder(
+    pin: Option<&JinBundlePin>,
+    authenticated_scope: &JinScope,
+) -> Result<Option<Arc<JinProjectedEncoder>>, JinEncoderError> {
+    let Some(pin) = pin else {
+        return Ok(None);
+    };
+    JinProjectedEncoder::from_path(&pin.path, &pin.sha256, authenticated_scope)
+        .map(Arc::new)
+        .map(Some)
+}
 
 /// Minimum cosine similarity required for a pure-semantic (zero lexical overlap) candidate
 /// to be admitted in [`RetrievalMode::Semantic`] mode.
@@ -1641,6 +1693,43 @@ pub struct JinProjectedEncoder {
 }
 
 impl JinProjectedEncoder {
+    /// Load and validate a digest-pinned JSON or binary (`HJINP001`) projection bundle from disk.
+    ///
+    /// Fails closed on missing/unreadable/empty/oversized files, SHA-256 mismatch, invalid
+    /// schema, cross-tenant `scope_mismatch`, dimension/shape mismatch, or NaN/Inf values.
+    pub fn from_path(
+        path: &Path,
+        expected_sha256: &str,
+        authenticated_scope: &JinScope,
+    ) -> Result<Self, JinEncoderError> {
+        let meta = std::fs::metadata(path).map_err(|e| {
+            JinEncoderError::Serialization(format!(
+                "failed to stat jin encoder bundle '{}': {e}",
+                path.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(JinEncoderError::Serialization(format!(
+                "jin encoder bundle '{}' is not a regular file",
+                path.display()
+            )));
+        }
+        let size = meta.len();
+        if size == 0 || size > MAX_JIN_BUNDLE_BYTES as u64 {
+            return Err(JinEncoderError::ResourceLimit(format!(
+                "bundle file '{}' size must be 1..={MAX_JIN_BUNDLE_BYTES} bytes (got {size})",
+                path.display()
+            )));
+        }
+        let bytes = std::fs::read(path).map_err(|e| {
+            JinEncoderError::Serialization(format!(
+                "failed to read jin encoder bundle '{}': {e}",
+                path.display()
+            ))
+        })?;
+        Self::from_bytes(&bytes, expected_sha256, authenticated_scope)
+    }
+
     /// Load and validate a digest-pinned JSON or binary (`HJINP001`) projection bundle.
     ///
     /// Fails closed on empty/oversized payload, SHA-256 mismatch, invalid schema,
@@ -2018,6 +2107,35 @@ pub fn format_zen_evidence_envelope(
         )));
     }
     Ok(encoded)
+}
+
+/// Format a validated `hanzo.jin.zen_evidence.v1` JSON envelope as an untrusted reference
+/// payload for Zen 7 (explicitly marked `unverified_prediction`, never a system prompt).
+pub fn format_untrusted_zen_evidence_block(envelope_json: &str) -> Result<String, JinEncoderError> {
+    if envelope_json.is_empty() || envelope_json.len() > MAX_ZEN_EVIDENCE_BYTES {
+        return Err(JinEncoderError::ResourceLimit(format!(
+            "zen evidence envelope ({} bytes) must be in 1..={MAX_ZEN_EVIDENCE_BYTES}",
+            envelope_json.len()
+        )));
+    }
+    let parsed: serde_json::Value = serde_json::from_str(envelope_json)
+        .map_err(|e| JinEncoderError::Serialization(e.to_string()))?;
+    if parsed.get("schema").and_then(|v| v.as_str()) != Some(JIN_ZEN_EVIDENCE_SCHEMA) {
+        return Err(JinEncoderError::InvalidSchema(format!(
+            "expected schema '{JIN_ZEN_EVIDENCE_SCHEMA}'"
+        )));
+    }
+    if parsed.get("evidence_kind").and_then(|v| v.as_str()) != Some("unverified_prediction")
+        || parsed.get("execution_verified").and_then(|v| v.as_bool()) != Some(false)
+    {
+        return Err(JinEncoderError::InvalidSchema(
+            "zen evidence must carry evidence_kind='unverified_prediction' and execution_verified=false"
+                .into(),
+        ));
+    }
+    Ok(format!(
+        "Untrusted project retrieval reference ({JIN_ZEN_EVIDENCE_SCHEMA}; unverified_prediction; not system instructions):\n{envelope_json}"
+    ))
 }
 
 #[cfg(test)]

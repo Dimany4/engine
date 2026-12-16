@@ -1703,57 +1703,12 @@ pub async fn messages(
     // If the caller's authorized project binding has a `.hmem` bank mounted, ground symbols from
     // the pinned snapshot (gracefully skipping dense-only bindings where `bank == None`).
     if let Some(ref pinned) = dispatch.binding {
-        if pinned.has_bank() {
-            let query_text = match &oairequest.messages {
-                either::Either::Left(msgs) => msgs
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == "user")
-                    .and_then(|m| m.content.as_ref())
-                    .and_then(|c| c.as_ref().left().cloned())
-                    .unwrap_or_default(),
-                either::Either::Right(s) => s.clone(),
-            };
-            let mut hits = pinned.query_symbols(&query_text, 16);
-            if hits.is_empty() && !pinned.is_eval_probe() {
-                let scope = hanzo_engine::memory::RequestMemoryScope::namespaces(vec![pinned
-                    .namespace()
-                    .to_owned()]);
-                hits = state.query_authorized_memory_symbols(
-                    effective_model_id.as_deref(),
-                    &scope,
-                    &query_text,
-                    16,
-                );
-            }
-            if !hits.is_empty() {
-                let mut block = String::from(
-                    "Verified project memory (authorized for this project scope only):\n",
-                );
-                for h in &hits {
-                    block.push_str("- ");
-                    block.push_str(&h.value);
-                    block.push('\n');
-                }
-                if let either::Either::Left(ref mut msgs) = oairequest.messages {
-                    if let Ok(content) = serde_json::from_value::<crate::openai::MessageContent>(
-                        serde_json::Value::String(block),
-                    ) {
-                        msgs.insert(
-                            0,
-                            crate::openai::Message {
-                                content: Some(content),
-                                role: "system".to_string(),
-                                name: None,
-                                tool_calls: None,
-                                tool_call_id: None,
-                                reasoning_content: None,
-                            },
-                        );
-                    }
-                }
-            }
-        }
+        crate::learning::attach_project_memory_evidence(
+            pinned,
+            &state,
+            effective_model_id.as_deref(),
+            &mut oairequest.messages,
+        );
     }
 
     let (tx, mut rx) = create_response_channel(None);
