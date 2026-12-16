@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Duration;
 
 pub mod rag;
@@ -156,7 +156,7 @@ pub struct ExtractFunctionParameters {
 
 pub fn get_search_tools(web_search_options: &WebSearchOptions) -> Result<Vec<Tool>> {
     let search_tool = {
-        let parameters: HashMap<String, Value> = serde_json::from_value(json!({
+        let parameters: serde_json::Map<String, Value> = serde_json::from_value(json!({
             "type": "object",
             "properties": {
                 "query": {
@@ -192,7 +192,7 @@ pub fn get_search_tools(web_search_options: &WebSearchOptions) -> Result<Vec<Too
     };
 
     let extract_tool = {
-        let parameters: HashMap<String, Value> = serde_json::from_value(json!({
+        let parameters: serde_json::Map<String, Value> = serde_json::from_value(json!({
             "type": "object",
             "properties": {
                 "url": {

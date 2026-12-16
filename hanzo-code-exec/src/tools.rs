@@ -1,7 +1,6 @@
 use hanzo_llm_mcp::{Function, Tool, ToolType};
 use hanzo_sandbox::{EffectiveProtection, NetworkMode};
 use serde_json::json;
-use std::collections::HashMap;
 
 use crate::InputModality;
 
@@ -145,7 +144,7 @@ After execution, the result's `files` array has one entry per surfaced file with
         fs_note = sandbox_fs_note(effective.fs_isolated),
     );
 
-    let parameters: HashMap<String, serde_json::Value> = serde_json::from_value(json!({
+    let parameters: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
         "type": "object",
         "properties": {
             "code": {
@@ -183,7 +182,7 @@ After execution, the result's `files` array has one entry per surfaced file with
 }
 
 pub fn build_read_file_tool() -> Tool {
-    let parameters: HashMap<String, serde_json::Value> = serde_json::from_value(json!({
+    let parameters: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
         "type": "object",
         "properties": {
             "file_id": {
@@ -226,7 +225,7 @@ pub fn build_read_file_tool() -> Tool {
 }
 
 pub fn build_list_files_tool() -> Tool {
-    let parameters: HashMap<String, serde_json::Value> = serde_json::from_value(json!({
+    let parameters: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
         "type": "object",
         "properties": {},
         "additionalProperties": false
@@ -251,7 +250,7 @@ pub fn build_list_files_tool() -> Tool {
 }
 
 pub fn build_reset_session_tool() -> Tool {
-    let parameters: HashMap<String, serde_json::Value> = serde_json::from_value(json!({
+    let parameters: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
         "type": "object",
         "properties": {},
         "additionalProperties": false
