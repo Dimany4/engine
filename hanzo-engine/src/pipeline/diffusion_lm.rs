@@ -15,7 +15,7 @@ use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 
 use crate::lora::Ordering;
-use crate::models::llada::{self, GenParams};
+use crate::models::llada::{self, CacheMode, GenParams};
 use crate::paged_attention::{KvCacheLayout, ModelConfigMetadata};
 use crate::pipeline::chat_template::{calculate_eos_tokens, GenerationConfig};
 use crate::pipeline::llg::build_llg_factory;
@@ -23,13 +23,14 @@ use crate::pipeline::sampling::finish_or_add_toks_to_seq;
 use crate::pipeline::{
     get_chat_template, get_model_paths, get_xlora_paths, AnyMoePipelineMixin, Cache,
     CacheBackendMetadata, CacheManagerMixin, ChatTemplate, EitherCache, ForwardInputsResult,
-    GeneralMetadata, IsqPipelineMixin, Loader, LocalModelPaths, MetadataMixin, Modalities,
-    ModelCategory, ModelKind, ModelPaths, Pipeline, PreProcessingMixin, Processor,
-    SupportedModality, TokenSource,
+    GeneralMetadata, IsqModel, IsqOrganization, IsqPipelineMixin, Loader, LocalModelPaths,
+    MetadataMixin, Modalities, ModelCategory, ModelKind, ModelPaths, Pipeline, PreProcessingMixin,
+    Processor, SupportedModality, TokenSource, UqffFullSer,
 };
 use crate::prefix_cacher::PrefixCacheManagerV2;
 use crate::sampler::Logprobs;
 use crate::sequence::{Sequence, SequenceState, StopReason};
+use crate::utils::progress::new_multi_progress;
 use crate::utils::tokenizer::get_tokenizer;
 use crate::utils::tokens::get_token;
 use crate::utils::varbuilder_utils::{from_mmaped_safetensors, DeviceForLoadTensor};
@@ -37,6 +38,36 @@ use crate::{get_paths, DeviceMapSetting, PagedAttentionConfig, TryIntoDType};
 
 const DEFAULT_GEN_LENGTH: usize = 128;
 const DEFAULT_BLOCK_LENGTH: usize = 32;
+const DEFAULT_CONFIDENCE_THRESHOLD: f32 = 0.90;
+
+fn parse_env_threshold() -> Option<f32> {
+    let raw = std::env::var("HANZO_LLADA_THRESHOLD")
+        .or_else(|_| std::env::var("LLADA_THRESHOLD"))
+        .ok();
+    match raw {
+        None => Some(DEFAULT_CONFIDENCE_THRESHOLD),
+        Some(s) => {
+            let trimmed = s.trim().to_ascii_lowercase();
+            if matches!(trimmed.as_str(), "0" | "0.0" | "none" | "off" | "false") {
+                None
+            } else {
+                trimmed
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|&v| v > 0.0 && v <= 1.0)
+                    .or(Some(DEFAULT_CONFIDENCE_THRESHOLD))
+            }
+        }
+    }
+}
+
+fn parse_env_cache_mode() -> CacheMode {
+    std::env::var("HANZO_LLADA_CACHE")
+        .or_else(|_| std::env::var("LLADA_CACHE"))
+        .ok()
+        .and_then(|s| CacheMode::from_env_str(&s))
+        .unwrap_or(CacheMode::Dual)
+}
 
 pub struct DiffusionLmPipeline {
     model: llada::Model,
@@ -44,6 +75,10 @@ pub struct DiffusionLmPipeline {
     chat_template: Arc<ChatTemplate>,
     metadata: Arc<GeneralMetadata>,
     model_id: String,
+    config_json: String,
+    template_filename: Option<PathBuf>,
+    generation_config: Option<PathBuf>,
+    silent: bool,
     dummy_cache: EitherCache,
     // seq id -> remaining generated tokens (denoised on the prompt step, drained one per step).
     buffers: HashMap<usize, VecDeque<u32>>,
@@ -116,17 +151,14 @@ impl Loader for DiffusionLmLoader {
         in_situ_quant: Option<IsqType>,
         paged_attn_config: Option<PagedAttentionConfig>,
     ) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
-        if in_situ_quant.is_some() {
-            anyhow::bail!("ISQ is not supported for diffusion LMs.");
-        }
         if paged_attn_config.is_some() {
             tracing::warn!(
-                "PagedAttention is not supported for diffusion LMs (no KV cache); disabling."
+                "PagedAttention is not supported for diffusion LMs (uses block-level Fast-dLLM KV cache); disabling."
             );
         }
 
-        let config: llada::Config =
-            serde_json::from_str(&std::fs::read_to_string(paths.get_config_filename())?)?;
+        let config_json = std::fs::read_to_string(paths.get_config_filename())?;
+        let config: llada::Config = serde_json::from_str(&config_json)?;
         let dtype = dtype.try_into_dtype(&[device])?;
 
         let vb = from_mmaped_safetensors(
@@ -140,15 +172,49 @@ impl Loader for DiffusionLmLoader {
             |_| true,
             Arc::new(|_| DeviceForLoadTensor::Base),
         )?;
-        let model = llada::Model::new(&config, vb, device, &Arc::new(MultiProgress::new()))?;
+        let multi_progress = Arc::new(MultiProgress::new());
+        let mut model = llada::Model::new(&config, vb, device, &multi_progress)?;
 
         let tokenizer = get_tokenizer(paths.get_tokenizer_filename(), None)?;
         let gen_conf: Option<GenerationConfig> = paths
             .get_gen_conf_filename()
             .map(|f| serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap());
         let chat_template = get_chat_template(paths, None, None, None, None);
-        let eos = calculate_eos_tokens(&chat_template, gen_conf.as_ref(), &tokenizer);
+        let mut eos = calculate_eos_tokens(&chat_template, gen_conf.as_ref(), &tokenizer);
+        if !eos.contains(&config.eos_token_id) {
+            eos.push(config.eos_token_id);
+        }
+        if let Some(eot) = tokenizer.token_to_id("<|eot_id|>") {
+            if !eos.contains(&eot) {
+                eos.push(eot);
+            }
+        }
         let llg_factory = build_llg_factory(tokenizer.clone(), eos.first().copied())?;
+
+        if let Some(isq_type) = in_situ_quant {
+            let isq_progress = Arc::new(new_multi_progress());
+            model.quantize(
+                Some(isq_type),
+                device.clone(),
+                None,
+                silent,
+                None,
+                IsqOrganization::Default,
+                true,
+                None,
+                UqffFullSer {
+                    tokenizer: &tokenizer,
+                    template_filename: paths.get_template_filename(),
+                    generation_config: paths.get_gen_conf_filename(),
+                    config: config_json.clone(),
+                    processor_filename: &None,
+                    preprocessor_filename: &None,
+                    modules: None,
+                    module_paths: None,
+                },
+                isq_progress,
+            )?;
+        }
 
         let max_seq_len = model.max_seq_len();
         Ok(Arc::new(Mutex::new(DiffusionLmPipeline {
@@ -156,6 +222,10 @@ impl Loader for DiffusionLmLoader {
             tokenizer: tokenizer.into(),
             chat_template: Arc::new(chat_template),
             model_id: self.model_id.clone(),
+            config_json,
+            template_filename: paths.get_template_filename().clone(),
+            generation_config: paths.get_gen_conf_filename().cloned(),
+            silent,
             dummy_cache: EitherCache::Full(Cache::new(0, false)),
             buffers: HashMap::new(),
             metadata: Arc::new(GeneralMetadata {
@@ -203,7 +273,9 @@ impl Loader for DiffusionLmLoader {
 
 impl DiffusionLmPipeline {
     // gen_length = requested completion (or default) rounded up to a block multiple and capped by the
-    // remaining context; steps = gen_length (one token unmasked per traversal, LLaDA's default).
+    // remaining context; uses Fast-dLLM Dual KV-cache (default, overridable via HANZO_LLADA_CACHE /
+    // LLADA_CACHE) + confidence-threshold parallel unmasking (default 0.90, overridable via
+    // HANZO_LLADA_THRESHOLD / LLADA_THRESHOLD) and early EOS-block stop.
     fn gen_params_for(&self, seq: &Sequence) -> GenParams {
         let block = DEFAULT_BLOCK_LENGTH;
         let requested = seq.max_len().unwrap_or(DEFAULT_GEN_LENGTH).max(1);
@@ -215,10 +287,17 @@ impl DiffusionLmPipeline {
         let gen = (requested.div_ceil(block) * block)
             .min(room / block * block)
             .max(block);
+        #[allow(clippy::cast_possible_truncation)]
+        let temperature = seq.sampler().temperature().unwrap_or(0.0) as f32;
         GenParams {
             gen_length: gen,
             steps: gen,
             block_length: block,
+            cache_mode: parse_env_cache_mode(),
+            confidence_threshold: parse_env_threshold(),
+            stop_on_eos_block: true,
+            eos_token_ids: self.metadata.eos_tok.clone(),
+            temperature,
         }
     }
 }
@@ -236,8 +315,31 @@ impl PreProcessingMixin for DiffusionLmPipeline {
 }
 
 impl IsqPipelineMixin for DiffusionLmPipeline {
-    fn re_isq_model(&mut self, _dtype: IsqType) -> Result<()> {
-        anyhow::bail!("Diffusion LMs do not support ISQ.")
+    fn re_isq_model(&mut self, dtype: IsqType) -> Result<()> {
+        let device = self.device();
+        let multi_progress = Arc::new(new_multi_progress());
+        self.model.quantize(
+            Some(dtype),
+            device,
+            None,
+            self.silent,
+            None,
+            IsqOrganization::Default,
+            true,
+            None,
+            UqffFullSer {
+                tokenizer: &self.tokenizer,
+                template_filename: &self.template_filename,
+                generation_config: self.generation_config.as_ref(),
+                config: self.config_json.clone(),
+                processor_filename: &None,
+                preprocessor_filename: &None,
+                modules: None,
+                module_paths: None,
+            },
+            multi_progress,
+        )?;
+        Ok(())
     }
 }
 
@@ -306,8 +408,18 @@ impl Pipeline for DiffusionLmPipeline {
                 let prompt = seq.get_toks().to_vec();
                 let params = self.gen_params_for(seq);
                 let start = Instant::now();
-                let toks = self.model.generate(&prompt, &params)?;
+                let (toks, stats) = self.model.generate_with_stats(&prompt, &params)?;
                 exec += start.elapsed();
+                tracing::debug!(
+                    seq_id = *seq.id(),
+                    steps = stats.steps_executed,
+                    max_steps = stats.max_steps,
+                    tokens = stats.tokens_generated,
+                    tokens_per_step = stats.tokens_per_step,
+                    cache_mode = ?stats.cache_mode,
+                    early_stopped = stats.early_stopped,
+                    "DiffusionLmPipeline denoise pass complete"
+                );
                 self.buffers.insert(*seq.id(), toks.into());
             }
         }

@@ -454,6 +454,10 @@ impl Sampler {
         self.temperature.is_none() || self.top_k == 1
     }
 
+    pub fn temperature(&self) -> Option<f64> {
+        self.temperature
+    }
+
     fn get_top_logprobs(&self, probs: &[f32]) -> Result<Vec<TopLogprob>> {
         let k = self.top_n_logprobs.min(probs.len());
         if k == 0 {

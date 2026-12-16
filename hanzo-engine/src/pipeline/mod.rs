@@ -49,11 +49,11 @@ pub use ggml::{GGMLLoader, GGMLLoaderBuilder, GGMLSpecificConfig};
 pub use gguf::{GGUFLoader, GGUFLoaderBuilder, GGUFSpecificConfig};
 use image::DynamicImage;
 pub use inputs_processor::InputProcessorOutput;
-pub(crate) use isq::IsqModelLoader;
 pub use isq::{
     expand_isq_value, parse_isq_value, parse_uqff_shard, resolve_uqff_shorthand, IsqModel,
     IsqOrganization, UQFF_MULTI_FILE_DELIMITER,
 };
+pub(crate) use isq::{IsqModelLoader, UqffFullSer};
 pub use jepa_encoder::JepaEncoderLoader;
 use llguidance::toktrie::TokEnv;
 pub(crate) use loaders::QuantizationConfigShim;
@@ -199,7 +199,9 @@ pub(crate) fn prefill_forwards(
             .map(|(seq, &(_, total, target))| {
                 let start = starts[seq];
                 let end = max_chunk.map_or(total, |chunk| {
-                    next_hybrid_prefill_chunk_end(start, total, chunk, block_size, has_hybrid, target)
+                    next_hybrid_prefill_chunk_end(
+                        start, total, chunk, block_size, has_hybrid, target,
+                    )
                 });
                 PrefillChunk { seq, start, end }
             })
@@ -1168,7 +1170,11 @@ fn bind_recurrent_slots<P: Pipeline + ?Sized>(
     #[allow(clippy::cast_possible_truncation)]
     let host: Option<Vec<u32>> = seq_indices
         .iter()
-        .map(|&idx| input_seqs[idx].recurrent_state_idx().map(|slot| slot as u32))
+        .map(|&idx| {
+            input_seqs[idx]
+                .recurrent_state_idx()
+                .map(|slot| slot as u32)
+        })
         .collect();
     let bound = host.and_then(|host| {
         let device = Tensor::from_vec(host.clone(), (host.len(),), &device).ok()?;
