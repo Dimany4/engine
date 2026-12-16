@@ -1479,8 +1479,10 @@ impl NormalPipeline {
         let overlay_snap = self.model.memory_overlay_snapshot()?;
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
         let effective_passes = self.model.effective_decode_passes(passes);
+        let pool_gen = self.model.recurrent_pool_generation();
         let key = CudaDecodeGraphKey::new(input_ids, metadata, cache_config.block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
+            .with_recurrent_pool_gen(pool_gen)
             .with_overlay_rev(overlay_rev)
             .with_passes(effective_passes);
 
@@ -1488,6 +1490,14 @@ impl NormalPipeline {
             .cuda_decode_graph
             .lock()
             .expect("CUDA graph mutex poisoned");
+        // Drop any graphs captured against an older recurrent pool allocation before
+        // checking the cache so freed device pointers are never replayed.
+        state
+            .entries
+            .retain(|entry| entry.key.recurrent_pool_gen() == pool_gen);
+        state
+            .denied
+            .retain(|denied| denied.recurrent_pool_gen() == pool_gen);
         if state.disabled || state.denied.contains(&key) {
             return Ok(None);
         }
