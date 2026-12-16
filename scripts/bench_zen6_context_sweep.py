@@ -168,7 +168,7 @@ def run_case(
     trials: int,
     port: int,
     log_dir: Path,
-    admin_token: str,
+    iam_token: str,
     lsa_min_seq_len: int,
     dflash_block_size: int | None,
 ) -> dict[str, Any]:
@@ -221,7 +221,6 @@ def run_case(
             cmd.extend(["--dflash-block-size", str(dflash_block_size)])
 
     env = os.environ.copy()
-    env["ENGINE_LSA_ADMIN_TOKEN"] = admin_token
     gpu_before = gpu_utilization_pct()
     trial_results: list[dict[str, Any]] = []
 
@@ -229,7 +228,7 @@ def run_case(
         proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, env=env)
         try:
             wait_ready(proc, port)
-            if use_lsa:
+            if use_lsa and iam_token:
                 http_req(
                     port,
                     "POST",
@@ -243,7 +242,7 @@ def run_case(
                         "rotary_layout": "prefix",
                         "rotary_dim": 64,
                     },
-                    headers={"Authorization": f"Bearer {admin_token}"},
+                    headers={"Authorization": f"Bearer {iam_token}"},
                 )
             # Warmup short request (excluded from throughput via min_prompt_tokens).
             run_completion(port, "Reply with OK.", max_tokens=1)
@@ -297,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dflash-block-size", type=int, default=8)
     parser.add_argument("--log-dir", default="/tmp/zen6_context_sweep")
     parser.add_argument("--out-json", default="/tmp/zen6_context_sweep.json")
-    parser.add_argument("--admin-token", default="hanzo-lsa-test-admin-secret-2026")
+    parser.add_argument("--iam-token", default=os.environ.get("IAM_TOKEN", ""), help="Optional short-lived Hanzo IAM SuperAdmin JWT for live /v1/lsa mutation (startup --lsa flags already configure LSA)")
     parser.add_argument("--allow-contended", action="store_true", help="Run even when GPU utilization is initially non-zero")
     args = parser.parse_args(argv)
 
@@ -328,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
                 trials=args.trials,
                 port=args.port,
                 log_dir=log_dir,
-                admin_token=args.admin_token,
+                iam_token=args.iam_token,
                 lsa_min_seq_len=args.lsa_min_seq_len,
                 dflash_block_size=args.dflash_block_size,
             )

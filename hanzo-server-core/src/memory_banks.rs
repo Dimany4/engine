@@ -7,16 +7,16 @@
 //! - `POST /v1/memory/banks/unmount` — unmount a bank by `bank_id` (and optional `namespace`)
 //! - `POST /v1/memory/banks/rollback` — roll back to any retained MVCC rev (`0` = pure base)
 //!
-//! All mutating endpoints are fail-closed unless `ENGINE_MEMORY_ADMIN_TOKEN` /
-//! `HANZO_MEMORY_ADMIN_TOKEN` (or `ENGINE_ADMIN_TOKEN` / `HANZO_ADMIN_TOKEN`) is configured,
-//! and compare bearer tokens in constant time. Optional `HANZO_MEMORY_BANK_DIR` /
-//! `ENGINE_MEMORY_BANK_DIR` restricts mountable `.hmem` paths to a canonicalized directory tree.
+//! All mutating endpoints fail closed behind Hanzo IAM (`hanzo.id`) JWKS JWT verification
+//! (`owner == "admin"` SuperAdmin or allowed IAM service app in `ENGINE_ADMIN_APPS`, default
+//! `admin/hanzo-cloud`). Optional `HANZO_MEMORY_BANK_DIR` / `ENGINE_MEMORY_BANK_DIR` restricts
+//! mountable `.hmem` paths to a canonicalized directory tree.
 
 use std::path::{Path, PathBuf};
 
 use axum::{
     extract::{Query, State},
-    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode},
     Json,
 };
 use hanzo_engine::memory::{MemoryBankMutationResponse, MemoryBanksStatus};
@@ -54,64 +54,16 @@ pub struct RollbackMemoryBanksRequest {
     pub model: Option<String>,
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+pub(crate) async fn authorize_memory_admin(
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    crate::iam::authorize_admin(headers).await
 }
 
-pub(crate) fn authorize_memory_admin(headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
-    let expected =
-        hanzo_engine::engine_env_var("ENGINE_MEMORY_ADMIN_TOKEN", "HANZO_MEMORY_ADMIN_TOKEN")
-            .or_else(|_| hanzo_engine::engine_env_var("ENGINE_ADMIN_TOKEN", "HANZO_ADMIN_TOKEN"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-    let Some(expected) = expected else {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": {
-                    "message": "Memory bank runtime mutations are disabled unless ENGINE_MEMORY_ADMIN_TOKEN or HANZO_ADMIN_TOKEN is configured; mount static banks at startup via --memory-bank or HANZO_MEMORY_BANKS",
-                    "type": "forbidden"
-                }
-            })),
-        ));
-    };
-
-    let provided = headers
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            v.strip_prefix("Bearer ")
-                .or_else(|| v.strip_prefix("bearer "))
-        })
-        .map(str::trim)
-        .or_else(|| {
-            headers
-                .get("x-hanzo-admin-token")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-        });
-
-    match provided {
-        Some(tok) if ct_eq(expected.as_bytes(), tok.as_bytes()) => Ok(()),
-        _ => Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({
-                "error": {
-                    "message": "Unauthorized: valid admin bearer token required for /v1/memory/banks mutation",
-                    "type": "unauthorized"
-                }
-            })),
-        )),
-    }
+pub(crate) fn authorize_memory_admin_cached(
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    crate::iam::authorize_admin_cached(headers)
 }
 
 /// Validate `.hmem` extension, canonicalize path, and enforce optional `HANZO_MEMORY_BANK_DIR`
@@ -222,7 +174,7 @@ pub async fn mount_memory_bank(
     headers: HeaderMap,
     Json(req): Json<MountMemoryBankRequest>,
 ) -> Result<Json<MemoryBankMutationResponse>, (StatusCode, Json<Value>)> {
-    authorize_memory_admin(&headers)?;
+    authorize_memory_admin(&headers).await?;
     let canon = validate_mount_path(&req.path)?;
     match state.mount_memory_bank(req.model.as_deref(), &canon) {
         Ok(resp) => Ok(Json(resp)),
@@ -244,7 +196,7 @@ pub async fn unmount_memory_bank(
     headers: HeaderMap,
     Json(req): Json<UnmountMemoryBankRequest>,
 ) -> Result<Json<MemoryBankMutationResponse>, (StatusCode, Json<Value>)> {
-    authorize_memory_admin(&headers)?;
+    authorize_memory_admin(&headers).await?;
     if req.bank_id.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -283,7 +235,7 @@ pub async fn rollback_memory_banks(
     headers: HeaderMap,
     Json(req): Json<RollbackMemoryBanksRequest>,
 ) -> Result<Json<MemoryBankMutationResponse>, (StatusCode, Json<Value>)> {
-    authorize_memory_admin(&headers)?;
+    authorize_memory_admin(&headers).await?;
     match state.rollback_memory_banks(req.model.as_deref(), req.target_rev) {
         Ok(resp) => Ok(Json(resp)),
         Err(msg) => Err((
@@ -303,45 +255,70 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    use axum::http::HeaderValue;
+    use axum::http::{header::AUTHORIZATION, HeaderValue};
     use hanzo_engine::memory::{
         LiveMemoryOverlayHandle, MemoryBank, MoDEGate, RowQuant, SparseMemoryOverlay,
     };
 
     pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    #[test]
-    fn memory_admin_auth_is_fail_closed_and_validates_bearer() {
+    #[tokio::test]
+    async fn memory_admin_auth_is_fail_closed_and_validates_iam_jwt() {
         let _g = ENV_LOCK.lock().unwrap();
-        std::env::remove_var("ENGINE_MEMORY_ADMIN_TOKEN");
-        std::env::remove_var("HANZO_MEMORY_ADMIN_TOKEN");
-        std::env::remove_var("ENGINE_ADMIN_TOKEN");
-        std::env::remove_var("HANZO_ADMIN_TOKEN");
+        let iam = crate::iam::test_support::TestIamGuard::install();
 
         let empty = HeaderMap::new();
-        let err = authorize_memory_admin(&empty).expect_err("must fail closed when unconfigured");
-        assert_eq!(err.0, StatusCode::FORBIDDEN);
-
-        std::env::set_var("HANZO_MEMORY_ADMIN_TOKEN", "secret-mem-token-42");
-        let err_missing = authorize_memory_admin(&empty).expect_err("missing bearer must 401");
+        let err_missing = authorize_memory_admin(&empty)
+            .await
+            .expect_err("missing bearer must 401");
         assert_eq!(err_missing.0, StatusCode::UNAUTHORIZED);
 
         let mut wrong = HeaderMap::new();
         wrong.insert(
             AUTHORIZATION,
-            HeaderValue::from_static("Bearer wrong-token"),
+            HeaderValue::from_static("Bearer static-mem-token"),
         );
-        let err_wrong = authorize_memory_admin(&wrong).expect_err("wrong bearer must 401");
+        let err_wrong = authorize_memory_admin(&wrong)
+            .await
+            .expect_err("static bearer must 401");
         assert_eq!(err_wrong.0, StatusCode::UNAUTHORIZED);
+
+        let exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let non_admin_jwt = iam.sign(&json!({
+            "iss": crate::iam::test_support::TEST_ISSUER,
+            "sub": "acme/alice",
+            "owner": "acme",
+            "orgs": [{"org": "acme", "role": "admin"}],
+            "exp": exp,
+        }));
+        let mut non_admin = HeaderMap::new();
+        non_admin.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {non_admin_jwt}")).unwrap(),
+        );
+        let err_forbid = authorize_memory_admin(&non_admin)
+            .await
+            .expect_err("non-superadmin IAM JWT must 403");
+        assert_eq!(err_forbid.0, StatusCode::FORBIDDEN);
 
         let mut ok = HeaderMap::new();
         ok.insert(
             AUTHORIZATION,
-            HeaderValue::from_static("Bearer secret-mem-token-42"),
+            HeaderValue::from_str(&format!("Bearer {}", iam.superadmin_jwt())).unwrap(),
         );
-        assert!(authorize_memory_admin(&ok).is_ok());
+        assert!(authorize_memory_admin(&ok).await.is_ok());
 
-        std::env::remove_var("HANZO_MEMORY_ADMIN_TOKEN");
+        let mut app_ok = HeaderMap::new();
+        app_ok.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", iam.service_jwt("admin/hanzo-cloud")))
+                .unwrap(),
+        );
+        assert!(authorize_memory_admin(&app_ok).await.is_ok());
     }
 
     #[test]

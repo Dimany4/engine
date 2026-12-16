@@ -160,9 +160,9 @@ pub fn eval_probe_id(headers: &HeaderMap) -> Option<String> {
 /// 2. Principal authentication is checked FIRST — caller-supplied `x-hanzo-authorized-projects`
 ///    or `x-org-id` headers alone are NEVER trusted:
 ///    - **Hosted mode (default):** requires EITHER a verified trusted gateway context
-///      (`x-hanzo-gateway-auth` matching `ENGINE_GATEWAY_SHARED_SECRET`) OR a valid memory-admin
-///      bearer token (when gateway secret is unset) **AND** verified project membership
-///      (`x-hanzo-authorized-projects` MUST be present and MUST contain `x-project-id`).
+///      (`x-hanzo-gateway-auth` matching `ENGINE_GATEWAY_SHARED_SECRET`) OR a verified Hanzo IAM
+///      SuperAdmin / authorized app JWT (when gateway secret is unset) **AND** verified project
+///      membership (`x-hanzo-authorized-projects` MUST be present and MUST contain `x-project-id`).
 ///      A bare `x-org-id` header without verified project membership is ALWAYS rejected.
 ///    - **Explicit single-user local mode:** only when `ENGINE_ALLOW_LOCAL_PROJECT_HEADER=1` is
 ///      explicitly configured AND `ENGINE_GATEWAY_SHARED_SECRET` is NOT set AND `x-org-id` is
@@ -173,7 +173,7 @@ pub fn authorized_project(headers: &HeaderMap) -> Option<String> {
 
     let gateway_configured = configured_gateway_secret().is_some();
     let trusted_gateway = is_trusted_gateway_context(headers);
-    let valid_admin = crate::memory_banks::authorize_memory_admin(headers).is_ok();
+    let valid_admin = crate::memory_banks::authorize_memory_admin_cached(headers).is_ok();
 
     // Hosted / authenticated path: require verified principal AND explicit project membership!
     let principal_authenticated = if gateway_configured {
@@ -490,8 +490,6 @@ mod tests {
         std::env::remove_var("HANZO_GATEWAY_SHARED_SECRET");
         std::env::remove_var("ENGINE_ALLOW_LOCAL_PROJECT_HEADER");
         std::env::remove_var("HANZO_ALLOW_LOCAL_PROJECT_HEADER");
-        std::env::remove_var("ENGINE_MEMORY_ADMIN_TOKEN");
-        std::env::remove_var("HANZO_MEMORY_ADMIN_TOKEN");
 
         // 1. Direct unauthenticated caller forging x-org-id + x-project-id + x-hanzo-authorized-projects
         //    MUST fail closed (`None`) — allowlist is NEVER trusted without an authenticated principal!

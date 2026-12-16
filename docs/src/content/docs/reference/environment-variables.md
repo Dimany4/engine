@@ -81,7 +81,7 @@ Set `HF_HUB_OFFLINE=1` to guarantee no network calls are made to the Hugging Fac
 | `ENGINE_HYBRID_KV_ZERO_COPY` | Single-sequence zero-copy KV transfer (`=0` or `legacy` forces copy+clamp). |
 | `ENGINE_KV_SPILL_DIR` / `ENGINE_KV_SPILL_BUDGET_MB` | Disk-backed KV prefix spill directory and MB budget. |
 | `ENGINE_LSA` / `ENGINE_LSA_MIN_SEQ_LEN` / `ENGINE_LSA_TOP_P` / `ENGINE_LSA_TOP_K` | Latent Sparse Attention runtime configuration. |
-| `ENGINE_LSA_ADMIN_TOKEN` | Bearer token required for live `/v1/lsa` mutations. |
+| `IAM_JWKS_URL` / `IAM_URL` / `IAM_ISSUER` / `ENGINE_ADMIN_APPS` | Hanzo IAM (`hanzo.id`) JWKS verification and allowed IAM apps (default `admin/hanzo-cloud`) for live `/v1/lsa`, `/v1/memory/banks/*`, and `/v1/learning/*` admin routes. |
 | `ENGINE_DFLASH_ADAPTIVE` / `ENGINE_DFLASH_PROFILE` | DFlash speculative block sizing and profiling toggles. |
 | `ENGINE_ALLOW_LOCAL_MEDIA` | `=1` permits `file://` and local server media paths in multimodal requests. |
 | `ENGINE_ROUTER_HEADS` / `ENGINE_ROUTER_FIELD` / `ENGINE_ROUTER_DEBUG` | Router learned-head path, congestion field gamma, and debug tracing. |
