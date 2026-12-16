@@ -607,7 +607,19 @@ fn num_transfer_tokens(mask_count: usize, steps: usize) -> Vec<usize> {
 // Select candidate token IDs and their unperturbed softmax confidences for a block's
 // logits `[block_len, vocab]` (F32). Greedy (`temperature <= 0.0`) runs entirely on-device;
 // `temperature > 0.0` applies f64 Gumbel-Max noise (`l_v + T * (-ln(-ln(u)))`).
-fn sample_block_logits(logits: &Tensor, temperature: f32) -> Result<(Vec<u32>, Vec<f32>)> {
+// `mask_token_id` marks an undecided position, so it is never a candidate: its logit is
+// removed before the softmax and confidences are normalized over the other tokens.
+fn sample_block_logits(
+    logits: &Tensor,
+    temperature: f32,
+    mask_token_id: u32,
+) -> Result<(Vec<u32>, Vec<f32>)> {
+    let vocab = logits.dim(D::Minus1)?;
+    let mut bias = vec![0.0f32; vocab];
+    if let Some(b) = bias.get_mut(mask_token_id as usize) {
+        *b = f32::NEG_INFINITY;
+    }
+    let logits = &logits.broadcast_add(&Tensor::from_vec(bias, (1, vocab), logits.device())?)?;
     let probs = hanzo_nn::ops::softmax_last_dim(logits)?;
     if temperature <= 0.0 {
         let x0 = logits.argmax(D::Minus1)?.to_vec1::<u32>()?;
@@ -768,7 +780,7 @@ impl Model {
 
                 steps_executed += 1;
 
-                let (x0, conf) = sample_block_logits(&block_logits, params.temperature)?;
+                let (x0, conf) = sample_block_logits(&block_logits, params.temperature, mask)?;
 
                 let mut cands: Vec<(usize, f32)> = (0..cur_block_len)
                     .filter(|&j| x[block_start + j] == mask)
@@ -1253,6 +1265,73 @@ mod tests {
         assert!(!stats_full.early_stopped);
         assert_eq!(out_full.len(), 16);
         assert_eq!(stats_full.steps_executed, 4);
+    }
+
+    #[test]
+    fn llada_unit_sampler_never_selects_mask() {
+        // MASK holds the top logit at the first, a middle and the last vocabulary index.
+        for mask in [0u32, 2, 4] {
+            let mut row = vec![1.0f32, 2.0, 0.5, 3.0, 1.5];
+            row[mask as usize] = 50.0;
+            let (best, _) = row
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != mask as usize)
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap();
+            let total: f32 = row
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != mask as usize)
+                .map(|(_, l)| l.exp())
+                .sum();
+            let expected = row[best].exp() / total;
+            let logits = Tensor::from_vec(row, (1, 5), &Device::Cpu).unwrap();
+
+            let (ids, conf) = sample_block_logits(&logits, 0.0, mask).unwrap();
+            assert_eq!(ids, vec![best as u32]);
+            assert!(
+                (conf[0] - expected).abs() < 1e-5,
+                "{} vs {expected}",
+                conf[0]
+            );
+
+            for _ in 0..64 {
+                let (ids, conf) = sample_block_logits(&logits, 2.0, mask).unwrap();
+                assert_ne!(ids[0], mask);
+                assert!(conf[0] > 0.0 && conf[0] <= 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn llada_unit_mask_dominant_model_still_completes() {
+        // The model predicts MASK at every position; each block must still finish unmasked.
+        let (model, cfg) = synthetic_model(1, Some((62, 10.0)));
+        assert_eq!(cfg.mask_token_id, 62);
+        for cache_mode in [CacheMode::None, CacheMode::Prefix, CacheMode::Dual] {
+            for confidence_threshold in [None, Some(0.90)] {
+                for temperature in [0.0, 0.8] {
+                    let params = GenParams {
+                        gen_length: 8,
+                        steps: 8,
+                        block_length: 4,
+                        cache_mode,
+                        confidence_threshold,
+                        stop_on_eos_block: false,
+                        eos_token_ids: Vec::new(),
+                        temperature,
+                    };
+                    let (out, stats) = model.generate_with_stats(&[1, 2, 3, 4], &params).unwrap();
+                    assert_eq!(out.len(), 8);
+                    assert!(
+                        !out.contains(&cfg.mask_token_id),
+                        "{cache_mode:?} {confidence_threshold:?} {temperature}: {out:?}"
+                    );
+                    assert!(stats.steps_executed <= stats.max_steps);
+                }
+            }
+        }
     }
 
     #[test]
