@@ -6,10 +6,12 @@ use hanzo_engine::{
 };
 use rust_mcp_sdk::schema::LATEST_PROTOCOL_VERSION;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use tokio::join;
 use tracing::{error, info, warn};
 
 use hanzo_server_core::{
+    decisions::{KaiConfig, KaiRuntime},
     defaults::Defaults,
     router::RouterBuilder,
     server::{
@@ -162,6 +164,41 @@ struct Args {
     /// Request defaults: budgets, sampling, reasoning controls and the served model id.
     #[command(flatten)]
     defaults: Defaults,
+
+    /// In-process Kai decision models (comma-separated specs, e.g. `kai=/data/kai-2,kai-1=/data/kai-1`).
+    /// Env fallback: `HANZO_KAI_MODELS`.
+    #[arg(long, value_delimiter = ',')]
+    kai_models: Vec<String>,
+
+    /// Directory containing Kai checkpoint(s) (`kai.json` or subdirectories `kai-2/`, `kai-1/`).
+    /// Env fallback: `HANZO_KAI_MODELS_DIR`.
+    #[arg(long)]
+    kai_models_dir: Option<PathBuf>,
+
+    /// Device for in-process Kai decisions (`gpu`, `cuda`, `metal`, `rocm`, `vulkan`, `cpu`).
+    /// Env fallback: `HANZO_KAI_DEVICE`.
+    #[arg(long)]
+    kai_device: Option<String>,
+
+    /// Explicit path to `libkai.so` / `libkai.dylib` / `kai.dll` (auto-discovered if omitted).
+    /// Env fallback: `HANZO_KAI_LIB`.
+    #[arg(long)]
+    kai_lib: Option<PathBuf>,
+
+    /// Optional context token reach override for Kai checkpoints.
+    /// Env fallback: `HANZO_KAI_REACH`.
+    #[arg(long)]
+    kai_reach: Option<usize>,
+
+    /// Optional Zen7 OpenAI-compatible URL for `zkai-2` causal escalation (defaults to this server).
+    /// Env fallback: `HANZO_ZEN7_URL`.
+    #[arg(long)]
+    kai_zen7_url: Option<String>,
+
+    /// Optional Zen7 served model ID for `zkai-2` causal escalation.
+    /// Env fallback: `HANZO_ZEN7_MODEL`.
+    #[arg(long)]
+    kai_zen7_model: Option<String>,
 }
 
 fn parse_token_source(s: &str) -> Result<TokenSource, String> {
@@ -466,9 +503,39 @@ async fn main() -> Result<()> {
         // Create listener early to validate address before model loading
         let listener = tokio::net::TcpListener::bind(format!("{ip}:{port}")).await?;
 
+        let default_zen7_model = defaults
+            .served_name
+            .clone()
+            .or_else(|| hanzo.get_default_model_id().ok().flatten());
+        let kai_cfg = KaiConfig {
+            models: args.kai_models,
+            models_dir: args.kai_models_dir,
+            device: args.kai_device,
+            library: args.kai_lib,
+            reach: args.kai_reach,
+            zen7_url: args.kai_zen7_url,
+            zen7_model: args.kai_zen7_model,
+            ..Default::default()
+        }
+        .with_env_fallbacks()
+        .with_server_defaults(args.cpu, port, default_zen7_model);
+        let kai_runtime = if kai_cfg.is_enabled() {
+            let rt = tokio::task::spawn_blocking(move || KaiRuntime::load(&kai_cfg)).await??;
+            let ids: Vec<&str> = rt.models().iter().map(|m| m.id.as_str()).collect();
+            info!(
+                "Kai in-process decisions loaded from {}: [{}]",
+                rt.library_path().display(),
+                ids.join(", ")
+            );
+            Some(rt)
+        } else {
+            None
+        };
+
         let app = RouterBuilder::new()
             .with_hanzo(hanzo)
             .with_defaults(defaults)
+            .with_kai_optional(kai_runtime)
             .build()
             .await?;
 

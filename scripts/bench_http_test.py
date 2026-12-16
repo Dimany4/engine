@@ -194,6 +194,16 @@ class Streams(unittest.TestCase):
         self.assertEqual(len(aggregate), 1)
         self.assertEqual(aggregate[0]["completion_tokens"], 32)
 
+    def test_corpus_prompt_reads_words_in_order(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bench_http.py")
+        with open(path) as f:
+            words = f.read().split()
+        n = len(bench_http.WORDS.split()) * 2
+        prompt = bench_http.prompt_for(2, path)
+        self.assertIn(" ".join(words[:n]) + "\n\nSummarize", prompt)
+        with self.assertRaises(ValueError):
+            bench_http.prompt_for(10**6, path)
+
 
 if __name__ == "__main__":
     unittest.main()

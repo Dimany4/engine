@@ -128,10 +128,10 @@ fn check<T: GgmlType, F: Fn(&mut [u8], usize, usize)>(
     let wst = dev.storage_from_slice(&wq_bytes).expect("upload w");
 
     let y_h = dev
-        .matvec_quant(qt, &wst, &xst_h, n, k)
+        .matvec_quant(qt, &wst, &xst_h, 1, n, k)
         .expect("matvec f16");
     let y_b = dev
-        .matvec_quant(qt, &wst, &xst_b, n, k)
+        .matvec_quant(qt, &wst, &xst_b, 1, n, k)
         .expect("matvec bf16");
     assert_eq!(
         y_h.dtype(),

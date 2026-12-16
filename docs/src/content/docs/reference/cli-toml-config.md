@@ -57,6 +57,8 @@ Most CLI runtime flags map to fields here. Notable ones:
 | `code_exec_permission` | `auto` | `auto`, `ask`, or `deny`. Requires `enable_code_execution = true` (or `agent = true`). |
 | `max_seqs` | 32 | Max concurrent sequences. |
 | `prefix_cache_n` | 16 | Prefix caches retained. |
+| `prompt_lookup_ngram` | not set | Attach the prompt-lookup (n-gram) speculative drafter to the first `[[models]]` entry with this max tail n-gram; same as `--prompt-lookup-ngram`. |
+| `gamma` | 4 | Draft tokens per verify step for that drafter, same as `--gamma`; values above 7 are refused. |
 
 ## `[server]` section (serve only)
 

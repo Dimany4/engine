@@ -87,9 +87,7 @@ pub async fn send_request_with_model(
     model_id: Option<&str>,
 ) -> Result<()> {
     if let (Some(mid), Request::Normal(req)) = (model_id, &mut request) {
-        if req.model_id.is_none() {
-            req.model_id = Some(mid.to_string());
-        }
+        req.model_id = Some(mid.to_string());
     }
     let sender = state
         .get_sender(model_id)

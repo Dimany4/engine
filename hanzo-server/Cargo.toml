@@ -33,6 +33,8 @@ rust-mcp-sdk.workspace = true
 async-trait.workspace = true
 
 [features]
+default = ["kai"]
+kai = ["hanzo-server-core/kai"]
 cuda = ["hanzo-engine/cuda", "hanzo-server-core/cuda"]
 vulkan = ["hanzo-engine/vulkan", "hanzo-server-core/vulkan"]
 rocm = ["hanzo-engine/rocm", "hanzo-server-core/rocm"]

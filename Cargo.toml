@@ -237,6 +237,7 @@ hanzo-zap = { version = "0.2.1" }
 # Hanzo native-ML extension crates (federated training, quantization, zen5 inference)
 hex = "0.4.3"
 fd-lock = "4.0.4"
+libloading = "0.8"
 serde_yaml = "0.9.34"
 tempfile = "3.19"
 
@@ -261,9 +262,9 @@ debug = true
 opt-level = 3
 
 [patch.crates-io]
-hanzo-kernel = { git = "https://github.com/hanzoai/ml.git", rev = "6101bdb5d85bc5009aa4378df34bc52728fd257e" }
-hanzo-kernel-macros = { git = "https://github.com/hanzoai/ml.git", rev = "6101bdb5d85bc5009aa4378df34bc52728fd257e" }
-hanzo-metal-kernels = { git = "https://github.com/hanzoai/ml.git", rev = "6101bdb5d85bc5009aa4378df34bc52728fd257e" }
-hanzo-ml = { git = "https://github.com/hanzoai/ml.git", rev = "6101bdb5d85bc5009aa4378df34bc52728fd257e" }
+hanzo-kernel = { git = "https://github.com/hanzoai/ml.git", rev = "959e210bc661d61954fa3a8cfb9f603956cd3c8b" }
+hanzo-kernel-macros = { git = "https://github.com/hanzoai/ml.git", rev = "959e210bc661d61954fa3a8cfb9f603956cd3c8b" }
+hanzo-metal-kernels = { git = "https://github.com/hanzoai/ml.git", rev = "959e210bc661d61954fa3a8cfb9f603956cd3c8b" }
+hanzo-ml = { git = "https://github.com/hanzoai/ml.git", rev = "959e210bc661d61954fa3a8cfb9f603956cd3c8b" }
 
 

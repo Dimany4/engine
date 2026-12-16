@@ -763,6 +763,8 @@ impl Qwen3_5MoeTextModel {
         let mut hybrid_cache = self.cache.hybrid();
         let trail = hybrid_cache.records_trail(xs.dim(1)?);
         let state_indices = hybrid_cache.state_indices().cloned();
+        let state_indices_host: Option<Vec<u32>> =
+            hybrid_cache.state_indices_host().map(|s| s.to_vec());
         if self
             .layer_types
             .iter()
@@ -839,10 +841,9 @@ impl Qwen3_5MoeTextModel {
                 }
                 LayerType::LinearAttention => {
                     if let Some(HybridLayerCache::Recurrent(pool)) = hybrid_cache.get_mut(i) {
-                        let indices = state_indices.as_ref().expect(
-                            "checked above: linear-attention layers require recurrent indices",
-                        );
-                        xs = forward_pooled(pool, PoolSlots::Many(indices), i, trail, |cache| {
+                        let slots =
+                            PoolSlots::many(state_indices.as_ref(), state_indices_host.as_deref())?;
+                        xs = forward_pooled(pool, slots, i, trail, |cache| {
                             layer.forward_linear(&xs, cache)
                         })?;
                     } else {

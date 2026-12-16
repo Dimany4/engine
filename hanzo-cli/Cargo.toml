@@ -13,6 +13,10 @@ license.workspace = true
 rust-version.workspace = true
 default-run = "hanzo-engine"
 
+[lib]
+name = "hanzo_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "hanzo-engine"
 path = "src/main.rs"
@@ -82,7 +86,8 @@ fast_image_resize = { workspace = true }
 hanzo-kernel = { version = "0.2.49", default-features = false }
 
 [features]
-default = ["code-execution"]
+default = ["code-execution", "kai"]
+kai = ["hanzo-server-core/kai"]
 cuda = ["hanzo-engine/cuda", "hanzo-server-core/cuda", "hanzo-bench/cuda"]
 vulkan = ["hanzo-engine/vulkan", "hanzo-server-core/vulkan", "hanzo-bench/vulkan"]
 rocm = ["hanzo-engine/rocm", "hanzo-server-core/rocm", "hanzo-bench/rocm"]

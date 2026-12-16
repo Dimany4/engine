@@ -162,6 +162,11 @@ pub fn load_zen7_safetensors_for_compile(
 ) -> hanzo_ml::Result<(Zen6ModelWeights, usize)> {
     let cfg_path = model_dir.join("config.json");
     let cfg_raw = std::fs::read_to_string(&cfg_path).map_err(hanzo_ml::Error::msg)?;
+    let cfg_raw = crate::pipeline::QuantizationConfigShim::merge_sibling_hf_quant_config(
+        &cfg_path,
+        cfg_raw,
+    )
+    .map_err(hanzo_ml::Error::msg)?;
     let cfg: models::zen6::Config =
         serde_json::from_str(&cfg_raw).map_err(hanzo_ml::Error::msg)?;
     let num_experts = cfg.text().num_experts;
@@ -1926,6 +1931,99 @@ impl Hanzo {
         Ok(())
     }
 
+    /// Unmount a previously registered `CompressedDeltaBundle` SKU and detach its virtual alias.
+    pub async fn unmount_compressed_delta_model(&self, sku: &str) -> Result<bool, String> {
+        let base_id = {
+            let adapters = self
+                .adapter_models
+                .read()
+                .map_err(|_| "Failed to acquire read lock on adapter_models")?;
+            adapters
+                .get(sku)
+                .cloned()
+                .unwrap_or_else(|| sku.to_string())
+        };
+        let resolved_base = self.resolve_alias(&base_id).map_err(|e| e.to_string())?;
+        let pipeline = {
+            let engines = self
+                .engines
+                .read()
+                .map_err(|_| "Failed to acquire read lock on engines")?;
+            let Some(inst) = engines.get(&resolved_base) else {
+                return Ok(false);
+            };
+            inst.reboot_state.pipeline.clone()
+        };
+        let removed = pipeline
+            .lock()
+            .await
+            .unmount_compressed_delta_bundle(sku);
+        if sku != resolved_base {
+            if let Ok(mut adapters) = self.adapter_models.write() {
+                adapters.remove(sku);
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Query grounded `symbol_index` facts from mounted `.hmem` banks strictly filtered by
+    /// `scope` (fail-closed across projects and organizations).
+    pub fn query_authorized_memory_symbols(
+        &self,
+        model_id: Option<&str>,
+        scope: &memory::RequestMemoryScope,
+        query_text: &str,
+        max_hits: usize,
+    ) -> Vec<memory::AuthorizedSymbolHit> {
+        let Ok((_, Some(handle))) = self.resolve_memory_overlay_handle(model_id) else {
+            return Vec::new();
+        };
+        handle.query_authorized_symbols(scope, query_text, max_hits)
+    }
+
+    /// Return verified artifact identity for a loaded model (real SHA-256 hashes of checkpoint
+    /// manifest / GGUF and `tokenizer.json`, PLE fingerprint, and executable build metadata).
+    ///
+    /// Never synthesizes substitute hashes from model names: if a checkpoint or tokenizer artifact
+    /// path cannot be verified on disk, its SHA-256 is returned as `None`.
+    pub async fn learning_identity(
+        &self,
+        model_id: Option<&str>,
+    ) -> Result<LearningModelIdentity, String> {
+        let (resolved, maybe_handle) = self.resolve_memory_overlay_handle(model_id)?;
+        let (pipeline_name, loaded_models) = {
+            let engines = self
+                .engines
+                .read()
+                .map_err(|_| "Failed to acquire read lock on engines")?;
+            let inst = engines
+                .get(&resolved)
+                .ok_or_else(|| format!("Model '{resolved}' not found"))?;
+            let mut ids: Vec<String> = engines.keys().cloned().collect();
+            ids.sort();
+            (inst.reboot_state.pipeline.clone(), ids)
+        };
+        let raw_name = pipeline_name.lock().await.name();
+
+        let (base_model_sha256, tokenizer_sha256) = resolve_verified_artifact_hashes(&raw_name);
+        let (ple_supported, ple_head_width, ple_hash_fingerprint) = match maybe_handle {
+            Some(h) => (true, h.head_width, Some(h.ple_hash_fingerprint)),
+            None => (false, 0, None),
+        };
+
+        Ok(LearningModelIdentity {
+            model_id: resolved,
+            loaded_models,
+            base_model_sha256,
+            tokenizer_sha256,
+            ple_supported,
+            ple_head_width,
+            ple_hash_fingerprint,
+            engine_version: env!("CARGO_PKG_VERSION").to_string(),
+            git_rev: option_env!("HANZO_GIT_REV").map(str::to_string),
+        })
+    }
+
     fn resolve_alias_or_default(&self, model_id: Option<&str>) -> Result<String, Error> {
         match model_id {
             Some(id) => self.resolve_alias(id),
@@ -2785,3 +2883,120 @@ impl Hanzo {
         Ok(result)
     }
 }
+
+/// Verified artifact identity for a loaded model returned by `GET /v1/learning/identity`.
+///
+/// Compatibility hashes (`base_model_sha256`, `tokenizer_sha256`) are computed strictly from real
+/// checkpoint/tokenizer files on disk and are `None` when unverifiable — never synthesized from
+/// model names.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LearningModelIdentity {
+    pub model_id: String,
+    pub loaded_models: Vec<String>,
+    pub base_model_sha256: Option<String>,
+    pub tokenizer_sha256: Option<String>,
+    pub ple_supported: bool,
+    pub ple_head_width: usize,
+    pub ple_hash_fingerprint: Option<String>,
+    pub engine_version: String,
+    pub git_rev: Option<String>,
+}
+
+fn sha256_file_verified(path: &std::path::Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    if !path.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_verified_artifact_hashes(pipeline_name: &str) -> (Option<String>, Option<String>) {
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<String, (Option<String>, Option<String>)>>> =
+        OnceLock::new();
+
+    let env_dir = engine_env_var("ENGINE_MODEL_DIR", "HANZO_BASE_MODEL_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_tok = engine_env_var("ENGINE_TOKENIZER_PATH", "HANZO_TOKENIZER_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_base_sha = engine_env_var("ENGINE_BASE_MODEL_SHA256", "HANZO_BASE_MODEL_SHA256")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| is_valid_sha256_hex(s));
+    let env_tok_sha = engine_env_var("ENGINE_TOKENIZER_SHA256", "HANZO_TOKENIZER_SHA256")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| is_valid_sha256_hex(s));
+
+    let cache_key = format!(
+        "{pipeline_name}|{}|{}|{}|{}",
+        env_dir.as_deref().unwrap_or(""),
+        env_tok.as_deref().unwrap_or(""),
+        env_base_sha.as_deref().unwrap_or(""),
+        env_tok_sha.as_deref().unwrap_or(""),
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&cache_key) {
+            return hit.clone();
+        }
+    }
+
+    let candidate_path = env_dir
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(pipeline_name));
+
+    let base_sha = env_base_sha.or_else(|| {
+        if candidate_path.is_dir() {
+            models::zen7_adapters::compute_canonical_base_sha256(&candidate_path).ok()
+        } else if candidate_path.is_file() {
+            sha256_file_verified(&candidate_path)
+        } else {
+            None
+        }
+    });
+
+    let tok_sha = env_tok_sha.or_else(|| {
+        if let Some(ref p) = env_tok {
+            if let Some(d) = sha256_file_verified(std::path::Path::new(p)) {
+                return Some(d);
+            }
+        }
+        let dir = if candidate_path.is_dir() {
+            Some(candidate_path.as_path())
+        } else if candidate_path.is_file() {
+            candidate_path.parent()
+        } else {
+            None
+        };
+        dir.and_then(|d| sha256_file_verified(&d.join("tokenizer.json")))
+    });
+
+    let result = (base_sha, tok_sha);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key, result.clone());
+    }
+    result
+}
+

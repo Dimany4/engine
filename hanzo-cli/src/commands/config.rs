@@ -5,6 +5,7 @@ use tracing::info;
 
 use hanzo_engine::initialize_logging;
 use hanzo_server_core::{
+    decisions::KaiRuntime,
     router::RouterBuilder,
     server::{ModelConfig, ServerBuilder},
 };
@@ -15,9 +16,10 @@ use crate::commands::run::interactive_mode;
 use crate::commands::serve::build_code_exec_config;
 use crate::commands::serve::{
     apply_agent_mode, convert_to_model_selected, default_sandbox_profile, extract_sandbox_settings,
-    load_mcp_config, log_agent_runtime, log_api_surfaces, validate_agent_options,
+    load_mcp_config, log_agent_runtime, log_api_surfaces, start_advertiser, validate_agent_options,
 };
 use crate::config::{load_cli_config, CliConfig};
+use crate::embed::EmbeddedServerHandle;
 use crate::ui::build_ui_router;
 
 /// Execute the CLI using a TOML configuration file.
@@ -27,12 +29,14 @@ pub async fn run_from_config(path: std::path::PathBuf) -> Result<()> {
     let config = load_cli_config(&path)?;
 
     match config {
-        CliConfig::Serve(cfg) => run_serve_config(*cfg).await,
+        CliConfig::Serve(cfg) => start_serve_config(*cfg).await?.wait_for_signal().await,
         CliConfig::Run(cfg) => run_run_config(*cfg).await,
     }
 }
 
-async fn run_serve_config(cfg: crate::config::ServeConfig) -> Result<()> {
+pub(crate) async fn start_serve_config(
+    cfg: crate::config::ServeConfig,
+) -> Result<EmbeddedServerHandle> {
     let crate::config::ServeConfig {
         global,
         mut runtime,
@@ -41,6 +45,7 @@ async fn run_serve_config(cfg: crate::config::ServeConfig) -> Result<()> {
         sandbox,
         models,
         default_model_id,
+        kai,
     } = cfg;
 
     let global = global.to_global_options()?;
@@ -52,6 +57,7 @@ async fn run_serve_config(cfg: crate::config::ServeConfig) -> Result<()> {
     }
     apply_agent_mode(&mut runtime);
     validate_agent_options(&runtime)?;
+    let (prompt_lookup_ngram, gamma) = prompt_lookup(&runtime)?;
     log_agent_runtime(&runtime, server.max_tool_rounds);
 
     let (
@@ -93,13 +99,14 @@ async fn run_serve_config(cfg: crate::config::ServeConfig) -> Result<()> {
         .with_paged_ctxt_len_optional(paged_ctxt_len)
         .with_paged_attn_block_size_optional(paged_attn_block_size)
         .with_mtp_config_optional(runtime.mtp_config())
+        .with_prompt_lookup_optional(prompt_lookup_ngram, gamma)
         .with_paged_attn_cache_type(paged_cache_type);
 
     for config in model_configs {
         builder = builder.add_model_config(config);
     }
 
-    if let Some(default_model_id) = default_model_id {
+    if let Some(default_model_id) = default_model_id.clone() {
         builder = builder.with_default_model_id(default_model_id);
     }
 
@@ -124,12 +131,38 @@ async fn run_serve_config(cfg: crate::config::ServeConfig) -> Result<()> {
 
     let hanzo = builder.build().await?;
     let hanzo_for_ui = hanzo.clone();
+    let hanzo_for_mdns = hanzo.clone();
+    let hanzo_for_handle = hanzo.clone();
+
+    let default_zen7_model = default_model_id
+        .clone()
+        .or_else(|| hanzo.get_default_model_id().ok().flatten());
+    let kai_cfg =
+        kai.with_env_fallbacks()
+            .with_server_defaults(cpu, server.port, default_zen7_model);
+    let kai_runtime = if kai_cfg.is_enabled() {
+        let rt = tokio::task::spawn_blocking(move || KaiRuntime::load(&kai_cfg)).await??;
+        let ids: Vec<&str> = rt.models().iter().map(|m| m.id.as_str()).collect();
+        info!(
+            "Kai in-process decisions loaded from {}: [{}]",
+            rt.library_path().display(),
+            ids.join(", ")
+        );
+        Some(rt)
+    } else {
+        None
+    };
+    let kai_model_ids: Vec<String> = kai_runtime
+        .as_ref()
+        .map(|rt| rt.models().iter().map(|m| m.id.clone()).collect())
+        .unwrap_or_default();
 
     let mut app = RouterBuilder::new()
         .with_hanzo(hanzo)
         .with_max_tool_rounds_optional(server.max_tool_rounds)
         .with_tool_dispatch_url_optional(server.tool_dispatch_url.clone())
         .with_defaults(defaults)
+        .with_kai_optional(kai_runtime)
         .build()
         .await?;
 
@@ -158,13 +191,21 @@ async fn run_serve_config(cfg: crate::config::ServeConfig) -> Result<()> {
 
     let listener =
         tokio::net::TcpListener::bind(format!("{}:{}", server.host, server.port)).await?;
+    let bound_port = listener.local_addr()?.port();
 
-    info!("Server listening on http://{}:{}", server.host, server.port);
-    log_api_surfaces(&server.host, server.port);
+    info!("Server listening on http://{}:{}", server.host, bound_port);
+    log_api_surfaces(&server.host, bound_port);
 
-    axum::serve(listener, app).await?;
+    let advertiser = start_advertiser(&server, bound_port, hanzo_for_mdns, kai_model_ids.clone());
 
-    Ok(())
+    EmbeddedServerHandle::spawn(
+        server.host,
+        listener,
+        app,
+        hanzo_for_handle,
+        kai_model_ids,
+        advertiser,
+    )
 }
 
 async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {
@@ -180,6 +221,7 @@ async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {
     let global = global.to_global_options()?;
     apply_agent_mode(&mut runtime);
     validate_agent_options(&runtime)?;
+    let (prompt_lookup_ngram, gamma) = prompt_lookup(&runtime)?;
     log_agent_runtime(&runtime, None);
 
     let (
@@ -221,6 +263,7 @@ async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {
         .with_paged_ctxt_len_optional(paged_ctxt_len)
         .with_paged_attn_block_size_optional(paged_attn_block_size)
         .with_mtp_config_optional(runtime.mtp_config())
+        .with_prompt_lookup_optional(prompt_lookup_ngram, gamma)
         .with_paged_attn_cache_type(paged_cache_type);
 
     for config in model_configs {
@@ -265,6 +308,24 @@ async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {
     .await;
 
     Ok(())
+}
+
+/// Most draft tokens one verify step may carry: the step feeds the last accepted token plus
+/// `gamma` drafts, and the DSL verify trail (`DSL_GDN_VERIFY_MAX_TOKENS`) holds 8.
+const MAX_GAMMA: usize = 7;
+
+/// The prompt-lookup drafter `[runtime]` asks for, as the `(prompt_lookup_ngram, gamma)` pair
+/// `--prompt-lookup-ngram N --gamma G` hands the builder. A gamma past [`MAX_GAMMA`] is refused.
+fn prompt_lookup(runtime: &RuntimeOptions) -> Result<(Option<usize>, usize)> {
+    let gamma = runtime.gamma();
+    if gamma > MAX_GAMMA {
+        anyhow::bail!(
+            "[runtime] gamma = {gamma} exceeds {MAX_GAMMA}: a verify step carries the last accepted \
+             token plus gamma drafts, and the DSL verify trail holds {} tokens",
+            MAX_GAMMA + 1
+        );
+    }
+    Ok((runtime.prompt_lookup_ngram, gamma))
 }
 
 async fn build_model_configs(
@@ -339,4 +400,44 @@ async fn build_model_configs(
     }
 
     Ok((configs, cpu))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::DEFAULT_GAMMA;
+    use crate::config::CliConfig;
+
+    fn runtime_of(runtime: &str) -> RuntimeOptions {
+        let text = format!(
+            "command = \"serve\"\n\n[runtime]\n{runtime}\n\n[[models]]\nkind = \"text\"\nmodel_id = \"/data/models/zen7-gguf\"\n"
+        );
+        let CliConfig::Serve(cfg) = toml::from_str(&text).expect("TOML must parse") else {
+            panic!("expected serve config");
+        };
+        cfg.runtime
+    }
+
+    #[test]
+    fn prompt_lookup_ngram_sets_the_drafter() {
+        let runtime = runtime_of("prompt_lookup_ngram = 3");
+        assert_eq!(
+            prompt_lookup(&runtime).expect("default gamma is in range"),
+            (Some(3), DEFAULT_GAMMA)
+        );
+        assert_eq!(
+            prompt_lookup(&runtime_of("")).unwrap(),
+            (None, DEFAULT_GAMMA)
+        );
+    }
+
+    #[test]
+    fn gamma_past_the_verify_trail_is_refused() {
+        let runtime = runtime_of("prompt_lookup_ngram = 3\ngamma = 7");
+        assert_eq!(prompt_lookup(&runtime).unwrap(), (Some(3), 7));
+
+        let err = prompt_lookup(&runtime_of("prompt_lookup_ngram = 3\ngamma = 9"))
+            .expect_err("gamma = 9 must be refused");
+        assert!(err.to_string().contains("gamma = 9 exceeds 7"), "{err}");
+    }
 }

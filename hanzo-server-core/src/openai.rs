@@ -753,6 +753,12 @@ pub struct ModelObject {
     /// Number of connected MCP servers
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_servers_connected: Option<usize>,
+    /// Optional human-readable model description (e.g. Kai decision models)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional causal escalation backbone (e.g. `"zen7"` for `zkai-2`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backbone: Option<String>,
 }
 
 /// Collection of available models

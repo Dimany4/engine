@@ -34,6 +34,9 @@ pub const ANTHROPIC_COUNT_TOKENS_ROUTE: RouteInfo =
     RouteInfo::new("/v1/messages/count_tokens", "POST", RouteKind::Anthropic);
 pub const COMPLETIONS_ROUTE: RouteInfo =
     RouteInfo::new("/v1/completions", "POST", RouteKind::OpenAi);
+pub const DECISIONS_ROUTE: RouteInfo = RouteInfo::new("/v1/decisions", "POST", RouteKind::Hanzo);
+pub const AI_DECISIONS_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/ai/decisions", "POST", RouteKind::Hanzo);
 pub const EMBEDDINGS_ROUTE: RouteInfo = RouteInfo::new("/v1/embeddings", "POST", RouteKind::OpenAi);
 pub const MODELS_ROUTE: RouteInfo = RouteInfo::new("/v1/models", "GET", RouteKind::OpenAi);
 pub const AI_MODELS_ROUTE: RouteInfo = RouteInfo::new("/v1/ai/models", "GET", RouteKind::Hanzo);
@@ -57,6 +60,16 @@ pub const MEMORY_BANKS_UNMOUNT_ROUTE: RouteInfo =
     RouteInfo::new("/v1/memory/banks/unmount", "POST", RouteKind::Hanzo);
 pub const MEMORY_BANKS_ROLLBACK_ROUTE: RouteInfo =
     RouteInfo::new("/v1/memory/banks/rollback", "POST", RouteKind::Hanzo);
+pub const LEARNING_IDENTITY_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/identity", "GET", RouteKind::Hanzo);
+pub const LEARNING_COMPILE_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/compile", "POST", RouteKind::Hanzo);
+pub const LEARNING_JOB_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/jobs/{job_id}", "GET", RouteKind::Hanzo);
+pub const LEARNING_ACTIVATE_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/activate", "POST", RouteKind::Hanzo);
+pub const LEARNING_DEACTIVATE_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/deactivate", "POST", RouteKind::Hanzo);
 pub const HEALTH_ROUTE: RouteInfo = RouteInfo::new("/health", "GET", RouteKind::Hanzo);
 /// Prometheus text: the request totals and the engine's load.
 pub const METRICS_ROUTE: RouteInfo = RouteInfo::new("/metrics", "GET", RouteKind::Hanzo);
@@ -159,6 +172,11 @@ pub const API_ROUTES: &[RouteInfo] = &[
     MEMORY_BANKS_MOUNT_ROUTE,
     MEMORY_BANKS_UNMOUNT_ROUTE,
     MEMORY_BANKS_ROLLBACK_ROUTE,
+    LEARNING_IDENTITY_ROUTE,
+    LEARNING_COMPILE_ROUTE,
+    LEARNING_JOB_ROUTE,
+    LEARNING_ACTIVATE_ROUTE,
+    LEARNING_DEACTIVATE_ROUTE,
     CHAT_COMPLETIONS_ROUTE,
     AI_CHAT_COMPLETIONS_ROUTE,
     RESPONSES_ROUTE,
@@ -167,6 +185,8 @@ pub const API_ROUTES: &[RouteInfo] = &[
     ANTHROPIC_MESSAGES_ROUTE,
     ANTHROPIC_COUNT_TOKENS_ROUTE,
     COMPLETIONS_ROUTE,
+    DECISIONS_ROUTE,
+    AI_DECISIONS_ROUTE,
     EMBEDDINGS_ROUTE,
     IMAGE_GENERATION_ROUTE,
     TRYON_GENERATION_ROUTE,
@@ -251,9 +271,11 @@ mod tests {
         assert!(paths.iter().all(|path| path.starts_with("/v1/")));
         for path in [
             "/v1/ai/chat/completions",
+            "/v1/ai/decisions",
             "/v1/ai/models",
             "/v1/chat/completions",
             "/v1/completions",
+            "/v1/decisions",
             "/v1/messages",
             "/v1/messages/count_tokens",
             "/v1/models",

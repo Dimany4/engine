@@ -39,6 +39,9 @@ pub struct ServeConfig {
     pub models: Vec<ModelEntry>,
     #[serde(default)]
     pub default_model_id: Option<String>,
+    /// Optional in-process Kai decisions runtime (`[kai]`).
+    #[serde(default)]
+    pub kai: hanzo_server_core::decisions::KaiConfig,
 }
 
 #[derive(Deserialize, Default)]
@@ -343,5 +346,47 @@ format = { format = "gguf", quantized_file = "Zen7-Mini-35B-A3B-PQ2_0.gguf;Zen7-
             Some("/data/adapters/zen7-coder")
         );
         assert!(cfg.models[1].adapter.xlora_order.is_none());
+        assert!(!cfg.kai.is_enabled());
+    }
+
+    #[test]
+    fn serve_toml_parses_optional_kai_section() {
+        let toml_text = r#"
+command = "serve"
+default_model_id = "zen7"
+
+[server]
+host = "0.0.0.0"
+port = 36900
+
+[kai]
+models = ["kai=/data/models/kai-2", "kai-1=/data/models/kai-1"]
+device = "cuda"
+library = "/usr/local/lib/libkai.so"
+reach = 8192
+zen7_model = "zen7"
+
+[[models]]
+kind = "text"
+alias = "zen7"
+model_id = "/data/models/zen7-gguf"
+"#;
+        let parsed: CliConfig = toml::from_str(toml_text).expect("TOML with [kai] must parse");
+        validate_config(&parsed).expect("config with [kai] must validate");
+        let CliConfig::Serve(cfg) = parsed else {
+            panic!("expected serve config");
+        };
+        assert!(cfg.kai.is_enabled());
+        assert_eq!(
+            cfg.kai.models,
+            vec!["kai=/data/models/kai-2", "kai-1=/data/models/kai-1"]
+        );
+        assert_eq!(cfg.kai.device.as_deref(), Some("cuda"));
+        assert_eq!(
+            cfg.kai.library.as_deref(),
+            Some(Path::new("/usr/local/lib/libkai.so"))
+        );
+        assert_eq!(cfg.kai.reach, Some(8192));
+        assert_eq!(cfg.kai.zen7_model.as_deref(), Some("zen7"));
     }
 }

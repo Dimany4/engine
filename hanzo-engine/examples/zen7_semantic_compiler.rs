@@ -38,6 +38,7 @@ use hanzo_ml::{DType, Device, Tensor};
 use hanzo_quant::FactorEncoding;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 
 #[derive(Parser, Debug)]
@@ -505,6 +506,9 @@ fn resolve_parent_base_sha256(args: &Args) -> Option<String> {
 }
 
 fn main() -> Result<()> {
+    if std::env::args_os().nth(1).is_some_and(|a| a == "compile") {
+        return run_gen_compile_pack();
+    }
     let args = Args::parse();
     if args.gguf.is_some() == args.model_dir.is_some() {
         bail!("specify exactly one of --gguf or --model-dir");
@@ -1115,5 +1119,559 @@ fn main() -> Result<()> {
         }
         println!("[receipt] Saved to {}", receipt_path.display());
     }
+    Ok(())
+}
+
+// ============================================================================
+// Hanzo Gen / CLI `compile --pack ... --out-dir ...` subcommand contract
+// ============================================================================
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "zen7_semantic_compiler compile",
+    about = "Compile a Hanzo Gen CompilationPack JSON into a real Zen 7 CompressedDeltaBundle"
+)]
+struct GenCompileArgs {
+    /// Path to Hanzo Gen `compilation_pack.json`.
+    #[arg(long)]
+    pack: PathBuf,
+    /// Output directory where `delta.safetensors` and `compiler_receipt.json` are written.
+    #[arg(long)]
+    out_dir: PathBuf,
+    /// Model name declared in the project policy (e.g. `zen7`).
+    #[arg(long)]
+    model: String,
+    /// Project identifier from `.hanzo/weights/manifest.toml`.
+    #[arg(long)]
+    project_id: String,
+    /// Canonical namespace (`org/<org>/project/<project>` or `project/<project>`).
+    #[arg(long)]
+    namespace: String,
+    /// Target revision identifier (e.g. `rev-0001-...`).
+    #[arg(long)]
+    revision: String,
+    /// Optional explicit Zen 7 Safetensors / NVFP4 checkpoint directory (fallback: HANZO_BASE_MODEL_DIR / ENGINE_MODEL_DIR).
+    #[arg(long)]
+    model_dir: Option<PathBuf>,
+    /// Optional explicit Zen 7 GGUF checkpoint path (fallback: HANZO_BASE_MODEL_GGUF).
+    #[arg(long)]
+    gguf: Option<PathBuf>,
+    /// Optional companion PLE GGUF path (fallback: HANZO_BASE_PLE_GGUF).
+    #[arg(long)]
+    ple_gguf: Option<PathBuf>,
+    /// Optional tokenizer JSON path (fallback: HANZO_TOKENIZER_PATH / ENGINE_TOKENIZER_PATH / <model_dir>/tokenizer.json).
+    #[arg(long)]
+    tokenizer: Option<PathBuf>,
+    /// Optional layer range override (fallback: HANZO_COMPILER_LAYERS or auto-selected from checkpoint config).
+    #[arg(long)]
+    layers: Option<String>,
+    /// Optional LoRA rank override (fallback: HANZO_COMPILER_RANK or auto-selected from hidden_size).
+    #[arg(long)]
+    rank: Option<usize>,
+    /// Optional dense targets override (fallback: HANZO_COMPILER_TARGETS or `dense`).
+    #[arg(long)]
+    targets: Option<String>,
+    /// Optional factor encoding override (`int8` or `bf16`; fallback: HANZO_COMPILER_ENCODING or `int8`).
+    #[arg(long)]
+    encoding: Option<String>,
+    /// Optional optimization steps (fallback: HANZO_COMPILER_STEPS or `12`).
+    #[arg(long)]
+    steps: Option<usize>,
+    /// Optional peak learning rate (fallback: HANZO_COMPILER_LR or `2e-4`).
+    #[arg(long)]
+    lr: Option<f64>,
+    /// Optional target device (`auto`, `cuda`, `cpu`; fallback: HANZO_COMPILER_DEVICE or `auto`).
+    #[arg(long)]
+    device: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GenCompilationPack {
+    #[serde(default)]
+    project_id: String,
+    #[serde(default)]
+    namespace: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    revision: String,
+    #[serde(default)]
+    facts: Vec<GenPackFact>,
+    #[serde(default)]
+    experiences: Vec<GenPackExperience>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GenPackFact {
+    #[serde(default)]
+    id: String,
+    text: String,
+    #[serde(default = "default_true")]
+    verified: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GenPackExperience {
+    #[serde(default)]
+    id: String,
+    summary: String,
+    #[serde(default = "default_true")]
+    verified: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+struct GenCompilerReceipt {
+    compiler_id: String,
+    model: String,
+    artifact_kind: String,
+    base_model_sha256: String,
+    tokenizer_sha256: String,
+    content_sha256: String,
+    encoding: String,
+    trainable_variable_manifest: Vec<String>,
+    compressed_delta_path: String,
+    namespace: String,
+    project_id: String,
+    revision: String,
+    facts_compiled: usize,
+    experiences_compiled: usize,
+    train_examples: usize,
+    steps: usize,
+    trainable_params: usize,
+    bundle_file_bytes: usize,
+    train_elapsed_seconds: f64,
+}
+
+fn env_non_empty(keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn sha256_file_streaming(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("opening {} for streaming sha256", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn inspect_checkpoint_dims(model_dir: &Path) -> (Option<usize>, Option<usize>) {
+    let Ok(raw) = std::fs::read_to_string(model_dir.join("config.json")) else {
+        return (None, None);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (None, None);
+    };
+    let text = val.get("text_config").unwrap_or(&val);
+    let num_layers = text
+        .get("num_hidden_layers")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+    let hidden_size = text
+        .get("hidden_size")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+    (num_layers, hidden_size)
+}
+
+fn build_pack_prompt_answer(project_id: &str, text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for sep in [" => ", " -> ", " : "] {
+        if let Some((lhs, rhs)) = trimmed.split_once(sep) {
+            let q = lhs.trim();
+            let a = rhs.trim();
+            if !q.is_empty() && !a.is_empty() {
+                return Some((q.to_string(), a.to_string()));
+            }
+        }
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() >= 4 {
+        let split = (words.len() / 2).max(2);
+        let prefix = words[..split].join(" ");
+        let suffix = words[split..].join(" ");
+        Some((
+            format!("Project {project_id}: {prefix}"),
+            format!(" {suffix}"),
+        ))
+    } else {
+        Some((format!("Project {project_id} convention:"), format!(" {trimmed}")))
+    }
+}
+
+fn run_gen_compile_pack() -> Result<()> {
+    // Strip the leading `compile` subcommand token while keeping argv[0].
+    let mut raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw_args.len() >= 2 && raw_args[1] == "compile" {
+        raw_args.remove(1);
+    }
+    let cmd = GenCompileArgs::parse_from(raw_args);
+
+    let pack_raw = std::fs::read_to_string(&cmd.pack)
+        .with_context(|| format!("reading compilation pack {}", cmd.pack.display()))?;
+    let pack: GenCompilationPack = serde_json::from_str(&pack_raw)
+        .with_context(|| format!("parsing compilation pack {}", cmd.pack.display()))?;
+
+    let model_dir = cmd
+        .model_dir
+        .or_else(|| env_non_empty(&["HANZO_BASE_MODEL_DIR", "ENGINE_MODEL_DIR"]).map(PathBuf::from));
+    let gguf = cmd
+        .gguf
+        .or_else(|| env_non_empty(&["HANZO_BASE_MODEL_GGUF"]).map(PathBuf::from));
+    let ple_gguf = cmd
+        .ple_gguf
+        .or_else(|| env_non_empty(&["HANZO_BASE_PLE_GGUF"]).map(PathBuf::from));
+    if model_dir.is_none() && gguf.is_none() {
+        bail!(
+            "zen7_semantic_compiler compile requires a real base Zen 7 checkpoint via --model-dir / HANZO_BASE_MODEL_DIR / ENGINE_MODEL_DIR or --gguf / HANZO_BASE_MODEL_GGUF (refusing to fabricate weights)"
+        );
+    }
+    let base_dir: PathBuf = if let Some(ref d) = model_dir {
+        d.clone()
+    } else {
+        gguf.as_deref()
+            .and_then(Path::parent)
+            .ok_or_else(|| anyhow::anyhow!("cannot determine parent directory of --gguf"))?
+            .to_path_buf()
+    };
+    let tokenizer_path = cmd
+        .tokenizer
+        .or_else(|| {
+            env_non_empty(&["HANZO_TOKENIZER_PATH", "ENGINE_TOKENIZER_PATH"]).map(PathBuf::from)
+        })
+        .unwrap_or_else(|| base_dir.join("tokenizer.json"));
+    if !tokenizer_path.is_file() {
+        bail!(
+            "tokenizer.json not found at {} (set HANZO_TOKENIZER_PATH or place tokenizer.json in base checkpoint dir)",
+            tokenizer_path.display()
+        );
+    }
+
+    let base_model_sha256 = compute_canonical_base_sha256(&base_dir)
+        .map_err(|e| anyhow::anyhow!("computing canonical base_model_sha256 for {}: {e}", base_dir.display()))?;
+    let tokenizer_sha256 = sha256_file_streaming(&tokenizer_path)?;
+
+    let device_str = cmd
+        .device
+        .or_else(|| env_non_empty(&["HANZO_COMPILER_DEVICE"]))
+        .unwrap_or_else(|| "auto".to_string());
+    let dev = match device_str.trim().to_ascii_lowercase().as_str() {
+        "cpu" => Device::Cpu,
+        "cuda" | "cuda:0" => Device::new_cuda(0)?,
+        "auto" => Device::cuda_if_available(0)?,
+        other => bail!("unsupported compiler device '{other}' (expected auto|cuda|cpu)"),
+    };
+    let dtype = if dev.is_cuda() {
+        DType::BF16
+    } else {
+        DType::F32
+    };
+
+    let (cfg_layers, cfg_hidden) = inspect_checkpoint_dims(&base_dir);
+    let layers_spec = cmd
+        .layers
+        .or_else(|| env_non_empty(&["HANZO_COMPILER_LAYERS"]))
+        .unwrap_or_else(|| match cfg_layers {
+            Some(n) if n >= 40 => "24..=39".to_string(),
+            Some(n) if n > 0 => format!("{}..={}", n - 1, n - 1),
+            _ => "24..=39".to_string(),
+        });
+    let layers = parse_layer_range(&layers_spec)?;
+
+    let rank = cmd
+        .rank
+        .or_else(|| {
+            env_non_empty(&["HANZO_COMPILER_RANK"]).and_then(|s| s.parse::<usize>().ok())
+        })
+        .unwrap_or_else(|| {
+            if cfg_hidden.is_some_and(|h| h <= 256) {
+                4
+            } else {
+                16
+            }
+        });
+    let alpha = (rank as f64) * 2.0;
+
+    let targets_str = cmd
+        .targets
+        .or_else(|| env_non_empty(&["HANZO_COMPILER_TARGETS"]))
+        .unwrap_or_else(|| "dense".to_string());
+    let (attention, shared, linear_attn_out, moe_gate) =
+        match targets_str.trim().to_ascii_lowercase().as_str() {
+            "shared" => (false, true, false, false),
+            "attention" => (true, false, false, false),
+            "linear_attn" => (false, false, true, false),
+            "dense" => (true, true, true, false),
+            "all" => (true, true, true, true),
+            other => bail!("unsupported compiler targets '{other}'"),
+        };
+
+    let encoding_str = cmd
+        .encoding
+        .or_else(|| env_non_empty(&["HANZO_COMPILER_ENCODING"]))
+        .unwrap_or_else(|| "int8".to_string());
+    let encoding = parse_encoding(&encoding_str)?;
+    let steps = cmd
+        .steps
+        .or_else(|| env_non_empty(&["HANZO_COMPILER_STEPS"]).and_then(|s| s.parse::<usize>().ok()))
+        .unwrap_or(12)
+        .max(1);
+    let lr = cmd
+        .lr
+        .or_else(|| env_non_empty(&["HANZO_COMPILER_LR"]).and_then(|s| s.parse::<f64>().ok()))
+        .unwrap_or(2e-4);
+
+    let tok = Tokenizer::from_file(&tokenizer_path)
+        .map_err(|e| anyhow::anyhow!("failed to load tokenizer {}: {e}", tokenizer_path.display()))?;
+    let has_chat_tokens = tok.token_to_id("<|im_start|>").is_some()
+        && tok.token_to_id("<|im_end|>").is_some();
+
+    let project_id = if !cmd.project_id.trim().is_empty() {
+        cmd.project_id.trim().to_string()
+    } else {
+        pack.project_id.clone()
+    };
+    let namespace = if !cmd.namespace.trim().is_empty() {
+        cmd.namespace.trim().to_string()
+    } else {
+        pack.namespace.clone()
+    };
+    let revision = if !cmd.revision.trim().is_empty() {
+        cmd.revision.trim().to_string()
+    } else {
+        pack.revision.clone()
+    };
+    let model_name = if !cmd.model.trim().is_empty() {
+        cmd.model.trim().to_string()
+    } else {
+        pack.model.clone()
+    };
+
+    let mut train_examples: Vec<Example> = Vec::new();
+    let mut train_cue_positions: Vec<Vec<usize>> = Vec::new();
+    let mut target_first_tokens: Vec<u32> = Vec::new();
+    let mut facts_compiled = 0usize;
+    let mut experiences_compiled = 0usize;
+
+    let mut ingest_text = |text: &str| -> Result<bool> {
+        let Some((prompt, answer)) = build_pack_prompt_answer(&project_id, text) else {
+            return Ok(false);
+        };
+        let prompt_rendered = if has_chat_tokens {
+            format_chat_prompt(&prompt)
+        } else {
+            prompt
+        };
+        let answer_rendered = if has_chat_tokens {
+            format!("{}<|im_end|>", answer.trim())
+        } else {
+            answer
+        };
+        let prompt_ids = encode_str(&tok, &prompt_rendered)?;
+        let ans_ids = encode_str(&tok, &answer_rendered)?;
+        if prompt_ids.is_empty() || ans_ids.is_empty() {
+            return Ok(false);
+        }
+        if let Some(&first_tok) = ans_ids.first() {
+            if !target_first_tokens.contains(&first_tok) {
+                target_first_tokens.push(first_tok);
+            }
+        }
+        let cue_pos = vec![prompt_ids.len().saturating_sub(1)];
+        let ex = Example::from_turns(&[(prompt_ids, false), (ans_ids, true)]);
+        if ex.learned() > 0 {
+            train_examples.push(ex);
+            train_cue_positions.push(cue_pos);
+            return Ok(true);
+        }
+        Ok(false)
+    };
+
+    for f in pack.facts.iter().filter(|f| f.verified) {
+        if ingest_text(&f.text)? {
+            facts_compiled += 1;
+        }
+    }
+    for e in pack.experiences.iter().filter(|e| e.verified) {
+        if ingest_text(&e.summary)? {
+            experiences_compiled += 1;
+        }
+    }
+    if train_examples.is_empty() {
+        bail!("compilation pack {} produced zero trainable examples", cmd.pack.display());
+    }
+
+    let spec = LoraSpec {
+        rank,
+        alpha,
+        layers: layers.clone(),
+        attention,
+        shared,
+        routed: false,
+    };
+    let training_scope = Training::new(spec, 256, dev.clone())
+        .with_linear_attn_out(linear_attn_out)
+        .with_moe_gate(moe_gate);
+
+    let mut model: Zen7ModelWeights = if let Some(ref dir) = model_dir {
+        let (m, _experts) =
+            training_scope.load(|| load_zen7_safetensors_for_compile(dir, &dev, dtype))?;
+        m
+    } else {
+        let mut paths = vec![gguf.clone().unwrap()];
+        if let Some(ref p) = ple_gguf {
+            paths.push(p.clone());
+        }
+        training_scope.load(|| load_zen6_gguf_for_compile(&paths, &dev, dtype))?
+    };
+    model.set_base_dir(base_dir.clone());
+    let adapter = training_scope.adapter();
+
+    let unk_id = tok.token_to_id("<unk>");
+    let mut anchors: Vec<AnchorExample> = Vec::new();
+    for prompt in GENERIC_ANCHOR_PROMPTS {
+        let rendered = if has_chat_tokens {
+            format_chat_prompt(prompt)
+        } else {
+            prompt.to_string()
+        };
+        if let Ok(ids) = encode_str(&tok, &rendered) {
+            let non_unk = ids
+                .iter()
+                .filter(|&&id| unk_id.is_none_or(|u| id != u))
+                .count();
+            if ids.len() >= 2 && non_unk * 2 >= ids.len() {
+                if let Ok(anchor) = AnchorExample::capture(&model, ids, 1.0, &dev) {
+                    anchors.push(anchor);
+                }
+            }
+        }
+    }
+
+    let train_cfg = TrainConfig {
+        schedule: Schedule {
+            peak: lr,
+            floor: lr * 0.1,
+            warmup: (steps / 4).max(1).min(steps),
+            total: steps,
+        },
+        clip: 1.0,
+        weight_decay: 0.01,
+        checkpoint: true,
+    };
+    let mut trainer = Trainer::new(&model, adapter.clone(), train_cfg)?;
+    let comp_weights = CompositeWeights {
+        lambda_p: if anchors.is_empty() { 0.0 } else { 0.1 },
+        lambda_i: 1e-3,
+        lambda_r: if anchors.is_empty() { 0.0 } else { 0.05 },
+        lambda_q: 0.05,
+        quant_encoding: encoding,
+    };
+
+    let t_train = Instant::now();
+    let bs = 4usize.min(train_examples.len()).max(1);
+    let mut cursor = 0usize;
+    for step_idx in 0..steps {
+        let mut batch = Vec::with_capacity(bs);
+        let mut cue_pos = Vec::with_capacity(bs);
+        for _ in 0..bs {
+            batch.push(train_examples[cursor].clone());
+            cue_pos.push(train_cue_positions[cursor].clone());
+            cursor = (cursor + 1) % train_examples.len();
+        }
+        let st = trainer.train_step_composite(
+            &batch,
+            &anchors,
+            &cue_pos,
+            &target_first_tokens,
+            &comp_weights,
+        )?;
+        if step_idx == 0 || step_idx + 1 == steps {
+            eprintln!(
+                "[zen7_semantic_compiler compile] step {}/{}: total={:.4} ans={:.4} pres={:.4} quant={:.5} gnorm={:.3}",
+                step_idx + 1,
+                steps,
+                st.total_loss,
+                st.loss_answer,
+                st.loss_preservation,
+                st.loss_quantization,
+                st.grad_norm
+            );
+        }
+    }
+    let train_elapsed_seconds = t_train.elapsed().as_secs_f64();
+
+    std::fs::create_dir_all(&cmd.out_dir)
+        .with_context(|| format!("creating compiler output dir {}", cmd.out_dir.display()))?;
+    let out_bundle = cmd.out_dir.join("delta.safetensors");
+    let export_opts = CompressedDeltaExportOptions {
+        encoding,
+        parent_base_sha256: Some(base_model_sha256.clone()),
+        base_model: Some(model_name.clone()),
+        gdn_tiled_v_heads: model.gdn_tiled_v_heads(),
+    };
+    let report = export_lora_to_compressed_delta_bundle(&adapter, &out_bundle, &export_opts)?;
+
+    let mut trainable_variable_manifest: Vec<String> = adapter
+        .modules
+        .keys()
+        .filter(|k| !report.skipped_modules.iter().any(|s| s == *k))
+        .map(|k| format!("model.{k}"))
+        .collect();
+    trainable_variable_manifest.sort();
+
+    let encoding_label = match encoding {
+        FactorEncoding::Int8PerRow => "int8_per_row",
+        FactorEncoding::Bf16 => "bf16",
+        FactorEncoding::Fp8E4M3PerRow => "fp8_e4m3_per_row",
+    };
+
+    let receipt = GenCompilerReceipt {
+        compiler_id: "zen7_semantic_compiler".to_string(),
+        model: model_name,
+        artifact_kind: "compressed_delta_bundle".to_string(),
+        base_model_sha256,
+        tokenizer_sha256,
+        content_sha256: report.content_sha256,
+        encoding: encoding_label.to_string(),
+        trainable_variable_manifest,
+        compressed_delta_path: "delta.safetensors".to_string(),
+        namespace,
+        project_id,
+        revision,
+        facts_compiled,
+        experiences_compiled,
+        train_examples: train_examples.len(),
+        steps,
+        trainable_params: adapter.trainable_params(),
+        bundle_file_bytes: report.file_bytes,
+        train_elapsed_seconds,
+    };
+
+    let receipt_path = cmd.out_dir.join("compiler_receipt.json");
+    std::fs::write(&receipt_path, serde_json::to_string_pretty(&receipt)?)
+        .with_context(|| format!("writing {}", receipt_path.display()))?;
     Ok(())
 }

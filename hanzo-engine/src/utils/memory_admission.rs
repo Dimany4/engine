@@ -1552,10 +1552,10 @@ SwapFree:        72351744 kB
 
         // 2c. A small sidecar (2 GiB < 8 GiB threshold) still coexists cleanly within budget.
         ctrl.acquire_with_probes(
-            "kai-sidecar".into(),
+            "embed-sidecar".into(),
             1004,
             Some(444),
-            "kai-cuda".into(),
+            "qwen3-embedding-0.6b".into(),
             2 * GIB,
             0,
             2 * GIB,

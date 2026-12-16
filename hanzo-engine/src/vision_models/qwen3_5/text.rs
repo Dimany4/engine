@@ -885,28 +885,22 @@ impl Qwen3_5TextModel {
                                     layer.forward_linear(&xs, cache)
                                 })?;
                             } else {
-                                let indices = state_indices.as_ref().expect(
-                                    "checked above: linear-attention layers require recurrent indices",
-                                );
-                                xs = forward_pooled(
-                                    pool,
-                                    PoolSlots::Many(indices),
-                                    i,
-                                    trail,
-                                    |cache| layer.forward_linear(&xs, cache),
+                                let slots = PoolSlots::many(
+                                    state_indices.as_ref(),
+                                    state_indices_host.as_deref(),
                                 )?;
+                                xs = forward_pooled(pool, slots, i, trail, |cache| {
+                                    layer.forward_linear(&xs, cache)
+                                })?;
                             }
                         } else {
-                            let indices = state_indices.as_ref().expect(
-                                "checked above: linear-attention layers require recurrent indices",
-                            );
-                            xs = forward_pooled(
-                                pool,
-                                PoolSlots::Many(indices),
-                                i,
-                                trail,
-                                |cache| layer.forward_linear(&xs, cache),
+                            let slots = PoolSlots::many(
+                                state_indices.as_ref(),
+                                state_indices_host.as_deref(),
                             )?;
+                            xs = forward_pooled(pool, slots, i, trail, |cache| {
+                                layer.forward_linear(&xs, cache)
+                            })?;
                         }
                     } else {
                         hanzo_ml::bail!(

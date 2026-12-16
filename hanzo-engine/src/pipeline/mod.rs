@@ -49,11 +49,11 @@ pub use ggml::{GGMLLoader, GGMLLoaderBuilder, GGMLSpecificConfig};
 pub use gguf::{GGUFLoader, GGUFLoaderBuilder, GGUFSpecificConfig};
 use image::DynamicImage;
 pub use inputs_processor::InputProcessorOutput;
-pub(crate) use isq::IsqModelLoader;
 pub use isq::{
     expand_isq_value, parse_isq_value, parse_uqff_shard, resolve_uqff_shorthand, IsqModel,
     IsqOrganization, UQFF_MULTI_FILE_DELIMITER,
 };
+pub(crate) use isq::{IsqModelLoader, UqffFullSer};
 pub use jepa_encoder::JepaEncoderLoader;
 use llguidance::toktrie::TokEnv;
 pub(crate) use loaders::QuantizationConfigShim;
@@ -166,6 +166,66 @@ pub(crate) fn next_hybrid_prefill_chunk_end(
         return aligned;
     }
     raw_end
+}
+
+/// Tokens `start..end` of input sequence `seq`, one row of a prefill forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrefillChunk {
+    pub seq: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// One sequence's prompt as the prefill sees it: cached prefix, total tokens, snapshot target.
+pub(crate) type PrefillSpan = (usize, usize, Option<usize>);
+
+/// The forwards that prefill `spans`, in run order. Each round advances every unfinished
+/// sequence by one chunk (`max_chunk` None: the rest of it). A hybrid model's recurrent layers
+/// read no padding and take a forward as all-new or all-continuing, so there a round becomes one
+/// forward per (starts at token 0, chunk length).
+pub(crate) fn prefill_forwards(
+    spans: &[PrefillSpan],
+    max_chunk: Option<usize>,
+    block_size: usize,
+    has_hybrid: bool,
+) -> Vec<Vec<PrefillChunk>> {
+    let mut starts: Vec<usize> = spans.iter().map(|&(prefix, _, _)| prefix).collect();
+    let mut forwards = Vec::new();
+    loop {
+        let round: Vec<PrefillChunk> = spans
+            .iter()
+            .enumerate()
+            .filter(|&(seq, &(_, total, _))| starts[seq] < total)
+            .map(|(seq, &(_, total, target))| {
+                let start = starts[seq];
+                let end = max_chunk.map_or(total, |chunk| {
+                    next_hybrid_prefill_chunk_end(
+                        start, total, chunk, block_size, has_hybrid, target,
+                    )
+                });
+                PrefillChunk { seq, start, end }
+            })
+            .collect();
+        if round.is_empty() {
+            return forwards;
+        }
+        for chunk in &round {
+            starts[chunk.seq] = chunk.end;
+        }
+        if !has_hybrid {
+            forwards.push(round);
+            continue;
+        }
+        let key = |c: &PrefillChunk| (c.start == 0, c.end - c.start);
+        let mut groups: Vec<Vec<PrefillChunk>> = Vec::new();
+        for chunk in round {
+            match groups.iter_mut().find(|g| key(&g[0]) == key(&chunk)) {
+                Some(group) => group.push(chunk),
+                None => groups.push(vec![chunk]),
+            }
+        }
+        forwards.extend(groups);
+    }
 }
 
 /// Build the strict isolation scope for paged recurrent-prefix snapshots from model metadata
@@ -1090,6 +1150,41 @@ pub(crate) fn auto_halt_allowed(rows: &[HaltRow], single_chunk: bool) -> bool {
 
 /// Tell the target what the next forward is: the sequences it runs and, for a hybrid target,
 /// whether it verifies staged drafts, which is when the recurrent layers must keep a trail.
+/// Points the hybrid cache's recurrent slots at one forward's rows, in row order. A row without
+/// a slot unbinds them, so the recurrent layers refuse the forward instead of reading stale slots.
+fn bind_recurrent_slots<P: Pipeline + ?Sized>(
+    pipeline: &P,
+    input_seqs: &[&mut Sequence],
+    seq_indices: &[usize],
+) {
+    if !pipeline.has_hybrid_cache() {
+        return;
+    }
+    let mut hybrid_cache = pipeline.cache().hybrid();
+    let Some(device) = hybrid_cache.caches.iter().find_map(|c| match c {
+        HybridLayerCache::Recurrent(pool) => Some(pool.device().clone()),
+        _ => None,
+    }) else {
+        return;
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let host: Option<Vec<u32>> = seq_indices
+        .iter()
+        .map(|&idx| {
+            input_seqs[idx]
+                .recurrent_state_idx()
+                .map(|slot| slot as u32)
+        })
+        .collect();
+    let bound = host.and_then(|host| {
+        let device = Tensor::from_vec(host.clone(), (host.len(),), &device).ok()?;
+        Some((device, host))
+    });
+    let (device, host) = bound.unzip();
+    hybrid_cache.set_state_indices(device);
+    hybrid_cache.set_state_indices_host(host);
+}
+
 fn announce_forward<P: Pipeline + ?Sized>(
     pipeline: &P,
     input_seqs: &[&mut Sequence],
@@ -1304,6 +1399,9 @@ pub trait Pipeline:
         _spec: crate::models::zen7_adapters::CompressedDeltaSpec,
     ) -> anyhow::Result<()> {
         anyhow::bail!("This pipeline does not support CompressedDeltaBundle dense residuals")
+    }
+    fn unmount_compressed_delta_bundle(&mut self, _sku: &str) -> bool {
+        false
     }
 
     /// Returns `true` when `sku` resolves to a registered/mounted CompressedDeltaBundle on this
@@ -1650,36 +1748,6 @@ pub trait Pipeline:
             }
             CacheBackendMetadata::PagedAttention { metadata } => {
                 let speculative_metadata = metadata.clone();
-                // For hybrid models, build state_indices tensor from sequences'
-                // recurrent_state_idx so recurrent layers are active during forward.
-                // Paged attention manages KV caches separately, but recurrent state
-                // pool access still needs the indices tensor to be set.
-                if self.has_hybrid_cache() {
-                    let mut hybrid_cache = self.cache().hybrid();
-                    let recurrent_device = hybrid_cache.caches.iter().find_map(|c| {
-                        if let HybridLayerCache::Recurrent(pool) = c {
-                            Some(pool.device().clone())
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(device) = recurrent_device {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let indices: Vec<u32> = input_seqs
-                            .iter()
-                            .filter_map(|seq| seq.recurrent_state_idx().map(|idx| idx as u32))
-                            .collect();
-                        if indices.len() == input_seqs.len() {
-                            if let Ok(si) =
-                                Tensor::from_vec(indices.clone(), (input_seqs.len(),), &device)
-                            {
-                                hybrid_cache.set_state_indices(Some(si));
-                                hybrid_cache.set_state_indices_host(Some(indices));
-                            }
-                        }
-                    }
-                }
-
                 let has_hybrid = self.has_hybrid_cache();
                 let pa_block_size = metadata.block_size.max(1);
                 let max_chunk_size =
@@ -1697,144 +1765,94 @@ pub trait Pipeline:
                     } else {
                         None
                     };
-                let should_chunk = max_chunk_size.is_some_and(|chunk_size| {
-                    input_seqs.iter().any(|seq| {
-                        let total = seq.get_toks().len();
-                        let prefix = seq.prefix_cache_len();
-                        prefix < total
-                            && next_hybrid_prefill_chunk_end(
-                                prefix,
-                                total,
-                                chunk_size,
-                                pa_block_size,
-                                has_hybrid,
-                                seq.recurrent_snapshot_target(),
-                            ) < total
-                    })
-                });
-                let originals_for_hybrid = if is_prompt && has_hybrid {
+                let originals = if is_prompt {
                     input_seqs
                         .iter()
-                        .map(|seq| seq.get_toks().to_vec())
+                        .map(|seq| {
+                            (
+                                seq.get_toks().to_vec(),
+                                seq.prefix_cache_len(),
+                                seq.recurrent_snapshot_target(),
+                            )
+                        })
                         .collect::<Vec<_>>()
                 } else {
                     Vec::new()
                 };
+                let forwards = if is_prompt {
+                    let spans = originals
+                        .iter()
+                        .map(|(tokens, prefix, target)| (*prefix, tokens.len(), *target))
+                        .collect::<Vec<_>>();
+                    prefill_forwards(&spans, max_chunk_size, pa_block_size, has_hybrid)
+                } else {
+                    Vec::new()
+                };
                 let (logits, raw_out_logits, embedding_logits, mut exec_duration) = {
-                    let inputs_iter =
-                        if let (Some(chunk_size), true) = (max_chunk_size, should_chunk) {
-                            let originals = input_seqs
-                                .iter()
-                                .map(|seq| {
-                                    (
-                                        seq.get_toks().to_vec(),
-                                        seq.prefix_cache_len(),
-                                        seq.recurrent_snapshot_target(),
-                                    )
-                                })
+                    let inputs_iter = if forwards.len() > 1 {
+                        let mut inputs = Vec::with_capacity(forwards.len());
+                        for forward in &forwards {
+                            let rows = forward.iter().map(|c| c.seq).collect::<Vec<_>>();
+                            for chunk in forward {
+                                let seq = &mut input_seqs[chunk.seq];
+                                seq.set_prefix_cache_len(chunk.start);
+                                seq.set_prefill_toks(originals[chunk.seq].0[..chunk.end].to_vec());
+                            }
+                            let mut forward_seqs = input_seqs
+                                .iter_mut()
+                                .enumerate()
+                                .filter_map(|(idx, seq)| rows.contains(&idx).then_some(&mut **seq))
                                 .collect::<Vec<_>>();
-                            let mut starts = originals
-                                .iter()
-                                .map(|(_, prefix_len, _)| *prefix_len)
-                                .collect::<Vec<_>>();
-                            let total_lens = originals
-                                .iter()
-                                .map(|(tokens, _, _)| tokens.len())
-                                .collect::<Vec<_>>();
-                            let mut inputs = Vec::new();
-                            while starts
-                                .iter()
-                                .zip(total_lens.iter())
-                                .any(|(start, total)| *start < *total)
-                            {
-                                let active_indices = starts
-                                    .iter()
-                                    .zip(total_lens.iter())
-                                    .enumerate()
-                                    .filter_map(|(idx, (start, total))| {
-                                        (*start < *total).then_some(idx)
-                                    })
-                                    .collect::<Vec<_>>();
-
-                                let mut next_ends = vec![0usize; input_seqs.len()];
-                                for &seq_idx in &active_indices {
-                                    let start = starts[seq_idx];
-                                    let total = total_lens[seq_idx];
-                                    let end = next_hybrid_prefill_chunk_end(
-                                        start,
-                                        total,
-                                        chunk_size,
-                                        pa_block_size,
-                                        has_hybrid,
-                                        originals[seq_idx].2,
-                                    );
-                                    next_ends[seq_idx] = end;
-                                    let seq = &mut input_seqs[seq_idx];
-                                    seq.set_prefix_cache_len(start);
-                                    seq.set_prefill_toks(originals[seq_idx].0[..end].to_vec());
-                                }
-
-                                let mut active_input_seqs = input_seqs
-                                    .iter_mut()
-                                    .enumerate()
-                                    .filter_map(|(idx, seq)| {
-                                        active_indices.contains(&idx).then_some(&mut **seq)
-                                    })
-                                    .collect::<Vec<_>>();
-                                let mut processed =
-                                    self.get_processor().inputs_processor().process_inputs(
-                                        self.tokenizer(),
-                                        active_input_seqs.as_mut_slice(),
-                                        is_prompt,
-                                        self.get_metadata().is_xlora,
-                                        &self.device(),
-                                        self.get_metadata().no_kv_cache,
-                                        None,
-                                        return_raw_logits,
-                                        self.get_metadata().sliding_window,
-                                        self.get_input_processor_config(),
-                                        Some(metadata.clone()),
-                                        self.device_mapper(),
-                                    );
-                                drop(active_input_seqs);
-                                if let Ok(processed) = &mut processed {
-                                    for seq_idx in &mut processed.seq_indices {
-                                        *seq_idx = active_indices[*seq_idx];
-                                    }
-                                }
-                                inputs.push(processed);
-                                for &seq_idx in &active_indices {
-                                    starts[seq_idx] = next_ends[seq_idx];
+                            let mut processed =
+                                self.get_processor().inputs_processor().process_inputs(
+                                    self.tokenizer(),
+                                    forward_seqs.as_mut_slice(),
+                                    is_prompt,
+                                    self.get_metadata().is_xlora,
+                                    &self.device(),
+                                    self.get_metadata().no_kv_cache,
+                                    None,
+                                    return_raw_logits,
+                                    self.get_metadata().sliding_window,
+                                    self.get_input_processor_config(),
+                                    Some(metadata.clone()),
+                                    self.device_mapper(),
+                                );
+                            drop(forward_seqs);
+                            if let Ok(processed) = &mut processed {
+                                for seq_idx in &mut processed.seq_indices {
+                                    *seq_idx = rows[*seq_idx];
                                 }
                             }
-                            for (seq, (tokens, prefix_len, _)) in
-                                input_seqs.iter_mut().zip(originals.iter())
-                            {
-                                seq.set_prefix_cache_len(*prefix_len);
-                                seq.set_prefill_toks(tokens.clone());
-                                seq.set_recurrent_snapshot_target(None);
-                            }
-                            inputs
-                        } else {
-                            for seq in input_seqs.iter_mut() {
-                                seq.set_recurrent_snapshot_target(None);
-                            }
-                            vec![self.get_processor().inputs_processor().process_inputs(
-                                self.tokenizer(),
-                                input_seqs,
-                                is_prompt,
-                                self.get_metadata().is_xlora,
-                                &self.device(),
-                                self.get_metadata().no_kv_cache,
-                                None,
-                                return_raw_logits,
-                                self.get_metadata().sliding_window,
-                                self.get_input_processor_config(),
-                                Some(metadata),
-                                self.device_mapper(),
-                            )]
-                        };
-
+                            inputs.push(processed);
+                        }
+                        for (seq, (tokens, prefix_len, _)) in
+                            input_seqs.iter_mut().zip(originals.iter())
+                        {
+                            seq.set_prefix_cache_len(*prefix_len);
+                            seq.set_prefill_toks(tokens.clone());
+                            seq.set_recurrent_snapshot_target(None);
+                        }
+                        inputs
+                    } else {
+                        for seq in input_seqs.iter_mut() {
+                            seq.set_recurrent_snapshot_target(None);
+                        }
+                        vec![self.get_processor().inputs_processor().process_inputs(
+                            self.tokenizer(),
+                            input_seqs,
+                            is_prompt,
+                            self.get_metadata().is_xlora,
+                            &self.device(),
+                            self.get_metadata().no_kv_cache,
+                            None,
+                            return_raw_logits,
+                            self.get_metadata().sliding_window,
+                            self.get_input_processor_config(),
+                            Some(metadata),
+                            self.device_mapper(),
+                        )]
+                    };
                     let mut logits = vec![None; input_seqs.len()];
                     let len_inputs = inputs_iter.len();
                     let mut raw_out_logits = vec![vec![None; len_inputs]; input_seqs.len()];
@@ -1847,6 +1865,7 @@ pub trait Pipeline:
                             seq_indices,
                         } = inputs.map_err(hanzo_ml::Error::msg)?;
 
+                        bind_recurrent_slots(self, input_seqs, &seq_indices);
                         announce_forward(self, input_seqs, &seq_indices, len_inputs == 1);
                         let start = Instant::now();
                         let raw_logits = self.forward_inputs(inputs, return_raw_logits)?;
@@ -1864,7 +1883,7 @@ pub trait Pipeline:
                                 let Some(seq_len) = hybrid_cache.recurrent_offset(slot_idx) else {
                                     continue;
                                 };
-                                let Some(orig_toks) = originals_for_hybrid.get(seq_idx) else {
+                                let Some((orig_toks, _, _)) = originals.get(seq_idx) else {
                                     continue;
                                 };
                                 if seq_len == 0
@@ -2461,6 +2480,69 @@ mod tests {
             collect_chunks(0, 1310, 4096, 32, false, Some(1248)),
             vec![(0, 1310)]
         );
+    }
+
+    #[test]
+    fn hybrid_prefill_never_mixes_new_and_continuing_rows() {
+        use super::{prefill_forwards, PrefillChunk};
+        let chunk = |seq, start, end| PrefillChunk { seq, start, end };
+
+        // A fresh 32-token prompt beside a prompt that hit 320 cached tokens of 352: the
+        // scheduler buckets them together (32 uncached tokens each), the recurrent layers cannot.
+        assert_eq!(
+            prefill_forwards(&[(0, 32, None), (320, 352, None)], Some(4096), 32, true),
+            vec![vec![chunk(0, 0, 32)], vec![chunk(1, 320, 352)]]
+        );
+        assert_eq!(
+            prefill_forwards(&[(0, 32, None), (320, 352, None)], Some(4096), 32, false),
+            vec![vec![chunk(0, 0, 32), chunk(1, 320, 352)]]
+        );
+        // Equal fresh prompts still share every forward.
+        assert_eq!(
+            prefill_forwards(&[(0, 1310, None), (0, 1310, None)], Some(4096), 32, true),
+            vec![
+                vec![chunk(0, 0, 1280), chunk(1, 0, 1280)],
+                vec![chunk(0, 1280, 1310), chunk(1, 1280, 1310)],
+            ]
+        );
+        // Without a chunk size (raw logits) a hybrid batch is still split, never padded.
+        assert_eq!(
+            prefill_forwards(&[(0, 40, None), (0, 72, None)], None, 32, true),
+            vec![vec![chunk(0, 0, 40)], vec![chunk(1, 0, 72)]]
+        );
+
+        // Every batch the scheduler can hand over: each forward is uniform, and each sequence's
+        // chunks tile its uncached span in order.
+        let spans_of = |seed: usize| -> Vec<super::PrefillSpan> {
+            (0..1 + seed % 4)
+                .map(|i| {
+                    let x = seed.wrapping_mul(2654435761).rotate_left(7 * i as u32 + 3);
+                    let prefix = (x % 5) * 32 * (x % 3);
+                    let total = prefix + 1 + (x >> 8) % 300;
+                    let target = (x % 7 == 0).then_some(((prefix + total) / 64) * 32);
+                    (prefix, total, target)
+                })
+                .collect()
+        };
+        for seed in 0..2000 {
+            let spans = spans_of(seed);
+            for max_chunk in [Some(64), Some(4096), Some(usize::MAX), None] {
+                let forwards = prefill_forwards(&spans, max_chunk, 32, true);
+                let mut next: Vec<usize> = spans.iter().map(|s| s.0).collect();
+                for forward in &forwards {
+                    let head = forward[0];
+                    for c in forward {
+                        assert_eq!(c.start == 0, head.start == 0, "{spans:?} {forwards:?}");
+                        assert_eq!(c.end - c.start, head.end - head.start, "{spans:?}");
+                        assert_eq!(c.start, next[c.seq], "{spans:?} {forwards:?}");
+                        assert!(c.end > c.start);
+                        next[c.seq] = c.end;
+                    }
+                }
+                let totals: Vec<usize> = spans.iter().map(|s| s.1).collect();
+                assert_eq!(next, totals, "{spans:?} {forwards:?}");
+            }
+        }
     }
 
     #[test]

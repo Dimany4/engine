@@ -1190,11 +1190,12 @@ pub async fn chatcompletions(
     Extension(defaults): Extension<Defaults>,
     headers: http::HeaderMap,
     body: Result<Json<ChatCompletionRequest>, JsonRejection>,
-) -> ChatCompletionResponder {
+) -> axum::response::Response {
     let mut oairequest = match body {
         Ok(Json(oairequest)) => oairequest,
         Err(rejection) => {
             return ChatCompletionResponder::ValidationError(Box::new(ApiError::from(rejection)))
+                .into_response()
         }
     };
     let (tx, mut rx) = create_response_channel(None);
@@ -1236,7 +1237,8 @@ pub async fn chatcompletions(
     if matches!(oairequest.agent_permission, Some(AgentPermission::Ask)) && !is_streaming {
         return ChatCompletionResponder::ValidationError(Box::new(JsonError::new(
             "agent_permission \"ask\" requires stream=true over HTTP; approve or deny emitted requests with POST /v1/agent/approvals/{approval_id}.".to_string(),
-        )));
+        )))
+        .into_response();
     }
 
     let agent_approval_handler = matches!(oairequest.agent_permission, Some(AgentPermission::Ask))
@@ -1248,12 +1250,38 @@ pub async fn chatcompletions(
             None
         };
 
-    // Extract model_id for routing before parsing
-    let model_id = if oairequest.model == "default" {
+    // Strip caller-supplied identity headers at ingress when hosted gateway auth is configured
+    // and the request does not carry a verified gateway credential.
+    let headers = crate::tenant::sanitize_ingress_headers(&headers);
+
+    let requested_model_id = if oairequest.model == "default" {
         None
     } else {
         Some(oairequest.model.clone())
     };
+
+    // Shared fail-closed direct-SKU guard & authorized project dispatch across all endpoints.
+    let dispatch = match crate::learning::resolve_and_authorize_inference_dispatch(
+        &headers,
+        requested_model_id.as_deref(),
+    ) {
+        Ok(dispatch) => dispatch,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+
+    let model_id = dispatch.effective_model_id.clone();
+
+    // If the caller's authorized (org, project) — or authorized isolated eval_probe — has grounded
+    // `.hmem` facts mounted, attach bounded untrusted retrieval evidence strictly as a
+    // `user` reference turn (never a system prompt), skipping dense-only bindings cleanly.
+    if let Some(ref pinned) = dispatch.binding {
+        crate::learning::attach_project_memory_evidence(
+            pinned,
+            &state,
+            model_id.as_deref(),
+            &mut oairequest.messages,
+        );
+    }
 
     let requested_salt = oairequest.cache_salt.take();
     // tool_dispatch_url is server-level only (not settable per-request via HTTP API) for security
@@ -1269,21 +1297,29 @@ pub async fn chatcompletions(
     .await
     {
         Ok(x) => x,
-        Err(e) => return handle_request_error(state, e),
+        Err(e) => {
+            let resp: ChatCompletionResponder = handle_request_error(state, e);
+            return resp.into_response();
+        }
     };
     crate::tenant::partition_for_headers(&mut request, &headers, requested_salt);
+    crate::learning::apply_project_dispatch_to_request(&mut request, &dispatch);
 
     if let Err(e) = send_request_with_model(&state, request, model_id.as_deref()).await {
-        return handle_error(state, e.into());
+        return handle_error(state, e.into()).into_response();
     }
 
-    if is_streaming {
+    let mut resp = if is_streaming {
         ChatCompletionResponder::Sse(create_streamer(rx, state, None, None, framing))
+            .into_response()
     } else {
         process_non_streaming_response(&mut rx, state)
             .await
             .framed(&framing)
-    }
+            .into_response()
+    };
+    crate::learning::attach_delta_attribution_headers(resp.headers_mut(), &dispatch);
+    resp
 }
 
 /// Handle route / generation errors and logging them.
