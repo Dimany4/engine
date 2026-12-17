@@ -11,7 +11,7 @@ on:
     paths:
       - 'hanzo-engine-ffi/**'
       - 'hanzo-engine/**'
-      - '.github/workflows/ffi.yml'
+      - '.hanzo/workflows/ffi.yml'
   workflow_dispatch:
 
 jobs:
