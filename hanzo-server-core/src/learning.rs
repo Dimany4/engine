@@ -134,12 +134,22 @@ pub struct CompileFactInput {
     pub heldout_en: Vec<String>,
     #[serde(default)]
     pub heldout_multilingual: Vec<String>,
+    #[serde(default)]
+    pub correction_id: Option<String>,
+    #[serde(default)]
+    pub rejected_decision: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompileExperienceInput {
     pub id: String,
     pub summary: String,
+    #[serde(default)]
+    pub train_prompts: Vec<String>,
+    #[serde(default)]
+    pub correction_id: Option<String>,
+    #[serde(default)]
+    pub rejected_decision: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -2699,21 +2709,13 @@ fn parse_prompt_answer_pair(project_id: &str, text: &str) -> Option<(String, Str
             }
         }
     }
-    let words: Vec<&str> = trimmed.split_whitespace().collect();
-    if words.len() >= 4 {
-        let split = (words.len() / 2).max(2);
-        let prefix = words[..split].join(" ");
-        let suffix = words[split..].join(" ");
-        Some((
-            format!("Project {project_id}: {prefix}"),
-            format!(" {suffix}"),
-        ))
-    } else {
-        Some((
-            format!("Project {project_id} convention:"),
-            format!(" {trimmed}"),
-        ))
-    }
+    // Never bisect ordinary prose sentences halfway into prompt/answer pairs (which teaches
+    // sentence completion instead of the verified decision). Preserve the full verified rule as
+    // the target answer under a grounded project-decision prompt.
+    Some((
+        format!("Apply verified project decision rule for {project_id}:"),
+        trimmed.to_string(),
+    ))
 }
 
 fn extract_in_process_tier2_examples(
@@ -2721,20 +2723,59 @@ fn extract_in_process_tier2_examples(
     req: &CompileProjectRequest,
 ) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
+    let mut seen_pairs: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut seen_corr_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_answers: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let mut push_unique = |prompt: String, answer: String| {
+        let p = prompt.trim().to_string();
+        let a = answer.trim().to_string();
+        if p.is_empty() || a.is_empty() {
+            return;
+        }
+        let key = (p.to_ascii_lowercase(), a.to_ascii_lowercase());
+        if seen_pairs.insert(key) {
+            pairs.push((p, a));
+        }
+    };
+
     for f in &req.facts {
+        let ans = f.text.trim();
+        if ans.is_empty() {
+            continue;
+        }
+        if let Some(ref cid) = f.correction_id {
+            seen_corr_ids.insert(cid.clone());
+        }
+        seen_answers.insert(ans.to_ascii_lowercase());
         if !f.train_prompts.is_empty() {
             for p in &f.train_prompts {
-                if !p.trim().is_empty() && !f.text.trim().is_empty() {
-                    pairs.push((p.trim().to_string(), f.text.trim().to_string()));
-                }
+                push_unique(p.clone(), ans.to_string());
             }
-        } else if let Some(pair) = parse_prompt_answer_pair(project_id, &f.text) {
-            pairs.push(pair);
+        } else if let Some((q, a)) = parse_prompt_answer_pair(project_id, ans) {
+            push_unique(q, a);
         }
     }
     for e in &req.experiences {
-        if let Some(pair) = parse_prompt_answer_pair(project_id, &e.summary) {
-            pairs.push(pair);
+        let summary = e.summary.trim();
+        if summary.is_empty() {
+            continue;
+        }
+        if let Some(ref cid) = e.correction_id {
+            if seen_corr_ids.contains(cid) {
+                continue;
+            }
+        }
+        if seen_answers.contains(&summary.to_ascii_lowercase()) {
+            continue;
+        }
+        if !e.train_prompts.is_empty() {
+            for p in &e.train_prompts {
+                push_unique(p.clone(), summary.to_string());
+            }
+        } else if let Some((q, a)) = parse_prompt_answer_pair(project_id, summary) {
+            push_unique(q, a);
         }
     }
     pairs
@@ -7220,5 +7261,52 @@ mod tests {
         let mut g = runtime().write().unwrap();
         g.active_by_namespace.remove(&prod_ns);
         std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
+    }
+
+    #[test]
+    fn extract_in_process_tier2_examples_never_splits_sentence_halfway_and_deduplicates_linked() {
+        let rule = "No, use the existing shared component instead of creating another implementation.";
+        let req = CompileProjectRequest {
+            project_id: "proj-ui".to_string(),
+            revision: "rev-1".to_string(),
+            out_dir: "/tmp/out".to_string(),
+            facts: vec![
+                // Case 1: ordinary prose without train_prompts must NOT be split halfway
+                CompileFactInput {
+                    id: "f1".to_string(),
+                    text: rule.to_string(),
+                    ..Default::default()
+                },
+                // Case 2: decision-bound correction with explicit train_prompts + correction_id
+                CompileFactInput {
+                    id: "f2".to_string(),
+                    text: "Use our existing shared search component".to_string(),
+                    train_prompts: vec![
+                        "Task (project, procedural_correction): Add a search field to the header — What decision and approach should be used?".to_string(),
+                    ],
+                    correction_id: Some("corr_abc123".to_string()),
+                    rejected_decision: Some("create_new_search_component".to_string()),
+                    ..Default::default()
+                },
+            ],
+            experiences: vec![
+                // Linked duplicate of f2 (same correction_id & summary) must be deduplicated
+                CompileExperienceInput {
+                    id: "e2".to_string(),
+                    summary: "Use our existing shared search component".to_string(),
+                    correction_id: Some("corr_abc123".to_string()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let pairs = extract_in_process_tier2_examples("proj-ui", &req);
+        assert_eq!(pairs.len(), 2, "linked duplicate experience must be deduplicated: {pairs:?}");
+        // Full sentence preserved as answer (never chopped into half-sentence completion!)
+        assert_eq!(pairs[0].1, rule);
+        assert!(!pairs[0].0.contains("No, use the existing"));
+        // Explicit decision prompt preserved verbatim
+        assert!(pairs[1].0.contains("Add a search field to the header"));
+        assert_eq!(pairs[1].1, "Use our existing shared search component");
     }
 }
