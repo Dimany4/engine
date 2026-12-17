@@ -6113,6 +6113,10 @@ mod tests {
             })
         };
 
+        let before_dispatches = crate::models::compiled_graph::global_compiled_graph_runtime()
+            .stats()
+            .compiled_moe_dispatches;
+
         for &dt in &[DType::F32, DType::BF16] {
             let moe_cpu = mk_moe(&Device::Cpu, dt)?;
             let moe_gpu = mk_moe(&dev, dt)?;
@@ -6170,10 +6174,16 @@ mod tests {
             }
         }
         let rt_stats = crate::models::compiled_graph::global_compiled_graph_runtime().stats();
+        let new_dispatches = rt_stats
+            .compiled_moe_dispatches
+            .saturating_sub(before_dispatches);
+        // On Metal, `num_tokens > 1 && num_tokens * topk <= 4096` for 4-bit gs=64 intentionally
+        // takes the sorted-gather Metal fast path (lines 1066-1154), so the 2 decode (T=1) calls
+        // dispatch via CompiledGraphRuntime while CUDA/ROCm/Vulkan dispatch all 4.
+        let expected_dispatches = if dev.is_metal() { 2 } else { 4 };
         assert!(
-            rt_stats.compiled_moe_dispatches >= 4,
-            "expected live CompiledGraphRuntime dispatches >= 4, got {}",
-            rt_stats.compiled_moe_dispatches
+            new_dispatches >= expected_dispatches,
+            "expected live CompiledGraphRuntime dispatches >= {expected_dispatches}, got {new_dispatches}"
         );
         assert!(
             rt_stats.scratch.measured_reduction_ratio() >= 0.50,

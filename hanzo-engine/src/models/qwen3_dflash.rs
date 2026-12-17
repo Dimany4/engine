@@ -3521,8 +3521,9 @@ mod tests {
         let mut now = t0;
         let mut pos = 100usize;
 
-        // Seq 1: borderline 3.25 commit/round at 110ms/round (~33.8 ms/tok),
-        // plain m=1 probe takes 34ms (est CUDA-graph = 28.9 ms/tok) -> stands down.
+        // Seq 1: borderline 3.25 commit/round at 110ms/round (~33.85 ms/tok),
+        // plain m=1 probe takes 32ms (est CUDA-graph = 27.2 ms/tok, non-CUDA = 32.0 ms/tok)
+        // -> stands down on both CUDA and non-CUDA builds.
         let commits = [3, 4, 3, 3];
         for c in commits {
             assert_eq!(gate.on_step(1, pos, now), AdaptiveDecision::Draft(8));
@@ -3533,7 +3534,7 @@ mod tests {
             assert_eq!(gate.on_step(1, pos, now), AdaptiveDecision::ProbePlain);
             assert!(!gate.is_paused_for_seq(Some(1)));
             pos += 1;
-            now += Duration::from_millis(34);
+            now += Duration::from_millis(32);
         }
         assert_eq!(gate.on_step(1, pos, now), AdaptiveDecision::Paused);
         assert!(gate.is_paused_for_seq(Some(1)));
@@ -3542,7 +3543,7 @@ mod tests {
             .is_some_and(|r| r.starts_with("slower_than_plain_probe(")));
 
         // Seq 2: same 3.25 commit/round at 90ms/round (~27.7 ms/tok),
-        // plain m=1 probe takes 125ms (est = 106.25 ms/tok) -> stays active.
+        // plain m=1 probe takes 125ms (est = 106.25 ms/tok CUDA, 125ms non-CUDA) -> stays active.
         pos = 500;
         for c in commits {
             assert_eq!(gate.on_step(2, pos, now), AdaptiveDecision::Draft(8));
@@ -3558,6 +3559,26 @@ mod tests {
         assert!(!gate.is_paused_for_seq(Some(2)));
         assert_eq!(gate.stand_down_reason(2), None);
         assert!(gate.is_paused_for_seq(Some(1)));
+
+        // Seq 3: 34ms plain probe sits in the CUDA-graph discount window (34 * 0.85 = 28.9ms <= 33.85ms
+        // on CUDA -> Paused; 34.0ms > 33.85ms without CUDA graph discount -> stays active).
+        pos = 900;
+        for c in commits {
+            assert_eq!(gate.on_step(3, pos, now), AdaptiveDecision::Draft(8));
+            pos += c;
+            now += Duration::from_millis(110);
+        }
+        for _ in 0..ADAPTIVE_PROBE_STEPS {
+            assert_eq!(gate.on_step(3, pos, now), AdaptiveDecision::ProbePlain);
+            pos += 1;
+            now += Duration::from_millis(34);
+        }
+        let expected_seq3 = if cfg!(feature = "cuda") {
+            AdaptiveDecision::Paused
+        } else {
+            AdaptiveDecision::Draft(8)
+        };
+        assert_eq!(gate.on_step(3, pos, now), expected_seq3);
     }
 
     #[test]
