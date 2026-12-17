@@ -1419,6 +1419,7 @@ impl Hanzo {
                     cache_salt: None,
                     memory_namespaces: None,
                     passes: None,
+                    delta_skus: Vec::new(),
                 }));
                 debug!("Beginning dummy run.");
                 let start = Instant::now();

@@ -140,6 +140,7 @@ impl DraftModelProposer {
             memory_scopes: Vec::new(),
             passes: Vec::new(),
             adapter_skus: Vec::new(),
+            delta_skus: Vec::new(),
         };
         match draft.forward_inputs(Box::new(inputs), false)? {
             ForwardInputsResult::CausalGeneration { logits } => Ok(logits),

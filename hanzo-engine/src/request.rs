@@ -308,6 +308,10 @@ pub struct NormalRequest {
     /// Passes of a looped model's span: 1, 2, 3 or `auto`. `None` takes the server default.
     #[serde(default)]
     pub passes: Option<crate::recurrence::Passes>,
+    /// Ordered additive stack of `CompressedDeltaBundle` SKUs to compose on the frozen base
+    /// backbone (e.g. `["zen7-coder", "project:acme:rev-0001"]`). Empty falls back to `model_id`.
+    #[serde(default)]
+    pub delta_skus: Vec<String>,
 }
 
 impl NormalRequest {
@@ -348,6 +352,7 @@ impl NormalRequest {
             cache_salt: None,
             memory_namespaces: None,
             passes: None,
+            delta_skus: Vec::new(),
         }
     }
 }

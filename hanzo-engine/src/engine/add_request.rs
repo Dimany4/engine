@@ -781,6 +781,7 @@ impl Engine {
             let (
                 pinned_memory_snapshot,
                 active_adapter_sku,
+                active_delta_skus,
                 has_switch_adapter,
                 delta_salt_tag,
                 exec_backend,
@@ -795,9 +796,40 @@ impl Engine {
                 } else {
                     None
                 };
-                let delta_tag = pipeline.compressed_delta_cache_tag(sku.as_deref());
+                // Resolve ordered DeltaStack (`[domain_expert, project_delta, ...]`) while
+                // preserving single-SKU backward compatibility.
+                let mut stack_skus: Vec<String> = Vec::new();
+                if let Some(ref s) = sku {
+                    if has_dl {
+                        stack_skus.push(s.clone());
+                    }
+                }
+                for s in &request.delta_skus {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty()
+                        && pipeline.has_compressed_delta_bundle(trimmed)
+                        && !stack_skus.iter().any(|existing| existing == trimmed)
+                    {
+                        stack_skus.push(trimmed.to_string());
+                    }
+                }
+                let delta_tag = if stack_skus.len() > 1 {
+                    let tags: Vec<String> = stack_skus
+                        .iter()
+                        .filter_map(|s| pipeline.compressed_delta_cache_tag(Some(s)))
+                        .collect();
+                    if tags.is_empty() {
+                        None
+                    } else {
+                        Some(format!("delta_stack:{}", tags.join("+")))
+                    }
+                } else if let Some(only) = stack_skus.first() {
+                    pipeline.compressed_delta_cache_tag(Some(only))
+                } else {
+                    pipeline.compressed_delta_cache_tag(sku.as_deref())
+                };
                 let backend = crate::recurrence::device_backend_name(&pipeline.device());
-                (snap, sku, has_sw, delta_tag, backend)
+                (snap, sku, stack_skus, has_sw, delta_tag, backend)
             };
             let memory_salt_tag = pinned_memory_snapshot
                 .as_ref()
@@ -807,6 +839,7 @@ impl Engine {
             seq.set_auto_passes(auto_passes);
             seq.set_execution_admission(exec_backend, passes, auto_passes);
             seq.set_adapter_sku(active_adapter_sku.clone());
+            seq.set_delta_skus(active_delta_skus);
             // A prefix block holds the KV of the passes, SwitchLinear adapter, and
             // CompressedDeltaBundle that wrote it, so only equal pass counts, equal adapter SKUs,
             // and equal content-addressed delta bundles share prefix/KV/recurrent cache.

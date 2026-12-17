@@ -348,6 +348,7 @@ async fn text_interactive_mode(hanzo: Arc<Hanzo>, do_search: bool, enable_thinki
             cache_salt: None,
             memory_namespaces: None,
             passes: None,
+            delta_skus: Vec::new(),
         }));
         sender.send(req).await.unwrap();
         let start_ttft = Instant::now();
@@ -724,6 +725,7 @@ async fn multimodal_interactive_mode(
             cache_salt: None,
             memory_namespaces: None,
             passes: None,
+            delta_skus: Vec::new(),
         }));
         sender.send(req).await.unwrap();
         let start_ttft = Instant::now();
@@ -924,6 +926,7 @@ async fn diffusion_interactive_mode(hanzo: Arc<Hanzo>, do_search: bool) {
             cache_salt: None,
             memory_namespaces: None,
             passes: None,
+            delta_skus: Vec::new(),
         }));
 
         let start = Instant::now();
@@ -1026,6 +1029,7 @@ async fn speech_interactive_mode(hanzo: Arc<Hanzo>, do_search: bool) {
             cache_salt: None,
             memory_namespaces: None,
             passes: None,
+            delta_skus: Vec::new(),
         }));
 
         let start = Instant::now();

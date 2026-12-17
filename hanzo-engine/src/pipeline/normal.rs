@@ -1427,6 +1427,7 @@ impl crate::speculative::driver::SpeculativePipelineExt for NormalPipeline {
             memory_scopes: Vec::new(),
             passes: Vec::new(),
             adapter_skus: Vec::new(),
+            delta_skus: Vec::new(),
         }))
     }
 }
@@ -1885,6 +1886,7 @@ impl Pipeline for NormalPipeline {
             memory_scopes,
             passes,
             adapter_skus,
+            delta_skus,
         } = *inputs.downcast().expect("Downcast failed.");
         #[cfg(any(feature = "cuda", feature = "metal"))]
         let adapter_active = self.model.has_default_switch_linear_adapter()
@@ -1894,6 +1896,11 @@ impl Pipeline for NormalPipeline {
                     self.model.has_switch_linear_adapter(sku)
                         || self.model.has_compressed_delta_bundle(sku)
                 })
+            })
+            || delta_skus.iter().any(|stack| {
+                stack
+                    .iter()
+                    .any(|sku| self.model.has_compressed_delta_bundle(sku))
             });
         #[cfg(any(feature = "cuda", feature = "metal"))]
         let overlay_active = adapter_active
@@ -1991,7 +1998,8 @@ impl Pipeline for NormalPipeline {
                 .with_prior(&prior)
                 .with_memory(&memory_snapshots, &memory_scopes)
                 .with_passes(&passes)
-                .with_adapter_skus(&adapter_skus);
+                .with_adapter_skus(&adapter_skus)
+                .with_delta_skus(&delta_skus);
                 self.model.forward(&input_ids, &mut ctx)?
             }
             true => self.model.xlora_forward(

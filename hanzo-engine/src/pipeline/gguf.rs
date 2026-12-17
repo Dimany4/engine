@@ -2925,6 +2925,7 @@ impl Pipeline for GGUFPipeline {
             memory_scopes,
             passes,
             adapter_skus,
+            delta_skus,
         } = *inputs.downcast().expect("Downcast failed.");
         #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
         let adapter_active = match &self.model {
@@ -2935,6 +2936,11 @@ impl Pipeline for GGUFPipeline {
                         s.as_deref().is_some_and(|sku| {
                             m.has_switch_linear_adapter(sku) || m.has_compressed_delta_bundle(sku)
                         })
+                    })
+                    || delta_skus.iter().any(|stack| {
+                        stack
+                            .iter()
+                            .any(|sku| m.has_compressed_delta_bundle(sku))
                     })
             }
             _ => false,
@@ -3143,7 +3149,7 @@ impl Pipeline for GGUFPipeline {
             Model::Qwen35(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
             }
-            Model::Zen6(ref model) => model.forward_with_batch_memory_and_adapters(
+            Model::Zen6(ref model) => model.forward_with_batch_memory_adapters_and_deltas(
                 &input_ids,
                 &prior,
                 &seqlen_offsets,
@@ -3153,6 +3159,7 @@ impl Pipeline for GGUFPipeline {
                 &memory_snapshots,
                 &passes,
                 &adapter_skus,
+                &delta_skus,
             )?,
             Model::Qwen3Next(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
@@ -3664,6 +3671,7 @@ impl crate::speculative::driver::SpeculativePipelineExt for GGUFPipeline {
             memory_scopes: vec![crate::memory::RequestMemoryScope::none()],
             passes: Vec::new(),
             adapter_skus: Vec::new(),
+            delta_skus: Vec::new(),
         }))
     }
 }

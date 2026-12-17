@@ -1522,18 +1522,13 @@ impl FusedMoe {
         y_2d: Tensor,
         batch: usize,
         seq_len: usize,
-        deltas: Option<(usize, &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>])>,
+        deltas: Option<(usize, &[crate::models::zen7_adapters::RowDeltaStack])>,
         target: hanzo_quant::CompressedDeltaTarget,
     ) -> Result<Tensor> {
         let Some((layer_idx, bundles)) = deltas else {
             return Ok(y_2d);
         };
-        if bundles.is_empty()
-            || !bundles.iter().any(|d| {
-                d.as_ref()
-                    .is_some_and(|b| b.get_target(layer_idx, target).is_some())
-            })
-        {
+        if !crate::models::zen7_adapters::any_compressed_delta_target(bundles, layer_idx, target) {
             return Ok(y_2d);
         }
         let x_dim = x_2d.dim(1)?;
@@ -1599,7 +1594,7 @@ impl FusedMoe {
         xs_rot: Option<&Tensor>,
         batch: usize,
         seq_len: usize,
-        deltas: Option<(usize, &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>])>,
+        deltas: Option<(usize, &[crate::models::zen7_adapters::RowDeltaStack])>,
     ) -> Result<Tensor> {
         use hanzo_quant::CompressedDeltaTarget;
 
@@ -1776,25 +1771,21 @@ impl FusedMoe {
         bias: Option<&Tensor>,
         layer_idx: usize,
         adapters: &[Option<Arc<crate::models::zen7_adapters::LoadedSwitchLinearAdapter>>],
-        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+        deltas: &[crate::models::zen7_adapters::RowDeltaStack],
     ) -> Result<Tensor> {
         use hanzo_quant::CompressedDeltaTarget;
 
         let any_adapter = adapters
             .iter()
             .any(|a| a.as_ref().is_some_and(|ad| ad.has_layer(layer_idx)));
-        let any_delta = deltas.iter().any(|d| {
-            d.as_ref().is_some_and(|b| {
-                b.get_target(layer_idx, CompressedDeltaTarget::SharedExpertGate)
-                    .is_some()
-                    || b.get_target(layer_idx, CompressedDeltaTarget::SharedExpertUp)
-                        .is_some()
-                    || b.get_target(layer_idx, CompressedDeltaTarget::SharedExpertDown)
-                        .is_some()
-                    || b.get_target(layer_idx, CompressedDeltaTarget::MoeGate)
-                        .is_some()
-            })
-        });
+        let any_delta = [
+            CompressedDeltaTarget::SharedExpertGate,
+            CompressedDeltaTarget::SharedExpertUp,
+            CompressedDeltaTarget::SharedExpertDown,
+            CompressedDeltaTarget::MoeGate,
+        ]
+        .iter()
+        .any(|&t| crate::models::zen7_adapters::any_compressed_delta_target(deltas, layer_idx, t));
         if !any_adapter && !any_delta {
             return self.forward_biased(xs, bias);
         }
@@ -1858,7 +1849,7 @@ impl FusedMoe {
             usize,
             &crate::models::zen7_adapters::LoadedSwitchLinearAdapter,
         )>,
-        deltas: Option<(usize, &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>])>,
+        deltas: Option<(usize, &[crate::models::zen7_adapters::RowDeltaStack])>,
     ) -> Result<Tensor> {
         #[cfg(feature = "metal")]
         let has_adapter = adapter.is_some_and(|(l, ad)| ad.has_layer(l))
@@ -2476,7 +2467,7 @@ impl GatedFullAttention {
         kv_cache: &mut KvCache,
         paged: Option<((Tensor, Tensor), &PagedAttentionInputMetadata)>,
         layer_idx: usize,
-        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+        deltas: &[crate::models::zen7_adapters::RowDeltaStack],
     ) -> Result<Tensor> {
         let (q, k, v, gate) = self.project_with_deltas(x, cos_sin, layer_idx, deltas)?;
         let y = prof::timed(x.device(), &prof::FULL_ATTN_NS, || {
@@ -2581,7 +2572,7 @@ impl GatedFullAttention {
         x: &Tensor,
         cos_sin: &(Tensor, Tensor),
         layer_idx: usize,
-        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+        deltas: &[crate::models::zen7_adapters::RowDeltaStack],
     ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
         use crate::models::zen7_adapters::apply_batch_compressed_delta;
         use hanzo_quant::CompressedDeltaTarget;
@@ -2767,7 +2758,7 @@ impl GatedFullAttention {
         gate: &Tensor,
         dtype: DType,
         layer_idx: usize,
-        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+        deltas: &[crate::models::zen7_adapters::RowDeltaStack],
     ) -> Result<Tensor> {
         use crate::models::zen7_adapters::apply_batch_compressed_delta;
         use hanzo_quant::CompressedDeltaTarget;
@@ -3246,7 +3237,7 @@ impl QGatedDeltaNet {
         x: &Tensor,
         cache: &mut GdnLayerCache,
         layer_idx: usize,
-        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+        deltas: &[crate::models::zen7_adapters::RowDeltaStack],
     ) -> Result<Tensor> {
         self.forward_probed_with_deltas(x, cache, None, layer_idx, deltas)
     }
@@ -3267,7 +3258,7 @@ impl QGatedDeltaNet {
         cache: &mut GdnLayerCache,
         mut probe: Option<&mut Vec<(&'static str, Tensor)>>,
         layer_idx: usize,
-        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+        deltas: &[crate::models::zen7_adapters::RowDeltaStack],
     ) -> Result<Tensor> {
         let is_probed = probe.is_some();
         let mut note = |name: &'static str, t: &Tensor| {

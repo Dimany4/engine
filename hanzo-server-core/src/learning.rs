@@ -68,6 +68,7 @@ pub const CHECKSUMS_FILE: &str = "checksums.sha256";
 
 pub const DELTA_SHA256_HEADER: &str = "x-hanzo-delta-sha256";
 pub const DELTA_SKU_HEADER: &str = "x-hanzo-delta-sku";
+pub const DELTA_STACK_HEADER: &str = "x-hanzo-delta-stack";
 
 pub const ARTIFACT_KIND_COMPRESSED_DELTA: &str = "compressed_delta_bundle";
 pub const ARTIFACT_KIND_HMEM: &str = "hmem_memory_bank";
@@ -611,10 +612,23 @@ impl ActiveProjectBinding {
         self
     }
 
+    /// Returns `true` if `req_model` either matches this binding's exact base model (`zen7`) or is
+    /// a domain specialist SKU rooted on the same shared backbone (`zen7-coder`, `zen7-math`, etc.).
+    fn model_matches_or_domain_variant(&self, req_model: &str) -> bool {
+        if req_model == "default" || req_model == self.summary.model_id {
+            return true;
+        }
+        let base = self.summary.model_id.as_str();
+        req_model.len() > base.len() + 1
+            && req_model.starts_with(base)
+            && req_model.as_bytes()[base.len()] == b'-'
+            && !is_direct_project_or_probe_sku(req_model)
+    }
+
     pub(crate) fn delta_sku_for_model(&self, requested_model: Option<&str>) -> Option<String> {
         let sku = self.summary.delta_sku.as_ref()?;
         if let Some(req_model) = requested_model {
-            if req_model != "default" && req_model != self.summary.model_id {
+            if !self.model_matches_or_domain_variant(req_model) {
                 return None;
             }
         }
@@ -956,7 +970,7 @@ pub(crate) fn resolve_request_project_binding(
     Ok(guard
         .active_by_namespace
         .get(&prod_ns)
-        .filter(|b| requested_model.is_none_or(|m| m == "default" || m == b.summary.model_id))
+        .filter(|b| requested_model.is_none_or(|m| b.model_matches_or_domain_variant(m)))
         .cloned())
 }
 
@@ -967,6 +981,8 @@ pub(crate) struct ResolvedProjectDispatch {
     pub effective_model_id: Option<String>,
     pub active_delta_sku: Option<String>,
     pub active_delta_sha256: Option<String>,
+    /// Ordered additive `CompressedDeltaBundle` stack (`[domain_expert, project_delta]`).
+    pub delta_skus: Vec<String>,
     pub binding: Option<ActiveProjectBinding>,
 }
 
@@ -1028,8 +1044,9 @@ pub(crate) fn resolve_and_authorize_inference_dispatch(
                             .or_else(|| binding.delta_sha256.clone());
                         return Ok(ResolvedProjectDispatch {
                             effective_model_id: Some(sku.clone()),
-                            active_delta_sku: Some(sku),
+                            active_delta_sku: Some(sku.clone()),
                             active_delta_sha256: sha,
+                            delta_skus: vec![sku],
                             binding: Some((*binding).clone()),
                         });
                     }
@@ -1055,10 +1072,22 @@ pub(crate) fn resolve_and_authorize_inference_dispatch(
                 .delta_sha256
                 .clone()
                 .or_else(|| binding.delta_sha256.clone());
+            // When the caller explicitly requests a domain specialist SKU (`zen7-coder`,
+            // `zen7-math`, etc.) rooted on the same shared backbone, compose `[domain_sku,
+            // project_delta_sku]` hierarchically without clobbering `effective_model_id`.
+            let is_domain_variant = normalized_model
+                .is_some_and(|m| m != binding.summary.model_id && m != sku.as_str());
+            let (effective_model_id, delta_skus) = if is_domain_variant {
+                let dom = normalized_model.unwrap().to_string();
+                (Some(dom.clone()), vec![dom, sku.clone()])
+            } else {
+                (Some(sku.clone()), vec![sku.clone()])
+            };
             return Ok(ResolvedProjectDispatch {
-                effective_model_id: Some(sku.clone()),
+                effective_model_id,
                 active_delta_sku: Some(sku),
                 active_delta_sha256: sha,
+                delta_skus,
                 binding: Some((*binding).clone()),
             });
         }
@@ -1066,6 +1095,7 @@ pub(crate) fn resolve_and_authorize_inference_dispatch(
             effective_model_id: normalized_model.map(str::to_string),
             active_delta_sku: None,
             active_delta_sha256: None,
+            delta_skus: Vec::new(),
             binding: Some((*binding).clone()),
         });
     }
@@ -1074,12 +1104,13 @@ pub(crate) fn resolve_and_authorize_inference_dispatch(
         effective_model_id: normalized_model.map(str::to_string),
         active_delta_sku: None,
         active_delta_sha256: None,
+        delta_skus: Vec::new(),
         binding: None,
     })
 }
 
-/// Attach `x-hanzo-delta-sha256` and `x-hanzo-delta-sku` response attribution headers whenever
-/// inference was dispatched through an active `CompressedDeltaBundle`.
+/// Attach `x-hanzo-delta-sha256`, `x-hanzo-delta-sku`, and (when composing a hierarchical domain
+/// + project stack) `x-hanzo-delta-stack` response attribution headers.
 pub(crate) fn attach_delta_attribution_headers(
     headers: &mut HeaderMap,
     dispatch: &ResolvedProjectDispatch,
@@ -1100,17 +1131,30 @@ pub(crate) fn attach_delta_attribution_headers(
             );
         }
     }
+    if dispatch.delta_skus.len() > 1 {
+        if let Ok(val) = axum::http::HeaderValue::from_str(&dispatch.delta_skus.join(",")) {
+            headers.insert(
+                axum::http::header::HeaderName::from_static(DELTA_STACK_HEADER),
+                val,
+            );
+        }
+    }
 }
 
-/// Apply the resolved project dispatch (`active_delta_sku` model routing and isolated `eval_probe`
-/// namespace/cache-salt pinning) onto an engine [`hanzo_engine::Request`].
+/// Apply the resolved project dispatch (`effective_model_id`, ordered hierarchical `delta_skus`,
+/// and isolated `eval_probe` namespace/cache-salt pinning) onto an engine [`hanzo_engine::Request`].
 pub(crate) fn apply_project_dispatch_to_request(
     request: &mut hanzo_engine::Request,
     dispatch: &ResolvedProjectDispatch,
 ) {
     if let hanzo_engine::Request::Normal(ref mut norm) = request {
-        if let Some(ref sku) = dispatch.active_delta_sku {
+        if let Some(ref model) = dispatch.effective_model_id {
+            norm.model_id = Some(model.clone());
+        } else if let Some(ref sku) = dispatch.active_delta_sku {
             norm.model_id = Some(sku.clone());
+        }
+        if !dispatch.delta_skus.is_empty() {
+            norm.delta_skus = dispatch.delta_skus.clone();
         }
         if let Some(ref pinned) = dispatch.binding {
             if pinned.is_eval_probe() {
@@ -7100,5 +7144,81 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(req_explicit.augment_paraphrases, Some(false));
+    }
+
+    #[test]
+    fn domain_variant_composes_delta_stack_without_clobbering_model_id() {
+        let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
+        let gw_auth = "deltastack-unit-gw";
+        std::env::set_var("ENGINE_GATEWAY_SHARED_SECRET", gw_auth);
+        let org = "org-deltastack-unit";
+        let proj = "proj-deltastack-unit";
+        let prod_ns = project_namespace(Some(org), proj);
+        let sku = project_delta_sku(Some(org), proj, "rev-ds-1");
+        let sha = "a".repeat(64);
+        let binding = ActiveProjectBinding {
+            summary: ActiveProjectSummary {
+                org_id: Some(org.to_string()),
+                project_id: proj.to_string(),
+                revision: "rev-ds-1".to_string(),
+                model_id: "zen7".to_string(),
+                namespace: prod_ns.clone(),
+                bank_id: "delta-proj-ds".to_string(),
+                delta_sku: Some(sku.clone()),
+                delta_sha256: Some(sha.clone()),
+                artifact_kind: ARTIFACT_KIND_COMPRESSED_DELTA.to_string(),
+                jin_encoder_model_id: None,
+                jin_encoder_sha256: None,
+                retrieval_mode: RetrievalMode::Semantic,
+                symbol_entries: 0,
+                activated_at: now_rfc3339(),
+            },
+            bank: None,
+            jin_encoder: None,
+            retrieval_mode: None,
+            hmem_sha256: None,
+            delta_sha256: Some(sha.clone()),
+            is_eval_probe: false,
+            mvcc_rev: 1,
+        };
+        {
+            let mut g = runtime().write().unwrap();
+            g.active_by_namespace
+                .insert(prod_ns.clone(), Arc::new(binding));
+        }
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(crate::tenant::GATEWAY_AUTH_HEADER, gw_auth.parse().unwrap());
+        hdrs.insert(crate::tenant::ORG_HEADER, org.parse().unwrap());
+        hdrs.insert(crate::tenant::PROJECT_HEADER, proj.parse().unwrap());
+        hdrs.insert(
+            crate::tenant::AUTHORIZED_PROJECTS_HEADER,
+            proj.parse().unwrap(),
+        );
+
+        // 1. Domain specialist SKU `zen7-coder` composes `[zen7-coder, project_delta_sku]`
+        //    WITHOUT clobbering `effective_model_id`.
+        let disp_dom =
+            resolve_and_authorize_inference_dispatch(&hdrs, Some("zen7-coder")).unwrap();
+        assert_eq!(disp_dom.effective_model_id.as_deref(), Some("zen7-coder"));
+        assert_eq!(disp_dom.active_delta_sku.as_deref(), Some(sku.as_str()));
+        assert_eq!(disp_dom.delta_skus, vec!["zen7-coder".to_string(), sku.clone()]);
+
+        let mut out_hdrs = HeaderMap::new();
+        attach_delta_attribution_headers(&mut out_hdrs, &disp_dom);
+        assert_eq!(
+            out_hdrs.get(DELTA_STACK_HEADER).and_then(|v| v.to_str().ok()),
+            Some(format!("zen7-coder,{sku}").as_str())
+        );
+
+        // 2. Base model `zen7` keeps single-SKU backward compatibility.
+        let disp_base = resolve_and_authorize_inference_dispatch(&hdrs, Some("zen7")).unwrap();
+        assert_eq!(disp_base.effective_model_id.as_deref(), Some(sku.as_str()));
+        assert_eq!(disp_base.delta_skus, vec![sku.clone()]);
+
+        // Cleanup
+        let mut g = runtime().write().unwrap();
+        g.active_by_namespace.remove(&prod_ns);
+        std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
     }
 }

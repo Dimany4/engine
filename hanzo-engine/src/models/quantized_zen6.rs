@@ -147,8 +147,8 @@ struct Step<'a> {
     router_bias: Option<Tensor>,
     /// Per-batch-row pinned SwitchLinear MoE LoRA adapters (empty when no adapter is active).
     adapters: &'a [Option<Arc<crate::models::zen7_adapters::LoadedSwitchLinearAdapter>>],
-    /// Per-batch-row pinned CompressedDeltaBundle dense residuals (empty when inactive).
-    deltas: &'a [Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    /// Per-batch-row pinned hierarchical CompressedDeltaBundle stacks (empty when inactive).
+    deltas: &'a [crate::models::zen7_adapters::RowDeltaStack],
 }
 
 /// A QSA forward: its sequences, the eager index caches from `eager` on in the hybrid cache, and
@@ -2079,6 +2079,7 @@ impl ModelWeights {
                 &[],
                 &[],
                 &[],
+                &[],
             )
         };
         let e_fwd = ple_rows
@@ -2149,6 +2150,7 @@ impl ModelWeights {
             vec![(0, seq)],
             None,
             false,
+            &[],
             &[],
             &[],
             &[],
@@ -2237,6 +2239,7 @@ impl ModelWeights {
             vec![(0, seq)],
             None,
             false,
+            &[],
             &[],
             &[],
             &[],
@@ -2578,6 +2581,7 @@ impl ModelWeights {
             &[],
             passes,
             &[],
+            &[],
         )
     }
 
@@ -2601,6 +2605,7 @@ impl ModelWeights {
             metadata,
             false,
             &all,
+            &[],
             &[],
             &[],
             &[],
@@ -2632,6 +2637,7 @@ impl ModelWeights {
             false,
             &scopes,
             &snaps,
+            &[],
             &[],
             &[],
         )
@@ -2691,6 +2697,39 @@ impl ModelWeights {
             pinned_snapshots,
             passes,
             adapter_skus,
+            &[],
+        )
+    }
+
+    /// Same as [`Self::forward_with_batch_memory_and_adapters`], additionally applying per-sequence
+    /// ordered hierarchical `CompressedDeltaBundle` stacks (`base + domain_expert + project_delta`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_batch_memory_adapters_and_deltas(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        scopes: &[crate::memory::RequestMemoryScope],
+        pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
+    ) -> Result<Tensor> {
+        self.forward_inner(
+            input_ids,
+            prior,
+            None,
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            false,
+            scopes,
+            pinned_snapshots,
+            passes,
+            adapter_skus,
+            delta_skus,
         )
     }
 
@@ -2716,6 +2755,7 @@ impl ModelWeights {
             metadata,
             false,
             &all,
+            &[],
             &[],
             &[],
             &[],
@@ -2842,6 +2882,7 @@ impl ModelWeights {
         pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
         passes: &[usize],
         adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
         // Pin any SwitchLinear MoE LoRA adapters for the full forward pass (RAII AdapterPin
@@ -2869,36 +2910,44 @@ impl ModelWeights {
                 }
             }
         }
-        // Pin any CompressedDeltaBundle dense behavioral / null-space residuals for the full
-        // forward pass using the same per-sequence SKU routing (or default_delta_sku).
-        // When `transient_delta_override` is active (multi-layer MEMIT-AlphaEdit capture), use the
-        // isolated transient bundle exclusively so live serving state is never disturbed.
+        // Pin per-row ordered hierarchical CompressedDeltaBundle stacks (`base + domain_expert +
+        // project_delta`) for the full forward pass. When `transient_delta_override` is active
+        // (multi-layer MEMIT-AlphaEdit capture), use the isolated transient bundle exclusively so
+        // live serving state is never disturbed.
         let mut _delta_pins: Vec<crate::models::zen7_adapters::CompressedDeltaPin> = Vec::new();
-        let mut row_deltas: Vec<Option<Arc<hanzo_quant::CompressedDeltaBundle>>> = Vec::new();
+        let mut row_deltas: Vec<crate::models::zen7_adapters::RowDeltaStack> = Vec::new();
         let transient_override = self
             .transient_delta_override
             .lock()
             .expect("transient_delta_override")
             .clone();
         if let Some(bundle) = transient_override {
-            row_deltas = vec![Some(bundle); b_sz];
+            row_deltas = vec![vec![(bundle, 1.0f32)]; b_sz];
         } else if let Some(pool) = self.compressed_deltas.as_ref() {
             row_deltas.reserve(b_sz);
             for b in 0..b_sz {
-                let sku = adapter_skus
-                    .get(b)
-                    .and_then(|s| s.as_deref())
-                    .or(self.default_delta_sku.as_deref());
-                match sku {
-                    Some(s) => match pool.acquire(s, &self.device)? {
-                        Some(pin) => {
-                            row_deltas.push(Some(pin.bundle_arc()));
+                let mut stack: crate::models::zen7_adapters::RowDeltaStack = Vec::new();
+                let explicit_stack = delta_skus.get(b).map(Vec::as_slice).unwrap_or(&[]);
+                if !explicit_stack.is_empty() {
+                    for s in explicit_stack {
+                        if let Some(pin) = pool.acquire(s, &self.device)? {
+                            stack.push((pin.bundle_arc(), 1.0f32));
                             _delta_pins.push(pin);
                         }
-                        None => row_deltas.push(None),
-                    },
-                    None => row_deltas.push(None),
+                    }
+                } else {
+                    let sku = adapter_skus
+                        .get(b)
+                        .and_then(|s| s.as_deref())
+                        .or(self.default_delta_sku.as_deref());
+                    if let Some(s) = sku {
+                        if let Some(pin) = pool.acquire(s, &self.device)? {
+                            stack.push((pin.bundle_arc(), 1.0f32));
+                            _delta_pins.push(pin);
+                        }
+                    }
                 }
+                row_deltas.push(stack);
             }
         }
         let rows = self.row_passes(passes, b_sz)?;
@@ -3396,7 +3445,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         let metadata = ctx.paged_metadata();
-        self.forward_with_batch_memory_and_adapters(
+        self.forward_with_batch_memory_adapters_and_deltas(
             input_ids,
             ctx.prior(),
             ctx.seqlen_offsets(),
@@ -3406,6 +3455,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
             ctx.memory_snapshots(),
             ctx.passes(),
             ctx.adapter_skus(),
+            ctx.delta_skus(),
         )
     }
     fn register_switch_linear_adapter(
@@ -3556,7 +3606,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
                 ctx.passes(),
             )
         } else {
-            self.forward_with_batch_memory_and_adapters(
+            self.forward_with_batch_memory_adapters_and_deltas(
                 input_ids,
                 ctx.prior(),
                 ctx.seqlen_offsets(),
@@ -3566,6 +3616,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
                 ctx.memory_snapshots(),
                 ctx.passes(),
                 ctx.adapter_skus(),
+                ctx.delta_skus(),
             )
         }
     }

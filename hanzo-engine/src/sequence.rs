@@ -576,6 +576,9 @@ pub struct Sequence {
     auto_passes: bool,
     /// Active SwitchLinear MoE LoRA adapter SKU for this request (e.g. `"zen7-coder"`), if any.
     adapter_sku: Option<String>,
+    /// Ordered additive stack of `CompressedDeltaBundle` SKUs composed on this request
+    /// (e.g. `["zen7-coder", "project:acme:rev-0001"]`).
+    delta_skus: Vec<String>,
     /// Optional block-aligned prefix length where a hybrid model's paged prefill should
     /// split and capture a recurrent prefix snapshot (set when a KV prefix cache hit
     /// misses or partially hits the recurrent snapshot cache so subsequent requests reuse it).
@@ -718,6 +721,7 @@ impl Sequence {
             passes: 1,
             auto_passes: false,
             adapter_sku: None,
+            delta_skus: Vec::new(),
             recurrent_snapshot_target: None,
             suffix,
             prefix,
@@ -1017,6 +1021,14 @@ impl Sequence {
 
     pub fn adapter_sku(&self) -> Option<&str> {
         self.adapter_sku.as_deref()
+    }
+
+    pub fn set_delta_skus(&mut self, skus: Vec<String>) {
+        self.delta_skus = skus;
+    }
+
+    pub fn delta_skus(&self) -> &[String] {
+        &self.delta_skus
     }
 
     pub fn memory_scope(&self) -> &crate::memory::RequestMemoryScope {

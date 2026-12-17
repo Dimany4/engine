@@ -99,6 +99,7 @@ pub fn parse_request(
         cache_salt: None,
         memory_namespaces: None,
         passes: None,
+        delta_skus: Vec::new(),
     }));
 
     Ok((request, oairequest.response_format))

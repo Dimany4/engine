@@ -1595,7 +1595,7 @@ pub(crate) fn forward_with_deltas(
     batch: &Batch,
     store: Store<'_>,
     layer_idx: usize,
-    deltas: &[Option<std::sync::Arc<hanzo_quant::CompressedDeltaBundle>>],
+    deltas: &[crate::models::zen7_adapters::RowDeltaStack],
 ) -> Result<Tensor> {
     let (b_sz, seq, _) = u.dims3()?;
     let cfg = indexer.cfg;

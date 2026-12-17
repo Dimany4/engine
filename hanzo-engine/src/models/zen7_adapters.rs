@@ -1579,67 +1579,116 @@ fn compute_in_memory_bundle_digest(bundle: &hanzo_quant::CompressedDeltaBundle) 
     hex::encode(h.finalize())
 }
 
+/// Ordered additive stack of zero-materialization [`hanzo_quant::CompressedDeltaBundle`] layers
+/// with per-layer gains applied to a single batch row (e.g. `[(domain_expert, 1.0),
+/// (project_delta, 1.0)]`). An empty stack incurs zero overhead on the frozen base backbone.
+pub type RowDeltaStack = Vec<(Arc<hanzo_quant::CompressedDeltaBundle>, f32)>;
+
 /// Returns `true` if any batch row carries a [`hanzo_quant::CompressedDeltaBundle`] with a module
 /// targeting `(layer_idx, target)`.
 #[inline]
 pub(crate) fn any_compressed_delta_target(
-    deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    deltas: &[RowDeltaStack],
     layer_idx: usize,
     target: hanzo_quant::CompressedDeltaTarget,
 ) -> bool {
-    deltas.iter().any(|d| {
-        d.as_ref()
-            .is_some_and(|b| b.get_target(layer_idx, target).is_some())
+    deltas.iter().any(|stack| {
+        stack
+            .iter()
+            .any(|(b, gain)| *gain != 0.0 && b.get_target(layer_idx, target).is_some())
     })
 }
 
-/// Applies per-batch-row [`hanzo_quant::CompressedDeltaBundle`] residuals for `(layer_idx, target)`
-/// onto `y_base` (`[batch, ..., n_out]`) using unrotated input `x` (`[batch, ..., k_in]`).
+#[inline]
+fn stacks_equal(a: &RowDeltaStack, b: &RowDeltaStack) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|((ba, ga), (bb, gb))| Arc::ptr_eq(ba, bb) && ga.to_bits() == gb.to_bits())
+}
+
+/// Applies one ordered [`RowDeltaStack`] onto `y_base` accumulating all active residuals in F32
+/// and rounding once back to `y_base.dtype()`, with zero dense weight materialization.
+fn apply_stack_to_tensor(
+    x: &Tensor,
+    y_base: Tensor,
+    layer_idx: usize,
+    target: hanzo_quant::CompressedDeltaTarget,
+    stack: &RowDeltaStack,
+) -> Result<Tensor> {
+    let mut matching: Vec<(&hanzo_quant::CompressedDeltaModule, f32)> = Vec::new();
+    for (bundle, gain) in stack {
+        if *gain == 0.0 {
+            continue;
+        }
+        if let Some(m) = bundle.get_target(layer_idx, target) {
+            matching.push((m, *gain));
+        }
+    }
+    if matching.is_empty() {
+        return Ok(y_base);
+    }
+    if matching.len() == 1 && (matching[0].1 - 1.0).abs() < 1e-7 {
+        return matching[0].0.apply_residual_into(x, &y_base);
+    }
+    let out_dtype = y_base.dtype();
+    let mut acc = if out_dtype == DType::F32 {
+        y_base
+    } else {
+        y_base.to_dtype(DType::F32)?
+    };
+    for (m, gain) in matching {
+        let mut res = m.apply_residual(x, DType::F32)?;
+        if (gain - 1.0).abs() >= 1e-7 {
+            res = (res * f64::from(gain))?;
+        }
+        acc = (acc + res)?;
+    }
+    if out_dtype == DType::F32 {
+        Ok(acc)
+    } else {
+        acc.to_dtype(out_dtype)
+    }
+}
+
+/// Applies per-batch-row hierarchical [`RowDeltaStack`] residuals (`base + Σ_k gain_k ΔW_k(x)`)
+/// for `(layer_idx, target)` onto `y_base` (`[batch, ..., n_out]`) using unrotated input `x`
+/// (`[batch, ..., k_in]`).
 ///
 /// Zero overhead when `deltas` is empty or has no module for `(layer_idx, target)`.
-/// Supports both uniform batches (single fused GPU call) and mixed-SKU batches (preserving bit-exact
-/// base output on rows where `deltas[b]` is `None` or lacks `target`).
+/// Supports both uniform batches (single fused GPU pass) and mixed-SKU batches (preserving
+/// bit-exact base output on rows where `deltas[b]` is empty or lacks `target`).
 pub(crate) fn apply_batch_compressed_delta(
     x: &Tensor,
     y_base: Tensor,
     layer_idx: usize,
     target: hanzo_quant::CompressedDeltaTarget,
-    deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    deltas: &[RowDeltaStack],
 ) -> Result<Tensor> {
     if !any_compressed_delta_target(deltas, layer_idx, target) {
         return Ok(y_base);
     }
     let batch = x.dim(0)?;
-    if deltas.len() == 1
-        || deltas.windows(2).all(|w| match (&w[0], &w[1]) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        })
-    {
-        if let Some(m) = deltas[0]
-            .as_deref()
-            .and_then(|b| b.get_target(layer_idx, target))
-        {
-            return m.apply_residual_into(x, &y_base);
-        }
-        return Ok(y_base);
+    if deltas.len() == 1 || deltas.windows(2).all(|w| stacks_equal(&w[0], &w[1])) {
+        return apply_stack_to_tensor(x, y_base, layer_idx, target, &deltas[0]);
     }
     if deltas.len() != batch {
         hanzo_ml::bail!(
-            "CompressedDeltaBundle batch mismatch: {} bundles for batch size {batch}",
+            "CompressedDeltaBundle batch mismatch: {} stacks for batch size {batch}",
             deltas.len()
         );
     }
     let mut rows = Vec::with_capacity(batch);
-    for (b, entry) in deltas.iter().enumerate() {
+    for (b, stack) in deltas.iter().enumerate() {
         let y_row = y_base.narrow(0, b, 1)?;
-        if let Some(m) = entry
-            .as_deref()
-            .and_then(|bundle| bundle.get_target(layer_idx, target))
-        {
+        let has_target = stack
+            .iter()
+            .any(|(bundle, gain)| *gain != 0.0 && bundle.get_target(layer_idx, target).is_some());
+        if has_target {
             let x_row = x.narrow(0, b, 1)?;
-            rows.push(m.apply_residual_into(&x_row, &y_row)?);
+            rows.push(apply_stack_to_tensor(
+                &x_row, y_row, layer_idx, target, stack,
+            )?);
         } else {
             rows.push(y_row);
         }
@@ -2097,5 +2146,82 @@ mod tests {
         }
         let want = hex::encode(outer.finalize());
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn deltastack_additive_composition_equals_sum_of_residuals_and_preserves_base_row() -> Result<()> {
+        use hanzo_quant::{
+            CompressedDeltaBundle, CompressedDeltaModule, CompressedDeltaTarget, FactorEncoding,
+            LowRankResidual,
+        };
+        let cpu = Device::Cpu;
+        let (k_in, n_out, rank) = (8, 6, 2);
+
+        let make_bundle = |u_val: f32, v_val: f32| -> Result<Arc<CompressedDeltaBundle>> {
+            let u = Tensor::full(u_val, (n_out, rank), &cpu)?;
+            let v = Tensor::full(v_val, (k_in, rank), &cpu)?;
+            let low_rank = LowRankResidual::new(&u, &v, 1.0, &cpu)?;
+            let module_name = "layers.3.mlp.shared_expert.down_proj".to_string();
+            let module = CompressedDeltaModule {
+                module_name: module_name.clone(),
+                n_out,
+                k_in,
+                rank,
+                nnz: 0,
+                factor_encoding: FactorEncoding::Bf16,
+                low_rank,
+                sparse: None,
+            };
+            let mut mods = BTreeMap::new();
+            mods.insert(module_name, module);
+            Ok(Arc::new(CompressedDeltaBundle::from_modules(mods, 0)))
+        };
+
+        let b_domain = make_bundle(0.5, 0.25)?;
+        let b_project = make_bundle(-0.2, 0.5)?;
+        let x = Tensor::arange(0u32, (2 * 3 * k_in) as u32, &cpu)?
+            .to_dtype(DType::F32)?
+            .reshape((2, 3, k_in))?;
+        let y_base = Tensor::full(1.5f32, (2, 3, n_out), &cpu)?;
+
+        // Mixed batch: row 0 composes [domain(1.0), project(0.5)]; row 1 is pure base ([]).
+        let deltas: Vec<RowDeltaStack> = vec![
+            vec![(Arc::clone(&b_domain), 1.0), (Arc::clone(&b_project), 0.5)],
+            Vec::new(),
+        ];
+        let y_out = apply_batch_compressed_delta(
+            &x,
+            y_base.clone(),
+            3,
+            CompressedDeltaTarget::SharedExpertDown,
+            &deltas,
+        )?;
+
+        // Row 0 must equal y_base[0] + 1.0 * Δ_domain(x[0]) + 0.5 * Δ_project(x[0])
+        let x0 = x.narrow(0, 0, 1)?;
+        let y0_base = y_base.narrow(0, 0, 1)?;
+        let d0 = b_domain
+            .get_target(3, CompressedDeltaTarget::SharedExpertDown)
+            .unwrap()
+            .apply_residual(&x0, DType::F32)?;
+        let d1 = (b_project
+            .get_target(3, CompressedDeltaTarget::SharedExpertDown)
+            .unwrap()
+            .apply_residual(&x0, DType::F32)?
+            * 0.5)?;
+        let want0 = ((y0_base + d0)? + d1)?.flatten_all()?.to_vec1::<f32>()?;
+        let got0 = y_out.narrow(0, 0, 1)?.flatten_all()?.to_vec1::<f32>()?;
+        let max_err0 = got0
+            .iter()
+            .zip(want0.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err0 < 1e-4, "row 0 DeltaStack residual mismatch: {max_err0}");
+
+        // Row 1 must remain bit-exact base output (0.0 diff).
+        let want1 = y_base.narrow(0, 1, 1)?.flatten_all()?.to_vec1::<f32>()?;
+        let got1 = y_out.narrow(0, 1, 1)?.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(got1, want1, "empty DeltaStack row mutated base output");
+        Ok(())
     }
 }
