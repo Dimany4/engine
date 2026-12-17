@@ -1578,6 +1578,10 @@ impl ModelWeights {
         if self.mtp.lock().map_or(true, |slot| slot.is_some()) {
             return false;
         }
+        // Keep graph capture within QSA dense window and off group-closing boundaries:
+        // `qsa::Batch::decode_single_graph` omits `tables`/`ends`, while sparse decode (>width)
+        // builds per-token dynamic `ends` and `meta_t` HtoD tensors whose shapes change every
+        // step, and group-closing tokens read `store.index` via `tables`.
         if let Some(cfg) = self.qsa {
             if offset + 1 > cfg.width() || (offset + 1) % cfg.ratio() == 0 {
                 return false;

@@ -1113,7 +1113,7 @@ pub(crate) struct FileListCache {
 /// every other shape, a 1-pass request included, keep replaying. A 1-pass failure is the plain
 /// forward failing, which says nothing about one shape, so graphs are disabled and cleared.
 /// Returns whether graphs were disabled.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
 pub(crate) fn record_capture_failure<K: PartialEq, E>(
     denied: &mut Vec<K>,
     disabled: &mut bool,
@@ -1223,13 +1223,13 @@ impl AtomicForwardStepTelemetry {
     const PREFILL_CAPTURE: u8 = 1 << 2;
     const PREFILL_REPLAY: u8 = 1 << 3;
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(crate) fn record_decode_capture(&self) {
         self.0
             .fetch_or(Self::DECODE_CAPTURE, std::sync::atomic::Ordering::Relaxed);
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     pub(crate) fn record_decode_replay(&self) {
         self.0
             .fetch_or(Self::DECODE_REPLAY, std::sync::atomic::Ordering::Relaxed);
