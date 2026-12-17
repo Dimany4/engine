@@ -2030,6 +2030,21 @@ impl Hanzo {
             .map_err(|e| e.to_string())
     }
 
+    /// Fluent Neural Edit (`engine:neural_edit`) DSL builder for zero-double-load in-process
+    /// weight-space editing on the currently resident Zen 7 weights.
+    ///
+    /// ```ignore
+    /// let report = engine
+    ///     .neural_edit()
+    ///     .fact("What RPC protocol do internal services use?", "All internal services use ZAP.")
+    ///     .woodbury_state(".hanzo/weights/woodbury_state.safetensors")
+    ///     .apply(".hanzo/weights/delta.safetensors")
+    ///     .await?;
+    /// ```
+    pub fn neural_edit(&self) -> NeuralEdit<'_> {
+        NeuralEdit::new(self)
+    }
+
     /// Query grounded `symbol_index` facts from mounted `.hmem` banks strictly filtered by
     /// `scope` (fail-closed across projects and organizations).
     pub fn query_authorized_memory_symbols(
@@ -3066,4 +3081,130 @@ fn resolve_verified_artifact_hashes(pipeline_name: &str) -> (Option<String>, Opt
     }
     result
 }
+
+pub use models::zen7_tier2::NEURAL_EDIT_ID;
+
+/// Fluent Neural Edit (`engine:neural_edit`) DSL builder for zero-double-load weight-space
+/// editing directly against a live resident [`Hanzo`] engine.
+pub struct NeuralEdit<'a> {
+    engine: &'a Hanzo,
+    model_id: Option<String>,
+    examples: Vec<(String, String)>,
+    anchor_prompts: Vec<String>,
+    woodbury_state: Option<std::path::PathBuf>,
+    max_rank: usize,
+    encoding: hanzo_quant::FactorEncoding,
+    ridge_mu: f64,
+    null_threshold: f64,
+    parent_base_sha256: Option<String>,
+}
+
+impl<'a> NeuralEdit<'a> {
+    pub fn new(engine: &'a Hanzo) -> Self {
+        Self {
+            engine,
+            model_id: None,
+            examples: Vec::new(),
+            anchor_prompts: Vec::new(),
+            woodbury_state: None,
+            max_rank: 16,
+            encoding: hanzo_quant::FactorEncoding::Int8PerRow,
+            ridge_mu: 0.25,
+            null_threshold: 1e-3,
+            parent_base_sha256: None,
+        }
+    }
+
+    pub fn model(mut self, model_id: impl Into<String>) -> Self {
+        self.model_id = Some(model_id.into());
+        self
+    }
+
+    pub fn edit(mut self, prompt: impl Into<String>, target: impl Into<String>) -> Self {
+        self.examples.push((prompt.into(), target.into()));
+        self
+    }
+
+    pub fn fact(self, prompt: impl Into<String>, answer: impl Into<String>) -> Self {
+        self.edit(prompt, answer)
+    }
+
+    pub fn edits<I, P, T>(mut self, items: I) -> Self
+    where
+        I: IntoIterator<Item = (P, T)>,
+        P: Into<String>,
+        T: Into<String>,
+    {
+        self.examples
+            .extend(items.into_iter().map(|(p, t)| (p.into(), t.into())));
+        self
+    }
+
+    pub fn preserve(mut self, anchor_prompt: impl Into<String>) -> Self {
+        self.anchor_prompts.push(anchor_prompt.into());
+        self
+    }
+
+    pub fn preserve_anchors<I, S>(mut self, anchors: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.anchor_prompts
+            .extend(anchors.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn woodbury_state(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.woodbury_state = Some(path.into());
+        self
+    }
+
+    pub fn rank(mut self, max_rank: usize) -> Self {
+        self.max_rank = max_rank.max(1);
+        self
+    }
+
+    pub fn ridge(mut self, ridge_mu: f64) -> Self {
+        self.ridge_mu = ridge_mu;
+        self
+    }
+
+    pub fn null_threshold(mut self, null_threshold: f64) -> Self {
+        self.null_threshold = null_threshold;
+        self
+    }
+
+    pub fn encoding(mut self, encoding: hanzo_quant::FactorEncoding) -> Self {
+        self.encoding = encoding;
+        self
+    }
+
+    pub fn parent_base_sha256(mut self, sha: impl Into<String>) -> Self {
+        self.parent_base_sha256 = Some(sha.into());
+        self
+    }
+
+    pub async fn apply(
+        self,
+        out_bundle: impl Into<std::path::PathBuf>,
+    ) -> Result<models::zen7_tier2::Tier2AlphaEditReport, String> {
+        let spec = models::zen7_tier2::InProcessTier2CompileSpec {
+            examples: self.examples,
+            anchor_prompts: self.anchor_prompts,
+            out_bundle: out_bundle.into(),
+            woodbury_state: self.woodbury_state,
+            max_rank: self.max_rank,
+            encoding: self.encoding,
+            ridge_mu: self.ridge_mu,
+            null_threshold: self.null_threshold,
+            parent_base_sha256: self.parent_base_sha256,
+            base_model: self.model_id.clone(),
+        };
+        self.engine
+            .compile_tier2_alphaedit(self.model_id.as_deref(), &spec)
+            .await
+    }
+}
+
 

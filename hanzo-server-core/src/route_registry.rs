@@ -64,6 +64,8 @@ pub const LEARNING_IDENTITY_ROUTE: RouteInfo =
     RouteInfo::new("/v1/learning/identity", "GET", RouteKind::Hanzo);
 pub const LEARNING_COMPILE_ROUTE: RouteInfo =
     RouteInfo::new("/v1/learning/compile", "POST", RouteKind::Hanzo);
+pub const NEURAL_EDIT_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/neural-edit", "POST", RouteKind::Hanzo);
 pub const LEARNING_JOB_ROUTE: RouteInfo =
     RouteInfo::new("/v1/learning/jobs/{job_id}", "GET", RouteKind::Hanzo);
 pub const LEARNING_ACTIVATE_ROUTE: RouteInfo =
@@ -174,6 +176,7 @@ pub const API_ROUTES: &[RouteInfo] = &[
     MEMORY_BANKS_ROLLBACK_ROUTE,
     LEARNING_IDENTITY_ROUTE,
     LEARNING_COMPILE_ROUTE,
+    NEURAL_EDIT_ROUTE,
     LEARNING_JOB_ROUTE,
     LEARNING_ACTIVATE_ROUTE,
     LEARNING_DEACTIVATE_ROUTE,

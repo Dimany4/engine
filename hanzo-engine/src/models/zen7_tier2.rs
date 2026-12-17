@@ -90,6 +90,10 @@ impl Default for Tier2AlphaEditConfig {
     }
 }
 
+/// Canonical DSL & receipt identifier for Hanzo Engine's zero-double-load null-space weight-space
+/// editing engine (Closed-Form Dual AlphaEdit + persistent incremental Woodbury RLS).
+pub const NEURAL_EDIT_ID: &str = "engine:neural_edit";
+
 /// Diverse 16-prompt preservation anchor bank covering math, geography, science, coding,
 /// task-following, and neutrality so AlphaEdit null-space projection protects broad base
 /// capabilities (not just 3 generic sentences).

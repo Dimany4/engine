@@ -82,6 +82,7 @@ pub enum CompilerTier {
     Auto,
     Tier0Evidence,
     Tier1Hmem,
+    #[serde(alias = "neural_edit", alias = "engine:neural_edit")]
     Tier2Fitted,
     Tier3Autograd,
 }
@@ -2496,6 +2497,19 @@ pub async fn learning_identity(
     }))
 }
 
+/// POST `/v1/neural-edit` — Neural Edit (`engine:neural_edit`) DSL alias for
+/// `/v1/learning/compile` defaulting to zero-double-load in-process weight-space editing.
+pub async fn submit_neural_edit_job(
+    state: ExtractedState,
+    headers: HeaderMap,
+    Json(mut req): Json<CompileProjectRequest>,
+) -> Result<(StatusCode, Json<CompileJobSubmitted>), (StatusCode, Json<Value>)> {
+    if req.tier == CompilerTier::Auto {
+        req.tier = CompilerTier::Tier2Fitted;
+    }
+    submit_compile_job(state, headers, Json(req)).await
+}
+
 /// POST `/v1/learning/compile` — submit an asynchronous hierarchical compilation job (`202 Accepted`).
 pub async fn submit_compile_job(
     State(state): ExtractedState,
@@ -2902,11 +2916,7 @@ pub(crate) async fn run_compile_job_with_engine(
                         preservation_drift: rep.preservation_drift,
                         delta_frobenius: rep.delta_frobenius,
                     },
-                    solver_used: if woodbury_state.is_some() {
-                        "in_process_woodbury_alpha_edit".to_string()
-                    } else {
-                        "in_process_dual_alpha_edit".to_string()
-                    },
+                    solver_used: hanzo_engine::NEURAL_EDIT_ID.to_string(),
                     kept_protected_dims: rep.kept_protected_dims,
                     rank: rep.effective_rank,
                 });
@@ -7042,5 +7052,19 @@ mod tests {
             "symbol:find_customer_by_email"
         );
         assert!(parsed_lex["candidates"][0]["lexical_score"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn neural_edit_dsl_tier_aliases_and_route_registration() {
+        let t1: CompilerTier = serde_json::from_str("\"engine:neural_edit\"").unwrap();
+        let t2: CompilerTier = serde_json::from_str("\"neural_edit\"").unwrap();
+        let t3: CompilerTier = serde_json::from_str("\"tier2_fitted\"").unwrap();
+        assert_eq!(t1, CompilerTier::Tier2Fitted);
+        assert_eq!(t2, CompilerTier::Tier2Fitted);
+        assert_eq!(t3, CompilerTier::Tier2Fitted);
+        assert_eq!(hanzo_engine::NEURAL_EDIT_ID, "engine:neural_edit");
+        assert!(crate::route_registry::API_ROUTES
+            .iter()
+            .any(|r| r.path == "/v1/neural-edit" && r.methods == "POST"));
     }
 }
