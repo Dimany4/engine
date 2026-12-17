@@ -136,15 +136,19 @@ impl ChatTemplate {
     }
 
     /// The `reasoning_effort` this template renders when a request sets none, as
-    /// [`template_effort`] leaves it: its own default (`xhigh`) where it names `xhigh`, `medium`
-    /// elsewhere.
+    /// [`template_effort`] leaves it: `high` for Zen 7 templates naming both `xhigh` and `high`,
+    /// `xhigh` for templates naming `xhigh` without `high` (Qwen3.8), and `medium` elsewhere.
     pub fn default_reasoning_effort(&self) -> &'static str {
-        if self
-            .get_template_contents()
-            .iter()
-            .any(|t| t.contains("xhigh"))
-        {
-            "xhigh"
+        let contents = self.get_template_contents();
+        if contents.iter().any(|t| t.contains("xhigh")) {
+            if contents
+                .iter()
+                .any(|t| t.contains("'high'") || t.contains("\"high\""))
+            {
+                "high"
+            } else {
+                "xhigh"
+            }
         } else {
             "medium"
         }
@@ -605,20 +609,27 @@ fn preprocess_gemma4_tool_messages(messages: &mut Vec<IndexMap<String, MessageCo
 }
 
 /// The `reasoning_effort` a template receives, chosen here and nowhere else.
-/// The top level is `xhigh` for a template that names it (Qwen3.8 accepts only
-/// `xhigh|medium|low` and raises on anything else) and `high` elsewhere (gpt-oss harmony). Unset
-/// is left undefined, so the template's own default applies, where the template names `xhigh`;
-/// elsewhere it stays `medium`.
+/// - Templates with both `xhigh` and `high` (Zen 7): `high` stays `high`, `xhigh` stays `xhigh`,
+///   and `medium` maps to `high` if the template does not accept `'medium'`.
+/// - Templates with `xhigh` but no `high` (Qwen3.8: `xhigh|medium|low`): `high` and `xhigh` both
+///   map to `xhigh` so Qwen3.8 never raises on `high`.
+/// - Templates without `xhigh` (gpt-oss harmony): `high` and `xhigh` both map to `high`.
+/// Unset is left undefined where the template names `xhigh` so its own default applies; elsewhere
+/// it stays `medium`.
 fn template_effort(effort: Option<ReasoningEffort>, template: &str) -> Option<&'static str> {
     let xhigh = template.contains("xhigh");
-    // Zen 7 accepts ('xhigh', 'high', 'low', 'off') and raises on 'medium'.
-    let zen7_no_medium = xhigh && !template.contains("'medium'") && template.contains("'high'");
+    let has_high = template.contains("'high'") || template.contains("\"high\"");
+    // Zen 7 accepts ('xhigh', 'high', 'low', 'off') and raises on 'medium' when older snapshots
+    // lack the medium->high alias.
+    let zen7_no_medium = xhigh && !template.contains("'medium'") && has_high;
     match effort {
         Some(ReasoningEffort::Low) => Some("low"),
         Some(ReasoningEffort::Medium) if zen7_no_medium => Some("high"),
         Some(ReasoningEffort::Medium) => Some("medium"),
-        Some(ReasoningEffort::High) if xhigh => Some("xhigh"),
+        Some(ReasoningEffort::High) if xhigh && !has_high => Some("xhigh"),
         Some(ReasoningEffort::High) => Some("high"),
+        Some(ReasoningEffort::XHigh) if xhigh => Some("xhigh"),
+        Some(ReasoningEffort::XHigh) => Some("high"),
         None if xhigh => None,
         None => Some("medium"),
     }
@@ -981,18 +992,60 @@ mod tests {
     /// gpt-oss names `low|medium|high` and defaults to medium.
     const HIGH_TEMPLATE: &str = "{%- if reasoning_effort is not defined -%}{%- set reasoning_effort = 'medium' -%}{%- endif -%}Reasoning: {{ reasoning_effort }}";
 
+    /// Zen 7 names `xhigh|high|low|off` (aliasing `medium` -> `high`) and defaults to `high`.
+    const ZEN7_TEMPLATE: &str = "{%- set reasoning_effort = reasoning_effort | default(none) -%}{%- if reasoning_effort == 'medium' -%}{%- set reasoning_effort = 'high' -%}{%- endif -%}{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}{{ raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) }}{%- endif -%}{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}{{ effort }}";
+
+    /// Older Zen 7 template without a `'medium'` branch (accepts only `xhigh|high|low|off`).
+    const ZEN7_NO_MEDIUM_TEMPLATE: &str = "{%- set reasoning_effort = reasoning_effort | default(none) -%}{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}{{ raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) }}{%- endif -%}{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}{{ effort }}";
+
     #[test]
     fn effort_is_named_the_way_the_template_names_it() {
         let cases = [
-            (None, "xhigh", "Reasoning: medium"),
-            (Some(ReasoningEffort::Low), "low", "Reasoning: low"),
-            (Some(ReasoningEffort::Medium), "medium", "Reasoning: medium"),
-            (Some(ReasoningEffort::High), "xhigh", "Reasoning: high"),
+            (None, "xhigh", "Reasoning: medium", "high", "high"),
+            (Some(ReasoningEffort::Low), "low", "Reasoning: low", "low", "low"),
+            (
+                Some(ReasoningEffort::Medium),
+                "medium",
+                "Reasoning: medium",
+                "high",
+                "high",
+            ),
+            (
+                Some(ReasoningEffort::High),
+                "xhigh",
+                "Reasoning: high",
+                "high",
+                "high",
+            ),
+            (
+                Some(ReasoningEffort::XHigh),
+                "xhigh",
+                "Reasoning: high",
+                "xhigh",
+                "xhigh",
+            ),
         ];
-        for (effort, xhigh, high) in cases {
-            assert_eq!(render(XHIGH_TEMPLATE, None, effort, None).unwrap(), xhigh);
-            assert_eq!(render(HIGH_TEMPLATE, None, effort, None).unwrap(), high);
+        for (effort, qwen38, gptoss, zen7, zen7_strict) in cases {
+            assert_eq!(render(XHIGH_TEMPLATE, None, effort, None).unwrap(), qwen38);
+            assert_eq!(render(HIGH_TEMPLATE, None, effort, None).unwrap(), gptoss);
+            assert_eq!(render(ZEN7_TEMPLATE, None, effort, None).unwrap(), zen7);
+            assert_eq!(
+                render(ZEN7_NO_MEDIUM_TEMPLATE, None, effort, None).unwrap(),
+                zen7_strict
+            );
         }
+
+        let mk_ct = |tpl: &str| super::ChatTemplate {
+            chat_template: Some(ChatTemplateValue(Either::Left(tpl.to_string()))),
+            ..Default::default()
+        };
+        assert_eq!(mk_ct(XHIGH_TEMPLATE).default_reasoning_effort(), "xhigh");
+        assert_eq!(mk_ct(HIGH_TEMPLATE).default_reasoning_effort(), "medium");
+        assert_eq!(mk_ct(ZEN7_TEMPLATE).default_reasoning_effort(), "high");
+        assert_eq!(
+            mk_ct(ZEN7_NO_MEDIUM_TEMPLATE).default_reasoning_effort(),
+            "high"
+        );
     }
 
     #[test]

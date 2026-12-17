@@ -73,6 +73,8 @@ pub enum ReasoningEffort {
     Medium,
     /// High reasoning effort
     High,
+    /// Extra-high reasoning effort
+    XHigh,
 }
 
 /// Truncation strategy for input
