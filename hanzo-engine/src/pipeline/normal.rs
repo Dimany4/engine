@@ -1838,6 +1838,10 @@ impl Pipeline for NormalPipeline {
         self.model.has_compressed_delta_bundle(sku)
     }
 
+    fn compressed_delta_resident_bytes(&self) -> usize {
+        self.model.compressed_delta_resident_bytes()
+    }
+
     fn compressed_delta_cache_tag(&self, sku: Option<&str>) -> Option<String> {
         self.model.compressed_delta_cache_tag(sku)
     }

@@ -1901,6 +1901,18 @@ impl Hanzo {
         Ok(removed)
     }
 
+    /// Total resident bytes currently occupied by mounted `CompressedDeltaBundle` tensors on
+    /// `model_id` (or the default engine when omitted).
+    pub async fn compressed_delta_resident_bytes(&self, model_id: Option<&str>) -> Option<u64> {
+        let resolved = self.resolve_alias_or_default(model_id).ok()?;
+        let pipeline = {
+            let engines = self.engines.read().ok()?;
+            engines.get(&resolved)?.reboot_state.pipeline.clone()
+        };
+        let bytes = pipeline.lock().await.compressed_delta_resident_bytes();
+        Some(bytes as u64)
+    }
+
     /// Query grounded `symbol_index` facts from mounted `.hmem` banks strictly filtered by
     /// `scope` (fail-closed across projects and organizations).
     pub fn query_authorized_memory_symbols(

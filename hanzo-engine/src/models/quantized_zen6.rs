@@ -2639,6 +2639,9 @@ impl crate::pipeline::NormalModel for ModelWeights {
     fn has_compressed_delta_bundle(&self, sku: &str) -> bool {
         ModelWeights::has_compressed_delta_bundle(self, sku)
     }
+    fn compressed_delta_resident_bytes(&self) -> usize {
+        ModelWeights::compressed_delta_resident_bytes(self)
+    }
     fn has_default_compressed_delta_bundle(&self) -> bool {
         ModelWeights::has_default_compressed_delta_bundle(self)
     }

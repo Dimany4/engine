@@ -3176,6 +3176,12 @@ impl Pipeline for GGUFPipeline {
             _ => false,
         }
     }
+    fn compressed_delta_resident_bytes(&self) -> usize {
+        match self.model {
+            Model::Zen6(ref model) => model.compressed_delta_resident_bytes(),
+            _ => 0,
+        }
+    }
     fn compressed_delta_cache_tag(&self, sku: Option<&str>) -> Option<String> {
         match self.model {
             Model::Zen6(ref model) => model.compressed_delta_cache_tag(sku),
