@@ -239,8 +239,85 @@ fn convert_dummy(view: &st::TensorView<'_>, device: &Device) -> Result<Tensor> {
 #[derive(yoke::Yokeable)]
 struct SafeTensors_<'a>(SafeTensors<'a>);
 
+type SharedSafeTensorsShard = Arc<yoke::Yoke<SafeTensors_<'static>, memmap2::Mmap>>;
+
+/// Minimum aggregate mapped shard size before spawning background OS page-in prefetch.
+#[cfg(unix)]
+const MIN_PREFETCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Chunk size for incremental `MADV_WILLNEED` prefetch so dropping `MmapedSafetensors`
+/// cancels remaining read-ahead promptly without pinning the mapping.
+#[cfg(unix)]
+const PREFETCH_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+fn content_dedup_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("HANZO_RESIDENT_CONTENT_DEDUP").as_deref(),
+            Ok("1" | "true" | "TRUE" | "yes" | "YES")
+        )
+    })
+}
+
+#[cfg(unix)]
+fn mmap_prefetch_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        matches!(
+            std::env::var("HANZO_NO_MMAP_PREFETCH").as_deref(),
+            Ok("1" | "true" | "TRUE" | "yes" | "YES")
+        )
+    })
+}
+
+/// Kick off bounded, cancellation-safe background OS page-in (`MADV_WILLNEED`) so NVMe DMA
+/// overlaps with header parsing, embeddings, and parallel layer construction.
+///
+/// Uses `Weak` handles so the thread exits immediately once `MmapedSafetensors` is dropped.
+#[cfg(unix)]
+fn spawn_mmap_prefetch(shards: &[SharedSafeTensorsShard]) {
+    if mmap_prefetch_disabled() {
+        return;
+    }
+    let total_bytes: usize = shards
+        .iter()
+        .map(|s| s.backing_cart().len())
+        .fold(0usize, usize::saturating_add);
+    if total_bytes < MIN_PREFETCH_BYTES {
+        return;
+    }
+    let weak_shards: Vec<std::sync::Weak<yoke::Yoke<SafeTensors_<'static>, memmap2::Mmap>>> =
+        shards.iter().map(Arc::downgrade).collect();
+    let _ = std::thread::Builder::new()
+        .name("safetensors-prefetch".into())
+        .spawn(move || {
+            for weak in weak_shards {
+                let len = match weak.upgrade() {
+                    Some(shard) => shard.backing_cart().len(),
+                    None => return,
+                };
+                let mut offset = 0usize;
+                while offset < len {
+                    let Some(shard) = weak.upgrade() else {
+                        return;
+                    };
+                    let chunk = (len - offset).min(PREFETCH_CHUNK_BYTES);
+                    let _ = shard
+                        .backing_cart()
+                        .advise_range(memmap2::Advice::WillNeed, offset, chunk);
+                    drop(shard);
+                    offset += chunk;
+                }
+            }
+        });
+}
+
+#[cfg(not(unix))]
+fn spawn_mmap_prefetch(_shards: &[SharedSafeTensorsShard]) {}
+
 pub struct MmapedSafetensors {
-    safetensors: Vec<yoke::Yoke<SafeTensors_<'static>, memmap2::Mmap>>,
+    safetensors: Vec<SharedSafeTensorsShard>,
     routing: Option<HashMap<String, usize>>,
     /// Verified `(dev, ino, size, mtime_ns)` of each mapped file; `None` where no inode exists.
     identity: Vec<Option<hanzo_ml::resident::FileId>>,
@@ -259,16 +336,20 @@ impl MmapedSafetensors {
         let file = memmap2::MmapOptions::new()
             .map(&file)
             .map_err(|e| Error::from(e).with_path(p))?;
-        let safetensors = yoke::Yoke::<SafeTensors_<'static>, memmap2::Mmap>::try_attach_to_cart(
-            file,
-            |data: &[u8]| {
-                let st = safetensors::SafeTensors::deserialize(data)
-                    .map_err(|e| Error::from(e).with_path(p))?;
-                Ok::<_, Error>(SafeTensors_(st))
-            },
-        )?;
+        let safetensors = Arc::new(
+            yoke::Yoke::<SafeTensors_<'static>, memmap2::Mmap>::try_attach_to_cart(
+                file,
+                |data: &[u8]| {
+                    let st = safetensors::SafeTensors::deserialize(data)
+                        .map_err(|e| Error::from(e).with_path(p))?;
+                    Ok::<_, Error>(SafeTensors_(st))
+                },
+            )?,
+        );
+        let shards = vec![safetensors];
+        spawn_mmap_prefetch(&shards);
         Ok(Self {
-            safetensors: vec![safetensors],
+            safetensors: shards,
             routing: None,
             identity: vec![id],
         })
@@ -283,8 +364,8 @@ impl MmapedSafetensors {
     /// The unsafe is inherited from [`memmap2::MmapOptions`].
     pub unsafe fn multi<P: AsRef<Path>>(paths: &[P]) -> Result<Self> {
         let mut routing = HashMap::new();
-        let mut safetensors = vec![];
-        let mut identity = vec![];
+        let mut safetensors = Vec::with_capacity(paths.len());
+        let mut identity = Vec::with_capacity(paths.len());
         for (index, p) in paths.iter().enumerate() {
             let p = p.as_ref();
             let file = std::fs::File::open(p).map_err(|e| Error::from(e).with_path(p))?;
@@ -292,19 +373,22 @@ impl MmapedSafetensors {
             let file = memmap2::MmapOptions::new()
                 .map(&file)
                 .map_err(|e| Error::from(e).with_path(p))?;
-            let data = yoke::Yoke::<SafeTensors_<'static>, memmap2::Mmap>::try_attach_to_cart(
-                file,
-                |data: &[u8]| {
-                    let st = safetensors::SafeTensors::deserialize(data)
-                        .map_err(|e| Error::from(e).with_path(p))?;
-                    Ok::<_, Error>(SafeTensors_(st))
-                },
-            )?;
+            let data = Arc::new(
+                yoke::Yoke::<SafeTensors_<'static>, memmap2::Mmap>::try_attach_to_cart(
+                    file,
+                    |data: &[u8]| {
+                        let st = safetensors::SafeTensors::deserialize(data)
+                            .map_err(|e| Error::from(e).with_path(p))?;
+                        Ok::<_, Error>(SafeTensors_(st))
+                    },
+                )?,
+            );
             for k in data.get().0.names() {
                 routing.insert(k.to_string(), index);
             }
             safetensors.push(data)
         }
+        spawn_mmap_prefetch(&safetensors);
         Ok(Self {
             safetensors,
             routing: Some(routing),
@@ -313,7 +397,8 @@ impl MmapedSafetensors {
     }
 
     /// Load `name` onto `dev`. Non-CPU weights already resident for another co-loaded model (same
-    /// verified `FileId` + tensor name, or identical blake3 payload bytes) are shared weakly and
+    /// verified `FileId` + tensor name, or identical blake3 payload bytes when
+    /// `HANZO_RESIDENT_CONTENT_DEDUP=1` or no `FileId` exists) are shared weakly and
     /// single-flight through `hanzo_ml::resident::dense()`. CPU loads bypass the registry so
     /// transient host staging tensors are never retained.
     pub fn load(&self, name: &str, dev: &Device, dtype: Option<DType>) -> Result<Tensor> {
@@ -331,11 +416,18 @@ impl MmapedSafetensors {
             name: name.to_string(),
         });
         let meta = Meta::new(dtype, view.shape(), dev);
+        let use_content_hash = fast.is_none() || content_dedup_enabled();
         dense().share_gpu(
             dev,
             fast,
             meta,
-            || Ok(Some(content(view.data()))),
+            || {
+                if use_content_hash {
+                    Ok(Some(content(view.data())))
+                } else {
+                    Ok(None)
+                }
+            },
             || view.load(dev, Some(dtype)),
         )
     }
@@ -997,6 +1089,31 @@ mod resident_tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         drop((r1, r2));
         assert_eq!(sf.prune(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_shard_mmap_and_prefetch_drop_safety() -> Result<()> {
+        let dir = TestDir::new("multi-prefetch");
+        let s1 = dir.path().join("shard-01.safetensors");
+        let s2 = dir.path().join("shard-02.safetensors");
+        let dev = Device::Cpu;
+        // Write > MIN_PREFETCH_BYTES in shard 1 to exercise the background prefetcher + early drop.
+        let big = Tensor::zeros((1024, 1024), DType::F32, &dev)?;
+        let small = Tensor::new(&[3f32, 1., 4., 1.], &dev)?.reshape((2, 2))?;
+        let m1: HashMap<String, Tensor> = [("big".to_string(), big)].into();
+        let m2: HashMap<String, Tensor> = [("small".to_string(), small)].into();
+        hanzo_ml::safetensors::save(&m1, &s1)?;
+        hanzo_ml::safetensors::save(&m2, &s2)?;
+
+        let mm = unsafe { MmapedSafetensors::multi(&[&s1, &s2])? };
+        let t_small = mm.load("small", &dev, Some(DType::F32))?;
+        assert_eq!(t_small.to_vec2::<f32>()?, vec![vec![3., 1.], vec![4., 1.]]);
+        let t_big = mm.load("big", &dev, Some(DType::F32))?;
+        assert_eq!(t_big.dims(), &[1024, 1024]);
+        // Drop immediately to verify background prefetch Weak upgrade exits cleanly.
+        drop(mm);
+        assert!(!content_dedup_enabled());
         Ok(())
     }
 }

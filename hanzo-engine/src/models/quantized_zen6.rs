@@ -706,6 +706,7 @@ impl ModelWeights {
         let folded = crate::models::zen6::Config::is_mlx_folded(&vb, prefix);
         let lm = vb.pp(prefix);
 
+        let t_load_start = std::time::Instant::now();
         let emb_vb = mapper.set_nm_device(lm.pp("embed_tokens"), false);
         let tok_embeddings = match quant.as_ref() {
             Some(q)
@@ -748,13 +749,21 @@ impl ModelWeights {
             props.mrope_section.clone(),
             yarn,
         )?);
+        let embed_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
 
-        let mut layers = Vec::with_capacity(props.block_count);
-        for i in NiceProgressBar::<_, 'b'>(
-            0..props.block_count,
-            "Loading repeating layers",
-            &new_multi_progress(),
-        ) {
+        let t_layers = std::time::Instant::now();
+        // `hanzo_quant::projection::training()` is thread-local, so keep sequential layer
+        // loading during training so every LoRA projection wrapper observes the active context.
+        let allow_parallel = !hanzo_quant::projection::training()
+            && !matches!(
+                std::env::var("HANZO_PARALLEL_LOAD").as_deref(),
+                Ok("0" | "false" | "FALSE" | "no" | "NO")
+            )
+            && (0..props.block_count).all(|i| {
+                let d = mapper.device_for(i, false).unwrap_or(&device);
+                d.is_metal() || d.is_cpu()
+            });
+        let load_layer = |i: usize| -> Result<Layer> {
             let lvb = mapper.set_device(i, lm.pp(format!("layers.{i}")), false);
             let dev = lvb.device().clone();
             let rotary = if dev.same_device(&device) {
@@ -769,7 +778,7 @@ impl ModelWeights {
                 )?)
             };
             let allow_fused_nvfp4 = !adapter_layers.iter().any(|r| r.contains(&i));
-            layers.push(Layer::new(
+            Layer::new(
                 i,
                 &lvb,
                 prefix,
@@ -780,8 +789,42 @@ impl ModelWeights {
                 attention_mechanism,
                 dtype,
                 allow_fused_nvfp4,
-            )?);
-        }
+            )
+        };
+        let layers: Vec<Layer> = if allow_parallel && props.block_count > 1 {
+            use rayon::prelude::*;
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8);
+            match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+                Ok(pool) => pool.install(|| {
+                    (0..props.block_count)
+                        .into_par_iter()
+                        .map(&load_layer)
+                        .collect::<Result<Vec<_>>>()
+                })?,
+                Err(_) => (0..props.block_count)
+                    .into_par_iter()
+                    .map(&load_layer)
+                    .collect::<Result<Vec<_>>>()?,
+            }
+        } else {
+            let mut layers = Vec::with_capacity(props.block_count);
+            for i in NiceProgressBar::<_, 'b'>(
+                0..props.block_count,
+                "Loading repeating layers",
+                &new_multi_progress(),
+            ) {
+                layers.push(load_layer(i)?);
+            }
+            layers
+        };
+        let layers_ms = t_layers.elapsed().as_secs_f64() * 1000.0;
+        tracing::info!(
+            "zen7 safetensors load: embed+head={embed_ms:.0}ms layers({block_count}, parallel={allow_parallel})={layers_ms:.0}ms",
+            block_count = props.block_count,
+        );
         let Some(ngram) = layers[ngram_layer].ngram.as_ref() else {
             hanzo_ml::bail!("layer {ngram_layer} has no n-gram block");
         };
