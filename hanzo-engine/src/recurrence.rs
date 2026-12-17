@@ -1124,11 +1124,21 @@ mod tests {
             Ok((2, false))
         );
         assert_eq!(
-            lim9.resolve_request_with_policy(None, Some("high"), Some(3), true),
+            lim9.resolve_request_with_policy(
+                None,
+                Some(crate::request::ReasoningEffort::High.as_str()),
+                Some(3),
+                true
+            ),
             Ok((3, false))
         );
         assert_eq!(
-            lim9.resolve_request_with_policy(None, Some("xhigh"), Some(3), true),
+            lim9.resolve_request_with_policy(
+                None,
+                Some(crate::request::ReasoningEffort::XHigh.as_str()),
+                Some(3),
+                true
+            ),
             Ok((9, false))
         );
 

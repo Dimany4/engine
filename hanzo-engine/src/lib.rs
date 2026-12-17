@@ -62,7 +62,8 @@ mod legacy;
 pub use kv_cache::{
     active_hybrid_residency_policy, active_kv_phase_policy, evaluate_multiturn_hybrid_prefix_reuse,
     evaluate_phase_aware_kv_precision, hybrid_prefix_cache_enabled,
-    set_hybrid_prefix_cache_override, set_kv_phase_policy_override,
+    set_hybrid_initial_pool_capacity_hint, set_hybrid_prefix_cache_override,
+    set_kv_phase_policy_override,
     verify_hybrid_prefix_provenance_isolation, CacheProvenance, HybridBudgetDims, HybridEvalConfig,
     HybridMultiturnEvalReport, HybridPrefixCheckpoint, HybridPrefixRadixCache, HybridPrefixStats,
     HybridReplayStep, HybridRequestBinding, HybridResidencyBudget, HybridResidencyPolicy,

@@ -699,6 +699,35 @@ extern "C" {
         qscale: f32,
         stream: i64,
     );
+    // 2-stage Tensor-Core Chunked WY GDN prefill (chunk=16, K=128, V=128).
+    pub(crate) fn chunked_wy_gated_delta_rule_recurrence(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        g: *const f32,
+        beta: *const f32,
+        scratch: *mut u8,
+        state: *mut f32,
+        output: *mut f32,
+        bh: i32,
+        seq_len: i32,
+        stream: i64,
+    );
+    pub(crate) fn chunked_wy_gated_delta_rule_recurrence_native(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        g: *const f32,
+        beta: *const f32,
+        scratch: *mut u8,
+        state: *mut f32,
+        output: *mut f32,
+        batch: i32,
+        num_heads: i32,
+        seq_len: i32,
+        qscale: f32,
+        stream: i64,
+    );
     // Fused MoE expert-combine: out[t,:] = sum_e scores[t,e] * routed[t,e,:].
     // Replaces the strided `broadcast_mul(scores).sum(topk)` (fast_sum_f32).
     // dtype: 0=f32, 1=bf16 (routed/out); scores always f32; accum always f32.

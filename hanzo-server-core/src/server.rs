@@ -840,6 +840,7 @@ impl ServerBuilder {
         if tgt_non_granular_index.is_some() {
             self.max_seqs = 1;
         }
+        hanzo_engine::set_hybrid_initial_pool_capacity_hint(self.max_seqs);
 
         let device = if let Some(device) = self.device {
             device
@@ -1018,6 +1019,7 @@ impl ServerBuilder {
         if tgt_non_granular_index.is_some() {
             self.max_seqs = 1;
         }
+        hanzo_engine::set_hybrid_initial_pool_capacity_hint(self.max_seqs);
 
         let device = if let Some(device) = self.device {
             device

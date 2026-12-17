@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::{
     device_map::DeviceMapper,
-    kv_cache::{RecurrentStatePool, RecurrentTrail},
+    kv_cache::{GdnDeltaTape, RecurrentStatePool, RecurrentTrail},
     utils::unvarbuilder::UnVarBuilder,
 };
 
@@ -120,6 +120,18 @@ impl RmsNormGated {
 pub struct GdnTrail {
     pub conv: Vec<Tensor>,
     pub recurrent: Vec<Tensor>,
+    /// Compact forward-replay tape (`S_0` + `(k, v, g, beta)`), replacing `seq_len` full
+    /// `[B, H, K, V]` state snapshots during DFlash 2 / speculative verify.
+    pub delta_tape: Option<GdnDeltaTape>,
+}
+
+/// Opt-in escape hatch (`HANZO_GDN_LEGACY_TRAIL=1`) to revert to materializing every
+/// per-step `[B, H, K, V]` state snapshot instead of using compact forward-replay `DeltaTape`.
+fn gdn_force_legacy_trail() -> bool {
+    matches!(
+        std::env::var("HANZO_GDN_LEGACY_TRAIL").as_deref(),
+        Ok("1") | Ok("true") | Ok("on")
+    )
 }
 
 #[derive(Debug)]
@@ -189,8 +201,9 @@ impl GdnLayerCache {
         Ok(())
     }
 
-    /// The gated delta rule over this cache's recurrent state, noting the state after each
-    /// position when a trail was asked for.
+    /// The gated delta rule over this cache's recurrent state, recording a compact `GdnDeltaTape`
+    /// (`S_0` + `(k, v, g, beta)`) when a trail was asked for so speculative verify avoids writing
+    /// `seq_len` full `[B, H, K, V]` state snapshots (`16×` less memory traffic at `S=16`).
     pub fn recurrence(
         &mut self,
         q: &Tensor,
@@ -203,11 +216,26 @@ impl GdnLayerCache {
             return gated_delta_rule_recurrence(q, k, v, g, beta, &mut self.recurrent_state);
         };
         let seq_len = q.dim(1)?;
+        if seq_len > 0 && !gdn_force_legacy_trail() {
+            let base_state = self.recurrent_state.copy()?;
+            let out = gated_delta_rule_recurrence(q, k, v, g, beta, &mut self.recurrent_state)?;
+            trail.recurrent.clear();
+            trail.delta_tape = Some(GdnDeltaTape {
+                base_state,
+                k: k.clone(),
+                v: v.clone(),
+                g: g.clone(),
+                beta: beta.clone(),
+                seq_len,
+            });
+            return Ok(out);
+        }
         if !gdn_force_portable() && seq_len > 0 {
             if let Some((out, rec_trail)) =
                 recurrence_dsl_with_trail(q, k, v, g, beta, &mut self.recurrent_state)?
             {
                 trail.recurrent = rec_trail;
+                trail.delta_tape = None;
                 return Ok(out);
             }
         }
@@ -216,6 +244,7 @@ impl GdnLayerCache {
             let (out, rec_trail) =
                 recurrence_cuda_with_trail(q, k, v, g, beta, &mut self.recurrent_state)?;
             trail.recurrent = rec_trail;
+            trail.delta_tape = None;
             return Ok(out);
         }
         #[cfg(feature = "metal")]
@@ -227,10 +256,12 @@ impl GdnLayerCache {
             let (out, rec_trail) =
                 recurrence_metal_with_trail(q, k, v, g, beta, &mut self.recurrent_state)?;
             trail.recurrent = rec_trail;
+            trail.delta_tape = None;
             return Ok(out);
         }
         // Portable fallback: one position at a time, copying the state after each.
         trail.recurrent = Vec::with_capacity(seq_len);
+        trail.delta_tape = None;
         let mut ys = Vec::with_capacity(seq_len);
         for t in 0..seq_len {
             let at = |x: &Tensor| x.narrow(1, t, 1)?.contiguous();
@@ -374,6 +405,7 @@ pub fn forward_pooled(
         start_offsets,
         conv: t.conv,
         recurrent: t.recurrent,
+        delta_tape: t.delta_tape,
     }));
     Ok(out)
 }
@@ -2706,9 +2738,11 @@ mod tests {
             };
             let fused_out = cache.recurrence(&q, &k, &v, &g, &beta)?;
             let trail = cache.trail.expect("trail populated");
-            assert_eq!(trail.recurrent.len(), s);
+            let tape = trail.delta_tape.as_ref().expect("delta_tape populated");
+            assert_eq!(tape.seq_len, s);
+            assert!(trail.recurrent.is_empty());
 
-            // Compare each step's output and trail state against running step-by-step.
+            // Compare each step's output and DeltaTape-replayed state against running step-by-step.
             let mut ref_state = s0;
             let mut ref_outs = Vec::with_capacity(s);
             for t in 0..s {
@@ -2721,7 +2755,12 @@ mod tests {
                     &mut ref_state,
                 )?;
                 ref_outs.push(y_t);
-                let got_s = trail.recurrent[t].flatten_all()?.to_vec1::<f32>()?;
+                let replayed = if t + 1 == s {
+                    cache.recurrent_state.clone()
+                } else {
+                    tape.replay_all(t + 1)?
+                };
+                let got_s = replayed.flatten_all()?.to_vec1::<f32>()?;
                 let want_s = ref_state.flatten_all()?.to_vec1::<f32>()?;
                 let max_s_err = got_s
                     .iter()
@@ -2730,7 +2769,7 @@ mod tests {
                     .fold(0f32, f32::max);
                 assert!(
                     max_s_err < 1e-4,
-                    "trail state mismatch at k_dim={kd} step={t}: max_err={max_s_err}"
+                    "delta_tape state mismatch at k_dim={kd} step={t}: max_err={max_s_err}"
                 );
             }
             let ref_out = Tensor::cat(&ref_outs, 1)?;
@@ -2963,6 +3002,202 @@ mod tests {
                 "CUDA final post-stand-down state mismatch row {row}: conv={conv_err}, rec={rec_err}"
             );
         }
+        Ok(())
+    }
+
+    /// Deliverable A parity + 30-layer Zen 7 Metal GPU microbenchmark:
+    /// compares old full-snapshot `gated_delta_rule_recurrence_with_trail_metal` (`S=16` copies,
+    /// `33.55 MB/layer` = `1006.6 MB/round`) vs compact `GdnDeltaTape` (`1 × S_0` copy + zero-copy
+    /// `(k, v, g, beta)` views, `2.10 MB/layer` = `62.9 MB/round`) across `accept = 0, 1, 5, 16`.
+    #[cfg(feature = "metal")]
+    #[test]
+    fn gdn_deltatape_metal_parity_and_bench() -> Result<()> {
+        use std::time::Instant;
+
+        let dev = Device::new_metal(0)?;
+        let (b, s, nh, kd, vd) = (1usize, 16usize, 32usize, 128usize, 128usize);
+        let layers = 30usize;
+
+        let q = Tensor::randn(0f32, 0.25f32, (b, s, nh, kd), &dev)?;
+        let k_raw = Tensor::randn(0f32, 0.25f32, (b, s, nh, kd), &dev)?;
+        let k = l2_norm(&k_raw, 1e-6)?;
+        let v = Tensor::randn(0f32, 0.5f32, (b, s, nh, vd), &dev)?;
+        let g = Tensor::randn(-0.25f32, 0.1f32, (b, s, nh), &dev)?.clamp(-1.5f32, -0.01f32)?;
+        let beta = Tensor::randn(0.5f32, 0.15f32, (b, s, nh), &dev)?.clamp(0.05f32, 0.95f32)?;
+        let s0 = Tensor::randn(0f32, 0.1f32, (b, nh, kd, vd), &dev)?;
+
+        // 1) Ground-truth states after accept = 0, 1, 5, 16 via sequential 1-step Metal recurrence.
+        let mut ref_states: Vec<Tensor> = Vec::with_capacity(s + 1);
+        ref_states.push(s0.copy()?);
+        let mut ref_state = s0.copy()?;
+        let mut ref_outs = Vec::with_capacity(s);
+        for t in 0..s {
+            let y_t = gated_delta_rule_recurrence(
+                &q.narrow(1, t, 1)?.contiguous()?,
+                &k.narrow(1, t, 1)?.contiguous()?,
+                &v.narrow(1, t, 1)?.contiguous()?,
+                &g.narrow(1, t, 1)?.contiguous()?,
+                &beta.narrow(1, t, 1)?.contiguous()?,
+                &mut ref_state,
+            )?;
+            ref_outs.push(y_t);
+            ref_states.push(ref_state.copy()?);
+        }
+        let ref_out = Tensor::cat(&ref_outs, 1)?;
+
+        // 2) Old full-snapshot Metal trail (`S=16` full [BH, K, V] copies).
+        let mut old_state = s0.copy()?;
+        let (old_out, old_trail) =
+            recurrence_metal_with_trail(&q, &k, &v, &g, &beta, &mut old_state)?;
+
+        // 3) New GdnDeltaTape via GdnLayerCache::recurrence.
+        let mut cache = GdnLayerCache {
+            conv_state: Tensor::zeros((b, 4, 3), DType::F32, &dev)?,
+            recurrent_state: s0.copy()?,
+            seqlen_offset: 0,
+            trail: Some(GdnTrail::default()),
+        };
+        let new_out = cache.recurrence(&q, &k, &v, &g, &beta)?;
+        let trail = cache.trail.expect("trail populated");
+        let tape = trail.delta_tape.as_ref().expect("delta_tape populated");
+        assert_eq!(tape.seq_len, s);
+        assert!(trail.recurrent.is_empty());
+
+        let max_err = |a: &Tensor, b: &Tensor| -> Result<f32> {
+            let av = a.flatten_all()?.to_vec1::<f32>()?;
+            let bv = b.flatten_all()?.to_vec1::<f32>()?;
+            Ok(av
+                .iter()
+                .zip(&bv)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max))
+        };
+
+        let out_err_vs_ref = max_err(&new_out, &ref_out)?;
+        let out_err_vs_old = max_err(&new_out, &old_out)?;
+        assert!(
+            out_err_vs_ref < 1e-5,
+            "DeltaTape output vs ref max_err={out_err_vs_ref:.2e}"
+        );
+        assert!(
+            out_err_vs_old < 1e-5,
+            "DeltaTape output vs old trail max_err={out_err_vs_old:.2e}"
+        );
+
+        for &accept in &[0usize, 1, 5, 16] {
+            let got = if accept == s {
+                cache.recurrent_state.clone()
+            } else {
+                tape.replay_row(0, accept)?
+            };
+            let err_ref = max_err(&got, &ref_states[accept])?;
+            let err_old = if accept == 0 {
+                max_err(&got, &s0)?
+            } else {
+                max_err(&got, &old_trail[accept - 1])?
+            };
+            println!(
+                "DELTATAPE PARITY accept={accept:2}: max|err vs step_ref|={err_ref:.2e}  max|err vs old_trail|={err_old:.2e}"
+            );
+            assert!(
+                err_ref < 1e-5,
+                "DeltaTape accept={accept} vs ref mismatch: {err_ref:.2e}"
+            );
+            assert!(
+                err_old < 1e-5,
+                "DeltaTape accept={accept} vs old_trail mismatch: {err_old:.2e}"
+            );
+        }
+
+        // 4) Microbenchmark across 30 Zen 7 layers (S=16, H=32, K=128, V=128).
+        let state_bytes = b * nh * kd * vd * std::mem::size_of::<f32>();
+        let old_trail_mb_30 = (state_bytes * s * layers) as f64 / (1024.0 * 1024.0);
+        let tape_base_mb_30 = (state_bytes * layers) as f64 / (1024.0 * 1024.0);
+        let tape_inputs_mb_30 = (((b * s * nh * (kd + vd)) + 2 * (b * s * nh))
+            * std::mem::size_of::<f32>()
+            * layers) as f64
+            / (1024.0 * 1024.0);
+
+        // Warmup both paths.
+        for _ in 0..3 {
+            let mut st_old = s0.copy()?;
+            let _ = recurrence_metal_with_trail(&q, &k, &v, &g, &beta, &mut st_old)?;
+            let mut c_new = GdnLayerCache {
+                conv_state: Tensor::zeros((b, 4, 3), DType::F32, &dev)?,
+                recurrent_state: s0.copy()?,
+                seqlen_offset: 0,
+                trail: Some(GdnTrail::default()),
+            };
+            let _ = c_new.recurrence(&q, &k, &v, &g, &beta)?;
+        }
+        dev.synchronize()?;
+
+        let iters = 10usize;
+
+        // BEFORE: 30 layers of full-trail Metal verify (`gated_delta_rule_recurrence_with_trail_metal`).
+        let mut old_states: Vec<Tensor> = (0..layers).map(|_| s0.copy()).collect::<Result<_>>()?;
+        dev.synchronize()?;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            for st in &mut old_states {
+                let (_o, _tr) = recurrence_metal_with_trail(&q, &k, &v, &g, &beta, st)?;
+            }
+        }
+        dev.synchronize()?;
+        let old_30_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+        // AFTER (full accept = 16): 30 layers of DeltaTape verify + O(1) accept (ZERO rollback work).
+        let mut new_caches: Vec<GdnLayerCache> = (0..layers)
+            .map(|_| {
+                Ok(GdnLayerCache {
+                    conv_state: Tensor::zeros((b, 4, 3), DType::F32, &dev)?,
+                    recurrent_state: s0.copy()?,
+                    seqlen_offset: 0,
+                    trail: Some(GdnTrail::default()),
+                })
+            })
+            .collect::<Result<_>>()?;
+        dev.synchronize()?;
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            for c in &mut new_caches {
+                c.trail = Some(GdnTrail::default());
+                let _o = c.recurrence(&q, &k, &v, &g, &beta)?;
+            }
+        }
+        dev.synchronize()?;
+        let new_verify_30_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+        // AFTER (partial accept = 5): replay cost across 30 layers.
+        let tapes: Vec<GdnDeltaTape> = new_caches
+            .iter()
+            .map(|c| c.trail.as_ref().unwrap().delta_tape.clone().unwrap())
+            .collect();
+        dev.synchronize()?;
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            for tape in &tapes {
+                let _restored = tape.replay_row(0, 5)?;
+            }
+        }
+        dev.synchronize()?;
+        let replay5_30_ms = t2.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+        println!(
+            "DELTATAPE BENCH (30 layers, S={s}, H={nh}, K={kd}, V={vd}):\n\
+             \x20 BEFORE old_with_trail : {old_30_ms:.2} ms/round ({:.3} ms/layer) | trail writes = {old_trail_mb_30:.1} MiB\n\
+             \x20 AFTER  DeltaTape ver  : {new_verify_30_ms:.2} ms/round ({:.3} ms/layer) | base copy = {tape_base_mb_30:.1} MiB (+ {tape_inputs_mb_30:.1} MiB zero-copy input views)\n\
+             \x20 AFTER  replay(accept5): {replay5_30_ms:.2} ms/round ({:.3} ms/layer) | total partial = {:.2} ms/round\n\
+             \x20 SPEEDUP (accept=16)   : {:.2}x | MEMORY SAVED = {:.1} MiB/round ({:.1}x less state written)",
+            old_30_ms / layers as f64,
+            new_verify_30_ms / layers as f64,
+            replay5_30_ms / layers as f64,
+            new_verify_30_ms + replay5_30_ms,
+            old_30_ms / new_verify_30_ms,
+            old_trail_mb_30 - tape_base_mb_30,
+            old_trail_mb_30 / tape_base_mb_30,
+        );
+
         Ok(())
     }
 }
