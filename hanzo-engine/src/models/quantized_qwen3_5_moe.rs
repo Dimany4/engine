@@ -1035,11 +1035,17 @@ impl FusedMoe {
                         rt.record_gguf_moe_dispatch();
                     }
                 }
-                let mut g = gate.indexed_moe_forward(gate_in, ids)?;
+                let (mut g, mut u) = if self.gate_exps_had.is_some() == self.up_exps_had.is_some() {
+                    hanzo_ml::quantized::moe_gate_up(gate_in, ids, gate, up)?
+                } else {
+                    (
+                        gate.indexed_moe_forward(gate_in, ids)?,
+                        up.indexed_moe_forward(up_in, ids)?,
+                    )
+                };
                 if let Some(d) = gate_delta {
                     g = (g + d.apply_routed(gate_in, ids)?)?;
                 }
-                let mut u = up.indexed_moe_forward(up_in, ids)?;
                 if let Some(d) = up_delta {
                     u = (u + d.apply_routed(up_in, ids)?)?;
                 }
@@ -1066,7 +1072,6 @@ impl FusedMoe {
                 if !has_adapter_delta
                     && xs.device().is_metal()
                     && num_tokens > 1
-                    && num_tokens * self.num_experts_per_tok <= 4096
                     && self.gate_exps_had.is_none()
                     && self.up_exps_had.is_none()
                     && self.down_exps_had.is_none()
@@ -1096,47 +1101,80 @@ impl FusedMoe {
                         {
                             let topk = self.num_experts_per_tok;
                             let mm_dtype = gi.scales.dtype();
-                            let flat_ids = ids.flatten_all()?.contiguous()?;
-                            let perm = hanzo_quant::metal_arg_sort_u32_1d(&flat_ids)?;
-                            let sorted_ids = flat_ids.index_select(&perm, 0)?.contiguous()?;
-                            let token_idx = (perm.to_dtype(DType::F32)? / (topk as f64))?
-                                .floor()?
-                                .to_dtype(DType::U32)?;
-                            let x_mm = if xs.dtype() == mm_dtype {
-                                xs.clone()
+                            // Keep each GPU arg_sort slice <= 4096 elements so `metal_arg_sort_u32_1d`
+                            // stays 100% on-GPU while `simdgroup_matrix` `afq_gather_qmm_rhs_sorted*`
+                            // runs at ALL prompt lengths (eliminating the >512-token scalar fallback).
+                            let chunk_tokens = (4096 / topk.max(1)).max(1);
+                            let mut chunks_out =
+                                Vec::with_capacity(num_tokens.div_ceil(chunk_tokens));
+                            let mut start = 0usize;
+                            while start < num_tokens {
+                                let len = (num_tokens - start).min(chunk_tokens);
+                                let xs_c = if len == num_tokens {
+                                    xs.clone()
+                                } else {
+                                    xs.narrow(0, start, len)?
+                                };
+                                let ids_c = if len == num_tokens {
+                                    ids.clone()
+                                } else {
+                                    ids.narrow(0, start, len)?
+                                };
+                                let w_c = if len == num_tokens {
+                                    weights.clone()
+                                } else {
+                                    weights.narrow(0, start, len)?
+                                };
+                                let flat_ids = ids_c.flatten_all()?.contiguous()?;
+                                let perm = hanzo_quant::metal_arg_sort_u32_1d(&flat_ids)?;
+                                let sorted_ids = flat_ids.index_select(&perm, 0)?.contiguous()?;
+                                let token_idx = (perm.to_dtype(DType::F32)? / (topk as f64))?
+                                    .floor()?
+                                    .to_dtype(DType::U32)?;
+                                let x_mm = if xs_c.dtype() == mm_dtype {
+                                    xs_c
+                                } else {
+                                    xs_c.to_dtype(mm_dtype)?
+                                };
+                                let x_sorted = x_mm.index_select(&token_idx, 0)?.contiguous()?;
+                                let act_sorted = hanzo_quant::afq_gather_qmm_rhs_sorted_gate_up(
+                                    &x_sorted,
+                                    gi.w_q,
+                                    gi.scales,
+                                    gi.biases,
+                                    ui.w_q,
+                                    ui.scales,
+                                    ui.biases,
+                                    &sorted_ids,
+                                    gi.group_size,
+                                    gi.bits,
+                                    0, // SiLU
+                                )?;
+                                let out_sorted = hanzo_quant::afq_gather_qmm_rhs_sorted(
+                                    &act_sorted,
+                                    di.w_q,
+                                    di.scales,
+                                    di.biases,
+                                    &sorted_ids,
+                                    di.group_size,
+                                    di.bits,
+                                )?;
+                                let inv_perm = hanzo_quant::metal_arg_sort_u32_1d(&perm)?;
+                                let flat_out =
+                                    out_sorted.index_select(&inv_perm, 0)?.contiguous()?;
+                                let flat_w =
+                                    w_c.to_dtype(DType::F32)?.flatten_all()?.contiguous()?;
+                                let reduced = hanzo_quant::metal_moe_weighted_reduce_flat(
+                                    &flat_out, &flat_w, len, topk,
+                                )?;
+                                chunks_out.push(reduced);
+                                start += len;
+                            }
+                            let reduced = if chunks_out.len() == 1 {
+                                chunks_out.pop().unwrap()
                             } else {
-                                xs.to_dtype(mm_dtype)?
+                                Tensor::cat(&chunks_out, 0)?
                             };
-                            let x_sorted = x_mm.index_select(&token_idx, 0)?.contiguous()?;
-                            let act_sorted = hanzo_quant::afq_gather_qmm_rhs_sorted_gate_up(
-                                &x_sorted,
-                                gi.w_q,
-                                gi.scales,
-                                gi.biases,
-                                ui.w_q,
-                                ui.scales,
-                                ui.biases,
-                                &sorted_ids,
-                                gi.group_size,
-                                gi.bits,
-                                0, // SiLU
-                            )?;
-                            let out_sorted = hanzo_quant::afq_gather_qmm_rhs_sorted(
-                                &act_sorted,
-                                di.w_q,
-                                di.scales,
-                                di.biases,
-                                &sorted_ids,
-                                di.group_size,
-                                di.bits,
-                            )?;
-                            let inv_perm = hanzo_quant::metal_arg_sort_u32_1d(&perm)?;
-                            let flat_out = out_sorted.index_select(&inv_perm, 0)?.contiguous()?;
-                            let flat_w =
-                                weights.to_dtype(DType::F32)?.flatten_all()?.contiguous()?;
-                            let reduced = hanzo_quant::metal_moe_weighted_reduce_flat(
-                                &flat_out, &flat_w, num_tokens, topk,
-                            )?;
                             let reduced = if reduced.dtype() != xs.dtype() {
                                 reduced.to_dtype(xs.dtype())?
                             } else {

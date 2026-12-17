@@ -124,6 +124,82 @@ fn softmax_pv(q: &Tensor, k: &Tensor, v: &Tensor, mask: &Tensor) -> Result<Tenso
         .to_dtype(dtype)
 }
 
+/// Unmasked variant of [`softmax_pv`] for single-query sparse decode where every gathered token
+/// is selected (no mask allocation, host upload, or broadcast add).
+fn softmax_pv_unmasked(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
+    let dtype = q.dtype();
+    let d = q.dim(D::Minus1)?;
+    let (k, v) = (k.to_dtype(DType::F32)?, v.to_dtype(DType::F32)?);
+    let scale = ((d as f64).powf(-0.5) * std::f64::consts::LOG2_E) as f32;
+    let scores = (q.to_dtype(DType::F32)?.matmul(&k.t()?.contiguous()?)? * f64::from(scale))?;
+    let max = scores.max_keepdim(D::Minus1)?;
+    let p = (scores.broadcast_sub(&max)? * std::f64::consts::LN_2)?.exp()?;
+    let l_sum = p.sum_keepdim(D::Minus1)?;
+    let p = p.to_dtype(dtype)?.to_dtype(DType::F32)?;
+    p.matmul(&v.contiguous()?)?
+        .broadcast_div(&l_sum)?
+        .to_dtype(dtype)
+}
+
+/// Single-query unmasked GQA attention over already-selected K/V rows (`q` `[heads, 1, head_dim]`,
+/// `k`/`v` `[kv_heads, width, head_dim]`), returning `[heads, 1, head_dim]`.
+fn attend_single_sparse(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+) -> Result<Tensor> {
+    let fold = heads / kv_heads;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    #[cfg(feature = "metal")]
+    if q.device().is_metal() {
+        let q1 = q.unsqueeze(0)?.contiguous()?;
+        let k1 = k.unsqueeze(0)?.contiguous()?;
+        let v1 = v.unsqueeze(0)?.contiguous()?;
+        let y = hanzo_nn::ops::sdpa(&q1, &k1, &v1, None, false, scale, 1.0)?;
+        return y.squeeze(0);
+    }
+    if !q.device().is_cpu() {
+        let q1 = q.unsqueeze(0)?.contiguous()?;
+        let k1 = k.unsqueeze(0)?.contiguous()?;
+        let v1 = v.unsqueeze(0)?.contiguous()?;
+        let cfg = hanzo_ml::flash_attn::FlashAttnConfig {
+            scale,
+            softcap: 0.0,
+            causal_mode: 0,
+            sliding_window: 0,
+            q_offset_override: 0,
+        };
+        if let Some(y) = hanzo_ml::flash_attn::try_flash_attn_contiguous(&q1, &k1, &v1, cfg)? {
+            return y.squeeze(0);
+        }
+        #[cfg(feature = "cuda")]
+        if q.device().is_cuda()
+            && crate::using_flash_attn()
+            && matches!(q.dtype(), DType::F16 | DType::BF16)
+            && head_dim <= 256
+            && head_dim % 8 == 0
+        {
+            let q_fa = q1.transpose(1, 2)?.contiguous()?;
+            let k_fa = k1.transpose(1, 2)?.contiguous()?;
+            let v_fa = v1.transpose(1, 2)?.contiguous()?;
+            let sdpa_params = crate::attention::SdpaParams {
+                n_kv_groups: fold,
+                softcap: None,
+                softmax_scale: scale,
+                sliding_window: None,
+                sinks: None,
+            };
+            let y = crate::attention::flash_attn(&q_fa, &k_fa, &v_fa, None, &sdpa_params)?;
+            return y.transpose(1, 2)?.squeeze(0);
+        }
+    }
+    let qg = q.contiguous()?.reshape((kv_heads, fold, head_dim))?;
+    softmax_pv_unmasked(&qg, k, v)?.reshape((heads, 1, head_dim))
+}
+
 /// Shape of one layer's indexer and of its selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Config {
@@ -524,19 +600,26 @@ pub(crate) fn select(
         let ids: Vec<u32> = chunk.iter().map(|&i| i as u32).collect();
         let ids = Tensor::from_vec(ids, chunk.len(), q.device())?;
         let s_gpu = scores(&q.index_select(&ids, 0)?, &kc.narrow(0, 0, cols)?)?;
-        let uniform_cols = chunk.iter().all(|&i| visible(pos[i]) == cols);
-        if uniform_cols {
-            if let Some((_vals, top_ids)) =
-                hanzo_ml::dflash2_qsa::try_dflash2_topk(&s_gpu, cfg.blocks)?
-            {
+        if !q.device().is_cpu() {
+            // Canonical DSL GPU radix top-k: handles arbitrary `blocks` (e.g. Zen7 `blocks=512`)
+            // and varying per-row causal `visible(pos[i])`, returning ascending group IDs.
+            let mut meta = Vec::with_capacity(chunk.len() * 3);
+            for &i in chunk {
+                meta.push(visible(pos[i]) as u32);
+                meta.push(0u32);
+                meta.push(0u32);
+            }
+            let meta_t = Tensor::from_vec(meta, (chunk.len() * 3,), q.device())?;
+            if let Some(top_ids) = hanzo_ml::dflash2_qsa::try_qsa_topk_expand(
+                &s_gpu, &meta_t, cfg.blocks, 1, cfg.blocks,
+            )? {
                 let top_rows = top_ids.to_vec2::<u32>()?;
                 for (&i, top_row) in chunk.iter().zip(top_rows) {
-                    let mut kept: Vec<usize> = top_row
+                    let kept: Vec<usize> = top_row
                         .into_iter()
-                        .filter(|&idx| idx != u32::MAX)
+                        .take_while(|&idx| idx != u32::MAX)
                         .map(|idx| idx as usize)
                         .collect();
-                    kept.sort_unstable();
                     out[i] = expand(kept, pos[i]);
                 }
                 continue;
@@ -622,6 +705,47 @@ impl Layout {
                 Ok((Self::Hnd, Self::Hnd))
             }
         }
+    }
+
+    /// Single-launch GPU gather `[heads, n, dim]` from a paged cache indexed directly by GPU
+    /// `table_gpu` (`[num_logical_blocks]` u32) and `tokens_gpu` (`[n]` u32), with optional fused
+    /// `F8E4M3` dequantization + scale. Returns `Ok(None)` when the DSL kernel is unavailable
+    /// (e.g. CPU tensors or unsupported dtype/backend).
+    #[allow(clippy::too_many_arguments)]
+    fn gather_tokens(
+        self,
+        cache: &Tensor,
+        table_gpu: &Tensor,
+        tokens_gpu: &Tensor,
+        scale: Option<&Tensor>,
+        target_dtype: Option<DType>,
+    ) -> Result<Option<Tensor>> {
+        let (layout_kind, heads, dim, block_size, x_vec) = match self {
+            Self::Key => {
+                let (_, heads, chunks, size, x) = cache.dims5()?;
+                (0u32, heads, chunks * x, size, x)
+            }
+            Self::Value => {
+                let (_, heads, dim, size) = cache.dims4()?;
+                (1u32, heads, dim, size, 1usize)
+            }
+            Self::Hnd => {
+                let (_, heads, size, dim) = cache.dims4()?;
+                (2u32, heads, dim, size, 1usize)
+            }
+        };
+        hanzo_ml::dflash2_qsa::try_qsa_gather_paged_kv(
+            cache,
+            table_gpu,
+            tokens_gpu,
+            layout_kind,
+            heads,
+            dim,
+            block_size,
+            x_vec,
+            scale,
+            target_dtype,
+        )
     }
 
     /// `(heads, dim, run, per_block, starts)` of a cache: a token's `dim` values for one head sit
@@ -745,8 +869,13 @@ impl Layout {
 pub(crate) enum At {
     /// Positions on an eager cache's sequence axis, `[n]` u32.
     Eager(Tensor),
-    /// Physical blocks and offsets in them, `[n]` u32 each.
-    Paged { block: Tensor, offset: Tensor },
+    /// Physical blocks and offsets in them, `[n]` u32 each, plus logical token ids `[n]` u32
+    /// for single-launch GPU paged gathers.
+    Paged {
+        block: Tensor,
+        offset: Tensor,
+        tokens: Tensor,
+    },
 }
 
 impl At {
@@ -769,15 +898,21 @@ impl At {
         Ok(Self::Paged {
             block: Tensor::from_vec(block, n, dev)?,
             offset: Tensor::from_vec(offset, n, dev)?,
+            tokens: Tensor::from_slice(tokens, n, dev)?,
         })
     }
 
     fn to_device(&self, dev: &Device) -> Result<Self> {
         Ok(match self {
             Self::Eager(t) => Self::Eager(t.to_device(dev)?),
-            Self::Paged { block, offset } => Self::Paged {
+            Self::Paged {
+                block,
+                offset,
+                tokens,
+            } => Self::Paged {
                 block: block.to_device(dev)?,
                 offset: offset.to_device(dev)?,
+                tokens: tokens.to_device(dev)?,
             },
         })
     }
@@ -796,6 +931,7 @@ enum Pair<'a> {
         target_dtype: Option<DType>,
         layout: (Layout, Layout),
         table: &'a [u32],
+        table_gpu: Option<&'a Tensor>,
         size: usize,
     },
 }
@@ -815,7 +951,7 @@ impl<'a> Pair<'a> {
     /// A paged pair and the block table of the sequence reading it.
     #[allow(dead_code)]
     fn paged(cache: &'a (Tensor, Tensor), table: &'a [u32], size: usize) -> Result<Self> {
-        Self::paged_with_scales(cache, (None, None), None, table, size)
+        Self::paged_with_scales(cache, (None, None), None, table, None, size)
     }
 
     /// A paged pair with optional FP8 dequantization scales and target output dtype.
@@ -824,6 +960,7 @@ impl<'a> Pair<'a> {
         scales: (Option<&'a Tensor>, Option<&'a Tensor>),
         target_dtype: Option<DType>,
         table: &'a [u32],
+        table_gpu: Option<&'a Tensor>,
         size: usize,
     ) -> Result<Self> {
         let (k, v) = cache;
@@ -835,6 +972,7 @@ impl<'a> Pair<'a> {
             target_dtype,
             layout: Layout::of(k, v)?,
             table,
+            table_gpu,
             size,
         })
     }
@@ -856,6 +994,50 @@ impl<'a> Pair<'a> {
         self.rows(at, false)
     }
 
+    /// Zero-sync GPU gather `[heads, n, dim]` directly from device-resident logical `tokens_gpu`
+    /// (`[n]` u32). Returns `Ok(None)` only when paged DSL gather is unavailable (e.g. CPU).
+    fn try_rows_by_tokens(&self, tokens_gpu: &Tensor, key: bool) -> Result<Option<Tensor>> {
+        match self {
+            Self::Eager(k, v) => {
+                let cache = if key { k } else { v };
+                Ok(Some(cache.index_select(tokens_gpu, 2)?.squeeze(0)?))
+            }
+            Self::Paged {
+                k,
+                v,
+                k_scale,
+                v_scale,
+                target_dtype,
+                layout,
+                table,
+                table_gpu,
+                ..
+            } => {
+                let (cache, layout, scale) = if key {
+                    (k, layout.0, *k_scale)
+                } else {
+                    (v, layout.1, *v_scale)
+                };
+                if cache.device().is_cpu() {
+                    return Ok(None);
+                }
+                let owned_bt;
+                let bt_gpu = match table_gpu {
+                    Some(t) if t.device().same_device(cache.device()) => t,
+                    Some(t) => {
+                        owned_bt = t.to_device(cache.device())?;
+                        &owned_bt
+                    }
+                    None => {
+                        owned_bt = Tensor::from_slice(table, table.len(), cache.device())?;
+                        &owned_bt
+                    }
+                };
+                layout.gather_tokens(cache, bt_gpu, tokens_gpu, scale, *target_dtype)
+            }
+        }
+    }
+
     fn rows(&self, at: &At, key: bool) -> Result<Tensor> {
         match (self, at) {
             (Self::Eager(k, v), At::Eager(ids)) => {
@@ -870,15 +1052,40 @@ impl<'a> Pair<'a> {
                     v_scale,
                     target_dtype,
                     layout,
+                    table,
+                    table_gpu,
                     ..
                 },
-                At::Paged { block, offset },
+                At::Paged {
+                    block,
+                    offset,
+                    tokens,
+                },
             ) => {
                 let (cache, layout, scale) = if key {
                     (k, layout.0, *k_scale)
                 } else {
                     (v, layout.1, *v_scale)
                 };
+                if !cache.device().is_cpu() {
+                    let owned_bt;
+                    let bt_gpu = match table_gpu {
+                        Some(t) if t.device().same_device(cache.device()) => t,
+                        Some(t) => {
+                            owned_bt = t.to_device(cache.device())?;
+                            &owned_bt
+                        }
+                        None => {
+                            owned_bt = Tensor::from_slice(table, table.len(), cache.device())?;
+                            &owned_bt
+                        }
+                    };
+                    if let Some(out) =
+                        layout.gather_tokens(cache, bt_gpu, tokens, scale, *target_dtype)?
+                    {
+                        return Ok(out);
+                    }
+                }
                 layout.rows(cache, block, offset, scale, *target_dtype)
             }
             _ => hanzo_ml::bail!("QSA: tokens placed for one kind of cache, read from another"),
@@ -938,6 +1145,17 @@ fn sparse(q: &Tensor, sel: &[Vec<u32>], main: &Pair, kv_heads: usize) -> Result<
         }
         let rows = j - i;
         let width = tokens.len();
+        let at = main.at(&tokens)?;
+        let (k, v) = (main.keys(&at)?, main.values(&at)?);
+        // Single-query decode: every gathered token in `tokens` is selected (all-1s mask), so
+        // skip CPU mask allocation/upload and dispatch directly to Metal `sdpa_vector`, DSL
+        // Split-KV FlashAttention, CUDA FlashAttention-2, or unmasked `softmax_pv_unmasked`.
+        if rows == 1 {
+            let y = attend_single_sparse(&q.narrow(1, i, 1)?, &k, &v, heads, kv_heads, head_dim)?;
+            out.push(y);
+            i = j;
+            continue;
+        }
         let mut mask = vec![0u8; rows * width];
         for (row, s) in mask.chunks_exact_mut(width).zip(&sel[i..j]) {
             let mut c = 0;
@@ -954,22 +1172,6 @@ fn sparse(q: &Tensor, sel: &[Vec<u32>], main: &Pair, kv_heads: usize) -> Result<
             .affine(1e30, -1e30)?
             .repeat((fold, 1, 1))?
             .reshape((fold * rows, width))?;
-        let at = main.at(&tokens)?;
-        let (k, v) = (main.keys(&at)?, main.values(&at)?);
-        // Single-query decode on Metal: every gathered token in `tokens` is selected (all-1s
-        // mask), so dispatch directly to native Metal GQA `sdpa_vector` without F32 cast,
-        // 8x KV expansion, or CPU mask upload. Works at constant cost up to 10M+ context.
-        #[cfg(feature = "metal")]
-        if rows == 1 && q.device().is_metal() {
-            let q1 = q.narrow(1, i, 1)?.unsqueeze(0)?.contiguous()?;
-            let k1 = k.unsqueeze(0)?.contiguous()?;
-            let v1 = v.unsqueeze(0)?.contiguous()?;
-            let scale = 1.0f32 / (head_dim as f32).sqrt();
-            let y = hanzo_nn::ops::sdpa(&q1, &k1, &v1, None, false, scale, 1.0)?;
-            out.push(y.squeeze(0)?);
-            i = j;
-            continue;
-        }
         let qg = q
             .narrow(1, i, rows)?
             .contiguous()?
@@ -989,6 +1191,9 @@ pub(crate) struct Batch {
     spans: Vec<(usize, usize)>,
     /// Paged: each sequence's block table, and the block size.
     tables: Option<(Vec<Vec<u32>>, usize)>,
+    /// Device-resident copy of each sequence's block table (uploaded once per forward for all
+    /// QSA layers when running on GPU), used by single-launch `try_qsa_gather_paged_kv`.
+    tables_gpu: Option<Vec<Tensor>>,
     /// Where each sequence's group-end tokens sit, for reading its compressed keys; present when
     /// some query of the forward sees more than `blocks` groups.
     ends: Option<Vec<At>>,
@@ -1159,10 +1364,23 @@ impl Batch {
         } else {
             None
         };
+        let tables_gpu = if !dev.is_cpu() {
+            match &tables {
+                Some((ts, _)) => Some(
+                    ts.iter()
+                        .map(|t| Tensor::from_slice(t, t.len(), dev))
+                        .collect::<Result<Vec<_>>>()?,
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
         Ok(Self {
             cfg,
             spans,
             tables,
+            tables_gpu,
             ends,
         })
     }
@@ -1176,6 +1394,7 @@ impl Batch {
             cfg,
             spans: vec![(offset, 1)],
             tables: None,
+            tables_gpu: None,
             ends: None,
         }
     }
@@ -1190,9 +1409,14 @@ impl Batch {
         target_dtype: Option<DType>,
     ) -> Result<Pair<'a>> {
         match (paged, &self.tables) {
-            (Some(cache), Some((tables, size))) => {
-                Pair::paged_with_scales(cache, scales, target_dtype, &tables[b], *size)
-            }
+            (Some(cache), Some((tables, size))) => Pair::paged_with_scales(
+                cache,
+                scales,
+                target_dtype,
+                &tables[b],
+                self.tables_gpu.as_ref().and_then(|v| v.get(b)),
+                *size,
+            ),
             (None, _) => Pair::eager(eager, b),
             (Some(_), None) => hanzo_ml::bail!("QSA: a paged cache without block tables"),
         }
@@ -1337,13 +1561,50 @@ pub(crate) fn forward_with_deltas(
             )?;
             index.keys(&ends[b].to_device(q.device())?)?.squeeze(0)?
         };
-        let pos: Vec<usize> = (a..a + n).collect();
         let iq = iq_opt
             .as_ref()
             .ok_or_else(|| hanzo_ml::Error::msg("QSA: missing indexer queries"))?;
-        let sel = select(&iq.get(b)?.narrow(0, 0, n)?, &kc, &pos, &cfg)?;
         let main = batch.pair(b, store.kv, main_paged, attn.kv_scales(), Some(q.dtype()))?;
-        let y = sparse(&q.get(b)?.narrow(1, 0, n)?, &sel, &main, kv_heads)?;
+        let q_seq = q.get(b)?.narrow(1, 0, n)?;
+        // Zero-sync single-token GPU sparse decode: score -> radix top-k+expand -> paged/eager
+        // KV gather -> fused unmasked attention without ANY GPU->CPU synchronization.
+        let mut gpu_decoded = None;
+        if n == 1 && !q.device().is_cpu() {
+            let visible_g = cfg.visible(a).min(kc.dim(0)?);
+            if visible_g > cfg.blocks {
+                let tail_start = cfg.visible(a) * cfg.ratio;
+                let tail_len = (a + 1).saturating_sub(tail_start);
+                let out_width = cfg.blocks * cfg.ratio + tail_len;
+                let iq1 = iq.get(b)?.narrow(0, 0, 1)?;
+                let s_gpu = scores(&iq1, &kc.narrow(0, 0, visible_g)?)?;
+                let meta_t = Tensor::from_vec(
+                    vec![visible_g as u32, tail_start as u32, tail_len as u32],
+                    (3,),
+                    q.device(),
+                )?;
+                if let Some(tokens_gpu) = hanzo_ml::dflash2_qsa::try_qsa_topk_expand(
+                    &s_gpu, &meta_t, cfg.blocks, cfg.ratio, out_width,
+                )? {
+                    let tokens_1d = tokens_gpu.squeeze(0)?;
+                    if let (Some(k_sel), Some(v_sel)) = (
+                        main.try_rows_by_tokens(&tokens_1d, true)?,
+                        main.try_rows_by_tokens(&tokens_1d, false)?,
+                    ) {
+                        gpu_decoded = Some(attend_single_sparse(
+                            &q_seq, &k_sel, &v_sel, heads, kv_heads, head_dim,
+                        )?);
+                    }
+                }
+            }
+        }
+        let y = match gpu_decoded {
+            Some(y) => y,
+            None => {
+                let pos: Vec<usize> = (a..a + n).collect();
+                let sel = select(&iq.get(b)?.narrow(0, 0, n)?, &kc, &pos, &cfg)?;
+                sparse(&q_seq, &sel, &main, kv_heads)?
+            }
+        };
         let y = Tensor::cat(
             &[
                 &y,
@@ -1996,6 +2257,7 @@ mod tests {
             target_dtype: None,
             layout: (Layout::Hnd, Layout::Hnd),
             table: &table,
+            table_gpu: None,
             size,
         };
         let at = pair.at(&tokens)?;
@@ -2437,6 +2699,7 @@ mod tests {
                 (Some(&ks_t), Some(&vs_t)),
                 Some(target_dt),
                 &table,
+                None,
                 size,
             )?;
             let at = pair.at(&tokens)?;
@@ -2683,6 +2946,179 @@ mod tests {
                 "FP8 vs BF16 QSA parity failed at step {step_idx}: cos={cos:.6}, max_diff={max_diff:.6}"
             );
         }
+        Ok(())
+    }
+
+    /// Live GPU Zen7-geometry parity + latency check: compares the zero-sync GPU sparse decode
+    /// pipeline (`scores -> try_qsa_topk_expand -> try_qsa_gather_paged_kv -> attend_single_sparse`)
+    /// against the legacy CPU-sync path (`to_vec2 -> top -> At::new -> Layout::rows -> mask ->
+    /// softmax_pv`) at Zen7 `pp2048` geometry (`ctx=4617, blocks=512, ratio=4, H=16, H_kv=2, D=256`).
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
+    #[test]
+    fn qsa_gpu_zero_sync_zen7_parity_and_speed() -> Result<()> {
+        let dev = {
+            #[cfg(feature = "cuda")]
+            {
+                Device::new_cuda(0)?
+            }
+            #[cfg(all(not(feature = "cuda"), feature = "rocm"))]
+            {
+                Device::new_rocm(0)?
+            }
+            #[cfg(all(not(feature = "cuda"), not(feature = "rocm"), feature = "metal"))]
+            {
+                Device::new_metal(0)?
+            }
+        };
+        let cfg = Config::new(4, 64, 4, 2048)?;
+        let ctx = 4617usize;
+        let a = ctx - 1;
+        let visible_g = cfg.visible(a);
+        let tail_start = visible_g * cfg.ratio;
+        let tail_len = (a + 1) - tail_start;
+        let out_width = cfg.blocks * cfg.ratio + tail_len;
+        let heads = 16usize;
+        let kv_heads = 2usize;
+        let head_dim = 256usize;
+        let block_size = 16usize;
+        let x_vec = 8usize;
+        let num_blocks = ctx.div_ceil(block_size);
+        let table: Vec<u32> = (0..num_blocks as u32).rev().collect();
+        let table_gpu = Tensor::from_slice(&table, table.len(), &dev)?;
+
+        let mut rng = StdRng::seed_from_u64(42);
+        let iq = Tensor::from_vec(
+            grid(&mut rng, cfg.heads * cfg.dim, 8),
+            (1, cfg.heads, cfg.dim),
+            &dev,
+        )?
+        .to_dtype(DType::BF16)?;
+        let kc = Tensor::from_vec(
+            grid(&mut rng, visible_g * cfg.dim, 8),
+            (visible_g, cfg.dim),
+            &dev,
+        )?
+        .to_dtype(DType::BF16)?;
+        let q_seq = Tensor::from_vec(
+            grid(&mut rng, heads * head_dim, 8),
+            (heads, 1, head_dim),
+            &dev,
+        )?
+        .to_dtype(DType::BF16)?;
+        let k_cache = Tensor::from_vec(
+            grid(
+                &mut rng,
+                num_blocks * kv_heads * (head_dim / x_vec) * block_size * x_vec,
+                4,
+            ),
+            (num_blocks, kv_heads, head_dim / x_vec, block_size, x_vec),
+            &dev,
+        )?
+        .to_dtype(DType::BF16)?;
+        let v_cache = Tensor::from_vec(
+            grid(&mut rng, num_blocks * kv_heads * head_dim * block_size, 4),
+            (num_blocks, kv_heads, head_dim, block_size),
+            &dev,
+        )?
+        .to_dtype(DType::BF16)?;
+
+        let kv_pair = (k_cache, v_cache);
+        let main = Pair::paged_with_scales(
+            &kv_pair,
+            (None, None),
+            Some(DType::BF16),
+            &table,
+            Some(&table_gpu),
+            block_size,
+        )?;
+
+        // 1. Legacy CPU-sync reference path
+        let legacy_step = || -> Result<Tensor> {
+            let s_gpu = scores(&iq, &kc)?;
+            let s_host = s_gpu.to_vec2::<f32>()?;
+            let kept = top(&s_host[0][..visible_g], cfg.blocks);
+            let mut toks: Vec<u32> = kept
+                .into_iter()
+                .flat_map(|g| (g * cfg.ratio..(g + 1) * cfg.ratio).map(|t| t as u32))
+                .collect();
+            toks.extend((tail_start..=a).map(|t| t as u32));
+            let at = At::new(&toks, Some((&table, block_size)), &dev)?;
+            let At::Paged { block, offset, .. } = &at else {
+                unreachable!()
+            };
+            let k_sel = Layout::Key.rows(&kv_pair.0, block, offset, None, Some(DType::BF16))?;
+            let v_sel = Layout::Value.rows(&kv_pair.1, block, offset, None, Some(DType::BF16))?;
+            let fold = heads / kv_heads;
+            let mask = Tensor::zeros((fold, toks.len()), DType::F32, &dev)?;
+            let qg = q_seq.contiguous()?.reshape((kv_heads, fold, head_dim))?;
+            softmax_pv(&qg, &k_sel, &v_sel, &mask)?.reshape((heads, 1, head_dim))
+        };
+
+        // 2. New zero-sync GPU path
+        let fast_step = || -> Result<Tensor> {
+            let s_gpu = scores(&iq, &kc)?;
+            let meta_t = Tensor::from_vec(
+                vec![visible_g as u32, tail_start as u32, tail_len as u32],
+                (3,),
+                &dev,
+            )?;
+            let tokens_gpu = hanzo_ml::dflash2_qsa::try_qsa_topk_expand(
+                &s_gpu, &meta_t, cfg.blocks, cfg.ratio, out_width,
+            )?
+            .expect("try_qsa_topk_expand must dispatch on GPU")
+            .squeeze(0)?;
+            let k_sel = main
+                .try_rows_by_tokens(&tokens_gpu, true)?
+                .expect("try_rows_by_tokens K must dispatch on GPU");
+            let v_sel = main
+                .try_rows_by_tokens(&tokens_gpu, false)?
+                .expect("try_rows_by_tokens V must dispatch on GPU");
+            attend_single_sparse(&q_seq, &k_sel, &v_sel, heads, kv_heads, head_dim)
+        };
+
+        let y_ref = legacy_step()?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let y_fast = fast_step()?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let max_diff = y_ref
+            .iter()
+            .zip(&y_fast)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 2e-2,
+            "zero-sync GPU QSA decode max_diff={max_diff} vs legacy"
+        );
+
+        // Warmup + 20 timed iterations (10 QSA layers/token -> report both per-layer and 10-layer cost)
+        for _ in 0..3 {
+            let _ = legacy_step()?;
+            let _ = fast_step()?;
+        }
+        dev.synchronize()?;
+        let t0 = std::time::Instant::now();
+        for _ in 0..20 {
+            let _ = legacy_step()?;
+        }
+        dev.synchronize()?;
+        let legacy_us = t0.elapsed().as_secs_f64() * 1e6 / 20.0;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..20 {
+            let _ = fast_step()?;
+        }
+        dev.synchronize()?;
+        let fast_us = t1.elapsed().as_secs_f64() * 1e6 / 20.0;
+        eprintln!(
+            "[QSA Zen7 ctx={ctx} GPU] max_diff={max_diff:.5} | legacy={legacy_us:.1} us/layer ({:.2} ms/10L) | zero_sync_gpu={fast_us:.1} us/layer ({:.2} ms/10L) | speedup={:.2}x",
+            legacy_us * 10.0 / 1000.0,
+            fast_us * 10.0 / 1000.0,
+            legacy_us / fast_us
+        );
         Ok(())
     }
 }
