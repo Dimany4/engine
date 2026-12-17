@@ -545,7 +545,7 @@ fn scores(q: &Tensor, kc: &Tensor) -> Result<Tensor> {
 /// GPU-only top-`cfg.blocks` group IDs `[sparse_n, cfg.blocks]` (u32, ascending, padded with
 /// `u32::MAX`) for consecutive query positions `pos_start..pos_start + sparse_n`, with ZERO
 /// GPU->CPU synchronization. Returns `Ok(None)` if the GPU top-k kernel is unavailable.
-#[cfg(any(feature = "metal", feature = "rocm"))]
+#[cfg(any(feature = "metal", feature = "rocm", feature = "cuda"))]
 fn select_top_groups_gpu(
     iq: &Tensor,
     kc: &Tensor,
@@ -566,6 +566,9 @@ fn select_top_groups_gpu(
     while offset < sparse_n {
         let len = (sparse_n - offset).min(per);
         let cols = visible(pos_start + offset + len - 1);
+        if cols == 0 {
+            return Ok(None);
+        }
         let s_gpu = scores(&iq.narrow(0, offset, len)?, &kc.narrow(0, 0, cols)?)?;
         let mut meta = Vec::with_capacity(len * 3);
         for r in 0..len {
@@ -734,6 +737,89 @@ fn try_sparse_prefill_rocm(
     match y_dense {
         Some(yd) => Ok(Some(Tensor::cat(&[&yd, &y_sparse], 1)?)),
         None => Ok(Some(y_sparse)),
+    }
+}
+
+/// Fused zero-sync CUDA QSA sparse prefill/verify over `[dense_n..n)` (or `[0..n)` when
+/// `a >= cfg.width()`), supporting eager KV and paged KV (Standard BF16/F16, Standard `F8E4M3`
+/// with scales, and FlashInfer HND BF16/F16).
+#[cfg(feature = "cuda")]
+fn try_sparse_prefill_cuda(
+    q_sparse: &Tensor,
+    iq_sparse: &Tensor,
+    kc: &Tensor,
+    main: &Pair<'_>,
+    pos_start: usize,
+    cfg: &Config,
+) -> Result<Option<Tensor>> {
+    if !crate::cuda::qsa::qsa_cuda_prefill_enabled() {
+        return Ok(None);
+    }
+    let sparse_n = q_sparse.dim(1)?;
+    if sparse_n == 0 || !q_sparse.device().is_cuda() {
+        return Ok(None);
+    }
+    let Some(top_groups) = select_top_groups_gpu(iq_sparse, kc, pos_start, sparse_n, cfg)? else {
+        return Ok(None);
+    };
+    match main {
+        Pair::Eager(k_cache, v_cache) => crate::cuda::qsa::try_qsa_sparse_prefill_eager_cuda(
+            q_sparse,
+            k_cache,
+            v_cache,
+            &top_groups,
+            cfg.ratio,
+            pos_start,
+        ),
+        Pair::Paged {
+            k,
+            v,
+            k_scale,
+            v_scale,
+            layout,
+            table,
+            table_gpu,
+            size,
+            ..
+        } => {
+            let paged_layout = match layout {
+                (Layout::Key, Layout::Value) => {
+                    let (_, _, _, _, x_vec) = k.dims5()?;
+                    if k.dtype() == DType::F8E4M3 {
+                        crate::cuda::qsa::QsaCudaPagedLayout::StandardFp8 { x_vec }
+                    } else {
+                        crate::cuda::qsa::QsaCudaPagedLayout::Standard { x_vec }
+                    }
+                }
+                (Layout::Hnd, Layout::Hnd) => crate::cuda::qsa::QsaCudaPagedLayout::Hnd,
+                _ => return Ok(None),
+            };
+            let owned_bt;
+            let bt_gpu = match table_gpu {
+                Some(t) if t.device().same_device(q_sparse.device()) => t,
+                Some(t) => {
+                    owned_bt = t.to_device(q_sparse.device())?;
+                    &owned_bt
+                }
+                None => {
+                    owned_bt = Tensor::from_slice(table, table.len(), q_sparse.device())?;
+                    &owned_bt
+                }
+            };
+            crate::cuda::qsa::try_qsa_sparse_prefill_paged_cuda(
+                q_sparse,
+                k,
+                v,
+                &top_groups,
+                bt_gpu,
+                paged_layout,
+                *size,
+                *k_scale,
+                *v_scale,
+                cfg.ratio,
+                pos_start,
+            )
+        }
     }
 }
 
@@ -1860,9 +1946,9 @@ pub(crate) fn forward_with_deltas(
             Some(y) => y,
             None => {
                 // Queries at positions `p < cfg.width()` see at most `cfg.blocks` groups, so
-                // their QSA selection is 100% standard causal dense attention (`0..=p`). On Metal,
-                // split that dense prefix off into fused STEEL causal `sdpa` instead of running
-                // CPU `select()` + CPU union/mask construction over the first ~2051 tokens.
+                // their QSA selection is 100% standard causal dense attention (`0..=p`). On Metal
+                // and CUDA, split that dense prefix off into fused causal FlashAttention/STEEL
+                // instead of running CPU `select()` + CPU union/mask construction over ~2051 toks.
                 let mut dense_prefix_out: Option<(usize, Tensor)> = None;
                 #[cfg(feature = "metal")]
                 if n > 1
@@ -1897,24 +1983,105 @@ pub(crate) fn forward_with_deltas(
                         dense_prefix_out = Some((dense_n, y_dense));
                     }
                 }
+                #[cfg(feature = "cuda")]
+                if dense_prefix_out.is_none()
+                    && n > 1
+                    && a < cfg.width()
+                    && q.device().is_cuda()
+                    && crate::cuda::qsa::qsa_cuda_prefill_enabled()
+                    && matches!(q.dtype(), DType::BF16 | DType::F16)
+                    && matches!(head_dim, 64 | 128 | 256)
+                {
+                    let dense_n = (cfg.width() - a).min(n);
+                    let kv_len = a + dense_n;
+                    let dense_kv = match &main {
+                        Pair::Eager(k_cache, v_cache) => Some((
+                            k_cache.narrow(2, 0, kv_len)?.contiguous()?,
+                            v_cache.narrow(2, 0, kv_len)?.contiguous()?,
+                        )),
+                        Pair::Paged { .. } => {
+                            let toks_gpu = Tensor::arange(0u32, kv_len as u32, q.device())?;
+                            match (
+                                main.try_rows_by_tokens(&toks_gpu, true)?,
+                                main.try_rows_by_tokens(&toks_gpu, false)?,
+                            ) {
+                                (Some(kd), Some(vd)) => Some((
+                                    kd.unsqueeze(0)?.contiguous()?,
+                                    vd.unsqueeze(0)?.contiguous()?,
+                                )),
+                                _ => {
+                                    let toks: Vec<u32> = (0..kv_len as u32).collect();
+                                    let at = main.at(&toks)?;
+                                    Some((
+                                        main.keys(&at)?.unsqueeze(0)?.contiguous()?,
+                                        main.values(&at)?.unsqueeze(0)?.contiguous()?,
+                                    ))
+                                }
+                            }
+                        }
+                    };
+                    if let Some((k_dense, v_dense)) = dense_kv {
+                        let q_dense = q_seq.narrow(1, 0, dense_n)?.unsqueeze(0)?.contiguous()?;
+                        let scale = 1.0f32 / (head_dim as f32).sqrt();
+                        let fa_cfg = hanzo_ml::flash_attn::FlashAttnConfig::causal(scale);
+                        if let Some(y_dense) = hanzo_ml::flash_attn::try_flash_attn_contiguous(
+                            &q_dense, &k_dense, &v_dense, fa_cfg,
+                        )? {
+                            dense_prefix_out = Some((dense_n, y_dense.squeeze(0)?));
+                        } else if a == 0 && crate::using_flash_attn() {
+                            let q_fa = q_dense.transpose(1, 2)?.contiguous()?;
+                            let k_fa = k_dense.transpose(1, 2)?.contiguous()?;
+                            let v_fa = v_dense.transpose(1, 2)?.contiguous()?;
+                            let sdpa_params = crate::attention::SdpaParams {
+                                n_kv_groups: heads / kv_heads,
+                                softcap: None,
+                                softmax_scale: scale,
+                                sliding_window: None,
+                                sinks: None,
+                            };
+                            let y_dense = crate::attention::flash_attn(
+                                &q_fa,
+                                &k_fa,
+                                &v_fa,
+                                None,
+                                &sdpa_params,
+                            )?
+                            .transpose(1, 2)?
+                            .squeeze(0)?;
+                            dense_prefix_out = Some((dense_n, y_dense));
+                        }
+                    }
+                }
                 match dense_prefix_out {
                     Some((dense_n, y_dense)) if dense_n == n => y_dense,
                     Some((dense_n, y_dense)) => {
                         let sparse_n = n - dense_n;
                         let q_sparse = q_seq.narrow(1, dense_n, sparse_n)?;
                         let iq_sparse = iq.get(b)?.narrow(0, dense_n, sparse_n)?;
+                        let mut gpu_sparse: Option<Tensor> = None;
                         #[cfg(feature = "metal")]
-                        let metal_sparse = try_sparse_prefill_metal(
-                            &q_sparse,
-                            &iq_sparse,
-                            &kc,
-                            &main,
-                            a + dense_n,
-                            &cfg,
-                        )?;
-                        #[cfg(not(feature = "metal"))]
-                        let metal_sparse: Option<Tensor> = None;
-                        let y_sparse = match metal_sparse {
+                        if gpu_sparse.is_none() {
+                            gpu_sparse = try_sparse_prefill_metal(
+                                &q_sparse,
+                                &iq_sparse,
+                                &kc,
+                                &main,
+                                a + dense_n,
+                                &cfg,
+                            )?;
+                        }
+                        #[cfg(feature = "cuda")]
+                        if gpu_sparse.is_none() {
+                            gpu_sparse = try_sparse_prefill_cuda(
+                                &q_sparse,
+                                &iq_sparse,
+                                &kc,
+                                &main,
+                                a + dense_n,
+                                &cfg,
+                            )?;
+                        }
+                        let y_sparse = match gpu_sparse {
                             Some(y) => y,
                             None => {
                                 let pos: Vec<usize> = (a + dense_n..a + n).collect();
@@ -1926,15 +2093,18 @@ pub(crate) fn forward_with_deltas(
                     }
                     None => {
                         let iq_seq = iq.get(b)?.narrow(0, 0, n)?;
+                        let mut gpu_sparse: Option<Tensor> = None;
                         #[cfg(feature = "metal")]
-                        let metal_sparse = if n > 1 {
-                            try_sparse_prefill_metal(&q_seq, &iq_seq, &kc, &main, a, &cfg)?
-                        } else {
-                            None
-                        };
-                        #[cfg(not(feature = "metal"))]
-                        let metal_sparse: Option<Tensor> = None;
-                        match metal_sparse {
+                        if gpu_sparse.is_none() && n > 1 {
+                            gpu_sparse =
+                                try_sparse_prefill_metal(&q_seq, &iq_seq, &kc, &main, a, &cfg)?;
+                        }
+                        #[cfg(feature = "cuda")]
+                        if gpu_sparse.is_none() && n > 1 {
+                            gpu_sparse =
+                                try_sparse_prefill_cuda(&q_seq, &iq_seq, &kc, &main, a, &cfg)?;
+                        }
+                        match gpu_sparse {
                             Some(y) => y,
                             None => {
                                 let pos: Vec<usize> = (a..a + n).collect();
@@ -4029,4 +4199,436 @@ mod tests {
         Ok(())
     }
 
+
+    /// Zen7 CUDA zero-sync QSA sparse prefill & DFlash 2 verify parity + speed benchmark across:
+    ///   - Eager BF16 & F16 (`seq = 2641, 4096, 10537` + chunked `a=500, n=1800` + verify `S=8, 16`)
+    ///   - Paged Standard BF16 & `F8E4M3` FP8 with non-unit scales (`seq = 2641, 4096, 10537` + verify `S=8, 16`)
+    ///   - Paged FlashInfer HND BF16 (`seq = 2641` + verify `S=8`)
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn qsa_cuda_prefill_and_verify_zen7_parity_and_speed() -> Result<()> {
+        use float8::F8E4M3;
+        use hanzo_ml::backend::BackendDevice;
+
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let cuda_dev = dev.as_cuda_device()?;
+        let cfg = Config {
+            heads: 4,
+            dim: 128,
+            ratio: 4,
+            blocks: 512,
+        };
+        let heads = 16usize;
+        let kv_heads = 2usize;
+        let head_dim = 256usize;
+        let block_size = 32usize;
+
+        // Helper to build shuffled paged Standard (BF16/F16 or F8E4M3) and HND caches from dense K/V.
+        let build_paged_std = |k_f32: &[f32],
+                               v_f32: &[f32],
+                               total: usize,
+                               dtype: DType,
+                               k_scale: f32,
+                               v_scale: f32,
+                               rng: &mut StdRng|
+         -> Result<(Tensor, Tensor, Vec<u32>, Tensor)> {
+            let n_blks = total.div_ceil(block_size);
+            let mut table: Vec<u32> = (0..n_blks as u32).collect();
+            for i in (1..table.len()).rev() {
+                let j = rng.random_range(0..=i);
+                table.swap(i, j);
+            }
+            let table_gpu = Tensor::from_slice(&table, table.len(), &dev)?;
+            let x_vec = if dtype == DType::F8E4M3 {
+                16usize
+            } else {
+                8usize
+            };
+            let chunks = head_dim / x_vec;
+            let k_elems = n_blks * kv_heads * chunks * block_size * x_vec;
+            let v_elems = n_blks * kv_heads * head_dim * block_size;
+            match dtype {
+                DType::F8E4M3 => {
+                    let mut kc = vec![F8E4M3::from_f32(0.0); k_elems];
+                    let mut vc = vec![F8E4M3::from_f32(0.0); v_elems];
+                    for h in 0..kv_heads {
+                        for t in 0..total {
+                            let pb = table[t / block_size] as usize;
+                            let bo = t % block_size;
+                            for d in 0..head_dim {
+                                let src = (h * total + t) * head_dim + d;
+                                let c = d / x_vec;
+                                let r = d % x_vec;
+                                kc[(((pb * kv_heads + h) * chunks + c) * block_size + bo)
+                                    * x_vec
+                                    + r] = F8E4M3::from_f32(k_f32[src] / k_scale);
+                                vc[((pb * kv_heads + h) * head_dim + d) * block_size + bo] =
+                                    F8E4M3::from_f32(v_f32[src] / v_scale);
+                            }
+                        }
+                    }
+                    let kt =
+                        Tensor::from_vec(kc, (n_blks, kv_heads, chunks, block_size, x_vec), &dev)?;
+                    let vt = Tensor::from_vec(vc, (n_blks, kv_heads, head_dim, block_size), &dev)?;
+                    Ok((kt, vt, table, table_gpu))
+                }
+                DType::BF16 => {
+                    let mut kc = vec![half::bf16::ZERO; k_elems];
+                    let mut vc = vec![half::bf16::ZERO; v_elems];
+                    for h in 0..kv_heads {
+                        for t in 0..total {
+                            let pb = table[t / block_size] as usize;
+                            let bo = t % block_size;
+                            for d in 0..head_dim {
+                                let src = (h * total + t) * head_dim + d;
+                                let c = d / x_vec;
+                                let r = d % x_vec;
+                                kc[(((pb * kv_heads + h) * chunks + c) * block_size + bo)
+                                    * x_vec
+                                    + r] = half::bf16::from_f32(k_f32[src]);
+                                vc[((pb * kv_heads + h) * head_dim + d) * block_size + bo] =
+                                    half::bf16::from_f32(v_f32[src]);
+                            }
+                        }
+                    }
+                    let kt =
+                        Tensor::from_vec(kc, (n_blks, kv_heads, chunks, block_size, x_vec), &dev)?;
+                    let vt = Tensor::from_vec(vc, (n_blks, kv_heads, head_dim, block_size), &dev)?;
+                    Ok((kt, vt, table, table_gpu))
+                }
+                _ => unreachable!(),
+            }
+        };
+
+        let build_paged_hnd = |k_f32: &[f32],
+                               v_f32: &[f32],
+                               total: usize,
+                               rng: &mut StdRng|
+         -> Result<(Tensor, Tensor, Vec<u32>, Tensor)> {
+            let n_blks = total.div_ceil(block_size);
+            let mut table: Vec<u32> = (0..n_blks as u32).collect();
+            for i in (1..table.len()).rev() {
+                let j = rng.random_range(0..=i);
+                table.swap(i, j);
+            }
+            let table_gpu = Tensor::from_slice(&table, table.len(), &dev)?;
+            let elems = n_blks * kv_heads * block_size * head_dim;
+            let mut kc = vec![half::bf16::ZERO; elems];
+            let mut vc = vec![half::bf16::ZERO; elems];
+            for h in 0..kv_heads {
+                for t in 0..total {
+                    let pb = table[t / block_size] as usize;
+                    let bo = t % block_size;
+                    for d in 0..head_dim {
+                        let src = (h * total + t) * head_dim + d;
+                        let dst = ((pb * kv_heads + h) * block_size + bo) * head_dim + d;
+                        kc[dst] = half::bf16::from_f32(k_f32[src]);
+                        vc[dst] = half::bf16::from_f32(v_f32[src]);
+                    }
+                }
+            }
+            let kt = Tensor::from_vec(kc, (n_blks, kv_heads, block_size, head_dim), &dev)?;
+            let vt = Tensor::from_vec(vc, (n_blks, kv_heads, block_size, head_dim), &dev)?;
+            Ok((kt, vt, table, table_gpu))
+        };
+
+        // 1. Parity across Eager (BF16 & F16), Paged Std (BF16 & F8E4M3), Paged HND (BF16)
+        //    covering prefill (`seq = 2641, 4096, 10537`), chunked (`a=500, n=1800`),
+        //    and DFlash 2 verify (`a=4096, n=8` and `a=4096, n=16` via Split-KV).
+        let cases: &[(&str, usize, usize, bool)] = &[
+            ("prefill_2641", 0, 2641, true),
+            ("chunked_500_1800", 500, 1800, false),
+            ("prefill_4096", 0, 4096, true),
+            ("verify_s8_at_4096", 4096, 8, true),
+            ("verify_s16_at_4096", 4096, 16, true),
+            ("prefill_10537", 0, 10537, true),
+        ];
+
+        for &(label, a, n, do_timing) in cases {
+            let total = a + n;
+            let groups = total / cfg.ratio;
+            let mut rng = StdRng::seed_from_u64(0xC0DA_75A0 + total as u64 + n as u64);
+
+            // For prefill starting before width, test the sparse tail `(a + dense_n .. a + n)` directly
+            // (dense prefix `0..dense_n` uses FlashAttention). For `a >= cfg.width()` (verify),
+            // test all `n` queries directly.
+            let dense_n = if a < cfg.width() {
+                (cfg.width() - a).min(n)
+            } else {
+                0
+            };
+            let sparse_start = a + dense_n;
+            let sparse_n = n - dense_n;
+            assert!(sparse_n > 0);
+
+            let iq_f32 = grid(&mut rng, sparse_n * cfg.heads * cfg.dim, 8);
+            let kc_f32 = grid(&mut rng, groups * cfg.dim, 8);
+            let q_f32 = grid(&mut rng, heads * sparse_n * head_dim, 8);
+            let k_f32 = grid(&mut rng, kv_heads * total * head_dim, 4);
+            let v_f32 = grid(&mut rng, kv_heads * total * head_dim, 4);
+
+            let iq_bf16 = Tensor::from_vec(iq_f32.clone(), (sparse_n, cfg.heads, cfg.dim), &dev)?
+                .to_dtype(DType::BF16)?;
+            let kc_bf16 =
+                Tensor::from_vec(kc_f32.clone(), (groups, cfg.dim), &dev)?.to_dtype(DType::BF16)?;
+            let q_bf16 = Tensor::from_vec(q_f32.clone(), (heads, sparse_n, head_dim), &dev)?
+                .to_dtype(DType::BF16)?;
+            let k_eager_bf16 =
+                Tensor::from_vec(k_f32.clone(), (1, kv_heads, total, head_dim), &dev)?
+                    .to_dtype(DType::BF16)?;
+            let v_eager_bf16 =
+                Tensor::from_vec(v_f32.clone(), (1, kv_heads, total, head_dim), &dev)?
+                    .to_dtype(DType::BF16)?;
+            let eager_pair = Pair::Eager(k_eager_bf16.clone(), v_eager_bf16.clone());
+
+            let pos: Vec<usize> = (sparse_start..sparse_start + sparse_n).collect();
+
+            // Reference: legacy CPU select + sparse on Eager BF16
+            let sel_ref = select(&iq_bf16, &kc_bf16, &pos, &cfg)?;
+            let y_ref_eager = sparse(&q_bf16, &sel_ref, &eager_pair, kv_heads)?;
+
+            // Fast: fused zero-sync CUDA QSA on Eager BF16
+            let y_cuda_eager = try_sparse_prefill_cuda(
+                &q_bf16,
+                &iq_bf16,
+                &kc_bf16,
+                &eager_pair,
+                sparse_start,
+                &cfg,
+            )?
+            .expect("CUDA fused QSA eager BF16 must dispatch");
+            let diff_eager_bf16 = (&y_cuda_eager.to_dtype(DType::F32)?
+                - &y_ref_eager.to_dtype(DType::F32)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(
+                diff_eager_bf16 < 1e-3,
+                "CUDA QSA Eager BF16 ({label}) max_diff={diff_eager_bf16}"
+            );
+
+            // Eager F16 parity on 2641 and verify S=8
+            if label == "prefill_2641" || label == "verify_s8_at_4096" {
+                let q_f16 = q_bf16.to_dtype(DType::F16)?;
+                let k_f16 = k_eager_bf16.to_dtype(DType::F16)?;
+                let v_f16 = v_eager_bf16.to_dtype(DType::F16)?;
+                let eager_f16 = Pair::Eager(k_f16, v_f16);
+                let y_ref_f16 = sparse(&q_f16, &sel_ref, &eager_f16, kv_heads)?;
+                let y_cuda_f16 = try_sparse_prefill_cuda(
+                    &q_f16,
+                    &iq_bf16,
+                    &kc_bf16,
+                    &eager_f16,
+                    sparse_start,
+                    &cfg,
+                )?
+                .expect("CUDA fused QSA eager F16 must dispatch");
+                let diff_f16 = (&y_cuda_f16.to_dtype(DType::F32)?
+                    - &y_ref_f16.to_dtype(DType::F32)?)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                assert!(
+                    diff_f16 < 1e-3,
+                    "CUDA QSA Eager F16 ({label}) max_diff={diff_f16}"
+                );
+            }
+
+            // Paged Standard BF16 parity (all cases except 10537 to keep test fast)
+            if label != "prefill_10537" {
+                let (pk_bf16, pv_bf16, bt_bf16, bt_bf16_gpu) =
+                    build_paged_std(&k_f32, &v_f32, total, DType::BF16, 1.0, 1.0, &mut rng)?;
+                let kv_p = (pk_bf16, pv_bf16);
+                let pair_p = Pair::paged_with_scales(
+                    &kv_p,
+                    (None, None),
+                    Some(DType::BF16),
+                    &bt_bf16,
+                    Some(&bt_bf16_gpu),
+                    block_size,
+                )?;
+                let y_cuda_pbf16 = try_sparse_prefill_cuda(
+                    &q_bf16,
+                    &iq_bf16,
+                    &kc_bf16,
+                    &pair_p,
+                    sparse_start,
+                    &cfg,
+                )?
+                .expect("CUDA fused QSA paged BF16 must dispatch");
+                let diff_pbf16 = (&y_cuda_pbf16.to_dtype(DType::F32)?
+                    - &y_ref_eager.to_dtype(DType::F32)?)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                assert!(
+                    diff_pbf16 < 1e-3,
+                    "CUDA QSA Paged Std BF16 ({label}) max_diff={diff_pbf16}"
+                );
+            }
+
+            // Paged HND BF16 parity on 2641 and verify S=8
+            if label == "prefill_2641" || label == "verify_s8_at_4096" {
+                let (hk, hv, bt_h, bt_h_gpu) = build_paged_hnd(&k_f32, &v_f32, total, &mut rng)?;
+                let kv_h = (hk, hv);
+                let pair_h = Pair::paged_with_scales(
+                    &kv_h,
+                    (None, None),
+                    Some(DType::BF16),
+                    &bt_h,
+                    Some(&bt_h_gpu),
+                    block_size,
+                )?;
+                let y_cuda_hnd = try_sparse_prefill_cuda(
+                    &q_bf16,
+                    &iq_bf16,
+                    &kc_bf16,
+                    &pair_h,
+                    sparse_start,
+                    &cfg,
+                )?
+                .expect("CUDA fused QSA paged HND BF16 must dispatch");
+                let diff_hnd = (&y_cuda_hnd.to_dtype(DType::F32)?
+                    - &y_ref_eager.to_dtype(DType::F32)?)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                assert!(
+                    diff_hnd < 1e-3,
+                    "CUDA QSA Paged HND BF16 ({label}) max_diff={diff_hnd}"
+                );
+            }
+
+            // Paged Standard F8E4M3 FP8 with non-unit k_scale & v_scale (PRODUCTION DGX PATH!)
+            let k_scale_val = 1.45f32;
+            let v_scale_val = 2.15f32;
+            let (pk_fp8, pv_fp8, bt_fp8, bt_fp8_gpu) = build_paged_std(
+                &k_f32,
+                &v_f32,
+                total,
+                DType::F8E4M3,
+                k_scale_val,
+                v_scale_val,
+                &mut rng,
+            )?;
+            let ks_t = Tensor::new(k_scale_val, &dev)?;
+            let vs_t = Tensor::new(v_scale_val, &dev)?;
+            let kv_fp8 = (pk_fp8, pv_fp8);
+            // Reference with target_dtype=F32 so reference doesn't inject extra BF16 K/V quantization noise
+            let pair_fp8_ref = Pair::paged_with_scales(
+                &kv_fp8,
+                (Some(&ks_t), Some(&vs_t)),
+                Some(DType::F32),
+                &bt_fp8,
+                Some(&bt_fp8_gpu),
+                block_size,
+            )?;
+            let pair_fp8_bf16 = Pair::paged_with_scales(
+                &kv_fp8,
+                (Some(&ks_t), Some(&vs_t)),
+                Some(DType::BF16),
+                &bt_fp8,
+                Some(&bt_fp8_gpu),
+                block_size,
+            )?;
+            let y_ref_fp8 = sparse(&q_bf16, &sel_ref, &pair_fp8_ref, kv_heads)?;
+            let y_cuda_fp8 = try_sparse_prefill_cuda(
+                &q_bf16,
+                &iq_bf16,
+                &kc_bf16,
+                &pair_fp8_bf16,
+                sparse_start,
+                &cfg,
+            )?
+            .expect("CUDA fused QSA paged FP8 must dispatch");
+            let diff_fp8 = (&y_cuda_fp8.to_dtype(DType::F32)?
+                - &y_ref_fp8.to_dtype(DType::F32)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(
+                diff_fp8 < 1e-3,
+                "CUDA QSA Paged Std FP8 ({label}) max_diff={diff_fp8}"
+            );
+
+            if do_timing {
+                let iters = if sparse_n <= 16 { 20usize } else { 3usize };
+                // Warmup both paths
+                let _ = sparse(
+                    &q_bf16,
+                    &select(&iq_bf16, &kc_bf16, &pos, &cfg)?,
+                    &pair_fp8_bf16,
+                    kv_heads,
+                )?;
+                let _ = try_sparse_prefill_cuda(
+                    &q_bf16,
+                    &iq_bf16,
+                    &kc_bf16,
+                    &eager_pair,
+                    sparse_start,
+                    &cfg,
+                )?;
+                let _ = try_sparse_prefill_cuda(
+                    &q_bf16,
+                    &iq_bf16,
+                    &kc_bf16,
+                    &pair_fp8_bf16,
+                    sparse_start,
+                    &cfg,
+                )?;
+                cuda_dev.synchronize()?;
+
+                let t_leg = std::time::Instant::now();
+                for _ in 0..iters {
+                    let s_l = select(&iq_bf16, &kc_bf16, &pos, &cfg)?;
+                    let _ = sparse(&q_bf16, &s_l, &pair_fp8_bf16, kv_heads)?;
+                }
+                cuda_dev.synchronize()?;
+                let legacy_ms = t_leg.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+                let t_ea = std::time::Instant::now();
+                for _ in 0..iters {
+                    let _ = try_sparse_prefill_cuda(
+                        &q_bf16,
+                        &iq_bf16,
+                        &kc_bf16,
+                        &eager_pair,
+                        sparse_start,
+                        &cfg,
+                    )?;
+                }
+                cuda_dev.synchronize()?;
+                let cuda_eager_ms = t_ea.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+                let t_fp8 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let _ = try_sparse_prefill_cuda(
+                        &q_bf16,
+                        &iq_bf16,
+                        &kc_bf16,
+                        &pair_fp8_bf16,
+                        sparse_start,
+                        &cfg,
+                    )?;
+                }
+                cuda_dev.synchronize()?;
+                let cuda_fp8_ms = t_fp8.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+                eprintln!(
+                    "[QSA Zen7 CUDA {label:18} sparse_n={sparse_n:5}] diff_bf16={diff_eager_bf16:.6} diff_fp8={diff_fp8:.6} | legacy_fp8={legacy_ms:7.2}ms/L ({:6.1}ms/10L) | cuda_eager={cuda_eager_ms:6.2}ms/L ({:.2}x) | cuda_paged_fp8={cuda_fp8_ms:6.2}ms/L ({:5.1}ms/10L, {:.2}x)",
+                    legacy_ms * 10.0,
+                    legacy_ms / cuda_eager_ms,
+                    cuda_fp8_ms * 10.0,
+                    legacy_ms / cuda_fp8_ms,
+                );
+            } else {
+                eprintln!(
+                    "[QSA Zen7 CUDA {label:18} sparse_n={sparse_n:5}] diff_bf16={diff_eager_bf16:.6} diff_fp8={diff_fp8:.6} PASS"
+                );
+            }
+        }
+        Ok(())
+    }
 }

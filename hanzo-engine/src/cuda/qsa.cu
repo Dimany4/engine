@@ -1,0 +1,807 @@
+// Fused zero-sync CUDA QSA sparse prefill & speculative-verify attention kernel.
+//
+// Computes exact QSA sparse attention directly from GPU-resident `top_groups`
+// `[sparse_n, blocks]` (u32) + eager or paged KV cache (BF16, F16, or F8E4M3 FP8
+// with scalar/per-head dequant scales) without ANY GPU->CPU sync, CPU union(),
+// CPU mask upload, or intermediate K/V gather buffer.
+//
+// Supports:
+//   - Eager KV cache `[1, kv_heads, kv_stride, HD]` (BF16 / F16)
+//   - Standard Paged KV cache: K `[B, kv_heads, HD/x, S, x]`, V `[B, kv_heads, HD, S]`
+//     in BF16, F16, and F8E4M3 (bit-exact E4M3 -> FP16 staging in SMEM, 16 KiB/block)
+//   - FlashInfer HND Paged KV cache `[B, kv_heads, S, HD]` (BF16 / F16)
+//   - Split-KV (`num_splits > 1`) when `sparse_n * kv_heads` is small (e.g. DFlash 2
+//     S=8/16 verify) so all SMs stay saturated.
+
+#include "cuda_bf16.h"
+#include "cuda_fp16.h"
+#include <cmath>
+#include <cstdint>
+#include <cuda_runtime.h>
+#include <type_traits>
+
+namespace {
+
+constexpr uint32_t QSA_TILE_TOKS = 16u;
+constexpr uint32_t QSA_INVALID_GROUP = 0xFFFFFFFFu;
+constexpr float QSA_LOG2_E = 1.4426950408889634f;
+
+constexpr int QSA_LAYOUT_EAGER = 0;
+constexpr int QSA_LAYOUT_PAGED_STD = 1;
+constexpr int QSA_LAYOUT_PAGED_STD_FP8 = 2;
+constexpr int QSA_LAYOUT_PAGED_HND = 3;
+
+template <typename T> __device__ __forceinline__ float qsa_to_f32(T v) {
+  if constexpr (std::is_same_v<T, __half>) {
+    return __half2float(v);
+  } else {
+    return __bfloat162float(v);
+  }
+}
+
+template <typename T> __device__ __forceinline__ T qsa_from_f32(float v) {
+  if constexpr (std::is_same_v<T, __half>) {
+    return __float2half_rn(v);
+  } else {
+    return __float2bfloat16_rn(v);
+  }
+}
+
+// Load 2 elements from shared memory as float2 using hardware paired convert.
+template <typename ST>
+__device__ __forceinline__ float2 qsa_load_f2(const ST *ptr) {
+  if constexpr (std::is_same_v<ST, __half>) {
+    __half2 h2 = *reinterpret_cast<const __half2 *>(ptr);
+    return __half22float2(h2);
+  } else {
+#if !defined(NO_BF16_KERNEL) && (__CUDA_ARCH__ >= 800)
+    __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162 *>(ptr);
+    return __bfloat1622float2(b2);
+#else
+    return make_float2(qsa_to_f32(ptr[0]), qsa_to_f32(ptr[1]));
+#endif
+  }
+}
+
+// Bit-exact OCP E4M3FN (`float8::F8E4M3`) -> IEEE FP16 (`__half`).
+// Every finite E4M3 value (range +-448, min subnormal 2^-9) is an exact normal
+// FP16 number, so staging dequantized FP8 rows in SMEM as `__half` preserves
+// 100% of E4M3 precision at half the SMEM footprint of FP32.
+__device__ __forceinline__ __half qsa_fp8_e4m3_to_half(uint8_t b) {
+  uint16_t sign = static_cast<uint16_t>(b & 0x80u) << 8;
+  uint16_t exp = static_cast<uint16_t>((b >> 3) & 0x0Fu);
+  uint16_t man = static_cast<uint16_t>(b & 0x07u);
+  uint16_t hbits;
+  if (exp == 0u) {
+    if (man == 0u) {
+      hbits = sign;
+    } else {
+      uint32_t shift = static_cast<uint32_t>(__clz(static_cast<uint32_t>(man))) - 29u;
+      uint16_t e16 = static_cast<uint16_t>(8u - shift);
+      uint16_t m16 = static_cast<uint16_t>(((man << (shift + 1u)) & 0x07u) << 7);
+      hbits = sign | static_cast<uint16_t>(e16 << 10) | m16;
+    }
+  } else if (exp == 15u && man == 7u) {
+    hbits = sign | 0x7E00u;
+  } else {
+    hbits = sign | static_cast<uint16_t>((exp + 8u) << 10) | static_cast<uint16_t>(man << 7);
+  }
+  return __ushort_as_half(hbits);
+}
+
+// Core templated kernel:
+//   QT: query & output dtype (__nv_bfloat16 or __half)
+//   ST: shared-memory K/V staging dtype (same as QT for BF16/F16, __half for FP8)
+//   HD: head dimension (64, 128, or 256)
+//   LAYOUT: QSA_LAYOUT_{EAGER, PAGED_STD, PAGED_STD_FP8, PAGED_HND}
+template <typename QT, typename ST, int HD, int LAYOUT>
+__global__ void qsa_sparse_prefill_kernel(
+    const QT *__restrict__ q,
+    const void *__restrict__ k_raw,
+    const void *__restrict__ v_raw,
+    const uint32_t *__restrict__ top_groups,
+    const uint32_t *__restrict__ block_table,
+    const float *__restrict__ k_scale_ptr,
+    const float *__restrict__ v_scale_ptr,
+    QT *__restrict__ out,
+    float *__restrict__ partial_o,
+    float *__restrict__ partial_m,
+    float *__restrict__ partial_l,
+    uint32_t sparse_n,
+    uint32_t kv_heads,
+    uint32_t kv_stride,
+    uint32_t block_size,
+    uint32_t x_vec,
+    uint32_t blocks,
+    uint32_t ratio,
+    uint32_t pos_start,
+    uint32_t fold,
+    uint32_t num_splits,
+    uint32_t k_scale_len,
+    uint32_t v_scale_len,
+    float scale) {
+  constexpr uint32_t ELEMS = static_cast<uint32_t>(HD) / 32u; // 2, 4, or 8
+  constexpr uint32_t VEC8_PER_ROW = static_cast<uint32_t>(HD) / 8u;
+  constexpr uint32_t VEC16_PER_ROW = static_cast<uint32_t>(HD) / 16u;
+
+  const uint32_t q_idx = blockIdx.x;
+  const uint32_t kv_head = blockIdx.y;
+  const uint32_t split_idx = blockIdx.z;
+  const uint32_t lane = threadIdx.x; // 0..31
+  const uint32_t sg = threadIdx.y;   // 0..fold-1
+  if (q_idx >= sparse_n || kv_head >= kv_heads || sg >= fold) {
+    return;
+  }
+
+  const uint32_t n_threads = 32u * fold;
+  const uint32_t tid = sg * 32u + lane;
+  const uint32_t head = kv_head * fold + sg;
+
+  // Shared memory staging (16 KiB total for HD=256, TILE_TOKS=16).
+  __shared__ alignas(16) ST k_sh[QSA_TILE_TOKS][HD];
+  __shared__ alignas(16) ST v_sh[QSA_TILE_TOKS][HD + 8];
+  __shared__ uint32_t tok_ids[QSA_TILE_TOKS];
+  __shared__ uint32_t phys_blk_sh[QSA_TILE_TOKS];
+  __shared__ uint32_t blk_off_sh[QSA_TILE_TOKS];
+  __shared__ uint32_t tile_count_sh;
+
+  float k_scale = 1.0f;
+  float v_scale = 1.0f;
+  if constexpr (LAYOUT == QSA_LAYOUT_PAGED_STD_FP8) {
+    if (k_scale_len == 1u) {
+      k_scale = k_scale_ptr[0];
+    } else if (k_scale_len > 1u) {
+      k_scale = k_scale_ptr[kv_head];
+    }
+    if (v_scale_len == 1u) {
+      v_scale = v_scale_ptr[0];
+    } else if (v_scale_len > 1u) {
+      v_scale = v_scale_ptr[kv_head];
+    }
+  }
+
+  // Pre-scale Q by (1/sqrt(HD)) * log2(e) * k_scale so inner loop uses exp2f().
+  const float q_scale = scale * QSA_LOG2_E * k_scale;
+  const QT *q_row =
+      q + (static_cast<size_t>(head) * sparse_n + q_idx) * HD + lane * ELEMS;
+
+  float q_reg[ELEMS];
+  float o_reg[ELEMS];
+#pragma unroll
+  for (uint32_t i = 0u; i < ELEMS; ++i) {
+    q_reg[i] = qsa_to_f32(q_row[i]) * q_scale;
+    o_reg[i] = 0.0f;
+  }
+
+  float m_i = -INFINITY;
+  float l_i = 0.0f;
+
+  const uint32_t *g_row = top_groups + static_cast<size_t>(q_idx) * blocks;
+  const uint32_t pos = pos_start + q_idx;
+  const uint32_t tail_start = ((pos + 1u) / ratio) * ratio;
+  const uint32_t tail_len = (pos + 1u) - tail_start;
+
+  const uint32_t blocks_per_split = (blocks + num_splits - 1u) / num_splits;
+  const uint32_t b_start = min(split_idx * blocks_per_split, blocks);
+  const uint32_t b_end = min(b_start + blocks_per_split, blocks);
+  const bool include_tail = (split_idx + 1u == num_splits);
+
+  uint32_t b_cursor = b_start;
+  uint32_t tail_done = 0u;
+
+  while (true) {
+    if (tid == 0u) {
+      uint32_t cnt = 0u;
+      while (b_cursor < b_end && (cnt + ratio) <= QSA_TILE_TOKS) {
+        uint32_t g = g_row[b_cursor];
+        if (g == QSA_INVALID_GROUP) {
+          b_cursor = b_end;
+          break;
+        }
+        uint32_t t0 = g * ratio;
+        for (uint32_t r = 0u; r < ratio; ++r) {
+          tok_ids[cnt + r] = t0 + r;
+        }
+        cnt += ratio;
+        b_cursor += 1u;
+      }
+      if (b_cursor >= b_end && include_tail && tail_done < tail_len) {
+        while (tail_done < tail_len && cnt < QSA_TILE_TOKS) {
+          tok_ids[cnt] = tail_start + tail_done;
+          cnt += 1u;
+          tail_done += 1u;
+        }
+      }
+      tile_count_sh = cnt;
+    }
+    __syncthreads();
+
+    const uint32_t count = tile_count_sh;
+    if (count == 0u) {
+      break;
+    }
+
+    // For paged layouts, translate logical token -> (phys_blk, blk_off) once per tile.
+    if constexpr (LAYOUT != QSA_LAYOUT_EAGER) {
+      if (tid < count) {
+        uint32_t tok = tok_ids[tid];
+        phys_blk_sh[tid] = block_table[tok / block_size];
+        blk_off_sh[tid] = tok % block_size;
+      }
+      __syncthreads();
+    }
+
+    // Cooperative global -> SMEM load of K and V rows for this tile.
+    if constexpr (LAYOUT == QSA_LAYOUT_EAGER) {
+      const QT *k_base =
+          reinterpret_cast<const QT *>(k_raw) +
+          static_cast<size_t>(kv_head) * kv_stride * HD;
+      const QT *v_base =
+          reinterpret_cast<const QT *>(v_raw) +
+          static_cast<size_t>(kv_head) * kv_stride * HD;
+      const uint32_t total_vec = count * VEC8_PER_ROW;
+      for (uint32_t idx = tid; idx < total_vec; idx += n_threads) {
+        uint32_t t = idx / VEC8_PER_ROW;
+        uint32_t v_off = idx % VEC8_PER_ROW;
+        uint32_t tok = tok_ids[t];
+        const size_t row_off = static_cast<size_t>(tok) * HD;
+        reinterpret_cast<uint4 *>(&k_sh[t][0])[v_off] =
+            reinterpret_cast<const uint4 *>(k_base + row_off)[v_off];
+        reinterpret_cast<uint4 *>(&v_sh[t][0])[v_off] =
+            reinterpret_cast<const uint4 *>(v_base + row_off)[v_off];
+      }
+    } else if constexpr (LAYOUT == QSA_LAYOUT_PAGED_HND) {
+      const QT *k_base = reinterpret_cast<const QT *>(k_raw);
+      const QT *v_base = reinterpret_cast<const QT *>(v_raw);
+      const uint32_t total_vec = count * VEC8_PER_ROW;
+      for (uint32_t idx = tid; idx < total_vec; idx += n_threads) {
+        uint32_t t = idx / VEC8_PER_ROW;
+        uint32_t v_off = idx % VEC8_PER_ROW;
+        uint32_t pb = phys_blk_sh[t];
+        uint32_t bo = blk_off_sh[t];
+        const size_t row_off =
+            ((static_cast<size_t>(pb) * kv_heads + kv_head) * block_size + bo) *
+            HD;
+        reinterpret_cast<uint4 *>(&k_sh[t][0])[v_off] =
+            reinterpret_cast<const uint4 *>(k_base + row_off)[v_off];
+        reinterpret_cast<uint4 *>(&v_sh[t][0])[v_off] =
+            reinterpret_cast<const uint4 *>(v_base + row_off)[v_off];
+      }
+    } else if constexpr (LAYOUT == QSA_LAYOUT_PAGED_STD) {
+      const QT *k_base = reinterpret_cast<const QT *>(k_raw);
+      const QT *v_base = reinterpret_cast<const QT *>(v_raw);
+      // K: [num_blocks, kv_heads, HD/x_vec, block_size, x_vec]
+      if (x_vec == 8u) {
+        const uint32_t total_vec = count * VEC8_PER_ROW;
+        for (uint32_t idx = tid; idx < total_vec; idx += n_threads) {
+          uint32_t t = idx / VEC8_PER_ROW;
+          uint32_t c = idx % VEC8_PER_ROW;
+          uint32_t pb = phys_blk_sh[t];
+          uint32_t bo = blk_off_sh[t];
+          const size_t k_off =
+              (((static_cast<size_t>(pb) * kv_heads + kv_head) * VEC8_PER_ROW +
+                c) *
+                   block_size +
+               bo) *
+              8u;
+          reinterpret_cast<uint4 *>(&k_sh[t][0])[c] =
+              *reinterpret_cast<const uint4 *>(k_base + k_off);
+        }
+      } else {
+        const uint32_t chunks = static_cast<uint32_t>(HD) / x_vec;
+        const uint32_t total_elems = count * HD;
+        for (uint32_t idx = tid; idx < total_elems; idx += n_threads) {
+          uint32_t t = idx / HD;
+          uint32_t d = idx % HD;
+          uint32_t c = d / x_vec;
+          uint32_t r = d % x_vec;
+          uint32_t pb = phys_blk_sh[t];
+          uint32_t bo = blk_off_sh[t];
+          const size_t k_off =
+              (((static_cast<size_t>(pb) * kv_heads + kv_head) * chunks + c) *
+                   block_size +
+               bo) *
+                  x_vec +
+              r;
+          k_sh[t][d] = k_base[k_off];
+        }
+      }
+      // V: [num_blocks, kv_heads, HD, block_size]
+      // When count == 16 and 4 aligned groups of 4 sit inside blocks (block_size % 4 == 0),
+      // load 4 contiguous elements (64-bit uint2) per group in 1 LDG instruction!
+      const bool v_vec4_ok = (count == QSA_TILE_TOKS) && (ratio == 4u) &&
+                             ((block_size & 3u) == 0u) &&
+                             ((blk_off_sh[0] & 3u) == 0u) &&
+                             ((blk_off_sh[4] & 3u) == 0u) &&
+                             ((blk_off_sh[8] & 3u) == 0u) &&
+                             ((blk_off_sh[12] & 3u) == 0u) &&
+                             (phys_blk_sh[0] == phys_blk_sh[3]) &&
+                             (phys_blk_sh[4] == phys_blk_sh[7]) &&
+                             (phys_blk_sh[8] == phys_blk_sh[11]) &&
+                             (phys_blk_sh[12] == phys_blk_sh[15]);
+      if (v_vec4_ok) {
+        const uint32_t total_g = 4u * HD;
+        for (uint32_t idx = tid; idx < total_g; idx += n_threads) {
+          uint32_t g = idx & 3u;
+          uint32_t d = idx >> 2;
+          uint32_t t0 = g << 2;
+          uint32_t pb = phys_blk_sh[t0];
+          uint32_t bo = blk_off_sh[t0];
+          const size_t v_off =
+              ((static_cast<size_t>(pb) * kv_heads + kv_head) * HD + d) *
+                  block_size +
+              bo;
+          uint2 raw4 = *reinterpret_cast<const uint2 *>(v_base + v_off);
+          const QT *vals = reinterpret_cast<const QT *>(&raw4);
+          v_sh[t0 + 0u][d] = vals[0];
+          v_sh[t0 + 1u][d] = vals[1];
+          v_sh[t0 + 2u][d] = vals[2];
+          v_sh[t0 + 3u][d] = vals[3];
+        }
+      } else {
+        const uint32_t total_elems = count * HD;
+        for (uint32_t idx = tid; idx < total_elems; idx += n_threads) {
+          uint32_t t = idx % count;
+          uint32_t d = idx / count;
+          uint32_t pb = phys_blk_sh[t];
+          uint32_t bo = blk_off_sh[t];
+          const size_t v_off =
+              ((static_cast<size_t>(pb) * kv_heads + kv_head) * HD + d) *
+                  block_size +
+              bo;
+          v_sh[t][d] = v_base[v_off];
+        }
+      }
+    } else if constexpr (LAYOUT == QSA_LAYOUT_PAGED_STD_FP8) {
+      const uint8_t *k_base = reinterpret_cast<const uint8_t *>(k_raw);
+      const uint8_t *v_base = reinterpret_cast<const uint8_t *>(v_raw);
+      // K: [num_blocks, kv_heads, HD/x_vec, block_size, x_vec] (u8 F8E4M3)
+      if (x_vec == 16u) {
+        const uint32_t total_chunks = count * VEC16_PER_ROW;
+        for (uint32_t idx = tid; idx < total_chunks; idx += n_threads) {
+          uint32_t t = idx / VEC16_PER_ROW;
+          uint32_t c = idx % VEC16_PER_ROW;
+          uint32_t pb = phys_blk_sh[t];
+          uint32_t bo = blk_off_sh[t];
+          const size_t k_off =
+              (((static_cast<size_t>(pb) * kv_heads + kv_head) * VEC16_PER_ROW +
+                c) *
+                   block_size +
+               bo) *
+              16u;
+          uint4 raw16 = *reinterpret_cast<const uint4 *>(k_base + k_off);
+          const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&raw16);
+          __half *dst = &k_sh[t][c * 16u];
+#pragma unroll
+          for (int i = 0; i < 16; ++i) {
+            dst[i] = qsa_fp8_e4m3_to_half(bytes[i]);
+          }
+        }
+      } else {
+        const uint32_t chunks = static_cast<uint32_t>(HD) / x_vec;
+        const uint32_t total_elems = count * HD;
+        for (uint32_t idx = tid; idx < total_elems; idx += n_threads) {
+          uint32_t t = idx / HD;
+          uint32_t d = idx % HD;
+          uint32_t c = d / x_vec;
+          uint32_t r = d % x_vec;
+          uint32_t pb = phys_blk_sh[t];
+          uint32_t bo = blk_off_sh[t];
+          const size_t k_off =
+              (((static_cast<size_t>(pb) * kv_heads + kv_head) * chunks + c) *
+                   block_size +
+               bo) *
+                  x_vec +
+              r;
+          k_sh[t][d] = qsa_fp8_e4m3_to_half(k_base[k_off]);
+        }
+      }
+      // V: [num_blocks, kv_heads, HD, block_size] (u8 F8E4M3)
+      // When count == 16 and 4 aligned groups of 4 sit inside blocks (block_size % 4 == 0),
+      // load 4 contiguous FP8 bytes as a single 32-bit uint32_t (4x fewer LDG ops!).
+      const bool v_vec4_ok = (count == QSA_TILE_TOKS) && (ratio == 4u) &&
+                             ((block_size & 3u) == 0u) &&
+                             ((blk_off_sh[0] & 3u) == 0u) &&
+                             ((blk_off_sh[4] & 3u) == 0u) &&
+                             ((blk_off_sh[8] & 3u) == 0u) &&
+                             ((blk_off_sh[12] & 3u) == 0u) &&
+                             (phys_blk_sh[0] == phys_blk_sh[3]) &&
+                             (phys_blk_sh[4] == phys_blk_sh[7]) &&
+                             (phys_blk_sh[8] == phys_blk_sh[11]) &&
+                             (phys_blk_sh[12] == phys_blk_sh[15]);
+      if (v_vec4_ok) {
+        const uint32_t total_g = 4u * HD;
+        for (uint32_t idx = tid; idx < total_g; idx += n_threads) {
+          uint32_t g = idx & 3u;
+          uint32_t d = idx >> 2;
+          uint32_t t0 = g << 2;
+          uint32_t pb = phys_blk_sh[t0];
+          uint32_t bo = blk_off_sh[t0];
+          const size_t v_off =
+              ((static_cast<size_t>(pb) * kv_heads + kv_head) * HD + d) *
+                  block_size +
+              bo;
+          uint32_t raw4 = *reinterpret_cast<const uint32_t *>(v_base + v_off);
+          v_sh[t0 + 0u][d] = qsa_fp8_e4m3_to_half(static_cast<uint8_t>(raw4 & 0xFFu));
+          v_sh[t0 + 1u][d] = qsa_fp8_e4m3_to_half(static_cast<uint8_t>((raw4 >> 8) & 0xFFu));
+          v_sh[t0 + 2u][d] = qsa_fp8_e4m3_to_half(static_cast<uint8_t>((raw4 >> 16) & 0xFFu));
+          v_sh[t0 + 3u][d] = qsa_fp8_e4m3_to_half(static_cast<uint8_t>((raw4 >> 24) & 0xFFu));
+        }
+      } else {
+        const uint32_t total_elems = count * HD;
+        for (uint32_t idx = tid; idx < total_elems; idx += n_threads) {
+          uint32_t t = idx % count;
+          uint32_t d = idx / count;
+          uint32_t pb = phys_blk_sh[t];
+          uint32_t bo = blk_off_sh[t];
+          const size_t v_off =
+              ((static_cast<size_t>(pb) * kv_heads + kv_head) * HD + d) *
+                  block_size +
+              bo;
+          v_sh[t][d] = qsa_fp8_e4m3_to_half(v_base[v_off]);
+        }
+      }
+    }
+    __syncthreads();
+
+    // Score all `count` keys in this tile across all `fold` query heads in parallel.
+    float scores[QSA_TILE_TOKS];
+    float m_tile = -INFINITY;
+    const uint32_t lane_off = lane * ELEMS;
+
+    for (uint32_t t = 0u; t < count; ++t) {
+      const ST *k_ptr = &k_sh[t][lane_off];
+      float acc = 0.0f;
+#pragma unroll
+      for (uint32_t i = 0u; i < ELEMS; i += 2u) {
+        float2 kv = qsa_load_f2(k_ptr + i);
+        acc = fmaf(q_reg[i], kv.x, acc);
+        acc = fmaf(q_reg[i + 1u], kv.y, acc);
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+      }
+      scores[t] = acc;
+      m_tile = fmaxf(m_tile, acc);
+    }
+
+    // Online FlashAttention softmax update.
+    float m_new = fmaxf(m_i, m_tile);
+    float alpha = (m_i == -INFINITY) ? 0.0f : exp2f(m_i - m_new);
+#pragma unroll
+    for (uint32_t i = 0u; i < ELEMS; ++i) {
+      o_reg[i] *= alpha;
+    }
+
+    float l_tile = 0.0f;
+    for (uint32_t t = 0u; t < count; ++t) {
+      float p = exp2f(scores[t] - m_new);
+      l_tile += p;
+      const ST *v_ptr = &v_sh[t][lane_off];
+#pragma unroll
+      for (uint32_t i = 0u; i < ELEMS; i += 2u) {
+        float2 vv = qsa_load_f2(v_ptr + i);
+        o_reg[i] = fmaf(p, vv.x, o_reg[i]);
+        o_reg[i + 1u] = fmaf(p, vv.y, o_reg[i + 1u]);
+      }
+    }
+    l_i = l_i * alpha + l_tile;
+    m_i = m_new;
+    __syncthreads();
+  }
+
+  if (num_splits == 1u) {
+    const float inv_l = (l_i > 0.0f) ? (v_scale / l_i) : 0.0f;
+    QT *out_row =
+        out + (static_cast<size_t>(head) * sparse_n + q_idx) * HD + lane * ELEMS;
+#pragma unroll
+    for (uint32_t i = 0u; i < ELEMS; ++i) {
+      out_row[i] = qsa_from_f32<QT>(o_reg[i] * inv_l);
+    }
+  } else {
+    const size_t ml_idx =
+        (static_cast<size_t>(head) * sparse_n + q_idx) * num_splits + split_idx;
+    if (lane == 0u) {
+      partial_m[ml_idx] = m_i;
+      partial_l[ml_idx] = l_i;
+    }
+    float *po_row = partial_o + ml_idx * HD + lane * ELEMS;
+#pragma unroll
+    for (uint32_t i = 0u; i < ELEMS; ++i) {
+      po_row[i] = o_reg[i];
+    }
+  }
+}
+
+// Combine split-KV partial outputs `(partial_o, partial_m, partial_l)` across `num_splits`.
+// Grid: (sparse_n, heads, 1), Block: (32, 1, 1).
+template <typename QT, int HD>
+__global__ void qsa_sparse_prefill_split_reduce_kernel(
+    const float *__restrict__ partial_o,
+    const float *__restrict__ partial_m,
+    const float *__restrict__ partial_l,
+    const float *__restrict__ v_scale_ptr,
+    QT *__restrict__ out,
+    uint32_t sparse_n,
+    uint32_t fold,
+    uint32_t num_splits,
+    uint32_t v_scale_len) {
+  constexpr uint32_t ELEMS = static_cast<uint32_t>(HD) / 32u;
+  const uint32_t q_idx = blockIdx.x;
+  const uint32_t head = blockIdx.y;
+  const uint32_t lane = threadIdx.x;
+  if (q_idx >= sparse_n) {
+    return;
+  }
+
+  const size_t base_ml =
+      (static_cast<size_t>(head) * sparse_n + q_idx) * num_splits;
+
+  float m_max = -INFINITY;
+  for (uint32_t s = 0u; s < num_splits; ++s) {
+    m_max = fmaxf(m_max, partial_m[base_ml + s]);
+  }
+
+  float o_acc[ELEMS];
+#pragma unroll
+  for (uint32_t i = 0u; i < ELEMS; ++i) {
+    o_acc[i] = 0.0f;
+  }
+  float l_acc = 0.0f;
+
+  for (uint32_t s = 0u; s < num_splits; ++s) {
+    float ms = partial_m[base_ml + s];
+    float ls = partial_l[base_ml + s];
+    if (ls <= 0.0f || ms == -INFINITY) {
+      continue;
+    }
+    float w = exp2f(ms - m_max);
+    l_acc += ls * w;
+    const float *po = partial_o + (base_ml + s) * HD + lane * ELEMS;
+#pragma unroll
+    for (uint32_t i = 0u; i < ELEMS; ++i) {
+      o_acc[i] = fmaf(w, po[i], o_acc[i]);
+    }
+  }
+
+  float v_scale = 1.0f;
+  if (v_scale_len == 1u) {
+    v_scale = v_scale_ptr[0];
+  } else if (v_scale_len > 1u) {
+    v_scale = v_scale_ptr[head / fold];
+  }
+  const float inv_l = (l_acc > 0.0f) ? (v_scale / l_acc) : 0.0f;
+
+  QT *out_row =
+      out + (static_cast<size_t>(head) * sparse_n + q_idx) * HD + lane * ELEMS;
+#pragma unroll
+  for (uint32_t i = 0u; i < ELEMS; ++i) {
+    out_row[i] = qsa_from_f32<QT>(o_acc[i] * inv_l);
+  }
+}
+
+template <typename QT, int HD>
+void dispatch_qsa_sparse_prefill_hd(
+    const void *q,
+    const void *k,
+    const void *v,
+    const uint32_t *top_groups,
+    const uint32_t *block_table,
+    const float *k_scale,
+    const float *v_scale,
+    void *out,
+    float *partial_o,
+    float *partial_m,
+    float *partial_l,
+    int cache_layout,
+    uint32_t sparse_n,
+    uint32_t kv_heads,
+    uint32_t kv_stride,
+    uint32_t block_size,
+    uint32_t x_vec,
+    uint32_t blocks,
+    uint32_t ratio,
+    uint32_t pos_start,
+    uint32_t fold,
+    uint32_t num_splits,
+    uint32_t k_scale_len,
+    uint32_t v_scale_len,
+    float scale,
+    cudaStream_t stream) {
+  dim3 grid(sparse_n, kv_heads, num_splits);
+  dim3 block(32u, fold, 1u);
+
+  const QT *q_ptr = reinterpret_cast<const QT *>(q);
+  QT *out_ptr = reinterpret_cast<QT *>(out);
+
+  switch (cache_layout) {
+  case QSA_LAYOUT_EAGER:
+    qsa_sparse_prefill_kernel<QT, QT, HD, QSA_LAYOUT_EAGER>
+        <<<grid, block, 0, stream>>>(
+            q_ptr, k, v, top_groups, block_table, k_scale, v_scale, out_ptr,
+            partial_o, partial_m, partial_l, sparse_n, kv_heads, kv_stride,
+            block_size, x_vec, blocks, ratio, pos_start, fold, num_splits,
+            k_scale_len, v_scale_len, scale);
+    break;
+  case QSA_LAYOUT_PAGED_STD:
+    qsa_sparse_prefill_kernel<QT, QT, HD, QSA_LAYOUT_PAGED_STD>
+        <<<grid, block, 0, stream>>>(
+            q_ptr, k, v, top_groups, block_table, k_scale, v_scale, out_ptr,
+            partial_o, partial_m, partial_l, sparse_n, kv_heads, kv_stride,
+            block_size, x_vec, blocks, ratio, pos_start, fold, num_splits,
+            k_scale_len, v_scale_len, scale);
+    break;
+  case QSA_LAYOUT_PAGED_STD_FP8:
+    qsa_sparse_prefill_kernel<QT, __half, HD, QSA_LAYOUT_PAGED_STD_FP8>
+        <<<grid, block, 0, stream>>>(
+            q_ptr, k, v, top_groups, block_table, k_scale, v_scale, out_ptr,
+            partial_o, partial_m, partial_l, sparse_n, kv_heads, kv_stride,
+            block_size, x_vec, blocks, ratio, pos_start, fold, num_splits,
+            k_scale_len, v_scale_len, scale);
+    break;
+  case QSA_LAYOUT_PAGED_HND:
+    qsa_sparse_prefill_kernel<QT, QT, HD, QSA_LAYOUT_PAGED_HND>
+        <<<grid, block, 0, stream>>>(
+            q_ptr, k, v, top_groups, block_table, k_scale, v_scale, out_ptr,
+            partial_o, partial_m, partial_l, sparse_n, kv_heads, kv_stride,
+            block_size, x_vec, blocks, ratio, pos_start, fold, num_splits,
+            k_scale_len, v_scale_len, scale);
+    break;
+  default:
+    return;
+  }
+
+  if (num_splits > 1u) {
+    const uint32_t heads = kv_heads * fold;
+    dim3 rgrid(sparse_n, heads, 1u);
+    dim3 rblock(32u, 1u, 1u);
+    const uint32_t reduce_v_scale_len =
+        (cache_layout == QSA_LAYOUT_PAGED_STD_FP8) ? v_scale_len : 0u;
+    qsa_sparse_prefill_split_reduce_kernel<QT, HD>
+        <<<rgrid, rblock, 0, stream>>>(
+            partial_o, partial_m, partial_l, v_scale, out_ptr, sparse_n, fold,
+            num_splits, reduce_v_scale_len);
+  }
+}
+
+template <typename QT>
+void dispatch_qsa_sparse_prefill(
+    const void *q,
+    const void *k,
+    const void *v,
+    const uint32_t *top_groups,
+    const uint32_t *block_table,
+    const float *k_scale,
+    const float *v_scale,
+    void *out,
+    float *partial_o,
+    float *partial_m,
+    float *partial_l,
+    int cache_layout,
+    uint32_t head_dim,
+    uint32_t sparse_n,
+    uint32_t kv_heads,
+    uint32_t kv_stride,
+    uint32_t block_size,
+    uint32_t x_vec,
+    uint32_t blocks,
+    uint32_t ratio,
+    uint32_t pos_start,
+    uint32_t fold,
+    uint32_t num_splits,
+    uint32_t k_scale_len,
+    uint32_t v_scale_len,
+    float scale,
+    cudaStream_t stream) {
+  switch (head_dim) {
+  case 256u:
+    dispatch_qsa_sparse_prefill_hd<QT, 256>(
+        q, k, v, top_groups, block_table, k_scale, v_scale, out, partial_o,
+        partial_m, partial_l, cache_layout, sparse_n, kv_heads, kv_stride,
+        block_size, x_vec, blocks, ratio, pos_start, fold, num_splits,
+        k_scale_len, v_scale_len, scale, stream);
+    break;
+  case 128u:
+    dispatch_qsa_sparse_prefill_hd<QT, 128>(
+        q, k, v, top_groups, block_table, k_scale, v_scale, out, partial_o,
+        partial_m, partial_l, cache_layout, sparse_n, kv_heads, kv_stride,
+        block_size, x_vec, blocks, ratio, pos_start, fold, num_splits,
+        k_scale_len, v_scale_len, scale, stream);
+    break;
+  case 64u:
+    dispatch_qsa_sparse_prefill_hd<QT, 64>(
+        q, k, v, top_groups, block_table, k_scale, v_scale, out, partial_o,
+        partial_m, partial_l, cache_layout, sparse_n, kv_heads, kv_stride,
+        block_size, x_vec, blocks, ratio, pos_start, fold, num_splits,
+        k_scale_len, v_scale_len, scale, stream);
+    break;
+  default:
+    break;
+  }
+}
+
+} // namespace
+
+extern "C" {
+
+void qsa_sparse_prefill_bf16(
+    const void *q,
+    const void *k,
+    const void *v,
+    const uint32_t *top_groups,
+    const uint32_t *block_table,
+    const float *k_scale,
+    const float *v_scale,
+    void *out,
+    float *partial_o,
+    float *partial_m,
+    float *partial_l,
+    int cache_layout,
+    uint32_t head_dim,
+    uint32_t sparse_n,
+    uint32_t kv_heads,
+    uint32_t kv_stride,
+    uint32_t block_size,
+    uint32_t x_vec,
+    uint32_t blocks,
+    uint32_t ratio,
+    uint32_t pos_start,
+    uint32_t fold,
+    uint32_t num_splits,
+    uint32_t k_scale_len,
+    uint32_t v_scale_len,
+    float scale,
+    int64_t stream) {
+#ifndef NO_BF16_KERNEL
+  dispatch_qsa_sparse_prefill<__nv_bfloat16>(
+      q, k, v, top_groups, block_table, k_scale, v_scale, out, partial_o,
+      partial_m, partial_l, cache_layout, head_dim, sparse_n, kv_heads,
+      kv_stride, block_size, x_vec, blocks, ratio, pos_start, fold, num_splits,
+      k_scale_len, v_scale_len, scale, reinterpret_cast<cudaStream_t>(stream));
+#else
+  (void)q; (void)k; (void)v; (void)top_groups; (void)block_table;
+  (void)k_scale; (void)v_scale; (void)out; (void)partial_o; (void)partial_m;
+  (void)partial_l; (void)cache_layout; (void)head_dim; (void)sparse_n;
+  (void)kv_heads; (void)kv_stride; (void)block_size; (void)x_vec; (void)blocks;
+  (void)ratio; (void)pos_start; (void)fold; (void)num_splits;
+  (void)k_scale_len; (void)v_scale_len; (void)scale; (void)stream;
+#endif
+}
+
+void qsa_sparse_prefill_f16(
+    const void *q,
+    const void *k,
+    const void *v,
+    const uint32_t *top_groups,
+    const uint32_t *block_table,
+    const float *k_scale,
+    const float *v_scale,
+    void *out,
+    float *partial_o,
+    float *partial_m,
+    float *partial_l,
+    int cache_layout,
+    uint32_t head_dim,
+    uint32_t sparse_n,
+    uint32_t kv_heads,
+    uint32_t kv_stride,
+    uint32_t block_size,
+    uint32_t x_vec,
+    uint32_t blocks,
+    uint32_t ratio,
+    uint32_t pos_start,
+    uint32_t fold,
+    uint32_t num_splits,
+    uint32_t k_scale_len,
+    uint32_t v_scale_len,
+    float scale,
+    int64_t stream) {
+  dispatch_qsa_sparse_prefill<__half>(
+      q, k, v, top_groups, block_table, k_scale, v_scale, out, partial_o,
+      partial_m, partial_l, cache_layout, head_dim, sparse_n, kv_heads,
+      kv_stride, block_size, x_vec, blocks, ratio, pos_start, fold, num_splits,
+      k_scale_len, v_scale_len, scale, reinterpret_cast<cudaStream_t>(stream));
+}
+
+} // extern "C"
