@@ -306,6 +306,7 @@ pub fn forward_pooled(
     let Some(&first_offset) = start_offsets.first() else {
         hanzo_ml::bail!("Hybrid recurrent state indices are empty.");
     };
+    pool.ensure_materialized()?;
     // A layer forward asks one thing of the offset: is this the start of a sequence, which
     // zero-pads the conv, or a continuation, which carries its state. Sequences of different
     // lengths batch freely; a new one cannot share a forward with a continuing one.

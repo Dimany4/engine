@@ -2903,8 +2903,12 @@ impl Pipeline for GGUFPipeline {
             &fail_closed_scope
         };
         let metadata = self.get_metadata();
+        let max_passes = passes.iter().copied().max().unwrap_or(1);
         let paged_attn_meta = match (&metadata.cache_engine, &paged_attn_meta) {
-            (Some(engine), Some(meta)) => Some((engine.get_kv_cache().clone(), meta)),
+            (Some(engine), Some(meta)) => {
+                engine.ensure_passes(max_passes)?;
+                Some((engine.get_kv_cache().clone(), meta))
+            }
             (Some(_), None) => {
                 // This can happen if Rust-side user code is wrong
                 hanzo_ml::bail!("Forward step expected a PagedAttention input metadata. This was not provided, please ensure that the scheduler config is correctly configured for PagedAttention.")

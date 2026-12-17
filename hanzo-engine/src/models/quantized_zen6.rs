@@ -414,9 +414,10 @@ struct Looped {
     limits: Limits,
 }
 
-/// Server default and most passes a request may ask for, from the environment. One pass (the
-/// default) holds no extra cache and never touches the loop.
-fn pass_limits() -> Result<Limits> {
+/// Server default and most passes a request may ask for, from the environment (or auto-enabled up
+/// to `MAX_LOOP_PASSES` when `has_loop_weights` is true and no explicit env / `--num-loops` cap
+/// was provided). `default` remains 1 so normal requests pay zero loop compute overhead.
+fn resolve_pass_limits(has_loop_weights: bool) -> Result<Limits> {
     let read = |name: &str, legacy: &str| -> Result<Option<usize>> {
         match crate::utils::engine_env_var(name, legacy) {
             Ok(v) => v
@@ -435,11 +436,27 @@ fn pass_limits() -> Result<Limits> {
         .unwrap_or(1);
     let max = served
         .or(read("ENGINE_ZEN7_MAX_PASSES", "HANZO_ZEN7_MAX_PASSES")?)
-        .unwrap_or(default);
+        .unwrap_or_else(|| {
+            if has_loop_weights {
+                crate::models::zen7_loop::MAX_LOOP_PASSES.max(default)
+            } else {
+                default
+            }
+        });
     if default > max {
         hanzo_ml::bail!("ENGINE_ZEN7_PASSES={default} exceeds ENGINE_ZEN7_MAX_PASSES={max}");
     }
     Ok(Limits { default, max })
+}
+
+/// Whether `cfg` declares a `zen7_loop` block whose weights file is present beside `weights`.
+fn has_loop_weights(cfg: &crate::models::zen6::Config, weights: &[std::path::PathBuf]) -> bool {
+    cfg.zen7_loop.as_ref().is_some_and(|lc| {
+        weights
+            .first()
+            .and_then(|w| w.parent())
+            .is_some_and(|dir| dir.join(&lc.weights_file).is_file())
+    })
 }
 
 /// The hybrid cache: one pool per gated delta-net layer (f32 state, conv history in `dtype`),
@@ -475,6 +492,12 @@ fn hybrid_cache(
         .iter()
         .filter(|t| **t == HybridLayerType::Recurrent)
         .count();
+    let base_recurrent = layer_types
+        .iter()
+        .take(props.block_count)
+        .filter(|t| **t == HybridLayerType::Recurrent)
+        .count();
+    let lazy_recurrent_from = (layers > props.block_count).then_some(base_recurrent);
     let mut pools = vec![gdn; recurrent];
     pools.push(ngram.pool(dtype)?);
     let cache = HybridCache::new(
@@ -483,6 +506,7 @@ fn hybrid_cache(
             max_seq_len: props.max_seq_len,
             pools,
             side_kv: index,
+            lazy_recurrent_from,
         },
         device,
     )
@@ -509,7 +533,7 @@ impl ModelWeights {
             mapper,
             attention_mechanism,
             dtype,
-            pass_limits()?,
+            resolve_pass_limits(has_loop_weights(cfg, weights))?,
         )
     }
 
@@ -532,7 +556,7 @@ impl ModelWeights {
             mapper,
             attention_mechanism,
             dtype,
-            pass_limits()?,
+            resolve_pass_limits(has_loop_weights(cfg, weights))?,
             adapter_layers,
         )
     }
@@ -741,24 +765,30 @@ impl ModelWeights {
             spec_capture: crate::speculative::HiddenPrefixCapture::default(),
             looped,
             cache_layers,
-            meta: Some(crate::paged_attention::KvLayers::indexed(
-                crate::paged_attention::ModelConfigMetadata {
-                    max_seq_len: props.max_seq_len,
-                    num_layers: cache_layers,
-                    hidden_size: text.hidden_size,
-                    num_kv_heads: props.head_count_kv,
-                    num_attn_heads: props.head_count,
-                    sliding_window: None,
-                    k_head_dim: props.head_dim,
-                    v_head_dim: props.head_dim,
-                    kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
-                },
-                &attention_layers,
-                crate::paged_attention::IndexEntries {
-                    num_layers: cache_layers,
-                    width: text.indexer_head_dim,
-                },
-            )),
+            meta: Some({
+                let kv = crate::paged_attention::KvLayers::indexed(
+                    crate::paged_attention::ModelConfigMetadata {
+                        max_seq_len: props.max_seq_len,
+                        num_layers: cache_layers,
+                        hidden_size: text.hidden_size,
+                        num_kv_heads: props.head_count_kv,
+                        num_attn_heads: props.head_count,
+                        sliding_window: None,
+                        k_head_dim: props.head_dim,
+                        v_head_dim: props.head_dim,
+                        kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
+                    },
+                    &attention_layers,
+                    crate::paged_attention::IndexEntries {
+                        num_layers: cache_layers,
+                        width: text.indexer_head_dim,
+                    },
+                );
+                match unroll {
+                    Some(u) => kv.with_loop_span(props.block_count, u.width()),
+                    None => kv,
+                }
+            }),
             gguf_props: None,
             switch_adapters: None,
             compressed_deltas: None,
@@ -1344,7 +1374,16 @@ impl ModelWeights {
     /// loop sidecar is loaded and its per-pass KV/QSA/GDN banks are wired, or `Err` when multi-pass
     /// was requested without a valid sidecar.
     pub fn attach_loop_from_dir(&mut self, dir: &std::path::Path) -> Result<bool> {
-        let limits = pass_limits()?;
+        let has_sidecar = self
+            .gguf_loop_shape()
+            .ok()
+            .and_then(|shape| {
+                crate::models::zen7_loop::discover_in_dir(dir, &shape)
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|lc| dir.join(&lc.weights_file).is_file());
+        let limits = resolve_pass_limits(has_sidecar)?;
         self.attach_loop_from_dir_with_limits(dir, limits)
     }
 
@@ -1474,24 +1513,27 @@ impl ModelWeights {
         )?;
         self.cache_layers = cache_layers;
         if let Some(qsa) = self.qsa {
-            self.meta = Some(crate::paged_attention::KvLayers::indexed(
-                crate::paged_attention::ModelConfigMetadata {
-                    max_seq_len: props.max_seq_len,
-                    num_layers: cache_layers,
-                    hidden_size: props.embedding_length,
-                    num_kv_heads: props.head_count_kv,
-                    num_attn_heads: props.head_count,
-                    sliding_window: None,
-                    k_head_dim: props.head_dim,
-                    v_head_dim: props.head_dim,
-                    kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
-                },
-                &attention_layers,
-                crate::paged_attention::IndexEntries {
-                    num_layers: cache_layers,
-                    width: qsa.dim(),
-                },
-            ));
+            self.meta = Some(
+                crate::paged_attention::KvLayers::indexed(
+                    crate::paged_attention::ModelConfigMetadata {
+                        max_seq_len: props.max_seq_len,
+                        num_layers: cache_layers,
+                        hidden_size: props.embedding_length,
+                        num_kv_heads: props.head_count_kv,
+                        num_attn_heads: props.head_count,
+                        sliding_window: None,
+                        k_head_dim: props.head_dim,
+                        v_head_dim: props.head_dim,
+                        kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
+                    },
+                    &attention_layers,
+                    crate::paged_attention::IndexEntries {
+                        num_layers: cache_layers,
+                        width: qsa.dim(),
+                    },
+                )
+                .with_loop_span(props.block_count, unroll.width()),
+            );
         }
         tracing::info!(
             "zen7 loop (gguf): {} passes held of {}, span {}..{}, weights {} sha256 {}",
@@ -3425,6 +3467,164 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Safetensors checkpoint carrying `zen7_loop` + `zen7_loop_weights.safetensors` auto-loads
+    /// with default=1 and max=MAX_LOOP_PASSES (9) without requiring env vars, keeps T=1 bit-exact
+    /// with stock, executes T=2/3/5/9 with finite outputs, and rejects T=10.
+    #[test]
+    fn loop_autoloads_up_to_9x_without_env_vars() -> Result<()> {
+        assert_eq!(
+            resolve_pass_limits(false)?,
+            Limits { default: 1, max: 1 }
+        );
+        assert_eq!(
+            resolve_pass_limits(true)?,
+            Limits {
+                default: 1,
+                max: crate::models::zen7_loop::MAX_LOOP_PASSES,
+            }
+        );
+
+        let stock = tiny_last_logits(&LOOP_TOKS, &[7], DType::F32)?;
+        let dev = Device::Cpu;
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let files = tiny_checkpoint(dir.path())?;
+        let mut cfg = tiny_config();
+        let mut lc = loop_fixture::cfg(3, (2, 4), &[3]);
+        lc.pass_bias_shape = vec![2, 2, 8];
+        let shape = LoopShape {
+            streams: 4,
+            hidden: 256,
+            layers: 4,
+            experts: 8,
+        };
+        std::fs::write(
+            dir.path().join(&lc.weights_file),
+            loop_fixture::file(&lc, &shape, false),
+        )
+        .map_err(hanzo_ml::Error::msg)?;
+        cfg.zen7_loop = Some(lc);
+
+        let load_auto = || -> Result<ModelWeights> {
+            let (vb, _) = Recorder::over(&files, DType::F32, &dev)?;
+            let model = ModelWeights::new(
+                &cfg,
+                vb,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                AttentionImplementation::Eager,
+                DType::F32,
+            )?;
+            {
+                let mut cache = model.cache.hybrid();
+                let slot = cache.allocate_seq().expect("a free recurrent slot") as u32;
+                cache.set_state_indices(Some(Tensor::new(&[slot], &dev)?));
+                cache.set_state_indices_host(Some(vec![slot]));
+            }
+            Ok(model)
+        };
+
+        let m = load_auto()?;
+        assert_eq!(
+            crate::pipeline::NormalModel::recurrence(&m),
+            Some(Limits {
+                default: 1,
+                max: crate::models::zen7_loop::MAX_LOOP_PASSES,
+            })
+        );
+        // Zero memory bloat at startup and after passes=1: higher-pass GDN pools remain
+        // unmaterialized (0 bytes) and snapshots hold identical bytes to a 1-pass stock model.
+        let stock_model = {
+            let mut stock_cfg = tiny_config();
+            stock_cfg.zen7_loop = None;
+            let (vb, _) = Recorder::over(&files, DType::F32, &dev)?;
+            let model = ModelWeights::new(
+                &stock_cfg,
+                vb,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                AttentionImplementation::Eager,
+                DType::F32,
+            )?;
+            let slot = model.cache.hybrid().allocate_seq().expect("slot") as u32;
+            model
+                .cache
+                .hybrid()
+                .set_state_indices(Some(Tensor::new(&[slot], &dev)?));
+            model.cache.hybrid().set_state_indices_host(Some(vec![slot]));
+            model
+        };
+        let stock_bytes = stock_model.cache.hybrid().allocated_recurrent_bytes();
+        assert_eq!(
+            m.cache.hybrid().allocated_recurrent_bytes(),
+            stock_bytes,
+            "9x-capable model must allocate identical startup recurrent bytes as stock 1x"
+        );
+        let _ = passes_logits(&m, &LOOP_TOKS, &[7], &[1])?;
+        assert_eq!(
+            m.cache.hybrid().allocated_recurrent_bytes(),
+            stock_bytes,
+            "passes=1 forward must not materialize higher-pass recurrent pools"
+        );
+        let snaps_1x: usize = m
+            .cache
+            .hybrid()
+            .snapshot_recurrent_state(0)?
+            .iter()
+            .map(|s| s.bytes())
+            .sum();
+        let _ = passes_logits(&stock_model, &LOOP_TOKS, &[7], &[])?;
+        let stock_snaps: usize = stock_model
+            .cache
+            .hybrid()
+            .snapshot_recurrent_state(0)?
+            .iter()
+            .map(|s| s.bytes())
+            .sum();
+        assert_eq!(
+            snaps_1x, stock_snaps,
+            "passes=1 prefix snapshot must not copy untouched higher-pass recurrent pools"
+        );
+
+        let m3 = load_auto()?;
+        let _ = passes_logits(&m3, &LOOP_TOKS, &[7], &[3])?;
+        let bytes_3x = m3.cache.hybrid().allocated_recurrent_bytes();
+        let m9 = load_auto()?;
+        let _ = passes_logits(&m9, &LOOP_TOKS, &[7], &[9])?;
+        let bytes_9x = m9.cache.hybrid().allocated_recurrent_bytes();
+        assert!(
+            bytes_3x > stock_bytes && bytes_3x < bytes_9x,
+            "passes=3 should materialize only passes 1..2 ({stock_bytes} < {bytes_3x} < {bytes_9x})"
+        );
+        drop(m);
+        let m = load_auto()?;
+        assert_eq!(
+            crate::pipeline::NormalModel::recurrence_trained_passes(&m),
+            Some(3)
+        );
+        // Default / T=1 is bit-exact with stock.
+        assert_eq!(passes_logits(&m, &LOOP_TOKS, &[7], &[1])?, stock);
+
+        // T=2, 3, 5, 9 all produce finite logits and diverge from T=1.
+        for t in [2usize, 3, 5, 9] {
+            let mt = load_auto()?;
+            let got = passes_logits(&mt, &LOOP_TOKS, &[7], &[t])?;
+            assert!(got.iter().all(|v| v.is_finite()), "auto T={t} non-finite");
+            assert!(worst(&got, &stock) > 1e-4, "auto T={t} == T=1");
+        }
+        // T=10 is refused.
+        let m10 = load_auto()?;
+        let err = passes_logits(&m10, &LOOP_TOKS, &[7], &[10])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("holds cache for 9"), "{err}");
+        Ok(())
+    }
+
     /// GGUF door: sibling `config.json["zen7_loop"]` + `zen7_loop_weights.safetensors` auto-attach,
     /// expanded paged metadata, `passes` forwarding (`1` bit-exact, `2`/`3` chunked parity, `4`
     /// refused), and rejection of non-finite sidecars.
@@ -4359,6 +4559,7 @@ pub(crate) mod tests {
                 max_seq_len: props.max_seq_len,
                 pools,
                 side_kv: 0,
+                lazy_recurrent_from: None,
             },
             &dev,
         )

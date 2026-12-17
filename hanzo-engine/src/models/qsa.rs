@@ -542,6 +542,84 @@ fn scores(q: &Tensor, kc: &Tensor) -> Result<Tensor> {
     s.t()?.contiguous()? / (dim as f64).sqrt()
 }
 
+/// GPU-only top-`cfg.blocks` group IDs `[sparse_n, cfg.blocks]` (u32, ascending, padded with
+/// `u32::MAX`) for consecutive query positions `pos_start..pos_start + sparse_n`, with ZERO
+/// GPU->CPU synchronization. Returns `Ok(None)` if the GPU top-k kernel is unavailable.
+#[cfg(feature = "metal")]
+fn select_top_groups_gpu(
+    iq: &Tensor,
+    kc: &Tensor,
+    pos_start: usize,
+    sparse_n: usize,
+    cfg: &Config,
+) -> Result<Option<Tensor>> {
+    if iq.device().is_cpu() || sparse_n == 0 {
+        return Ok(None);
+    }
+    let groups = kc.dim(0)?;
+    let visible = |p: usize| cfg.visible(p).min(groups);
+    let max_span = visible(pos_start + sparse_n - 1).max(1);
+    let per = (SCORE_BYTES / (4 * (2 * cfg.heads + 1) * max_span)).max(1);
+    let iq = iq.contiguous()?;
+    let mut chunks = Vec::with_capacity(sparse_n.div_ceil(per));
+    let mut offset = 0usize;
+    while offset < sparse_n {
+        let len = (sparse_n - offset).min(per);
+        let cols = visible(pos_start + offset + len - 1);
+        let s_gpu = scores(&iq.narrow(0, offset, len)?, &kc.narrow(0, 0, cols)?)?;
+        let mut meta = Vec::with_capacity(len * 3);
+        for r in 0..len {
+            meta.push(visible(pos_start + offset + r) as u32);
+            meta.push(0u32);
+            meta.push(0u32);
+        }
+        let meta_t = Tensor::from_vec(meta, (len * 3,), iq.device())?;
+        let Some(top_ids) = hanzo_ml::dflash2_qsa::try_qsa_topk_expand(
+            &s_gpu, &meta_t, cfg.blocks, 1, cfg.blocks,
+        )?
+        else {
+            return Ok(None);
+        };
+        chunks.push(top_ids);
+        offset += len;
+    }
+    if chunks.len() == 1 {
+        Ok(Some(chunks.pop().unwrap()))
+    } else {
+        Ok(Some(Tensor::cat(&chunks, 0)?))
+    }
+}
+
+/// Fused zero-sync Metal QSA sparse prefill over `[dense_n..n)` (or `[0..n)` when `a >= cfg.width()`).
+#[cfg(feature = "metal")]
+fn try_sparse_prefill_metal(
+    q_sparse: &Tensor,
+    iq_sparse: &Tensor,
+    kc: &Tensor,
+    main: &Pair<'_>,
+    pos_start: usize,
+    cfg: &Config,
+) -> Result<Option<Tensor>> {
+    let Pair::Eager(k_cache, v_cache) = main else {
+        return Ok(None);
+    };
+    let sparse_n = q_sparse.dim(1)?;
+    if sparse_n == 0 || !q_sparse.device().is_metal() {
+        return Ok(None);
+    }
+    let Some(top_groups) = select_top_groups_gpu(iq_sparse, kc, pos_start, sparse_n, cfg)? else {
+        return Ok(None);
+    };
+    crate::metal::qsa::try_qsa_sparse_prefill_eager_metal(
+        q_sparse,
+        k_cache,
+        v_cache,
+        &top_groups,
+        cfg.ratio,
+        pos_start,
+    )
+}
+
 /// Tokens each query attends, ascending: the tokens of its best `blocks` visible groups, then its
 /// open tail group.
 ///
@@ -1156,6 +1234,57 @@ fn sparse(q: &Tensor, sel: &[Vec<u32>], main: &Pair, kv_heads: usize) -> Result<
             i = j;
             continue;
         }
+        // Metal fused STEEL FlashAttention for multi-row sparse chunks: avoids F32 Q/K/V casts,
+        // DRAM-materialized score/probability matrices, and 12-op `softmax_pv` dispatches.
+        // Only engage for chunks with enough rows (`rows >= 16`) to fill a STEEL BQ=32 tile;
+        // tiny chunks (`rows < 16`) stay faster on `softmax_pv` (or `sdpa_vector` for `rows == 1`).
+        #[cfg(feature = "metal")]
+        if q.device().is_metal()
+            && rows >= 16
+            && rows <= width
+            && matches!(q.dtype(), DType::BF16 | DType::F16)
+            && matches!(head_dim, 32 | 64 | 72 | 80 | 96 | 128 | 256)
+        {
+            let mask = match q.dtype() {
+                DType::BF16 => {
+                    let mut m = vec![half::bf16::NEG_INFINITY; rows * width];
+                    for (row, s) in m.chunks_exact_mut(width).zip(&sel[i..j]) {
+                        let mut c = 0;
+                        for &t in s {
+                            while tokens[c] != t {
+                                c += 1;
+                            }
+                            row[c] = half::bf16::ZERO;
+                        }
+                    }
+                    Tensor::from_vec(m, (1, 1, rows, width), q.device())?
+                }
+                DType::F16 => {
+                    let mut m = vec![half::f16::NEG_INFINITY; rows * width];
+                    for (row, s) in m.chunks_exact_mut(width).zip(&sel[i..j]) {
+                        let mut c = 0;
+                        for &t in s {
+                            while tokens[c] != t {
+                                c += 1;
+                            }
+                            row[c] = half::f16::ZERO;
+                        }
+                    }
+                    Tensor::from_vec(m, (1, 1, rows, width), q.device())?
+                }
+                _ => unreachable!(),
+            }
+            .broadcast_as((1, heads, rows, width))?;
+            let q_chunk = q.narrow(1, i, rows)?.unsqueeze(0)?.contiguous()?;
+            let k1 = k.unsqueeze(0)?.contiguous()?;
+            let v1 = v.unsqueeze(0)?.contiguous()?;
+            let scale = 1.0f32 / (head_dim as f32).sqrt();
+            let y = hanzo_nn::ops::sdpa(&q_chunk, &k1, &v1, Some(&mask), false, scale, 1.0)?
+                .squeeze(0)?;
+            out.push(y);
+            i = j;
+            continue;
+        }
         let mut mask = vec![0u8; rows * width];
         for (row, s) in mask.chunks_exact_mut(width).zip(&sel[i..j]) {
             let mut c = 0;
@@ -1600,9 +1729,91 @@ pub(crate) fn forward_with_deltas(
         let y = match gpu_decoded {
             Some(y) => y,
             None => {
-                let pos: Vec<usize> = (a..a + n).collect();
-                let sel = select(&iq.get(b)?.narrow(0, 0, n)?, &kc, &pos, &cfg)?;
-                sparse(&q_seq, &sel, &main, kv_heads)?
+                // Queries at positions `p < cfg.width()` see at most `cfg.blocks` groups, so
+                // their QSA selection is 100% standard causal dense attention (`0..=p`). On Metal,
+                // split that dense prefix off into fused STEEL causal `sdpa` instead of running
+                // CPU `select()` + CPU union/mask construction over the first ~2051 tokens.
+                let mut dense_prefix_out: Option<(usize, Tensor)> = None;
+                #[cfg(feature = "metal")]
+                if n > 1
+                    && a < cfg.width()
+                    && q.device().is_metal()
+                    && matches!(q.dtype(), DType::BF16 | DType::F16)
+                    && matches!(head_dim, 32 | 64 | 72 | 80 | 96 | 128 | 256)
+                {
+                    let dense_n = (cfg.width() - a).min(n);
+                    let kv_len = a + dense_n;
+                    let dense_kv = match &main {
+                        Pair::Eager(k_cache, v_cache) => Some((
+                            k_cache.narrow(2, 0, kv_len)?.contiguous()?,
+                            v_cache.narrow(2, 0, kv_len)?.contiguous()?,
+                        )),
+                        Pair::Paged { .. } => {
+                            let toks: Vec<u32> = (0..kv_len as u32).collect();
+                            let at = main.at(&toks)?;
+                            Some((
+                                main.keys(&at)?.unsqueeze(0)?.contiguous()?,
+                                main.values(&at)?.unsqueeze(0)?.contiguous()?,
+                            ))
+                        }
+                    };
+                    if let Some((k_dense, v_dense)) = dense_kv {
+                        let q_dense = q_seq.narrow(1, 0, dense_n)?.unsqueeze(0)?.contiguous()?;
+                        let scale = 1.0f32 / (head_dim as f32).sqrt();
+                        let y_dense = hanzo_nn::ops::sdpa(
+                            &q_dense, &k_dense, &v_dense, None, true, scale, 1.0,
+                        )?
+                        .squeeze(0)?;
+                        dense_prefix_out = Some((dense_n, y_dense));
+                    }
+                }
+                match dense_prefix_out {
+                    Some((dense_n, y_dense)) if dense_n == n => y_dense,
+                    Some((dense_n, y_dense)) => {
+                        let sparse_n = n - dense_n;
+                        let q_sparse = q_seq.narrow(1, dense_n, sparse_n)?;
+                        let iq_sparse = iq.get(b)?.narrow(0, dense_n, sparse_n)?;
+                        #[cfg(feature = "metal")]
+                        let metal_sparse = try_sparse_prefill_metal(
+                            &q_sparse,
+                            &iq_sparse,
+                            &kc,
+                            &main,
+                            a + dense_n,
+                            &cfg,
+                        )?;
+                        #[cfg(not(feature = "metal"))]
+                        let metal_sparse: Option<Tensor> = None;
+                        let y_sparse = match metal_sparse {
+                            Some(y) => y,
+                            None => {
+                                let pos: Vec<usize> = (a + dense_n..a + n).collect();
+                                let sel = select(&iq_sparse, &kc, &pos, &cfg)?;
+                                sparse(&q_sparse, &sel, &main, kv_heads)?
+                            }
+                        };
+                        Tensor::cat(&[&y_dense, &y_sparse], 1)?
+                    }
+                    None => {
+                        let iq_seq = iq.get(b)?.narrow(0, 0, n)?;
+                        #[cfg(feature = "metal")]
+                        let metal_sparse = if n > 1 {
+                            try_sparse_prefill_metal(&q_seq, &iq_seq, &kc, &main, a, &cfg)?
+                        } else {
+                            None
+                        };
+                        #[cfg(not(feature = "metal"))]
+                        let metal_sparse: Option<Tensor> = None;
+                        match metal_sparse {
+                            Some(y) => y,
+                            None => {
+                                let pos: Vec<usize> = (a..a + n).collect();
+                                let sel = select(&iq_seq, &kc, &pos, &cfg)?;
+                                sparse(&q_seq, &sel, &main, kv_heads)?
+                            }
+                        }
+                    }
+                }
             }
         };
         let y = Tensor::cat(
@@ -3119,6 +3330,248 @@ mod tests {
             fast_us * 10.0 / 1000.0,
             legacy_us / fast_us
         );
+        Ok(())
+    }
+
+    /// Zen7 Metal long-context prefill parity & speed: compares legacy `select` + F32 `softmax_pv`
+    /// against dense-prefix Metal STEEL causal `sdpa` + fused masked Metal STEEL `sdpa` in `sparse`.
+    #[cfg(feature = "metal")]
+    #[test]
+    fn qsa_metal_prefill_zen7_parity_and_speed() -> Result<()> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let cfg = Config {
+            heads: 4,
+            dim: 128,
+            ratio: 4,
+            blocks: 512,
+        };
+        let heads = 16usize;
+        let kv_heads = 2usize;
+        let head_dim = 256usize;
+        let fold = heads / kv_heads;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        // Legacy F32 softmax_pv sparse helper (pre-optimization baseline).
+        let legacy_sparse = |q: &Tensor, sel: &[Vec<u32>], main: &Pair| -> Result<Tensor> {
+            let (h, n, hd) = q.dims3()?;
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < n {
+                let (mut tokens, mut kept, mut j) = (sel[i].clone(), sel[i].len(), i + 1);
+                while j < n {
+                    let merged = union(&tokens, &sel[j]);
+                    let rows = j + 1 - i;
+                    let area = rows * merged.len();
+                    if merged.len() > UNION || area > LOGITS || area > 2 * (kept + sel[j].len()) {
+                        break;
+                    }
+                    (tokens, kept, j) = (merged, kept + sel[j].len(), j + 1);
+                }
+                let rows = j - i;
+                let width = tokens.len();
+                let at = main.at(&tokens)?;
+                let (k, v) = (main.keys(&at)?, main.values(&at)?);
+                let mut mask = vec![0u8; rows * width];
+                for (row, s) in mask.chunks_exact_mut(width).zip(&sel[i..j]) {
+                    let mut c = 0;
+                    for &t in s {
+                        while tokens[c] != t {
+                            c += 1;
+                        }
+                        row[c] = 1;
+                    }
+                }
+                let mask = Tensor::from_vec(mask, (1, rows, width), q.device())?
+                    .to_dtype(DType::F32)?
+                    .affine(1e30, -1e30)?
+                    .repeat((fold, 1, 1))?
+                    .reshape((fold * rows, width))?;
+                let qg = q
+                    .narrow(1, i, rows)?
+                    .contiguous()?
+                    .reshape((kv_heads, fold * rows, hd))?;
+                let y = softmax_pv(&qg, &k, &v, &mask)?;
+                out.push(y.reshape((h, rows, hd))?);
+                i = j;
+            }
+            Tensor::cat(&out, 1)
+        };
+
+        // 1. Parity test at seq=2641 (a=0) and chunked continuation (a=500, n=1800 crossing 2051).
+        for (a, n) in [(0usize, 2641usize), (500usize, 1800usize)] {
+            let total = a + n;
+            let groups = total / cfg.ratio;
+            let mut rng = StdRng::seed_from_u64(0x515A_0001 + a as u64);
+            let iq = Tensor::from_vec(grid(&mut rng, n * cfg.heads * cfg.dim, 8), (n, cfg.heads, cfg.dim), &dev)?
+                .to_dtype(DType::BF16)?;
+            let kc = Tensor::from_vec(grid(&mut rng, groups * cfg.dim, 8), (groups, cfg.dim), &dev)?
+                .to_dtype(DType::BF16)?;
+            let q_seq = Tensor::from_vec(grid(&mut rng, heads * n * head_dim, 8), (heads, n, head_dim), &dev)?
+                .to_dtype(DType::BF16)?;
+            let k_full = Tensor::from_vec(grid(&mut rng, kv_heads * total * head_dim, 4), (1, kv_heads, total, head_dim), &dev)?
+                .to_dtype(DType::BF16)?;
+            let v_full = Tensor::from_vec(grid(&mut rng, kv_heads * total * head_dim, 4), (1, kv_heads, total, head_dim), &dev)?
+                .to_dtype(DType::BF16)?;
+            let main = Pair::Eager(k_full.clone(), v_full.clone());
+
+            let run_legacy = || -> Result<Tensor> {
+                let pos: Vec<usize> = (a..a + n).collect();
+                let sel = select(&iq, &kc, &pos, &cfg)?;
+                legacy_sparse(&q_seq, &sel, &main)
+            };
+            let run_fast = || -> Result<Tensor> {
+                let dense_n = (cfg.width() - a).min(n);
+                let kv_len = a + dense_n;
+                let k_dense = k_full.narrow(2, 0, kv_len)?.contiguous()?;
+                let v_dense = v_full.narrow(2, 0, kv_len)?.contiguous()?;
+                let q_dense = q_seq.narrow(1, 0, dense_n)?.unsqueeze(0)?.contiguous()?;
+                let y_dense = hanzo_nn::ops::sdpa(&q_dense, &k_dense, &v_dense, None, true, scale, 1.0)?
+                    .squeeze(0)?;
+                let sparse_n = n - dense_n;
+                let y_sparse = try_sparse_prefill_metal(
+                    &q_seq.narrow(1, dense_n, sparse_n)?,
+                    &iq.narrow(0, dense_n, sparse_n)?,
+                    &kc,
+                    &main,
+                    a + dense_n,
+                    &cfg,
+                )?
+                .expect("Metal fused QSA sparse prefill must dispatch");
+                Tensor::cat(&[&y_dense, &y_sparse], 1)
+            };
+
+            let y_ref = run_legacy()?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let y_fast = run_fast()?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let max_diff = y_ref
+                .iter()
+                .zip(&y_fast)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 2e-2,
+                "Metal QSA prefill (a={a}, n={n}) max_diff={max_diff}"
+            );
+
+            if a == 0 {
+                // Warmup + timing at 2641
+                let _ = run_legacy()?;
+                let _ = run_fast()?;
+                dev.synchronize()?;
+                let t0 = std::time::Instant::now();
+                let _ = run_legacy()?;
+                dev.synchronize()?;
+                let legacy_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+                let t1 = std::time::Instant::now();
+                let _ = run_fast()?;
+                dev.synchronize()?;
+                let fast_ms = t1.elapsed().as_secs_f64() * 1e3;
+                eprintln!(
+                    "[QSA Zen7 Metal prefill seq={n}] max_diff={max_diff:.5} | legacy={legacy_ms:.1} ms/L ({:.0} ms/10L) | fused_metal={fast_ms:.1} ms/L ({:.0} ms/10L) | speedup={:.2}x",
+                    legacy_ms * 10.0,
+                    fast_ms * 10.0,
+                    legacy_ms / fast_ms
+                );
+            }
+        }
+
+        // 2. Long-context timing breakdown at seq=10537 (a=0) with BOTH realistic correlated queries
+        //    (nearby tokens share ~80% of top-512 groups, like real code/text) and uniform random queries.
+        for (label, correlated) in [("correlated", true), ("random", false)] {
+            let n = 10537usize;
+            let groups = n / cfg.ratio;
+            let mut rng = StdRng::seed_from_u64(0x515A_10537);
+            let iq = if correlated {
+                // Smoothly varying queries across 128-token windows to model real code/text locality.
+                let base = Tensor::from_vec(
+                    grid(&mut rng, (n.div_ceil(128)) * cfg.heads * cfg.dim, 8),
+                    (n.div_ceil(128), 1, cfg.heads, cfg.dim),
+                    &dev,
+                )?;
+                let rep = base.repeat((1, 128, 1, 1))?.reshape((n.div_ceil(128) * 128, cfg.heads, cfg.dim))?.narrow(0, 0, n)?;
+                let noise = (Tensor::from_vec(grid(&mut rng, n * cfg.heads * cfg.dim, 8), (n, cfg.heads, cfg.dim), &dev)? * 0.15)?;
+                (rep + noise)?.to_dtype(DType::BF16)?
+            } else {
+                Tensor::from_vec(grid(&mut rng, n * cfg.heads * cfg.dim, 8), (n, cfg.heads, cfg.dim), &dev)?
+                    .to_dtype(DType::BF16)?
+            };
+            let kc = Tensor::from_vec(grid(&mut rng, groups * cfg.dim, 8), (groups, cfg.dim), &dev)?
+                .to_dtype(DType::BF16)?;
+            let q_seq = Tensor::from_vec(grid(&mut rng, heads * n * head_dim, 8), (heads, n, head_dim), &dev)?
+                .to_dtype(DType::BF16)?;
+            let k_full = Tensor::from_vec(grid(&mut rng, kv_heads * n * head_dim, 4), (1, kv_heads, n, head_dim), &dev)?
+                .to_dtype(DType::BF16)?;
+            let v_full = Tensor::from_vec(grid(&mut rng, kv_heads * n * head_dim, 4), (1, kv_heads, n, head_dim), &dev)?
+                .to_dtype(DType::BF16)?;
+            let main = Pair::Eager(k_full.clone(), v_full.clone());
+
+            dev.synchronize()?;
+            let t0 = std::time::Instant::now();
+            let dense_n = cfg.width().min(n);
+            let k_dense = k_full.narrow(2, 0, dense_n)?.contiguous()?;
+            let v_dense = v_full.narrow(2, 0, dense_n)?.contiguous()?;
+            let q_dense = q_seq.narrow(1, 0, dense_n)?.unsqueeze(0)?.contiguous()?;
+            let _y_dense = hanzo_nn::ops::sdpa(&q_dense, &k_dense, &v_dense, None, true, scale, 1.0)?
+                .squeeze(0)?;
+            dev.synchronize()?;
+            let dense_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            let t1 = std::time::Instant::now();
+            let sparse_n = n - dense_n;
+            let pos: Vec<usize> = (dense_n..n).collect();
+            let sel = select(&iq.narrow(0, dense_n, sparse_n)?, &kc, &pos, &cfg)?;
+            dev.synchronize()?;
+            let select_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+            let t2 = std::time::Instant::now();
+            let _y_legacy = legacy_sparse(&q_seq.narrow(1, dense_n, sparse_n)?, &sel, &main)?;
+            dev.synchronize()?;
+            let legacy_sparse_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+            let t3 = std::time::Instant::now();
+            let top_groups = select_top_groups_gpu(
+                &iq.narrow(0, dense_n, sparse_n)?,
+                &kc,
+                dense_n,
+                sparse_n,
+                &cfg,
+            )?
+            .expect("select_top_groups_gpu must dispatch");
+            dev.synchronize()?;
+            let topk_gpu_ms = t3.elapsed().as_secs_f64() * 1e3;
+
+            let t4 = std::time::Instant::now();
+            let y_metal = crate::metal::qsa::try_qsa_sparse_prefill_eager_metal(
+                &q_seq.narrow(1, dense_n, sparse_n)?,
+                &k_full,
+                &v_full,
+                &top_groups,
+                cfg.ratio,
+                dense_n,
+            )?
+            .expect("Metal fused QSA sparse prefill must dispatch");
+            dev.synchronize()?;
+            let kernel_ms = t4.elapsed().as_secs_f64() * 1e3;
+            let metal_total_sparse_ms = topk_gpu_ms + kernel_ms;
+
+            let diff = (&y_metal.to_dtype(DType::F32)? - &_y_legacy.to_dtype(DType::F32)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            assert!(diff < 2e-2, "Metal fused QSA sparse prefill ({label}) diff={diff}");
+
+            let legacy_total = dense_ms + select_ms + legacy_sparse_ms;
+            let metal_total = dense_ms + metal_total_sparse_ms;
+            eprintln!(
+                "[QSA Zen7 seq={n} {label}] max_diff={diff:.5} | dense_2051={dense_ms:.1}ms | legacy={:.1}ms ({:.0}ms/10L) | topk_gpu={topk_gpu_ms:.1}ms + kernel={kernel_ms:.1}ms = {metal_total:.1}ms/L ({:.0}ms/10L) | speedup={:.2}x",
+                legacy_total,
+                legacy_total * 10.0,
+                metal_total * 10.0,
+                legacy_total / metal_total,
+            );
+        }
         Ok(())
     }
 }
