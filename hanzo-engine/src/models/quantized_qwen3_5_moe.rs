@@ -994,9 +994,11 @@ impl FusedMoe {
     /// probability (ties to the lower index), renormalized in f32.
     pub(crate) fn route(&self, logits: &Tensor) -> Result<(Tensor, Tensor)> {
         if !logits.track_op() {
-            if let Some((indices, scores)) =
-                hanzo_ml::zen6::try_moe_route(logits, self.num_experts_per_tok, self.norm_topk_prob)?
-            {
+            if let Some((indices, scores)) = hanzo_ml::zen6::try_moe_route(
+                logits,
+                self.num_experts_per_tok,
+                self.norm_topk_prob,
+            )? {
                 return Ok((indices, scores));
             }
         }
@@ -1099,21 +1101,29 @@ impl FusedMoe {
                         rt.record_gguf_moe_dispatch();
                     }
                 }
-                let (mut g, mut u) = if self.gate_exps_had.is_some() == self.up_exps_had.is_some() {
-                    hanzo_ml::quantized::moe_gate_up(gate_in, ids, gate, up)?
+                let act = if self.gate_exps_had.is_some() == self.up_exps_had.is_some()
+                    && gate_delta.is_none()
+                    && up_delta.is_none()
+                {
+                    hanzo_ml::quantized::moe_gate_up_silu(gate_in, ids, gate, up)?
                 } else {
-                    (
-                        gate.indexed_moe_forward(gate_in, ids)?,
-                        up.indexed_moe_forward(up_in, ids)?,
-                    )
+                    let (mut g, mut u) =
+                        if self.gate_exps_had.is_some() == self.up_exps_had.is_some() {
+                            hanzo_ml::quantized::moe_gate_up(gate_in, ids, gate, up)?
+                        } else {
+                            (
+                                gate.indexed_moe_forward(gate_in, ids)?,
+                                up.indexed_moe_forward(up_in, ids)?,
+                            )
+                        };
+                    if let Some(d) = gate_delta {
+                        g = (g + d.apply_routed(gate_in, ids)?)?;
+                    }
+                    if let Some(d) = up_delta {
+                        u = (u + d.apply_routed(up_in, ids)?)?;
+                    }
+                    crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?
                 };
-                if let Some(d) = gate_delta {
-                    g = (g + d.apply_routed(gate_in, ids)?)?;
-                }
-                if let Some(d) = up_delta {
-                    u = (u + d.apply_routed(up_in, ids)?)?;
-                }
-                let act = crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?;
                 if hanzo_quant::modelopt::tap::active() {
                     let amax = |t: &Tensor| -> Result<f32> {
                         t.to_dtype(DType::F32)?.abs()?.max_all()?.to_scalar::<f32>()
@@ -1124,6 +1134,27 @@ impl FusedMoe {
                     Some(had) => had.forward(&act)?,
                     None => act,
                 };
+                if down_delta.is_none()
+                    && xs.device().is_cuda()
+                    && num_tokens <= 16
+                    && !act.track_op()
+                    && !weights.track_op()
+                {
+                    let combined =
+                        hanzo_ml::quantized::moe_down_weighted_combine(&act, ids, weights, down)?;
+                    let out = match shared {
+                        Some(sh) => {
+                            let dt = combined.dtype();
+                            (combined + sh.to_dtype(dt)?)?
+                        }
+                        None => combined,
+                    };
+                    return if out.dtype() == xs.dtype() {
+                        Ok(out)
+                    } else {
+                        out.to_dtype(xs.dtype())
+                    };
+                }
                 let mut out = down.indexed_moe_forward(&act, ids)?;
                 if let Some(d) = down_delta {
                     out = (out + d.apply_routed(&act, ids)?)?;
@@ -1489,11 +1520,9 @@ impl FusedMoe {
             || weights.track_op()
             || shared_matched.as_ref().is_some_and(Tensor::track_op);
         if !tracks_grad {
-            if let Some(combined) = hanzo_ml::zen6::try_moe_weighted_combine(
-                &routed,
-                weights,
-                shared_matched.as_ref(),
-            )? {
+            if let Some(combined) =
+                hanzo_ml::zen6::try_moe_weighted_combine(&routed, weights, shared_matched.as_ref())?
+            {
                 return Ok(combined);
             }
         }
@@ -2379,9 +2408,18 @@ impl GatedFullAttention {
             }
         };
         Ok(Self {
-            attn_q: wrap("q_proj", ct.tensor(&format!("{prefix}.attn_q.weight"), device)?)?,
-            attn_k: wrap("k_proj", ct.tensor(&format!("{prefix}.attn_k.weight"), device)?)?,
-            attn_v: wrap("v_proj", ct.tensor(&format!("{prefix}.attn_v.weight"), device)?)?,
+            attn_q: wrap(
+                "q_proj",
+                ct.tensor(&format!("{prefix}.attn_q.weight"), device)?,
+            )?,
+            attn_k: wrap(
+                "k_proj",
+                ct.tensor(&format!("{prefix}.attn_k.weight"), device)?,
+            )?,
+            attn_v: wrap(
+                "v_proj",
+                ct.tensor(&format!("{prefix}.attn_v.weight"), device)?,
+            )?,
             attn_o: wrap(
                 "o_proj",
                 ct.tensor(&format!("{prefix}.attn_output.weight"), device)?,
@@ -2895,8 +2933,14 @@ impl QGatedDeltaNet {
             QkvGateProj::Merged(wrap("in_proj_qkvz", ct.tensor(&qkv_gate_name, dev)?)?)
         } else {
             QkvGateProj::Split {
-                qkv: wrap("in_proj_qkv", ct.tensor(&format!("{prefix}.attn_qkv.weight"), dev)?)?,
-                z: wrap("in_proj_z", ct.tensor(&format!("{prefix}.attn_gate.weight"), dev)?)?,
+                qkv: wrap(
+                    "in_proj_qkv",
+                    ct.tensor(&format!("{prefix}.attn_qkv.weight"), dev)?,
+                )?,
+                z: wrap(
+                    "in_proj_z",
+                    ct.tensor(&format!("{prefix}.attn_gate.weight"), dev)?,
+                )?,
             }
         };
         let beta_alpha_name = format!("{prefix}.ssm_beta_alpha.weight");
@@ -2904,11 +2948,20 @@ impl QGatedDeltaNet {
             BetaAlphaProj::Merged(wrap("in_proj_ba", ct.tensor(&beta_alpha_name, dev)?)?)
         } else {
             BetaAlphaProj::Split {
-                b: wrap("in_proj_b", ct.tensor(&format!("{prefix}.ssm_beta.weight"), dev)?)?,
-                a: wrap("in_proj_a", ct.tensor(&format!("{prefix}.ssm_alpha.weight"), dev)?)?,
+                b: wrap(
+                    "in_proj_b",
+                    ct.tensor(&format!("{prefix}.ssm_beta.weight"), dev)?,
+                )?,
+                a: wrap(
+                    "in_proj_a",
+                    ct.tensor(&format!("{prefix}.ssm_alpha.weight"), dev)?,
+                )?,
             }
         };
-        let out_proj = wrap("out_proj", ct.tensor(&format!("{prefix}.ssm_out.weight"), dev)?)?;
+        let out_proj = wrap(
+            "out_proj",
+            ct.tensor(&format!("{prefix}.ssm_out.weight"), dev)?,
+        )?;
 
         // conv1d / dt / a are small f32 params kept dequantized.
         let mut conv1d_weight = ct
@@ -3218,8 +3271,11 @@ impl QGatedDeltaNet {
     /// Returns `Some((num_k_heads, num_v_heads, head_v_dim))` when `out_proj` columns are stored
     /// in tiled `[v_per_group, num_k_heads, head_v_dim]` order rather than HF grouped order.
     pub(crate) fn tiled_v_heads(&self) -> Option<(usize, usize, usize)> {
-        (!self.out_v_grouped && self.num_v_heads > self.num_k_heads)
-            .then_some((self.num_k_heads, self.num_v_heads, self.head_v_dim))
+        (!self.out_v_grouped && self.num_v_heads > self.num_k_heads).then_some((
+            self.num_k_heads,
+            self.num_v_heads,
+            self.head_v_dim,
+        ))
     }
 
     /// Gate the output norm with sigmoid(z), `output_gate_type = "sigmoid"`.
@@ -6643,7 +6699,9 @@ mod tests {
         let a_log = Tensor::from_vec(vec![-0.4f32, -0.1, 0.2, -0.3], vh, &dev)?;
         let a = a_log.exp()?.neg()?;
         let norm_w = Tensor::from_vec(
-            (0..dv).map(|i| 0.8 + (i % 7) as f32 * 0.05).collect::<Vec<f32>>(),
+            (0..dv)
+                .map(|i| 0.8 + (i % 7) as f32 * 0.05)
+                .collect::<Vec<f32>>(),
             dv,
             &dev,
         )?;
@@ -6753,33 +6811,34 @@ mod tests {
         let gs = 64usize;
         let dt = DType::BF16;
 
-        let mk_bank = |experts: usize, rows: usize, cols: usize, seed: u32| -> Result<Arc<dyn QuantMethod>> {
-            let qw = (cols * bits) / 32;
-            let ng = cols / gs;
-            let shape_w = if experts == 1 {
-                vec![rows, qw]
-            } else {
-                vec![experts, rows, qw]
+        let mk_bank =
+            |experts: usize, rows: usize, cols: usize, seed: u32| -> Result<Arc<dyn QuantMethod>> {
+                let qw = (cols * bits) / 32;
+                let ng = cols / gs;
+                let shape_w = if experts == 1 {
+                    vec![rows, qw]
+                } else {
+                    vec![experts, rows, qw]
+                };
+                let shape_s = if experts == 1 {
+                    vec![rows, ng]
+                } else {
+                    vec![experts, rows, ng]
+                };
+                let n_w: usize = shape_w.iter().product();
+                let w_q = Tensor::from_vec(
+                    (0..n_w)
+                        .map(|i| (i as u32).wrapping_mul(2654435761).wrapping_add(seed))
+                        .collect::<Vec<_>>(),
+                    shape_w,
+                    &dev,
+                )?;
+                let scales = Tensor::full(0.01f32, shape_s.clone(), &dev)?.to_dtype(dt)?;
+                let biases = Tensor::full(-0.075f32, shape_s, &dev)?.to_dtype(dt)?;
+                Ok(hanzo_quant::AfqLayer::from_parts(
+                    w_q, scales, biases, None, bits, gs,
+                )?)
             };
-            let shape_s = if experts == 1 {
-                vec![rows, ng]
-            } else {
-                vec![experts, rows, ng]
-            };
-            let n_w: usize = shape_w.iter().product();
-            let w_q = Tensor::from_vec(
-                (0..n_w)
-                    .map(|i| (i as u32).wrapping_mul(2654435761).wrapping_add(seed))
-                    .collect::<Vec<_>>(),
-                shape_w,
-                &dev,
-            )?;
-            let scales = Tensor::full(0.01f32, shape_s.clone(), &dev)?.to_dtype(dt)?;
-            let biases = Tensor::full(-0.075f32, shape_s, &dev)?.to_dtype(dt)?;
-            Ok(hanzo_quant::AfqLayer::from_parts(
-                w_q, scales, biases, None, bits, gs,
-            )?)
-        };
 
         let gate = mk_bank(num_experts, inter, hidden, 1)?;
         let up = mk_bank(num_experts, inter, hidden, 2)?;
@@ -6826,12 +6885,28 @@ mod tests {
 
         let run_zero_sort = |xs: &Tensor, ids: &Tensor, weights: &Tensor| -> Result<Tensor> {
             let act = hanzo_quant::afq_moe_gate_up_silu_decode(
-                xs, gi.w_q, gi.scales, gi.biases, ui.w_q, ui.scales, ui.biases, Some(ids),
-                gi.group_size, gi.bits,
+                xs,
+                gi.w_q,
+                gi.scales,
+                gi.biases,
+                ui.w_q,
+                ui.scales,
+                ui.biases,
+                Some(ids),
+                gi.group_size,
+                gi.bits,
             )?;
             let sact = hanzo_quant::afq_moe_gate_up_silu_decode(
-                xs, sgi.w_q, sgi.scales, sgi.biases, sui.w_q, sui.scales, sui.biases, None,
-                sgi.group_size, sgi.bits,
+                xs,
+                sgi.w_q,
+                sgi.scales,
+                sgi.biases,
+                sui.w_q,
+                sui.scales,
+                sui.biases,
+                None,
+                sgi.group_size,
+                sgi.bits,
             )?;
             let sgate = moe.shared_gate.forward(xs)?;
             hanzo_quant::afq_moe_down_weighted_decode(
@@ -6847,10 +6922,11 @@ mod tests {
             )
         };
 
-        let run_sorted_steel = |xs: &Tensor, ids: &Tensor, weights: &Tensor, seq_len: usize| -> Result<Tensor> {
-            let shared = moe.shared_with_rot(xs, None, 1, seq_len, None)?;
-            moe.experts_with_rot(xs, None, ids, weights, Some(&shared), None)
-        };
+        let run_sorted_steel =
+            |xs: &Tensor, ids: &Tensor, weights: &Tensor, seq_len: usize| -> Result<Tensor> {
+                let shared = moe.shared_with_rot(xs, None, 1, seq_len, None)?;
+                moe.experts_with_rot(xs, None, ids, weights, Some(&shared), None)
+            };
 
         for (mode, correlated) in [("dflash_correlated", true), ("uniform_random", false)] {
             for &num_tokens in &[1usize, 4, 8, 16, 32, 64, 128] {
