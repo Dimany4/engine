@@ -3834,6 +3834,7 @@ dependencies = [
  "hanzo-3d",
  "hanzo-engine",
  "hanzo-ml",
+ "hanzo-quant",
  "hanzo-router",
  "hanzo-train",
  "hanzo-worlds",

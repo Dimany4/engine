@@ -34,8 +34,9 @@ use hanzo_engine::zen7_lora::{
     CompressedDeltaExportOptions, LoraSpec, Training,
 };
 use hanzo_engine::zen7_tier2::{
-    solve_multilayer_alphaedit_compressed_delta, solve_tier2_alphaedit_compressed_delta,
-    solve_tier2_woodbury_incremental, Tier2AlphaEditConfig, EXPANDED_ANCHOR_PROMPTS,
+    augment_neural_edit_prompt_views, solve_multilayer_alphaedit_compressed_delta,
+    solve_tier2_alphaedit_compressed_delta, solve_tier2_woodbury_incremental,
+    Tier2AlphaEditConfig, EXPANDED_ANCHOR_PROMPTS,
 };
 use hanzo_engine::zen7_train::{
     AnchorExample, CompositeWeights, Config as TrainConfig, Example, PleRowTable, Schedule, Trainer,
@@ -519,16 +520,7 @@ fn answer_matches(expected: &str, generated: &str) -> bool {
 }
 
 fn augment_prompt_views(prompt: &str, enable: bool) -> Vec<String> {
-    let p = prompt.trim();
-    if !enable || p.is_empty() {
-        return vec![prompt.to_string()];
-    }
-    vec![
-        prompt.to_string(),
-        format!("Answer directly: {p}"),
-        format!("Recall: {p}"),
-        format!("Confirm {p}"),
-    ]
+    augment_neural_edit_prompt_views(prompt, enable)
 }
 
 fn verify_tier2_bundle_nonlinear(

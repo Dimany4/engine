@@ -195,6 +195,10 @@ pub struct CompileProjectRequest {
     /// Optional number of upper decoder layers for multi-layer MEMIT-AlphaEdit (`1` default; `4..=8` multi-layer).
     #[serde(default)]
     pub edit_layers: Option<usize>,
+    /// Optional deterministic 4-view paraphrase augmentation for in-process `engine:neural_edit`
+    /// (defaults to `true` when `examples.len() <= 32`, `false` otherwise).
+    #[serde(default)]
+    pub augment_paraphrases: Option<bool>,
 }
 
 fn default_scope() -> String {
@@ -2872,6 +2876,9 @@ pub(crate) async fn run_compile_job_with_engine(
                     .map(|c| c.prompt.clone())
                     .filter(|s| !s.trim().is_empty())
                     .collect();
+                let augment_paraphrases = req.augment_paraphrases.unwrap_or(
+                    examples.len() <= hanzo_engine::zen7_tier2::DEFAULT_AUGMENT_MAX_EXAMPLES,
+                );
                 let spec = hanzo_engine::zen7_tier2::InProcessTier2CompileSpec {
                     examples,
                     anchor_prompts,
@@ -2884,6 +2891,7 @@ pub(crate) async fn run_compile_job_with_engine(
                     parent_base_sha256: identity.base_model_sha256.clone(),
                     base_model: Some(identity.model_id.clone()),
                     edit_layers: req.edit_layers,
+                    augment_paraphrases,
                 };
                 let rep = engine_state
                     .compile_tier2_alphaedit(req.model.as_deref(), &spec)
@@ -7077,5 +7085,20 @@ mod tests {
         assert!(crate::route_registry::API_ROUTES
             .iter()
             .any(|r| r.path == "/v1/neural-edit" && r.methods == "POST"));
+        let req_default: CompileProjectRequest = serde_json::from_value(serde_json::json!({
+            "project_id": "proj-ne",
+            "revision": "rev-1",
+            "out_dir": "/tmp/out"
+        }))
+        .unwrap();
+        assert_eq!(req_default.augment_paraphrases, None);
+        let req_explicit: CompileProjectRequest = serde_json::from_value(serde_json::json!({
+            "project_id": "proj-ne",
+            "revision": "rev-1",
+            "out_dir": "/tmp/out",
+            "augment_paraphrases": false
+        }))
+        .unwrap();
+        assert_eq!(req_explicit.augment_paraphrases, Some(false));
     }
 }

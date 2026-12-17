@@ -3098,6 +3098,7 @@ pub struct NeuralEdit<'a> {
     null_threshold: f64,
     parent_base_sha256: Option<String>,
     edit_layers: Option<usize>,
+    augment_paraphrases: Option<bool>,
 }
 
 impl<'a> NeuralEdit<'a> {
@@ -3114,6 +3115,7 @@ impl<'a> NeuralEdit<'a> {
             null_threshold: 1e-3,
             parent_base_sha256: None,
             edit_layers: None,
+            augment_paraphrases: None,
         }
     }
 
@@ -3192,10 +3194,18 @@ impl<'a> NeuralEdit<'a> {
         self
     }
 
+    pub fn augment_paraphrases(mut self, enable: bool) -> Self {
+        self.augment_paraphrases = Some(enable);
+        self
+    }
+
     pub async fn apply(
         self,
         out_bundle: impl Into<std::path::PathBuf>,
     ) -> Result<models::zen7_tier2::Tier2AlphaEditReport, String> {
+        let augment_paraphrases = self.augment_paraphrases.unwrap_or(
+            self.examples.len() <= models::zen7_tier2::DEFAULT_AUGMENT_MAX_EXAMPLES,
+        );
         let spec = models::zen7_tier2::InProcessTier2CompileSpec {
             examples: self.examples,
             anchor_prompts: self.anchor_prompts,
@@ -3208,6 +3218,7 @@ impl<'a> NeuralEdit<'a> {
             parent_base_sha256: self.parent_base_sha256,
             base_model: self.model_id.clone(),
             edit_layers: self.edit_layers,
+            augment_paraphrases,
         };
         self.engine
             .compile_tier2_alphaedit(self.model_id.as_deref(), &spec)

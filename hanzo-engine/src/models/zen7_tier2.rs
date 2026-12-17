@@ -138,6 +138,37 @@ pub const EXPANDED_ANCHOR_PROMPTS: &[&str] = &[
     "Translate \"good morning\" to Spanish in two words.",
 ];
 
+/// Default maximum number of caller `(prompt, answer)` examples for which resident
+/// `engine:neural_edit` automatically enables deterministic 4-view paraphrase augmentation.
+pub const DEFAULT_AUGMENT_MAX_EXAMPLES: usize = 32;
+
+/// Deterministically expands a single prompt into 4 structural views so last-layer AlphaEdit
+/// covers a broader local semantic neighborhood around each fact with zero extra backprop steps:
+///
+/// 0. Original prompt (preserved verbatim).
+/// 1. Concise lookup form (`Answer directly: ...`).
+/// 2. Technical verification form (`Verify and state the exact answer: ...`).
+/// 3. Direct-answer suffix form (`... Answer concisely.`).
+///
+/// When `enable` is `false` or `prompt` is whitespace-only, returns `[prompt]` unchanged.
+pub fn augment_neural_edit_prompt_views(prompt: &str, enable: bool) -> Vec<String> {
+    let p = prompt.trim();
+    if !enable || p.is_empty() {
+        return vec![prompt.to_string()];
+    }
+    let suffix_view = if p.ends_with(['?', '.', '!']) {
+        format!("{p} Answer concisely.")
+    } else {
+        format!("{p}. Answer concisely.")
+    };
+    vec![
+        prompt.to_string(),
+        format!("Answer directly: {p}"),
+        format!("Verify and state the exact answer: {p}"),
+        suffix_view,
+    ]
+}
+
 /// High-level request for in-process zero-double-load Tier 2 Closed-Form AlphaEdit (+ optional
 /// persistent incremental Woodbury RLS) directly on a live resident [`ModelWeights`].
 #[derive(Clone, Debug)]
@@ -166,6 +197,10 @@ pub struct InProcessTier2CompileSpec {
     /// Optional number of upper decoder layers to spread `engine:neural_edit` across (`1` default;
     /// `4..=8` enables sequential quantization-aware multi-layer MEMIT-AlphaEdit).
     pub edit_layers: Option<usize>,
+    /// Deterministically expand each `(prompt, answer)` into 4 structural paraphrase views via
+    /// [`augment_neural_edit_prompt_views`] before frozen forward capture (default `true` for
+    /// resident `engine:neural_edit` when `examples.len() <= DEFAULT_AUGMENT_MAX_EXAMPLES`).
+    pub augment_paraphrases: bool,
 }
 
 /// Runs Tier 2 Closed-Form Dual AlphaEdit (or persistent incremental Woodbury RLS when
@@ -191,26 +226,33 @@ pub fn compile_tier2_in_process(
         format!("<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n")
     };
 
-    let mut examples: Vec<Example> = Vec::with_capacity(spec.examples.len());
+    let views_per_example = if spec.augment_paraphrases { 4 } else { 1 };
+    let mut examples: Vec<Example> =
+        Vec::with_capacity(spec.examples.len().saturating_mul(views_per_example));
     for (prompt, answer) in &spec.examples {
-        let p_str = if has_chat {
-            format_chat(prompt.trim())
-        } else {
-            prompt.clone()
-        };
         let a_str = if has_chat {
             format!("{}<|im_end|>", answer.trim())
         } else {
             answer.clone()
         };
-        let p_ids = encode(&p_str)?;
         let a_ids = encode(&a_str)?;
-        if p_ids.is_empty() || a_ids.is_empty() {
+        if a_ids.is_empty() {
             continue;
         }
-        let ex = Example::from_turns(&[(p_ids, false), (a_ids, true)]);
-        if ex.learned() > 0 {
-            examples.push(ex);
+        for view in augment_neural_edit_prompt_views(prompt, spec.augment_paraphrases) {
+            let p_str = if has_chat {
+                format_chat(view.trim())
+            } else {
+                view
+            };
+            let p_ids = encode(&p_str)?;
+            if p_ids.is_empty() {
+                continue;
+            }
+            let ex = Example::from_turns(&[(p_ids, false), (a_ids.clone(), true)]);
+            if ex.learned() > 0 {
+                examples.push(ex);
+            }
         }
     }
     if examples.is_empty() {
@@ -1851,6 +1893,102 @@ mod tests {
             .max_all()?
             .to_scalar::<f32>()?;
         assert_eq!(rb_diff, 0.0, "multi-layer rollback must be bit-exact 0.0");
+        Ok(())
+    }
+
+    #[test]
+    fn augment_neural_edit_prompt_views_is_deterministic_and_four_views() {
+        let q = "What port does service-omega listen on?";
+        assert_eq!(augment_neural_edit_prompt_views(q, false), vec![q.to_string()]);
+        assert_eq!(augment_neural_edit_prompt_views("   ", true), vec!["   ".to_string()]);
+
+        let v1 = augment_neural_edit_prompt_views(q, true);
+        let v2 = augment_neural_edit_prompt_views(q, true);
+        assert_eq!(v1, v2, "paraphrase augmentation must be strictly deterministic");
+        assert_eq!(v1.len(), 4);
+        assert_eq!(v1[0], q);
+        assert_eq!(v1[1], format!("Answer directly: {q}"));
+        assert_eq!(v1[2], format!("Verify and state the exact answer: {q}"));
+        assert_eq!(v1[3], format!("{q} Answer concisely."));
+
+        let no_punct = "Service omega port";
+        let v3 = augment_neural_edit_prompt_views(no_punct, true);
+        assert_eq!(v3[3], "Service omega port. Answer concisely.");
+    }
+
+    #[test]
+    fn compile_tier2_in_process_expands_paraphrase_views_and_respects_flag() -> Result<()> {
+        let dev = Device::Cpu;
+        let (mut model, _cfg, dir) = tiny_model(&dev, DType::F32)?;
+        model.set_base_dir(dir.path().to_path_buf());
+
+        let vocab_entries: Vec<String> = [
+            "<unk>", "What", "port", "is", "omega", "?", "9888", "Answer", "directly", ":",
+            "Verify", "and", "state", "the", "exact", "answer", "concisely", ".",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, tok)| format!("{tok:?}: {i}"))
+        .collect();
+        let tok_json = format!(
+            r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{{"type":"Whitespace"}},"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{{{}}},"unk_token":"<unk>"}}}}"#,
+            vocab_entries.join(",")
+        );
+        let tok: tokenizers::Tokenizer = tok_json
+            .parse()
+            .map_err(|e| hanzo_ml::Error::msg(format!("test tokenizer parse failed: {e}")))?;
+
+        let prompt = "What port is omega?".to_string();
+        let answer = "9888".to_string();
+
+        let out_single = dir.path().join("single_view.safetensors");
+        let rep_single = compile_tier2_in_process(
+            &model,
+            &tok,
+            &InProcessTier2CompileSpec {
+                examples: vec![(prompt.clone(), answer.clone())],
+                anchor_prompts: vec!["What is omega".into()],
+                out_bundle: out_single.clone(),
+                woodbury_state: None,
+                max_rank: 4,
+                encoding: FactorEncoding::Int8PerRow,
+                ridge_mu: 0.5,
+                null_threshold: 1e-3,
+                parent_base_sha256: None,
+                base_model: Some("zen7-tiny-test".into()),
+                edit_layers: None,
+                augment_paraphrases: false,
+            },
+        )?;
+
+        let out_aug = dir.path().join("aug4_view.safetensors");
+        let rep_aug = compile_tier2_in_process(
+            &model,
+            &tok,
+            &InProcessTier2CompileSpec {
+                examples: vec![(prompt, answer)],
+                anchor_prompts: vec!["What is omega".into()],
+                out_bundle: out_aug.clone(),
+                woodbury_state: None,
+                max_rank: 4,
+                encoding: FactorEncoding::Int8PerRow,
+                ridge_mu: 0.5,
+                null_threshold: 1e-3,
+                parent_base_sha256: None,
+                base_model: Some("zen7-tiny-test".into()),
+                edit_layers: None,
+                augment_paraphrases: true,
+            },
+        )?;
+
+        assert_eq!(rep_single.num_edit_positions, 1);
+        assert_eq!(
+            rep_aug.num_edit_positions,
+            rep_single.num_edit_positions * 4,
+            "augment_paraphrases=true must expand each example into 4 structural views"
+        );
+        assert!(out_single.is_file());
+        assert!(out_aug.is_file());
         Ok(())
     }
 }
