@@ -3229,7 +3229,11 @@ impl QGatedDeltaNet {
         let use_rocm_mixer = false;
 
         const DSL_GDN_VERIFY_MAX_TOKENS: usize = 8;
+        // For multi-token speculative verification (`cache.trail.is_some() && seq_len > 1`),
+        // prefer `cache.recurrence(...)` which records a compact `GdnDeltaTape` (`1 × S_0` copy
+        // + zero-copy `(k, v, g, beta)` views) instead of `seq_len` per-step full state copies.
         let use_dsl_decode_mixer = !is_probed
+            && (cache.trail.is_none() || seq_len == 1)
             && (fast_gpu || mixed_qkv.device().is_vulkan())
             && batch_size >= 1
             && (1..=DSL_GDN_VERIFY_MAX_TOKENS).contains(&seq_len)

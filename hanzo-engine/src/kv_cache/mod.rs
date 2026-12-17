@@ -18,8 +18,8 @@ mod single_cache;
 
 pub use full_cache::{EitherCache, LayerCaches};
 pub use hybrid_cache::{
-    HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType, RecurrentLayerConfig,
-    RecurrentStatePool, RecurrentStateSnapshot, RecurrentTrail,
+    GdnDeltaTape, HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType,
+    RecurrentLayerConfig, RecurrentStatePool, RecurrentStateSnapshot, RecurrentTrail,
 };
 pub use hybrid_contract::{
     CacheProvenance, HybridPrefixCheckpoint, HybridReplayStep, HybridRequestBinding,

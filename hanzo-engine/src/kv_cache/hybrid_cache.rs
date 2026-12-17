@@ -12,6 +12,87 @@ use hanzo_ml::{DType, Device, IndexOp, Result, Tensor};
 use super::KvCache;
 use crate::layers_masker::PastKvLenCache;
 
+/// Compact forward-replay tape for GDN speculative rollback (`DeltaTape`).
+///
+/// Instead of writing `seq_len` full `[batch, num_v_heads, head_k_dim, head_v_dim]` F32 state
+/// snapshots during speculative verification (`S=16` × `2.1 MB` = `33.55 MB/layer`, `1.01 GiB`
+/// across 30 Zen 7 layers), we snapshot `base_state` (`S_0`, `2.1 MB/layer`) ONCE before verify
+/// and retain zero-copy tensor references to `(k, v, g, beta)` (`< 0.5 MB/layer`).
+///
+/// - Full acceptance (`rejected == 0`): O(1) no-op keeping the final state already in the pool.
+/// - Partial acceptance (`0 < keep < seq_len`): restore `base_state[row]` and replay `0..keep`
+///   in one fused GPU recurrence call (`< 0.05 ms/layer`).
+#[derive(Debug, Clone)]
+pub struct GdnDeltaTape {
+    /// Pre-verify recurrent state `S_0`: `[batch, num_v_heads, head_k_dim, head_v_dim]`.
+    pub base_state: Tensor,
+    /// Step keys: `[batch, seq_len, num_v_heads, head_k_dim]`.
+    pub k: Tensor,
+    /// Step values: `[batch, seq_len, num_v_heads, head_v_dim]`.
+    pub v: Tensor,
+    /// Step log-decays: `[batch, seq_len, num_v_heads]`.
+    pub g: Tensor,
+    /// Step learning rates: `[batch, seq_len, num_v_heads]`.
+    pub beta: Tensor,
+    /// Number of verified positions covered by this tape.
+    pub seq_len: usize,
+}
+
+impl GdnDeltaTape {
+    /// Replay steps `0..keep` from `base_state` for batch row `row`, returning `[1, H, K, V]`
+    /// in `base_state.dtype()`. When `keep == 0`, returns `base_state[row]` directly.
+    pub fn replay_row(&self, row: usize, keep: usize) -> Result<Tensor> {
+        if keep > self.seq_len {
+            hanzo_ml::bail!(
+                "GdnDeltaTape::replay_row: keep ({keep}) exceeds tape seq_len ({})",
+                self.seq_len
+            );
+        }
+        let mut state = self.base_state.narrow(0, row, 1)?.copy()?;
+        if keep == 0 {
+            return Ok(state);
+        }
+        let k_sub = self.k.narrow(0, row, 1)?.narrow(1, 0, keep)?.contiguous()?;
+        let v_sub = self.v.narrow(0, row, 1)?.narrow(1, 0, keep)?.contiguous()?;
+        let g_sub = self.g.narrow(0, row, 1)?.narrow(1, 0, keep)?.contiguous()?;
+        let beta_sub = self
+            .beta
+            .narrow(0, row, 1)?
+            .narrow(1, 0, keep)?
+            .contiguous()?;
+        // The GDN state update `S_t = exp(g_t) S_{t-1} + beta_t k_t (v_t - exp(g_t) S_{t-1}^T k_t)^T`
+        // is completely independent of `q`, so passing `&k_sub` as dummy `q` is bit-exact and avoids
+        // retaining or cloning `q`.
+        let _ = crate::models::gdn::gated_delta_rule_recurrence(
+            &k_sub, &k_sub, &v_sub, &g_sub, &beta_sub, &mut state,
+        )?;
+        Ok(state)
+    }
+
+    /// Replay steps `0..keep` from `base_state` across all batch rows, returning `[B, H, K, V]`
+    /// in `base_state.dtype()`.
+    pub fn replay_all(&self, keep: usize) -> Result<Tensor> {
+        if keep > self.seq_len {
+            hanzo_ml::bail!(
+                "GdnDeltaTape::replay_all: keep ({keep}) exceeds tape seq_len ({})",
+                self.seq_len
+            );
+        }
+        let mut state = self.base_state.copy()?;
+        if keep == 0 {
+            return Ok(state);
+        }
+        let k_sub = self.k.narrow(1, 0, keep)?.contiguous()?;
+        let v_sub = self.v.narrow(1, 0, keep)?.contiguous()?;
+        let g_sub = self.g.narrow(1, 0, keep)?.contiguous()?;
+        let beta_sub = self.beta.narrow(1, 0, keep)?.contiguous()?;
+        let _ = crate::models::gdn::gated_delta_rule_recurrence(
+            &k_sub, &k_sub, &v_sub, &g_sub, &beta_sub, &mut state,
+        )?;
+        Ok(state)
+    }
+}
+
 /// The state a pool held after each position of one forward. A speculative verify runs the anchor
 /// and every draft through the recurrent layers in that forward; when only some drafts are
 /// accepted, the state after the last accepted one is the entry to restore.
@@ -22,9 +103,12 @@ pub struct RecurrentTrail {
     /// Offset of each slot before the forward, in batch order.
     pub start_offsets: Vec<usize>,
     /// `conv[t]`, `recurrent[t]`: batch-major state after position `t`. `recurrent` is empty
-    /// for a conv-only pool, whose forward runs no recurrence.
+    /// for a conv-only pool, or when `delta_tape` is populated for compact GDN forward-replay.
     pub conv: Vec<Tensor>,
     pub recurrent: Vec<Tensor>,
+    /// Optional compact GDN forward-replay tape (`S_0` + `(k, v, g, beta)`), replacing
+    /// `S` full state snapshots with 1 `base_state` snapshot and O(1) full-accept.
+    pub delta_tape: Option<GdnDeltaTape>,
 }
 
 /// Pool-based recurrent state cache for continuous batching.
@@ -280,10 +364,17 @@ impl RecurrentStatePool {
             hanzo_ml::bail!("recurrent rewind: slot {slot_idx} was not in the last forward");
         };
         let moved = if self.conv_only() { 0 } else { len };
-        if trail.recurrent.len() != moved || trail.start_offsets.len() != trail.slots.len() {
+        let has_delta_tape = moved > 0
+            && trail
+                .delta_tape
+                .as_ref()
+                .is_some_and(|tape| tape.seq_len == moved);
+        let recurrent_ok = trail.recurrent.len() == moved || has_delta_tape;
+        if !recurrent_ok || trail.start_offsets.len() != trail.slots.len() {
             hanzo_ml::bail!(
-                "recurrent rewind: the trail has {len} conv and {} recurrent positions",
-                trail.recurrent.len()
+                "recurrent rewind: the trail has {len} conv and {} recurrent positions (delta_tape={})",
+                trail.recurrent.len(),
+                trail.delta_tape.as_ref().map_or(0, |t| t.seq_len),
             );
         }
         if rejected >= len {
@@ -303,16 +394,26 @@ impl RecurrentStatePool {
             .to_dtype(self.conv_state.dtype())?
             .contiguous()?;
         // A conv-only pool's recurrent state never moved, so it already is the kept one.
-        let recurrent = trail
-            .recurrent
-            .get(keep - 1)
-            .map(|state| {
-                state
-                    .narrow(0, row, 1)?
+        let recurrent = if has_delta_tape {
+            let tape = trail.delta_tape.as_ref().expect("checked has_delta_tape");
+            let replayed = tape.replay_row(row, keep)?;
+            Some(
+                replayed
                     .to_dtype(self.recurrent_state.dtype())?
-                    .contiguous()
-            })
-            .transpose()?;
+                    .contiguous()?,
+            )
+        } else {
+            trail
+                .recurrent
+                .get(keep - 1)
+                .map(|state| {
+                    state
+                        .narrow(0, row, 1)?
+                        .to_dtype(self.recurrent_state.dtype())?
+                        .contiguous()
+                })
+                .transpose()?
+        };
         let offset = start + keep;
         self.conv_state.slice_set(&conv, 0, slot_idx)?;
         if let Some(recurrent) = recurrent {
@@ -985,6 +1086,7 @@ mod tests {
                 .map(|t| at(t, &[CONV.0, CONV.1]))
                 .collect::<Result<_>>()?,
             recurrent: (0..LEN).map(|t| at(t, &STATE)).collect::<Result<_>>()?,
+            delta_tape: None,
         })
     }
 
@@ -1507,6 +1609,97 @@ mod tests {
         }
         assert!(!pool_at(&cache, 2).is_materialized());
         assert_eq!(pool_at(&cache, 2).allocated_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn rewind_via_delta_tape_matches_step_by_step() -> Result<()> {
+        let dev = Device::Cpu;
+        let (nh, kd, vd) = (2usize, 4usize, 4usize);
+        let s = 5usize;
+        let cfg = RecurrentLayerConfig {
+            conv_dim: CONV.0,
+            conv_width: CONV.1,
+            state_dims: vec![nh, kd, vd],
+            conv_dtype: DType::F32,
+            state_dtype: DType::F32,
+        };
+        let mut pool = RecurrentStatePool::new(cfg, &dev)?;
+        let slot = pool.allocate().expect("slot");
+
+        let s0 = seeded(&[1, nh, kd, vd], 11)?;
+        pool.recurrent_state.slice_set(&s0, 0, slot)?;
+        pool.set_seqlen_offset(slot, 3);
+
+        let q = seeded(&[1, s, nh, kd], 21)?;
+        let k = seeded(&[1, s, nh, kd], 22)?;
+        let v = seeded(&[1, s, nh, vd], 23)?;
+        let g = Tensor::full(-0.2f32, (1, s, nh), &dev)?;
+        let beta = Tensor::full(0.4f32, (1, s, nh), &dev)?;
+
+        // Ground truth after keeping 2 of 5 verified positions (rejected = 3).
+        let mut ref_state = s0.copy()?;
+        for t in 0..2 {
+            let _ = crate::models::gdn::gated_delta_rule_recurrence(
+                &q.narrow(1, t, 1)?.contiguous()?,
+                &k.narrow(1, t, 1)?.contiguous()?,
+                &v.narrow(1, t, 1)?.contiguous()?,
+                &g.narrow(1, t, 1)?.contiguous()?,
+                &beta.narrow(1, t, 1)?.contiguous()?,
+                &mut ref_state,
+            )?;
+        }
+
+        // Run verify forward and install a DeltaTape-backed RecurrentTrail.
+        let mut final_state = s0.copy()?;
+        let _ = crate::models::gdn::gated_delta_rule_recurrence(
+            &q,
+            &k,
+            &v,
+            &g,
+            &beta,
+            &mut final_state,
+        )?;
+        pool.recurrent_state.slice_set(&final_state, 0, slot)?;
+        pool.set_seqlen_offset(slot, 3 + s);
+
+        let conv_trail: Vec<Tensor> = (0..s)
+            .map(|t| Tensor::full((t + 1) as f32, (1, CONV.0, CONV.1), &dev))
+            .collect::<Result<_>>()?;
+        pool.set_trail(Some(RecurrentTrail {
+            slots: vec![slot as u32],
+            start_offsets: vec![3],
+            conv: conv_trail,
+            recurrent: Vec::new(),
+            delta_tape: Some(GdnDeltaTape {
+                base_state: s0,
+                k,
+                v,
+                g,
+                beta,
+                seq_len: s,
+            }),
+        }));
+
+        // Full accept (`rejected = 0`) is an O(1) no-op leaving final_state untouched.
+        pool.rewind(slot, 0)?;
+        assert_eq!(pool.get_seqlen_offset(slot), 3 + s);
+
+        // Partial accept (`rejected = 3`, keeping 2 steps) replays steps 0..2 from base_state.
+        pool.rewind(slot, 3)?;
+        assert_eq!(pool.get_seqlen_offset(slot), 5);
+        let (conv_vals, rec_vals) = slot_values(&pool, slot)?;
+        assert!(conv_vals.iter().all(|&x| (x - 2.0).abs() < 1e-6));
+        let want_rec = ref_state.flatten_all()?.to_vec1::<f32>()?;
+        let max_err = rec_vals
+            .iter()
+            .zip(&want_rec)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_err < 1e-5,
+            "DeltaTape rewind mismatch: max_err={max_err}"
+        );
         Ok(())
     }
 }

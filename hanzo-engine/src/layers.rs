@@ -2982,7 +2982,12 @@ pub fn qk_rms_norm_rope(
     }
 
     #[cfg(feature = "vulkan")]
-    if is_gpt_neox && q.device().is_vulkan() && std::env::var("VK_FUSED_QKNORM").is_ok() {
+    if is_gpt_neox
+        && q.device().is_vulkan()
+        && std::env::var("VK_FUSED_QKNORM")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    {
         if let Some(res) =
             vulkan_qk_rms_norm_rope(q, k, q_weight, k_weight, q_eps, k_eps, &cos, &sin)?
         {
