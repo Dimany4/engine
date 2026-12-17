@@ -1779,12 +1779,17 @@ impl GGUFPipeline {
             Model::Zen6(ref model) => model.effective_decode_passes(passes),
             _ => 1,
         };
+        let qsa_cfg = match self.model {
+            Model::Zen6(ref model) => model.qsa_config(),
+            _ => None,
+        };
         let pool_gen = self.model.recurrent_pool_generation();
         let key = CudaDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
             .with_recurrent_pool_gen(pool_gen)
             .with_overlay_rev(overlay_rev)
-            .with_passes(effective_passes);
+            .with_passes(effective_passes)
+            .with_qsa_mode(qsa_cfg, seqlen_offsets, metadata, block_size);
 
         let mut state = self
             .cuda_decode_graph
@@ -1816,9 +1821,10 @@ impl GGUFPipeline {
         }
 
         let ngram_embed = match self.model {
-            Model::Zen6(ref model) => Some(model.compute_decode_ngram_embed_pinned(
+            Model::Zen6(ref model) => Some(model.compute_decode_ngram_embed_pinned_with_host(
                 prior,
                 input_ids,
+                metadata.decode_tokens_cpu.as_deref(),
                 overlay_snap.as_ref(),
                 memory_scope,
             )?),
@@ -1842,14 +1848,18 @@ impl GGUFPipeline {
             return Ok(Some(logits));
         }
 
-        // Cache miss: run a real (eager) warmup forward first so the caller gets a
-        // correct first token, then capture a graph for subsequent tokens. Hold the
-        // HtoD cache guard across both warmup and capture so any host->device copies
-        // in the forward use stable staging the captured graph can replay against
-        // (mirrors `NormalPipeline::try_cuda_decode_graph_forward`).
+        // Cache miss: allocate the stable rebound metadata buffers (including QSA control buffers)
+        // before enabling the capture HtoD cache so warmup and capture run the exact same kernels
+        // and warm up every DSL/FlashAttention cache before `cuStreamBeginCapture`.
         let Device::Cuda(cuda_device) = input_ids.device() else {
             return Ok(None);
         };
+        let (metadata_buffers, rebound_metadata) = CudaDecodeGraphMetadataBuffers::new_with_qsa(
+            metadata,
+            seqlen_offsets,
+            block_size,
+            qsa_cfg,
+        )?;
         let _htod_cache_guard = cuda_device.enable_cuda_graph_htod_cache();
 
         let warmup_logits = self.run_decode_forward(
@@ -1857,7 +1867,7 @@ impl GGUFPipeline {
             ngram_embed.as_ref(),
             seqlen_offsets,
             context_lens.to_vec(),
-            Some((kv_cache.to_vec(), metadata)),
+            Some((kv_cache.to_vec(), &rebound_metadata)),
             passes,
         )?;
         input_ids.device().synchronize()?;
@@ -1873,8 +1883,8 @@ impl GGUFPipeline {
                 seqlen_offsets,
                 context_lens,
                 kv_cache,
-                metadata,
-                block_size,
+                metadata_buffers,
+                rebound_metadata,
                 passes,
             )
         };
@@ -1919,14 +1929,12 @@ impl GGUFPipeline {
         seqlen_offsets: &[usize],
         context_lens: &[(usize, usize)],
         kv_cache: &[(Tensor, Tensor)],
-        metadata: &PagedAttentionInputMetadata,
-        block_size: usize,
+        metadata_buffers: CudaDecodeGraphMetadataBuffers,
+        rebound_metadata: PagedAttentionInputMetadata,
         passes: &[usize],
     ) -> Result<CudaDecodeGraphEntry, hanzo_ml::Error> {
         let input_ids_var = Var::from_tensor(input_ids)?;
         let ngram_embed_var = ngram_embed.map(Var::from_tensor).transpose()?;
-        let (metadata_buffers, rebound_metadata) =
-            CudaDecodeGraphMetadataBuffers::new(metadata, seqlen_offsets, block_size)?;
         let graph_input_ids = input_ids_var.as_detached_tensor();
         let graph_ngram_embed = ngram_embed_var.as_ref().map(Var::as_detached_tensor);
 
@@ -2300,12 +2308,17 @@ impl GGUFPipeline {
             Model::Zen6(ref model) => model.effective_decode_passes(passes),
             _ => 1,
         };
+        let qsa_cfg = match self.model {
+            Model::Zen6(ref model) => model.qsa_config(),
+            _ => None,
+        };
         let pool_gen = self.model.recurrent_pool_generation();
         let key = RocmDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
             .with_recurrent_pool_gen(pool_gen)
             .with_overlay_rev(overlay_rev)
-            .with_passes(effective_passes);
+            .with_passes(effective_passes)
+            .with_qsa_mode(qsa_cfg, seqlen_offsets, metadata, block_size);
 
         let mut state = self
             .rocm_decode_graph
@@ -2322,9 +2335,10 @@ impl GGUFPipeline {
         }
 
         let ngram_embed = match self.model {
-            Model::Zen6(ref model) => Some(model.compute_decode_ngram_embed_pinned(
+            Model::Zen6(ref model) => Some(model.compute_decode_ngram_embed_pinned_with_host(
                 prior,
                 input_ids,
+                metadata.decode_tokens_cpu.as_deref(),
                 overlay_snap.as_ref(),
                 memory_scope,
             )?),
@@ -2367,14 +2381,20 @@ impl GGUFPipeline {
             return Ok(Some(logits));
         }
 
-        // Cache miss: run a real (eager) warmup forward first so the caller gets a
-        // correct first token, then capture a graph for subsequent tokens.
+        // Cache miss: allocate stable rebound metadata buffers (including QSA control buffers)
+        // before warmup so warmup and capture run the exact same kernels.
+        let (metadata_buffers, rebound_metadata) = RocmDecodeGraphMetadataBuffers::new_with_qsa(
+            metadata,
+            seqlen_offsets,
+            block_size,
+            qsa_cfg,
+        )?;
         let warmup_logits = self.run_decode_forward(
             input_ids,
             ngram_embed.as_ref(),
             seqlen_offsets,
             context_lens.to_vec(),
-            Some((kv_cache.to_vec(), metadata)),
+            Some((kv_cache.to_vec(), &rebound_metadata)),
             passes,
         )?;
         input_ids.device().synchronize()?;
@@ -2392,8 +2412,8 @@ impl GGUFPipeline {
                 seqlen_offsets,
                 context_lens,
                 kv_cache,
-                metadata,
-                block_size,
+                metadata_buffers,
+                rebound_metadata,
                 passes,
             )
         };
@@ -2434,8 +2454,8 @@ impl GGUFPipeline {
         seqlen_offsets: &[usize],
         context_lens: &[(usize, usize)],
         kv_cache: &[(Tensor, Tensor)],
-        metadata: &PagedAttentionInputMetadata,
-        block_size: usize,
+        metadata_buffers: RocmDecodeGraphMetadataBuffers,
+        rebound_metadata: PagedAttentionInputMetadata,
         passes: &[usize],
     ) -> Result<RocmDecodeGraphEntry, hanzo_ml::Error> {
         use crate::pipeline::rocm_graph::{
@@ -2444,8 +2464,6 @@ impl GGUFPipeline {
 
         let input_ids_var = Var::from_tensor(input_ids)?;
         let ngram_embed_var = ngram_embed.map(Var::from_tensor).transpose()?;
-        let (metadata_buffers, rebound_metadata) =
-            RocmDecodeGraphMetadataBuffers::new(metadata, seqlen_offsets, block_size)?;
         let graph_input_ids = input_ids_var.as_detached_tensor();
         let graph_ngram_embed = ngram_embed_var.as_ref().map(Var::as_detached_tensor);
         let device = rocm_device(graph_input_ids.device())?;

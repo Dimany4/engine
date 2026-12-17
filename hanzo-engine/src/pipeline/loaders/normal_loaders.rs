@@ -178,12 +178,18 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn effective_decode_passes(&self, _passes: &[usize]) -> usize {
         1
     }
+    /// QSA indexer configuration for models with sparse-attention indexers (Zen 6 / Zen 7).
+    #[cfg(feature = "cuda")]
+    fn qsa_decode_graph_config(&self) -> Option<crate::models::qsa::Config> {
+        None
+    }
     /// Optional host-computed PLE n-gram embedding staged outside CUDA graph capture/replay.
     #[cfg(feature = "cuda")]
     fn compute_decode_ngram_embed(
         &self,
         _prior: &[Vec<u32>],
         _input_ids: &Tensor,
+        _host_tokens: Option<&[u32]>,
         _snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
         _scope: &crate::memory::RequestMemoryScope,
     ) -> hanzo_ml::Result<Option<Tensor>> {

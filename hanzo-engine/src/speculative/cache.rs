@@ -366,6 +366,8 @@ impl<'a> SpeculativeCacheAccess for PagedSpeculativeCacheAccess<'a> {
                 cu_seqlens_kv: None,
                 block_tables_row0_cpu,
                 full_block_tables_row0_cpu,
+                decode_tokens_cpu: None,
+                qsa_decode_graph: None,
             }),
             flash_meta: FlashParams::empty(true),
         };
