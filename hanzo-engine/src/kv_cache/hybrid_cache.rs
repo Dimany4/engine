@@ -12,6 +12,87 @@ use hanzo_ml::{DType, Device, IndexOp, Result, Tensor};
 use super::KvCache;
 use crate::layers_masker::PastKvLenCache;
 
+/// Compact forward-replay tape for GDN speculative rollback (`DeltaTape`).
+///
+/// Instead of writing `seq_len` full `[batch, num_v_heads, head_k_dim, head_v_dim]` F32 state
+/// snapshots during speculative verification (`S=16` × `2.1 MB` = `33.55 MB/layer`, `1.01 GiB`
+/// across 30 Zen 7 layers), we snapshot `base_state` (`S_0`, `2.1 MB/layer`) ONCE before verify
+/// and retain zero-copy tensor references to `(k, v, g, beta)` (`< 0.5 MB/layer`).
+///
+/// - Full acceptance (`rejected == 0`): O(1) no-op keeping the final state already in the pool.
+/// - Partial acceptance (`0 < keep < seq_len`): restore `base_state[row]` and replay `0..keep`
+///   in one fused GPU recurrence call (`< 0.05 ms/layer`).
+#[derive(Debug, Clone)]
+pub struct GdnDeltaTape {
+    /// Pre-verify recurrent state `S_0`: `[batch, num_v_heads, head_k_dim, head_v_dim]`.
+    pub base_state: Tensor,
+    /// Step keys: `[batch, seq_len, num_v_heads, head_k_dim]`.
+    pub k: Tensor,
+    /// Step values: `[batch, seq_len, num_v_heads, head_v_dim]`.
+    pub v: Tensor,
+    /// Step log-decays: `[batch, seq_len, num_v_heads]`.
+    pub g: Tensor,
+    /// Step learning rates: `[batch, seq_len, num_v_heads]`.
+    pub beta: Tensor,
+    /// Number of verified positions covered by this tape.
+    pub seq_len: usize,
+}
+
+impl GdnDeltaTape {
+    /// Replay steps `0..keep` from `base_state` for batch row `row`, returning `[1, H, K, V]`
+    /// in `base_state.dtype()`. When `keep == 0`, returns `base_state[row]` directly.
+    pub fn replay_row(&self, row: usize, keep: usize) -> Result<Tensor> {
+        if keep > self.seq_len {
+            hanzo_ml::bail!(
+                "GdnDeltaTape::replay_row: keep ({keep}) exceeds tape seq_len ({})",
+                self.seq_len
+            );
+        }
+        let mut state = self.base_state.narrow(0, row, 1)?.copy()?;
+        if keep == 0 {
+            return Ok(state);
+        }
+        let k_sub = self.k.narrow(0, row, 1)?.narrow(1, 0, keep)?.contiguous()?;
+        let v_sub = self.v.narrow(0, row, 1)?.narrow(1, 0, keep)?.contiguous()?;
+        let g_sub = self.g.narrow(0, row, 1)?.narrow(1, 0, keep)?.contiguous()?;
+        let beta_sub = self
+            .beta
+            .narrow(0, row, 1)?
+            .narrow(1, 0, keep)?
+            .contiguous()?;
+        // The GDN state update `S_t = exp(g_t) S_{t-1} + beta_t k_t (v_t - exp(g_t) S_{t-1}^T k_t)^T`
+        // is completely independent of `q`, so passing `&k_sub` as dummy `q` is bit-exact and avoids
+        // retaining or cloning `q`.
+        let _ = crate::models::gdn::gated_delta_rule_recurrence(
+            &k_sub, &k_sub, &v_sub, &g_sub, &beta_sub, &mut state,
+        )?;
+        Ok(state)
+    }
+
+    /// Replay steps `0..keep` from `base_state` across all batch rows, returning `[B, H, K, V]`
+    /// in `base_state.dtype()`.
+    pub fn replay_all(&self, keep: usize) -> Result<Tensor> {
+        if keep > self.seq_len {
+            hanzo_ml::bail!(
+                "GdnDeltaTape::replay_all: keep ({keep}) exceeds tape seq_len ({})",
+                self.seq_len
+            );
+        }
+        let mut state = self.base_state.copy()?;
+        if keep == 0 {
+            return Ok(state);
+        }
+        let k_sub = self.k.narrow(1, 0, keep)?.contiguous()?;
+        let v_sub = self.v.narrow(1, 0, keep)?.contiguous()?;
+        let g_sub = self.g.narrow(1, 0, keep)?.contiguous()?;
+        let beta_sub = self.beta.narrow(1, 0, keep)?.contiguous()?;
+        let _ = crate::models::gdn::gated_delta_rule_recurrence(
+            &k_sub, &k_sub, &v_sub, &g_sub, &beta_sub, &mut state,
+        )?;
+        Ok(state)
+    }
+}
+
 /// The state a pool held after each position of one forward. A speculative verify runs the anchor
 /// and every draft through the recurrent layers in that forward; when only some drafts are
 /// accepted, the state after the last accepted one is the entry to restore.
@@ -22,9 +103,12 @@ pub struct RecurrentTrail {
     /// Offset of each slot before the forward, in batch order.
     pub start_offsets: Vec<usize>,
     /// `conv[t]`, `recurrent[t]`: batch-major state after position `t`. `recurrent` is empty
-    /// for a conv-only pool, whose forward runs no recurrence.
+    /// for a conv-only pool, or when `delta_tape` is populated for compact GDN forward-replay.
     pub conv: Vec<Tensor>,
     pub recurrent: Vec<Tensor>,
+    /// Optional compact GDN forward-replay tape (`S_0` + `(k, v, g, beta)`), replacing
+    /// `S` full state snapshots with 1 `base_state` snapshot and O(1) full-accept.
+    pub delta_tape: Option<GdnDeltaTape>,
 }
 
 /// Pool-based recurrent state cache for continuous batching.
@@ -57,6 +141,10 @@ pub struct RecurrentStatePool {
     /// Shapes and dtypes for growing and resetting
     config: RecurrentLayerConfig,
     device: Device,
+    /// Whether `conv_state` and `recurrent_state` have allocated backing GPU storage.
+    /// Higher recurrence passes (`passes > 1`) start unmaterialized (`0` device bytes)
+    /// and allocate on first actual forward/restore for that pass.
+    materialized: bool,
 }
 
 /// Initial pool capacity before dynamic growth.
@@ -81,12 +169,71 @@ impl RecurrentStatePool {
             generation: 0,
             config,
             device: device.clone(),
+            materialized: true,
         })
+    }
+
+    /// Create an unmaterialized recurrent state pool holding `0` device bytes until
+    /// [`ensure_materialized`](Self::ensure_materialized) is called on first real use.
+    pub fn new_lazy(config: RecurrentLayerConfig, device: &Device) -> Result<Self> {
+        let capacity = INITIAL_POOL_CAPACITY;
+        let conv_state = Tensor::zeros((0,), config.conv_dtype, &Device::Cpu)?;
+        let recurrent_state = Tensor::zeros((0,), config.state_dtype, &Device::Cpu)?;
+
+        let free_slots: Vec<usize> = (0..capacity).rev().collect();
+        let seqlen_offsets = vec![0; capacity];
+
+        Ok(Self {
+            conv_state,
+            recurrent_state,
+            seqlen_offsets,
+            trail: None,
+            free_slots,
+            capacity,
+            generation: 0,
+            config,
+            device: device.clone(),
+            materialized: false,
+        })
+    }
+
+    /// Whether backing device tensors have been allocated for this pool.
+    pub fn is_materialized(&self) -> bool {
+        self.materialized
+    }
+
+    /// Allocate zero-initialized backing tensors on `self.device` if this pool is lazy.
+    pub fn ensure_materialized(&mut self) -> Result<()> {
+        if self.materialized {
+            return Ok(());
+        }
+        let (conv_state, recurrent_state) = self.config.zeros(self.capacity, &self.device)?;
+        self.conv_state = conv_state;
+        self.recurrent_state = recurrent_state;
+        self.materialized = true;
+        self.generation = self.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Device bytes currently allocated by this pool (`0` while unmaterialized).
+    pub fn allocated_bytes(&self) -> usize {
+        if !self.materialized {
+            return 0;
+        }
+        self.conv_state.elem_count() * self.conv_state.dtype().size_in_bytes()
+            + self.recurrent_state.elem_count() * self.recurrent_state.dtype().size_in_bytes()
     }
 
     /// Grow the pool by doubling capacity.
     fn grow(&mut self) -> Result<()> {
         let new_capacity = self.capacity * 2;
+
+        if !self.materialized {
+            self.free_slots.extend((self.capacity..new_capacity).rev());
+            self.seqlen_offsets.resize(new_capacity, 0);
+            self.capacity = new_capacity;
+            return Ok(());
+        }
 
         // Allocate larger pools and copy existing data
         let (new_conv, new_recurrent) = self.config.zeros(new_capacity, &self.device)?;
@@ -217,10 +364,17 @@ impl RecurrentStatePool {
             hanzo_ml::bail!("recurrent rewind: slot {slot_idx} was not in the last forward");
         };
         let moved = if self.conv_only() { 0 } else { len };
-        if trail.recurrent.len() != moved || trail.start_offsets.len() != trail.slots.len() {
+        let has_delta_tape = moved > 0
+            && trail
+                .delta_tape
+                .as_ref()
+                .is_some_and(|tape| tape.seq_len == moved);
+        let recurrent_ok = trail.recurrent.len() == moved || has_delta_tape;
+        if !recurrent_ok || trail.start_offsets.len() != trail.slots.len() {
             hanzo_ml::bail!(
-                "recurrent rewind: the trail has {len} conv and {} recurrent positions",
-                trail.recurrent.len()
+                "recurrent rewind: the trail has {len} conv and {} recurrent positions (delta_tape={})",
+                trail.recurrent.len(),
+                trail.delta_tape.as_ref().map_or(0, |t| t.seq_len),
             );
         }
         if rejected >= len {
@@ -240,16 +394,26 @@ impl RecurrentStatePool {
             .to_dtype(self.conv_state.dtype())?
             .contiguous()?;
         // A conv-only pool's recurrent state never moved, so it already is the kept one.
-        let recurrent = trail
-            .recurrent
-            .get(keep - 1)
-            .map(|state| {
-                state
-                    .narrow(0, row, 1)?
+        let recurrent = if has_delta_tape {
+            let tape = trail.delta_tape.as_ref().expect("checked has_delta_tape");
+            let replayed = tape.replay_row(row, keep)?;
+            Some(
+                replayed
                     .to_dtype(self.recurrent_state.dtype())?
-                    .contiguous()
-            })
-            .transpose()?;
+                    .contiguous()?,
+            )
+        } else {
+            trail
+                .recurrent
+                .get(keep - 1)
+                .map(|state| {
+                    state
+                        .narrow(0, row, 1)?
+                        .to_dtype(self.recurrent_state.dtype())?
+                        .contiguous()
+                })
+                .transpose()?
+        };
         let offset = start + keep;
         self.conv_state.slice_set(&conv, 0, slot_idx)?;
         if let Some(recurrent) = recurrent {
@@ -261,10 +425,12 @@ impl RecurrentStatePool {
 
     /// Reset a specific slot's state to zeros
     pub fn reset_slot(&mut self, slot_idx: usize) -> Result<()> {
-        let (zero_conv, zero_recurrent) = self.config.zeros(1, &self.device)?;
-        self.conv_state.slice_set(&zero_conv, 0, slot_idx)?;
-        self.recurrent_state
-            .slice_set(&zero_recurrent, 0, slot_idx)?;
+        if self.materialized {
+            let (zero_conv, zero_recurrent) = self.config.zeros(1, &self.device)?;
+            self.conv_state.slice_set(&zero_conv, 0, slot_idx)?;
+            self.recurrent_state
+                .slice_set(&zero_recurrent, 0, slot_idx)?;
+        }
         self.seqlen_offsets[slot_idx] = 0;
         self.trail = None;
         Ok(())
@@ -272,15 +438,17 @@ impl RecurrentStatePool {
 
     /// Reset all slots
     pub fn reset(&mut self) -> Result<()> {
-        let new_conv = self.conv_state.zeros_like()?;
-        let new_recurrent = self.recurrent_state.zeros_like()?;
-        self.device.synchronize()?;
-        self.conv_state = new_conv;
-        self.recurrent_state = new_recurrent;
+        if self.materialized {
+            let new_conv = self.conv_state.zeros_like()?;
+            let new_recurrent = self.recurrent_state.zeros_like()?;
+            self.device.synchronize()?;
+            self.conv_state = new_conv;
+            self.recurrent_state = new_recurrent;
+            self.generation = self.generation.wrapping_add(1);
+        }
         self.seqlen_offsets.fill(0);
         self.trail = None;
         self.free_slots = (0..self.capacity).rev().collect();
-        self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
 
@@ -407,6 +575,9 @@ pub struct HybridCacheConfig {
     /// keeps beside its own K/V (zen6's sparse-attention index). They batch, split, trim and
     /// reset with the attention layers' caches.
     pub side_kv: usize,
+    /// Optional recurrent-layer index from which layer pools are allocated lazily (`0` device
+    /// bytes until first actual forward/restore). Side pools (e.g. n-gram) remain eager.
+    pub lazy_recurrent_from: Option<usize>,
 }
 
 impl HybridCacheConfig {
@@ -425,6 +596,7 @@ impl HybridCacheConfig {
             layer_types,
             max_seq_len,
             side_kv: 0,
+            lazy_recurrent_from: None,
         }
     }
 }
@@ -457,6 +629,7 @@ impl HybridCache {
     pub fn new(config: HybridCacheConfig, device: &Device) -> Result<Self> {
         let mut pools = config.pools.iter();
         let mut caches = Vec::with_capacity(config.layer_types.len() + config.pools.len());
+        let mut recurrent_idx = 0usize;
 
         for layer_type in &config.layer_types {
             let cache = match layer_type {
@@ -469,7 +642,16 @@ impl HybridCache {
                     let Some(pool) = pools.next() else {
                         hanzo_ml::bail!("hybrid cache: more recurrent layers than pools");
                     };
-                    HybridLayerCache::Recurrent(RecurrentStatePool::new(pool.clone(), device)?)
+                    let lazy = config
+                        .lazy_recurrent_from
+                        .is_some_and(|from| recurrent_idx >= from);
+                    recurrent_idx += 1;
+                    let state_pool = if lazy {
+                        RecurrentStatePool::new_lazy(pool.clone(), device)?
+                    } else {
+                        RecurrentStatePool::new(pool.clone(), device)?
+                    };
+                    HybridLayerCache::Recurrent(state_pool)
                 }
             };
             caches.push(cache);
@@ -510,20 +692,35 @@ impl HybridCache {
     }
 
     /// Tokens the recurrent pools have consumed for `slot_idx`. `None` without a recurrent
-    /// pool, or when the pools disagree.
+    /// pool, or when active pools disagree. Untouched higher-pass pools (at offset `0`) are
+    /// allowed so looped models running fewer than `max_passes` still report their active offset.
     pub fn recurrent_offset(&self, slot_idx: usize) -> Option<usize> {
         let mut offsets = self.caches.iter().filter_map(|cache| match cache {
             HybridLayerCache::Recurrent(pool) => Some(pool.get_seqlen_offset(slot_idx)),
             HybridLayerCache::Attention(_) => None,
         });
         let first = offsets.next()?;
-        offsets.all(|offset| offset == first).then_some(first)
+        offsets
+            .all(|offset| offset == first || offset == 0)
+            .then_some(first)
     }
 
-    /// Undo the last `rejected` positions of the latest forward, in every recurrent pool.
+    /// Total device bytes currently allocated across all materialized recurrent pools.
+    pub fn allocated_recurrent_bytes(&self) -> usize {
+        self.caches
+            .iter()
+            .filter_map(HybridLayerCache::as_recurrent_pool)
+            .map(RecurrentStatePool::allocated_bytes)
+            .sum()
+    }
+
+    /// Undo the last `rejected` positions of the latest forward, in every active recurrent pool.
     pub fn rewind_recurrent(&mut self, slot_idx: usize, rejected: usize) -> Result<()> {
         for cache in &mut self.caches {
             if let HybridLayerCache::Recurrent(pool) = cache {
+                if !pool.is_materialized() || pool.get_seqlen_offset(slot_idx) == 0 {
+                    continue;
+                }
                 pool.rewind(slot_idx, rejected)?;
             }
         }
@@ -718,8 +915,39 @@ pub struct RecurrentStateSnapshot {
 }
 
 impl RecurrentStateSnapshot {
+    /// Zero-byte placeholder snapshot for an untouched or unmaterialized recurrent pool slot
+    /// (`seqlen_offset == 0`). Preserves configured dtypes without allocating device memory.
+    pub fn empty(conv_dtype: DType, state_dtype: DType) -> Result<Self> {
+        Ok(Self {
+            conv_state: Tensor::zeros((0,), conv_dtype, &Device::Cpu)?,
+            recurrent_state: Tensor::zeros((0,), state_dtype, &Device::Cpu)?,
+            seqlen_offset: 0,
+        })
+    }
+
+    /// Whether this snapshot represents an untouched zero state holding `0` device bytes.
+    pub fn is_empty(&self) -> bool {
+        self.seqlen_offset == 0 && self.conv_state.elem_count() == 0
+    }
+
+    /// Deep-copy the snapshot tensors (zero-allocation clone when `is_empty()`).
+    pub fn deep_copy(&self) -> Result<Self> {
+        if self.is_empty() {
+            Ok(self.clone())
+        } else {
+            Ok(Self {
+                conv_state: self.conv_state.copy()?,
+                recurrent_state: self.recurrent_state.copy()?,
+                seqlen_offset: self.seqlen_offset,
+            })
+        }
+    }
+
     /// Device bytes this snapshot holds.
     pub fn bytes(&self) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
         [&self.conv_state, &self.recurrent_state]
             .into_iter()
             .map(|t| t.elem_count() * t.dtype().size_in_bytes())
@@ -729,20 +957,28 @@ impl RecurrentStateSnapshot {
 
 impl HybridCache {
     /// Snapshot the recurrent state for a sequence at the given slot index.
-    /// Returns one snapshot per recurrent pool, in cache order.
+    /// Returns one snapshot per recurrent pool, in cache order. Untouched / unmaterialized
+    /// pools (e.g. unused higher recurrence passes) emit a zero-byte empty snapshot.
     #[allow(clippy::cast_possible_truncation)]
     pub fn snapshot_recurrent_state(&self, slot_idx: usize) -> Result<Vec<RecurrentStateSnapshot>> {
         let mut snapshots = Vec::new();
         for cache in &self.caches {
             if let HybridLayerCache::Recurrent(pool) = cache {
-                let idx_tensor = Tensor::from_vec(vec![slot_idx as u32], (1,), pool.device())?;
-                let conv = pool.gather_conv_state(&idx_tensor)?;
-                let recurrent = pool.gather_recurrent_state(&idx_tensor)?;
-                snapshots.push(RecurrentStateSnapshot {
-                    conv_state: conv,
-                    recurrent_state: recurrent,
-                    seqlen_offset: pool.get_seqlen_offset(slot_idx),
-                });
+                if !pool.is_materialized() || pool.get_seqlen_offset(slot_idx) == 0 {
+                    snapshots.push(RecurrentStateSnapshot::empty(
+                        pool.config().conv_dtype,
+                        pool.config().state_dtype,
+                    )?);
+                } else {
+                    let idx_tensor = Tensor::from_vec(vec![slot_idx as u32], (1,), pool.device())?;
+                    let conv = pool.gather_conv_state(&idx_tensor)?;
+                    let recurrent = pool.gather_recurrent_state(&idx_tensor)?;
+                    snapshots.push(RecurrentStateSnapshot {
+                        conv_state: conv,
+                        recurrent_state: recurrent,
+                        seqlen_offset: pool.get_seqlen_offset(slot_idx),
+                    });
+                }
             }
         }
         Ok(snapshots)
@@ -772,12 +1008,22 @@ impl HybridCache {
         for cache in &mut self.caches {
             if let HybridLayerCache::Recurrent(pool) = cache {
                 if let Some(snap) = snap_iter.next() {
-                    let conv = snap.conv_state.to_device(pool.device())?;
-                    let recurrent = snap.recurrent_state.to_device(pool.device())?;
-                    pool.scatter_conv_state(&[slot_idx as u32], &conv)?;
-                    pool.scatter_recurrent_state(&[slot_idx as u32], &recurrent)?;
-                    pool.set_seqlen_offset(slot_idx, snap.seqlen_offset);
-                    pool.set_trail(None);
+                    if snap.is_empty() {
+                        if pool.is_materialized() {
+                            pool.reset_slot(slot_idx)?;
+                        } else {
+                            pool.set_seqlen_offset(slot_idx, 0);
+                            pool.set_trail(None);
+                        }
+                    } else {
+                        pool.ensure_materialized()?;
+                        let conv = snap.conv_state.to_device(pool.device())?;
+                        let recurrent = snap.recurrent_state.to_device(pool.device())?;
+                        pool.scatter_conv_state(&[slot_idx as u32], &conv)?;
+                        pool.scatter_recurrent_state(&[slot_idx as u32], &recurrent)?;
+                        pool.set_seqlen_offset(slot_idx, snap.seqlen_offset);
+                        pool.set_trail(None);
+                    }
                 }
             }
         }
@@ -840,6 +1086,7 @@ mod tests {
                 .map(|t| at(t, &[CONV.0, CONV.1]))
                 .collect::<Result<_>>()?,
             recurrent: (0..LEN).map(|t| at(t, &STATE)).collect::<Result<_>>()?,
+            delta_tape: None,
         })
     }
 
@@ -1099,6 +1346,7 @@ mod tests {
             max_seq_len: 16,
             pools: vec![config(&STATE, DType::BF16, DType::F32)],
             side_kv: 0,
+            lazy_recurrent_from: None,
         };
         assert!(HybridCache::new(short, &Device::Cpu).is_err());
         Ok(())
@@ -1191,6 +1439,7 @@ mod tests {
                     config(&[], DType::F32, DType::F32),
                 ],
                 side_kv: 0,
+                lazy_recurrent_from: None,
             },
             &Device::Cpu,
         )?;
@@ -1258,6 +1507,199 @@ mod tests {
         // Resetting reallocates zero tensors and must also bump generation.
         cache.reset();
         assert!(cache.recurrent_pool_generation() > gen_after_grow);
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_higher_pass_pools_hold_zero_bytes_until_used_and_snapshot_zero_bytes() -> Result<()> {
+        let base_pool_cfg = config(&STATE, DType::BF16, DType::F32);
+        let side_pool_cfg = config(&[], DType::BF16, DType::F32);
+
+        // Model with 1 base recurrent layer + 2 higher-pass recurrent layers + 1 eager side pool.
+        let mut cache = HybridCache::new(
+            HybridCacheConfig {
+                layer_types: vec![
+                    HybridLayerType::Recurrent, // pass 0 (eager)
+                    HybridLayerType::Recurrent, // pass 1 (lazy)
+                    HybridLayerType::Recurrent, // pass 2 (lazy)
+                ],
+                max_seq_len: 32,
+                pools: vec![
+                    base_pool_cfg.clone(),
+                    base_pool_cfg.clone(),
+                    base_pool_cfg.clone(),
+                    side_pool_cfg.clone(),
+                ],
+                side_kv: 0,
+                lazy_recurrent_from: Some(1),
+            },
+            &Device::Cpu,
+        )?;
+        let baseline = HybridCache::new(
+            HybridCacheConfig {
+                layer_types: vec![HybridLayerType::Recurrent],
+                max_seq_len: 32,
+                pools: vec![base_pool_cfg, side_pool_cfg],
+                side_kv: 0,
+                lazy_recurrent_from: None,
+            },
+            &Device::Cpu,
+        )?;
+
+        // Startup: 0 bytes allocated for pass 1 & pass 2 -> byte-exact match with 1-pass baseline.
+        assert_eq!(
+            cache.allocated_recurrent_bytes(),
+            baseline.allocated_recurrent_bytes()
+        );
+        assert!(pool_at(&cache, 0).is_materialized());
+        assert!(!pool_at(&cache, 1).is_materialized());
+        assert!(!pool_at(&cache, 2).is_materialized());
+        assert!(pool_at(&cache, 3).is_materialized()); // side pool remains eager
+
+        // Growing past INITIAL_POOL_CAPACITY keeps lazy pools at 0 bytes and aligned slot ids.
+        let mut slots = Vec::new();
+        for _ in 0..=INITIAL_POOL_CAPACITY {
+            slots.push(cache.allocate_seq().expect("slot"));
+        }
+        assert_eq!(pool_at(&cache, 1).capacity(), INITIAL_POOL_CAPACITY * 2);
+        assert!(!pool_at(&cache, 1).is_materialized());
+        assert_eq!(pool_at(&cache, 1).allocated_bytes(), 0);
+        assert_eq!(pool_at(&cache, 2).allocated_bytes(), 0);
+
+        // Advance pass 0 and side pool on slot 0 (passes=1 forward).
+        for idx in [0, 3] {
+            let pool = cache
+                .get_mut(idx)
+                .and_then(HybridLayerCache::as_recurrent_pool_mut)
+                .unwrap();
+            let conv = seeded(&[1, CONV.0, CONV.1], 11)?;
+            pool.scatter_conv_state(&[0], &conv)?;
+            pool.set_seqlen_offset(0, 7);
+        }
+        // Untouched lazy pools at offset 0 do not break recurrent_offset().
+        assert_eq!(cache.recurrent_offset(0), Some(7));
+
+        // Snapshotting slot 0 produces 0-byte empty snapshots for untouched lazy pools.
+        let snaps = cache.snapshot_recurrent_state(0)?;
+        assert_eq!(snaps.len(), 4);
+        assert!(!snaps[0].is_empty());
+        assert!(snaps[1].is_empty());
+        assert_eq!(snaps[1].bytes(), 0);
+        assert!(snaps[2].is_empty());
+        assert_eq!(snaps[2].bytes(), 0);
+        assert!(!snaps[3].is_empty());
+
+        // Restoring into slot 1 keeps lazy pools unmaterialized (0 bytes).
+        cache.restore_recurrent_state(1, &snaps)?;
+        assert!(!pool_at(&cache, 1).is_materialized());
+        assert!(!pool_at(&cache, 2).is_materialized());
+        assert_eq!(cache.recurrent_offset(1), Some(7));
+
+        // Materializing ONLY pass 1 via ensure_materialized allocates pass 1 at grown capacity
+        // while pass 2 remains at 0 bytes.
+        {
+            let pool1 = cache
+                .get_mut(1)
+                .and_then(HybridLayerCache::as_recurrent_pool_mut)
+                .unwrap();
+            pool1.ensure_materialized()?;
+            assert!(pool1.is_materialized());
+            assert_eq!(pool1.conv_state.dim(0)?, INITIAL_POOL_CAPACITY * 2);
+            pool1.set_seqlen_offset(0, 7);
+        }
+        assert!(!pool_at(&cache, 2).is_materialized());
+        assert_eq!(pool_at(&cache, 2).allocated_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn rewind_via_delta_tape_matches_step_by_step() -> Result<()> {
+        let dev = Device::Cpu;
+        let (nh, kd, vd) = (2usize, 4usize, 4usize);
+        let s = 5usize;
+        let cfg = RecurrentLayerConfig {
+            conv_dim: CONV.0,
+            conv_width: CONV.1,
+            state_dims: vec![nh, kd, vd],
+            conv_dtype: DType::F32,
+            state_dtype: DType::F32,
+        };
+        let mut pool = RecurrentStatePool::new(cfg, &dev)?;
+        let slot = pool.allocate().expect("slot");
+
+        let s0 = seeded(&[1, nh, kd, vd], 11)?;
+        pool.recurrent_state.slice_set(&s0, 0, slot)?;
+        pool.set_seqlen_offset(slot, 3);
+
+        let q = seeded(&[1, s, nh, kd], 21)?;
+        let k = seeded(&[1, s, nh, kd], 22)?;
+        let v = seeded(&[1, s, nh, vd], 23)?;
+        let g = Tensor::full(-0.2f32, (1, s, nh), &dev)?;
+        let beta = Tensor::full(0.4f32, (1, s, nh), &dev)?;
+
+        // Ground truth after keeping 2 of 5 verified positions (rejected = 3).
+        let mut ref_state = s0.copy()?;
+        for t in 0..2 {
+            let _ = crate::models::gdn::gated_delta_rule_recurrence(
+                &q.narrow(1, t, 1)?.contiguous()?,
+                &k.narrow(1, t, 1)?.contiguous()?,
+                &v.narrow(1, t, 1)?.contiguous()?,
+                &g.narrow(1, t, 1)?.contiguous()?,
+                &beta.narrow(1, t, 1)?.contiguous()?,
+                &mut ref_state,
+            )?;
+        }
+
+        // Run verify forward and install a DeltaTape-backed RecurrentTrail.
+        let mut final_state = s0.copy()?;
+        let _ = crate::models::gdn::gated_delta_rule_recurrence(
+            &q,
+            &k,
+            &v,
+            &g,
+            &beta,
+            &mut final_state,
+        )?;
+        pool.recurrent_state.slice_set(&final_state, 0, slot)?;
+        pool.set_seqlen_offset(slot, 3 + s);
+
+        let conv_trail: Vec<Tensor> = (0..s)
+            .map(|t| Tensor::full((t + 1) as f32, (1, CONV.0, CONV.1), &dev))
+            .collect::<Result<_>>()?;
+        pool.set_trail(Some(RecurrentTrail {
+            slots: vec![slot as u32],
+            start_offsets: vec![3],
+            conv: conv_trail,
+            recurrent: Vec::new(),
+            delta_tape: Some(GdnDeltaTape {
+                base_state: s0,
+                k,
+                v,
+                g,
+                beta,
+                seq_len: s,
+            }),
+        }));
+
+        // Full accept (`rejected = 0`) is an O(1) no-op leaving final_state untouched.
+        pool.rewind(slot, 0)?;
+        assert_eq!(pool.get_seqlen_offset(slot), 3 + s);
+
+        // Partial accept (`rejected = 3`, keeping 2 steps) replays steps 0..2 from base_state.
+        pool.rewind(slot, 3)?;
+        assert_eq!(pool.get_seqlen_offset(slot), 5);
+        let (conv_vals, rec_vals) = slot_values(&pool, slot)?;
+        assert!(conv_vals.iter().all(|&x| (x - 2.0).abs() < 1e-6));
+        let want_rec = ref_state.flatten_all()?.to_vec1::<f32>()?;
+        let max_err = rec_vals
+            .iter()
+            .zip(&want_rec)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_err < 1e-5,
+            "DeltaTape rewind mismatch: max_err={max_err}"
+        );
         Ok(())
     }
 }

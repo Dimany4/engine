@@ -156,6 +156,7 @@ pub(crate) struct RocmDecodeGraphKey {
     recurrent_slot: Option<usize>,
     recurrent_pool_gen: u64,
     overlay_rev: u32,
+    passes: usize,
     tensors: Vec<RocmGraphTensorKey>,
 }
 
@@ -231,6 +232,7 @@ impl RocmDecodeGraphKey {
             recurrent_slot: None,
             recurrent_pool_gen: 0,
             overlay_rev: 0,
+            passes: 1,
             tensors,
         })
     }
@@ -251,6 +253,11 @@ impl RocmDecodeGraphKey {
 
     pub(crate) fn with_overlay_rev(mut self, overlay_rev: u32) -> Self {
         self.overlay_rev = overlay_rev;
+        self
+    }
+
+    pub(crate) fn with_passes(mut self, passes: usize) -> Self {
+        self.passes = passes;
         self
     }
 }
@@ -400,6 +407,19 @@ impl RocmDecodeGraphMetadataBuffers {
 
 pub(crate) fn rocm_decode_graphs_enabled() -> bool {
     crate::perf_flags::rocm_graphs_enabled()
+}
+
+pub(crate) fn zen6_rocm_decode_graphs_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        match crate::engine_env_var("ENGINE_ZEN6_ROCM_GRAPHS", "HANZO_ZEN6_ROCM_GRAPHS") {
+            Ok(v) => !matches!(
+                v.trim(),
+                "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
+            ),
+            Err(_) => true,
+        }
+    })
 }
 
 /// If the stream is mid-capture, end (and discard) the capture so a failed
@@ -598,4 +618,30 @@ fn copy_rope_positions(dst: &RocmGraphVarMap, seqlen_offsets: &[usize]) -> hanzo
         dst.set(&positions)?;
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rocm_decode_graph_key_distinguishes_passes_and_zen6_default_enabled() {
+        assert!(zen6_rocm_decode_graphs_enabled());
+        let dev = Device::Cpu;
+        let ids = Tensor::zeros((1, 1), DType::U32, &dev).unwrap();
+        let meta = PagedAttentionInputMetadata::dummy(&dev).unwrap();
+        let k1 = RocmDecodeGraphKey::new(&ids, &meta, 16)
+            .unwrap()
+            .with_passes(1);
+        let k3 = RocmDecodeGraphKey::new(&ids, &meta, 16)
+            .unwrap()
+            .with_passes(3);
+        let k9 = RocmDecodeGraphKey::new(&ids, &meta, 16)
+            .unwrap()
+            .with_passes(9);
+        assert_eq!(k1, RocmDecodeGraphKey::new(&ids, &meta, 16).unwrap());
+        assert_ne!(k1, k3);
+        assert_ne!(k3, k9);
+    }
 }

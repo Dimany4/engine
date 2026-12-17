@@ -30,8 +30,8 @@ use crate::pipeline::cuda_graph::{
 use crate::pipeline::loaders::DeviceMappedModelLoader;
 #[cfg(feature = "rocm")]
 use crate::pipeline::rocm_graph::{
-    rocm_decode_graphs_enabled, RocmDecodeGraphKey, RocmDecodeGraphMetadataBuffers,
-    RocmGraphHandle, ROCM_DECODE_GRAPH_CACHE_CAPACITY,
+    rocm_decode_graphs_enabled, zen6_rocm_decode_graphs_enabled, RocmDecodeGraphKey,
+    RocmDecodeGraphMetadataBuffers, RocmGraphHandle, ROCM_DECODE_GRAPH_CACHE_CAPACITY,
 };
 use crate::pipeline::sampling::sample_and_add_toks;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -137,8 +137,8 @@ impl Model {
     fn variant_supports_decode_graph_static(&self) -> bool {
         #[cfg(feature = "cuda")]
         let zen6_enabled = zen6_cuda_decode_graphs_enabled();
-        #[cfg(not(feature = "cuda"))]
-        let zen6_enabled = false;
+        #[cfg(all(not(feature = "cuda"), feature = "rocm"))]
+        let zen6_enabled = zen6_rocm_decode_graphs_enabled();
         match self {
             Model::Llama(model) => model.supports_decode_graph(),
             model => gguf_graph_eligible_variant_with_zen6(model.variant_name(), zen6_enabled),
@@ -304,7 +304,12 @@ pub struct GGUFPipeline {
 #[derive(Default)]
 struct RocmDecodeGraphState {
     entries: Vec<RocmDecodeGraphEntry>,
+    denied: Vec<RocmDecodeGraphKey>,
     disabled: bool,
+    captures: u64,
+    replays: u64,
+    evictions: u64,
+    eager_steps: u64,
 }
 
 #[cfg(feature = "rocm")]
@@ -1303,6 +1308,15 @@ impl Loader for GGUFLoader {
             cuda_decode_graphs_enabled(),
             model.graph_single_seq_only(),
         );
+        #[cfg(feature = "rocm")]
+        info!(
+            "rocm_decode_graph eligibility: model={} eligible={} enabled={} single_seq_only={}",
+            model.variant_name(),
+            pipeline_mapper.get_unique_devices().len() <= 1
+                && model.variant_supports_decode_graph_static(),
+            rocm_decode_graphs_enabled(),
+            model.graph_single_seq_only(),
+        );
         admission_lease.commit();
         Ok(Arc::new(Mutex::new(GGUFPipeline {
             model,
@@ -1524,11 +1538,23 @@ impl MetadataMixin for GGUFPipeline {
         }
         #[cfg(feature = "rocm")]
         {
-            self.rocm_decode_graph
+            let mut state = self
+                .rocm_decode_graph
                 .lock()
-                .expect("ROCm graph mutex poisoned")
-                .entries
-                .clear();
+                .expect("ROCm graph mutex poisoned");
+            info!(
+                "rocm_decode_graph summary: model={} eligible={} enabled={} single_seq_only={} captures={} replays={} evictions={} eager_steps={} disabled={}",
+                self.model.variant_name(),
+                self.model_supports_decode_graph(),
+                rocm_decode_graphs_enabled(),
+                self.model.graph_single_seq_only(),
+                state.captures,
+                state.replays,
+                state.evictions,
+                state.eager_steps,
+                state.disabled,
+            );
+            state.entries.clear();
         }
     }
     fn get_metadata(&self) -> Arc<GeneralMetadata> {
@@ -2209,6 +2235,7 @@ impl GGUFPipeline {
         metadata: &PagedAttentionInputMetadata,
         pinned_snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
         memory_scope: &crate::memory::RequestMemoryScope,
+        passes: &[usize],
     ) -> Result<Option<Tensor>, hanzo_ml::Error> {
         if !rocm_decode_graphs_enabled() || !self.model_supports_decode_graph() {
             return Ok(None);
@@ -2269,11 +2296,30 @@ impl GGUFPipeline {
             }
         }
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
+        let effective_passes = match self.model {
+            Model::Zen6(ref model) => model.effective_decode_passes(passes),
+            _ => 1,
+        };
         let pool_gen = self.model.recurrent_pool_generation();
         let key = RocmDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
             .with_recurrent_pool_gen(pool_gen)
-            .with_overlay_rev(overlay_rev);
+            .with_overlay_rev(overlay_rev)
+            .with_passes(effective_passes);
+
+        let mut state = self
+            .rocm_decode_graph
+            .lock()
+            .expect("ROCm graph mutex poisoned");
+        state
+            .entries
+            .retain(|entry| entry.key.recurrent_pool_gen() == pool_gen);
+        state
+            .denied
+            .retain(|denied_key| denied_key.recurrent_pool_gen() == pool_gen);
+        if state.disabled || state.denied.contains(&key) {
+            return Ok(None);
+        }
 
         let ngram_embed = match self.model {
             Model::Zen6(ref model) => Some(model.compute_decode_ngram_embed_pinned(
@@ -2285,17 +2331,6 @@ impl GGUFPipeline {
             _ => None,
         };
 
-        let mut state = self
-            .rocm_decode_graph
-            .lock()
-            .expect("ROCm graph mutex poisoned");
-        state
-            .entries
-            .retain(|entry| entry.key.recurrent_pool_gen() == pool_gen);
-        if state.disabled {
-            return Ok(None);
-        }
-
         // Cache hit: refresh the stable buffers in place and replay in one launch.
         if let Some(pos) = state.entries.iter().position(|entry| entry.key == key) {
             let mut entry = state.entries.remove(pos);
@@ -2306,6 +2341,8 @@ impl GGUFPipeline {
             entry.metadata_buffers.copy_from(metadata, seqlen_offsets)?;
             entry.graph.launch()?;
             self.model.advance_hybrid_seqlen_offset(seqlen_offsets);
+            self.forward_telemetry.record_decode_replay();
+            state.replays += 1;
             let logits = entry.logits.clone();
             // Env-gated replay diagnostic: confirm the replayed logits advance
             // (argmax != fixed 0) — the AutoFreeOnLaunch stale-buffer signature
@@ -2338,36 +2375,49 @@ impl GGUFPipeline {
             seqlen_offsets,
             context_lens.to_vec(),
             Some((kv_cache.to_vec(), metadata)),
-            &[],
+            passes,
         )?;
         input_ids.device().synchronize()?;
 
         // The warmup logits are a fully valid result for this token. If capture
-        // fails we must NOT lose them: disable the graph path (so later tokens run
-        // eager) and return the warmup logits. `capture_rocm_decode_graph` always
-        // drains the stream on failure, so the eager fallback continues coherently.
-        match self.capture_rocm_decode_graph(
-            key,
-            input_ids,
-            ngram_embed.as_ref(),
-            seqlen_offsets,
-            context_lens,
-            kv_cache,
-            metadata,
-            block_size,
-        ) {
+        // fails we must NOT lose them: record the failure (denying only the failed
+        // multi-pass key or disabling graphs on 1-pass failure) and return warmup logits.
+        let capture_key = key.clone();
+        let capture_res = {
+            let _no_obs = crate::recurrence::suppress_observation_for_capture();
+            self.capture_rocm_decode_graph(
+                key,
+                input_ids,
+                ngram_embed.as_ref(),
+                seqlen_offsets,
+                context_lens,
+                kv_cache,
+                metadata,
+                block_size,
+                passes,
+            )
+        };
+        match capture_res {
             Ok(entry) => {
                 if state.entries.len() >= ROCM_DECODE_GRAPH_CACHE_CAPACITY {
                     state.entries.remove(0);
+                    state.evictions += 1;
                 }
                 state.entries.push(entry);
+                state.captures += 1;
+                state.eager_steps += 1;
+                self.forward_telemetry.record_decode_capture();
             }
             Err(err) => {
-                if !state.disabled {
-                    warn!("ROCm decode graph capture failed; falling back to eager decode: {err}");
-                }
-                state.disabled = true;
-                state.entries.clear();
+                warn!("ROCm decode graph capture failed (passes={effective_passes}): {err}");
+                let state = &mut *state;
+                crate::pipeline::record_capture_failure(
+                    &mut state.denied,
+                    &mut state.disabled,
+                    &mut state.entries,
+                    capture_key,
+                    effective_passes,
+                );
             }
         }
         Ok(Some(warmup_logits))
@@ -2386,6 +2436,7 @@ impl GGUFPipeline {
         kv_cache: &[(Tensor, Tensor)],
         metadata: &PagedAttentionInputMetadata,
         block_size: usize,
+        passes: &[usize],
     ) -> Result<RocmDecodeGraphEntry, hanzo_ml::Error> {
         use crate::pipeline::rocm_graph::{
             begin_rocm_capture, end_rocm_capture_discard, rocm_device,
@@ -2415,7 +2466,7 @@ impl GGUFPipeline {
             seqlen_offsets,
             context_lens.to_vec(),
             Some((kv_cache.to_vec(), &rebound_metadata)),
-            &[],
+            passes,
         ) {
             Ok(logits) => logits,
             Err(err) => {
@@ -2903,8 +2954,12 @@ impl Pipeline for GGUFPipeline {
             &fail_closed_scope
         };
         let metadata = self.get_metadata();
+        let max_passes = passes.iter().copied().max().unwrap_or(1);
         let paged_attn_meta = match (&metadata.cache_engine, &paged_attn_meta) {
-            (Some(engine), Some(meta)) => Some((engine.get_kv_cache().clone(), meta)),
+            (Some(engine), Some(meta)) => {
+                engine.ensure_passes(max_passes)?;
+                Some((engine.get_kv_cache().clone(), meta))
+            }
             (Some(_), None) => {
                 // This can happen if Rust-side user code is wrong
                 hanzo_ml::bail!("Forward step expected a PagedAttention input metadata. This was not provided, please ensure that the scheduler config is correctly configured for PagedAttention.")
@@ -2952,6 +3007,7 @@ impl Pipeline for GGUFPipeline {
                     meta,
                     graph_pinned_snapshot,
                     graph_memory_scope,
+                    &passes,
                 ) {
                     Ok(Some(logits)) => {
                         return if return_raw_logits {

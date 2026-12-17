@@ -1618,12 +1618,12 @@ pub fn budget_at(
     (top_p, top_k)
 }
 
-/// GPU-resident descending top-`k` column indices along the last dimension of `scores` (`[rows, cols]`).
+/// GPU-resident top-`k` column indices along the last dimension of `scores` (`[rows, cols]`).
 ///
-/// `hanzo_ml`'s single-block bitonic `arg_sort_last_dim` allocates `next_power_of_2(cols) * 4` bytes
-/// of dynamic shared memory per block, which exceeds CUDA's 48 KiB default shared-memory limit when
-/// `cols > 8192` (e.g., `64K+` / `128K` context under Paged-LSA). Tiling reductions into 2048-column
-/// chunks keeps shared memory at 8 KiB while staying 100% on-device.
+/// Uses `try_dflash2_topk` (`k <= 128`, descending order) and `try_qsa_topk_expand`
+/// (`k > 128`, arbitrary `cols` up to 1M+ across CUDA/Metal/ROCm/Vulkan, ascending order —
+/// permutation-invariant for attention gather and better DRAM locality for `index_select`).
+/// Falls back to tiled `arg_sort_last_dim` or CPU sort only when no GPU DSL kernel applies.
 fn top_k_indices_last_dim(scores: &Tensor, k: usize) -> Result<Tensor> {
     const MAX_SINGLE_PASS: usize = 4096;
     const SAFE_SORT_TILE: usize = 2048;
@@ -1644,6 +1644,24 @@ fn top_k_indices_last_dim(scores: &Tensor, k: usize) -> Result<Tensor> {
     {
         let (_vals, ids) = crate::metal::dflash2::dflash2_topk_metal(scores, k)?;
         return Ok(ids);
+    }
+    // Canonical DSL radix-histogram top-k (`try_qsa_topk_expand`) stays 100% on GPU for any `k`
+    // (including `k > 1024` at `ctx > 32K`) and any `cur_cols` on CUDA, Metal, ROCm, and Vulkan,
+    // avoiding both CPU round-trips and Metal's 1024-thread bitonic `arg_sort_last_dim` limit.
+    if !dev.is_cpu() && (cur_cols > MAX_SINGLE_PASS || k > SAFE_SORT_TILE / 2) {
+        let scores_f32 = scores.to_dtype(DType::F32)?.contiguous()?;
+        let mut meta = Vec::with_capacity(rows * 3);
+        for _ in 0..rows {
+            meta.push(cur_cols as u32);
+            meta.push(0u32);
+            meta.push(0u32);
+        }
+        let meta_t = Tensor::from_vec(meta, (rows * 3,), dev)?;
+        if let Some(ids) =
+            hanzo_ml::dflash2_qsa::try_qsa_topk_expand(&scores_f32, &meta_t, k, 1, k)?
+        {
+            return Ok(ids);
+        }
     }
     if cur_cols <= MAX_SINGLE_PASS {
         return scores
@@ -3721,9 +3739,15 @@ mod tests {
         }
 
         let rows = 4usize;
-        let k = 128usize;
         for dev in devices {
-            for &cols in &[5000usize, 16_384, 16_517] {
+            for &(cols, k) in &[
+                (5000usize, 128usize),
+                (16_384, 128),
+                (16_517, 128),
+                // Exercise the `cols > 4096 && k > 1024` GPU radix-histogram (`try_qsa_topk_expand`)
+                // path used by Paged-LSA at `ctx > 32K` with large `top_p`.
+                (5000, 1536),
+            ] {
                 // Inject distinct irrational-stepped scores so top-k indices have a unique exact order.
                 let mut host = Vec::with_capacity(rows * cols);
                 for r in 0..rows {
@@ -3739,11 +3763,15 @@ mod tests {
                     let row = &host[r * cols..(r + 1) * cols];
                     let mut ref_order: Vec<usize> = (0..cols).collect();
                     ref_order.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
-                    let expected: Vec<u32> =
+                    let mut expected: Vec<u32> =
                         ref_order.into_iter().take(k).map(|i| i as u32).collect();
+                    if k > 128 && !dev.is_cpu() {
+                        // `try_qsa_topk_expand` emits the exact top-k set in ascending column order.
+                        expected.sort_unstable();
+                    }
                     assert_eq!(
                         got[r], expected,
-                        "top_k_indices_last_dim mismatch on {dev:?} for cols={cols} row={r}"
+                        "top_k_indices_last_dim mismatch on {dev:?} for cols={cols} k={k} row={r}"
                     );
                 }
             }

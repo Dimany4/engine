@@ -199,7 +199,9 @@ fn after_prompt_step(seq: &crate::sequence::Sequence) {
     match seq.sequence_stepping_type() {
         SeqStepType::OneShot => seq.set_state(SequenceState::Done(StopReason::GeneratedImage)),
         SeqStepType::PromptAndDecode => {
-            if seq.is_running() {
+            if seq.is_running()
+                || matches!(seq.getstate(), SequenceState::RunningPrefillPrompt)
+            {
                 seq.set_state(SequenceState::RunningCompletion)
             }
         }
@@ -774,8 +776,11 @@ impl Engine {
                                                     .filter(|(matched_blocks, snapshots)| {
                                                         let expected_len =
                                                             matched_blocks * block_size;
-                                                        snapshots.iter().all(|snapshot| {
+                                                        snapshots.first().is_some_and(|s| {
+                                                            s.seqlen_offset == expected_len
+                                                        }) && snapshots.iter().all(|snapshot| {
                                                             snapshot.seqlen_offset == expected_len
+                                                                || snapshot.seqlen_offset == 0
                                                         })
                                                     })
                                             {

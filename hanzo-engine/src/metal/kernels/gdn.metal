@@ -2,6 +2,7 @@
 // Ported from CUDA kernels in cuda/gdn.cu
 
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 #if defined(__HAVE_BFLOAT__)
@@ -385,6 +386,331 @@ void gated_delta_rule_rows_kernel<64, 4>(
     const device float *, const device float *, const device float *,
     const device float *, const device float *, device float *, device float *,
     constant int &, constant int &, uint2, uint, uint);
+
+// ============================================================================
+// Kernel 1d: Chunked WY GDN prefill (chunk=16, K=128, V=128) using native F32
+//            simdgroup_float8x8 MMA on Apple Silicon (M1-M5).
+//
+// Stage 1 (`gdn_wy_prepare_16_128`): parallel across all (chunk, bh).
+//   Computes per-chunk cumulative decay G, lower-triangular A = beta * exp(G_t - G_s) * (K K^T),
+//   D = exp(G_t - G_s) * (Q K^T), solves Tb = (I + A)^{-1} diag(beta), and stores gates
+//   [gamma(16), tail(16), factor(1)] into scratch[bh, chunk, 548].
+//
+// Stage 2 (`gdn_wy_scan_16_128`): 4 threadgroups per bh (32 V-cols per TG, 4 simdgroups x 8 V-cols).
+//   Holds state S[128, 8] in 16 simdgroup_float8x8 tiles per simdgroup (zero spills),
+//   scanning chunks with native F32 simdgroup_multiply_accumulate for:
+//     X = K @ S, Y = Q @ S, Z = V - gamma * X,
+//     U = Tb @ Z, O = gamma * Y + D @ U,
+//     S <- factor * S + K^T @ (tail * U).
+// ============================================================================
+
+constant constexpr uint WY_CHUNK = 16u;
+constant constexpr uint WY_DIM = 128u;
+constant constexpr uint WY_QK_STRIDE = 132u;  // 128 + 4 pad (16-byte aligned, bank-conflict free)
+constant constexpr uint WY_V_COLS = 32u;      // 32 V-cols per TG (4 TGs/head -> 16 st tiles/sg, 0 spills)
+constant constexpr uint WY_V_STRIDE = 36u;    // 32 + 4 pad (16-byte aligned, bank-conflict free)
+constant constexpr uint WY_REC_FLOATS = 548u; // 256 (Tb) + 256 (D) + 36 (gates)
+
+[[kernel]] void gdn_wy_prepare_16_128(
+    const device float *q [[buffer(0)]],
+    const device float *k [[buffer(1)]],
+    const device float *g [[buffer(2)]],
+    const device float *beta [[buffer(3)]],
+    device float *scratch [[buffer(4)]],
+    constant int &seq_len [[buffer(5)]],
+    constant int &num_chunks [[buffer(6)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint ch = tgpig.x;
+  const uint bh = tgpig.y;
+  if (int(ch) >= num_chunks)
+    return;
+
+  const uint chunk_start = ch * WY_CHUNK;
+  const uint rem = (uint(seq_len) > chunk_start) ? (uint(seq_len) - chunk_start) : 0u;
+  const uint len = min(WY_CHUNK, rem);
+  if (len == 0u)
+    return;
+
+  const ulong head_tok_off = ulong(bh) * ulong(seq_len) + ulong(chunk_start);
+  const device float *q_ch = q + head_tok_off * WY_DIM;
+  const device float *k_ch = k + head_tok_off * WY_DIM;
+  const device float *g_ch = g + head_tok_off;
+  const device float *b_ch = beta + head_tok_off;
+
+  threadgroup float tg_q[WY_CHUNK * WY_QK_STRIDE];
+  threadgroup float tg_k[WY_CHUNK * WY_QK_STRIDE];
+  threadgroup float tg_kk[WY_CHUNK * WY_CHUNK];
+  threadgroup float tg_qk[WY_CHUNK * WY_CHUNK];
+  threadgroup float tg_A[WY_CHUNK][WY_CHUNK];
+  threadgroup float tg_G[WY_CHUNK];
+  threadgroup float tg_beta[WY_CHUNK];
+
+  // Cooperative float4 load of Q and K (16 * 32 = 512 float4s across 256 threads = 2 loads/thread).
+  for (uint idx = tid; idx < WY_CHUNK * (WY_DIM / 4u); idx += 256u) {
+    const uint t = idx >> 5;
+    const uint c4 = (idx & 31u) * 4u;
+    float4 qv = float4(0.0f);
+    float4 kv = float4(0.0f);
+    if (t < len) {
+      qv = *reinterpret_cast<const device float4 *>(q_ch + t * WY_DIM + c4);
+      kv = *reinterpret_cast<const device float4 *>(k_ch + t * WY_DIM + c4);
+    }
+    *reinterpret_cast<threadgroup float4 *>(tg_q + t * WY_QK_STRIDE + c4) = qv;
+    *reinterpret_cast<threadgroup float4 *>(tg_k + t * WY_QK_STRIDE + c4) = kv;
+  }
+
+  if (tid < WY_CHUNK) {
+    tg_G[tid] = (tid < len) ? g_ch[tid] : 0.0f;
+    tg_beta[tid] = (tid < len) ? b_ch[tid] : 0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    float acc = 0.0f;
+    for (uint t = 0u; t < WY_CHUNK; ++t) {
+      acc += tg_G[t];
+      tg_G[t] = acc;
+    }
+  }
+
+  // Simdgroups 0..3 compute K @ K^T (4 8x8 tiles); simdgroups 4..7 compute Q @ K^T (4 8x8 tiles).
+  const bool is_qk = (sg >= 4u);
+  const uint tile_id = sg & 3u;
+  const uint tp = tile_id >> 1;
+  const uint sp = tile_id & 1u;
+  const threadgroup float *lhs_base = is_qk ? tg_q : tg_k;
+
+  simdgroup_float8x8 dot_acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  for (uint c = 0u; c < (WY_DIM / 8u); ++c) {
+    simdgroup_float8x8 a_tile, bt_tile;
+    simdgroup_load(a_tile, lhs_base + (8u * tp) * WY_QK_STRIDE + 8u * c, WY_QK_STRIDE);
+    simdgroup_load(bt_tile, tg_k + (8u * sp) * WY_QK_STRIDE + 8u * c, WY_QK_STRIDE, ulong2(0), true);
+    simdgroup_multiply_accumulate(dot_acc, a_tile, bt_tile, dot_acc);
+  }
+  threadgroup float *dst_mat = is_qk ? tg_qk : tg_kk;
+  simdgroup_store(dot_acc, dst_mat + (8u * tp) * WY_CHUNK + 8u * sp, WY_CHUNK);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  device float *rec = scratch + (ulong(bh) * ulong(num_chunks) + ulong(ch)) * WY_REC_FLOATS;
+  device float *rec_tb = rec;
+  device float *rec_d = rec + 256u;
+  device float *rec_gates = rec + 512u;
+
+  const uint t = tid >> 4;
+  const uint s = tid & 15u;
+  const float decay =
+      (s <= t && t < len) ? ((s < t) ? metal::exp(tg_G[t] - tg_G[s]) : 1.0f) : 0.0f;
+  tg_A[t][s] = (s < t && t < len) ? (tg_beta[t] * decay * tg_kk[t * WY_CHUNK + s]) : 0.0f;
+  rec_d[t * WY_CHUNK + s] = (s <= t && t < len) ? (decay * tg_qk[t * WY_CHUNK + s]) : 0.0f;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Solve lower-triangular (I + A) * Tb = diag(beta) in parallel across 16 columns.
+  if (tid < WY_CHUNK) {
+    const uint col = tid;
+    const float b_col = (col < len) ? tg_beta[col] : 0.0f;
+    float x[WY_CHUNK];
+    for (uint r = 0u; r < col; ++r) {
+      x[r] = 0.0f;
+      rec_tb[r * WY_CHUNK + col] = 0.0f;
+    }
+    x[col] = b_col;
+    rec_tb[col * WY_CHUNK + col] = b_col;
+    for (uint r = col + 1u; r < WY_CHUNK; ++r) {
+      float acc = 0.0f;
+      for (uint m = col; m < r; ++m) {
+        acc = metal::fma(tg_A[r][m], x[m], acc);
+      }
+      const float val = (r < len) ? -acc : 0.0f;
+      x[r] = val;
+      rec_tb[r * WY_CHUNK + col] = val;
+    }
+    const float g_last = tg_G[len - 1u];
+    rec_gates[col] = (col < len) ? metal::exp(tg_G[col]) : 0.0f;
+    rec_gates[WY_CHUNK + col] = (col < len) ? metal::exp(g_last - tg_G[col]) : 0.0f;
+    if (col == 0u) {
+      rec_gates[2u * WY_CHUNK] = metal::exp(g_last);
+    }
+  }
+}
+
+[[kernel]] void gdn_wy_scan_16_128(
+    const device float *q [[buffer(0)]],
+    const device float *k [[buffer(1)]],
+    const device float *v [[buffer(2)]],
+    const device float *scratch [[buffer(3)]],
+    device float *state [[buffer(4)]],
+    device float *output [[buffer(5)]],
+    constant int &seq_len [[buffer(6)]],
+    constant int &num_chunks [[buffer(7)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane_index [[thread_index_in_simdgroup]]) {
+  const uint v_block = tgpig.x * WY_V_COLS;
+  const uint bh = tgpig.y;
+  const uint v0 = v_block + sg * 8u;
+
+  // Apple Silicon simdgroup_float8x8 thread-element coordinate mapping (2 adjacent cols per lane).
+  const ushort lane = ushort(lane_index);
+  const ushort quad = lane >> 2;
+  const ushort sg_row = (quad & 4u) + ((lane >> 1) & 3u);
+  const ushort sg_col = (quad & 2u) * 2u + (lane & 1u) * 2u;
+
+  device float *state_bh = state + ulong(bh) * WY_DIM * WY_DIM;
+  const device float *q_bh = q + ulong(bh) * ulong(seq_len) * WY_DIM;
+  const device float *k_bh = k + ulong(bh) * ulong(seq_len) * WY_DIM;
+  const device float *v_bh = v + ulong(bh) * ulong(seq_len) * WY_DIM;
+  device float *out_bh = output + ulong(bh) * ulong(seq_len) * WY_DIM;
+  const device float *rec_bh = scratch + ulong(bh) * ulong(num_chunks) * WY_REC_FLOATS;
+
+  threadgroup float tg_q[WY_CHUNK * WY_QK_STRIDE];
+  threadgroup float tg_k[WY_CHUNK * WY_QK_STRIDE];
+  threadgroup float tg_v[WY_CHUNK * WY_V_STRIDE];
+  threadgroup float tg_tb[WY_CHUNK * WY_CHUNK];
+  threadgroup float tg_d[WY_CHUNK * WY_CHUNK];
+  threadgroup float tg_gates[36];
+
+  // Load initial state S[128, 8] into 16 simdgroup_float8x8 tiles (32 floats/lane -> zero spills).
+  simdgroup_float8x8 st[16];
+  for (uint c = 0u; c < 16u; ++c) {
+    simdgroup_load(st[c], state_bh + (8u * c) * WY_DIM + v0, WY_DIM);
+  }
+
+  for (uint ch = 0u; ch < uint(num_chunks); ++ch) {
+    const uint chunk_start = ch * WY_CHUNK;
+    const uint len = min(WY_CHUNK, uint(seq_len) - chunk_start);
+    const device float *q_ch = q_bh + ulong(chunk_start) * WY_DIM;
+    const device float *k_ch = k_bh + ulong(chunk_start) * WY_DIM;
+    const device float *v_ch = v_bh + ulong(chunk_start) * WY_DIM;
+    device float *out_ch = out_bh + ulong(chunk_start) * WY_DIM;
+    const device float *rec = rec_bh + ulong(ch) * WY_REC_FLOATS;
+
+    // Stage Q, K (512 float4s -> 4/thread) and V (128 float4s -> 1/thread).
+    for (uint idx = tid; idx < WY_CHUNK * (WY_DIM / 4u); idx += 128u) {
+      const uint t = idx >> 5;
+      const uint c4 = (idx & 31u) * 4u;
+      float4 qv = float4(0.0f);
+      float4 kv = float4(0.0f);
+      if (t < len) {
+        qv = *reinterpret_cast<const device float4 *>(q_ch + t * WY_DIM + c4);
+        kv = *reinterpret_cast<const device float4 *>(k_ch + t * WY_DIM + c4);
+      }
+      *reinterpret_cast<threadgroup float4 *>(tg_q + t * WY_QK_STRIDE + c4) = qv;
+      *reinterpret_cast<threadgroup float4 *>(tg_k + t * WY_QK_STRIDE + c4) = kv;
+    }
+    {
+      const uint t = tid >> 3;
+      const uint c4 = (tid & 7u) * 4u;
+      float4 vv = (t < len)
+                      ? *reinterpret_cast<const device float4 *>(v_ch + t * WY_DIM + v_block + c4)
+                      : float4(0.0f);
+      *reinterpret_cast<threadgroup float4 *>(tg_v + t * WY_V_STRIDE + c4) = vv;
+    }
+    for (uint idx = tid; idx < 256u; idx += 128u) {
+      tg_tb[idx] = rec[idx];
+      tg_d[idx] = rec[256u + idx];
+    }
+    if (tid < 33u) {
+      tg_gates[tid] = rec[512u + tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 1) X = K @ S and Y = Q @ S ([16, 128] @ [128, 8] -> [16, 8]).
+    simdgroup_float8x8 rem0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 rem1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 out0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 out1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint c = 0u; c < 16u; ++c) {
+      simdgroup_float8x8 k0, k1, q0, q1;
+      simdgroup_load(k0, tg_k + 8u * c, WY_QK_STRIDE);
+      simdgroup_load(k1, tg_k + 8u * WY_QK_STRIDE + 8u * c, WY_QK_STRIDE);
+      simdgroup_load(q0, tg_q + 8u * c, WY_QK_STRIDE);
+      simdgroup_load(q1, tg_q + 8u * WY_QK_STRIDE + 8u * c, WY_QK_STRIDE);
+      simdgroup_multiply_accumulate(rem0, k0, st[c], rem0);
+      simdgroup_multiply_accumulate(rem1, k1, st[c], rem1);
+      simdgroup_multiply_accumulate(out0, q0, st[c], out0);
+      simdgroup_multiply_accumulate(out1, q1, st[c], out1);
+    }
+
+    // 2) Z = V - gamma * X, Y_scaled = gamma * Y — zero threadgroup round-trip!
+    {
+      const float g0 = tg_gates[sg_row];
+      const float g1 = tg_gates[8u + sg_row];
+      simdgroup_float8x8 v0m, v1m;
+      simdgroup_load(v0m, tg_v + sg * 8u, WY_V_STRIDE);
+      simdgroup_load(v1m, tg_v + 8u * WY_V_STRIDE + sg * 8u, WY_V_STRIDE);
+      rem0.thread_elements()[0] = v0m.thread_elements()[0] - rem0.thread_elements()[0] * g0;
+      rem0.thread_elements()[1] = v0m.thread_elements()[1] - rem0.thread_elements()[1] * g0;
+      rem1.thread_elements()[0] = v1m.thread_elements()[0] - rem1.thread_elements()[0] * g1;
+      rem1.thread_elements()[1] = v1m.thread_elements()[1] - rem1.thread_elements()[1] * g1;
+      out0.thread_elements()[0] *= g0;
+      out0.thread_elements()[1] *= g0;
+      out1.thread_elements()[0] *= g1;
+      out1.thread_elements()[1] *= g1;
+    }
+
+    // 3) U = Tb @ Z and O = gamma * Y + D @ U (lower-triangular -> skip upper-right tile).
+    simdgroup_float8x8 u0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 u1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 tb00, tb10, tb11;
+    simdgroup_load(tb00, tg_tb, WY_CHUNK);
+    simdgroup_load(tb10, tg_tb + 8u * WY_CHUNK, WY_CHUNK);
+    simdgroup_load(tb11, tg_tb + 8u * WY_CHUNK + 8u, WY_CHUNK);
+    simdgroup_multiply_accumulate(u0, tb00, rem0, u0);
+    simdgroup_multiply_accumulate(u1, tb10, rem0, u1);
+    simdgroup_multiply_accumulate(u1, tb11, rem1, u1);
+
+    simdgroup_float8x8 d00, d10, d11;
+    simdgroup_load(d00, tg_d, WY_CHUNK);
+    simdgroup_load(d10, tg_d + 8u * WY_CHUNK, WY_CHUNK);
+    simdgroup_load(d11, tg_d + 8u * WY_CHUNK + 8u, WY_CHUNK);
+    simdgroup_multiply_accumulate(out0, d00, u0, out0);
+    simdgroup_multiply_accumulate(out1, d10, u0, out1);
+    simdgroup_multiply_accumulate(out1, d11, u1, out1);
+
+    // 4) Emit O[t, v] directly from registers (packed float2) and scale U_tail = tail * U.
+    {
+      const uint r0 = sg_row;
+      const uint r1 = 8u + sg_row;
+      if (r0 < len) {
+        *reinterpret_cast<device float2 *>(out_ch + ulong(r0) * WY_DIM + v0 + sg_col) =
+            float2(out0.thread_elements()[0], out0.thread_elements()[1]);
+      }
+      if (r1 < len) {
+        *reinterpret_cast<device float2 *>(out_ch + ulong(r1) * WY_DIM + v0 + sg_col) =
+            float2(out1.thread_elements()[0], out1.thread_elements()[1]);
+      }
+      const float tl0 = tg_gates[WY_CHUNK + r0];
+      const float tl1 = tg_gates[WY_CHUNK + r1];
+      u0.thread_elements()[0] *= tl0;
+      u0.thread_elements()[1] *= tl0;
+      u1.thread_elements()[0] *= tl1;
+      u1.thread_elements()[1] *= tl1;
+    }
+
+    // 5) S <- factor * S + K^T @ U_tail.
+    const float factor = tg_gates[2u * WY_CHUNK];
+    for (uint c = 0u; c < 16u; ++c) {
+      st[c].thread_elements()[0] *= factor;
+      st[c].thread_elements()[1] *= factor;
+      simdgroup_float8x8 kt0, kt1;
+      simdgroup_load(kt0, tg_k + 8u * c, WY_QK_STRIDE, ulong2(0), true);
+      simdgroup_load(kt1, tg_k + 8u * WY_QK_STRIDE + 8u * c, WY_QK_STRIDE, ulong2(0), true);
+      simdgroup_multiply_accumulate(st[c], kt0, u0, st[c]);
+      simdgroup_multiply_accumulate(st[c], kt1, u1, st[c]);
+    }
+
+    if (ch + 1u < uint(num_chunks)) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  for (uint c = 0u; c < 16u; ++c) {
+    simdgroup_store(st[c], state_bh + (8u * c) * WY_DIM + v0, WY_DIM);
+  }
+}
 
 // ============================================================================
 // Kernel 2a: causal_conv1d_update (decode path, single step)

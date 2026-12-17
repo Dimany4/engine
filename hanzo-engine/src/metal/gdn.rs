@@ -299,8 +299,10 @@ pub fn gated_delta_rule_recurrence_metal(
 
 /// Chunked gated delta rule recurrence on Metal (prefill optimization).
 ///
-/// Processes prefill tokens in 32-token chunks instead of one at a time.
-/// Same interface as `gated_delta_rule_recurrence_metal`.
+/// For `k_dim == 128 && v_dim == 128` (Zen 7 / Qwen 3.5), dispatches the 2-stage
+/// chunked WY recurrence (`chunk=16`) using native F32 `simdgroup_float8x8` MMA
+/// (`gdn_wy_prepare_16_128` + `gdn_wy_scan_16_128`), unless `HANZO_GDN_METAL_WY=0`.
+/// Falls back to `gated_delta_rule_rows_{128,64}_4` for other shapes or when disabled.
 ///
 /// q, k: [BH, S, K]  v: [BH, S, V]  g, beta: [BH, S]
 /// state: [BH, K, V] (mutated in-place)
@@ -326,6 +328,13 @@ pub fn chunked_gated_delta_rule_recurrence_metal(
     let Device::Metal(dev) = q.device() else {
         hanzo_ml::bail!("chunked_gated_delta_rule_recurrence_metal: expected Metal device");
     };
+
+    let use_wy = std::env::var("HANZO_GDN_METAL_WY")
+        .map(|val| val != "0")
+        .unwrap_or(true);
+    if use_wy && k_dim == 128 && v_dim == 128 && seq_len >= 16 {
+        return chunked_wy_gated_delta_rule_16_128_metal(dev, &q, &k, &v, &g, &beta, state);
+    }
 
     // Four simdgroups per threadgroup, each covering four V rows (eight lanes per row).
     const NSG: usize = 4;
@@ -383,6 +392,98 @@ pub fn chunked_gated_delta_rule_recurrence_metal(
         depth: 1,
     };
     encoder.dispatch_thread_groups(thread_groups, threads_per_group);
+
+    Ok(output)
+}
+
+/// 2-stage chunked WY GDN prefill (`chunk=16`, `K=128`, `V=128`) using native F32
+/// `simdgroup_float8x8` MMA on Apple Silicon.
+#[cfg(feature = "metal")]
+fn chunked_wy_gated_delta_rule_16_128_metal(
+    dev: &hanzo_ml::MetalDevice,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    state: &mut Tensor,
+) -> Result<Tensor> {
+    const CHUNK: usize = 16;
+    const REC_FLOATS: usize = 548; // 256 (Tb) + 256 (D) + 36 (gates)
+
+    let (bh, seq_len, _k_dim) = q.dims3()?;
+    let num_chunks = seq_len.div_ceil(CHUNK);
+
+    let prep_pipeline = load_pipeline(dev.device(), "gdn_wy_prepare_16_128")?;
+    let scan_pipeline = load_pipeline(dev.device(), "gdn_wy_scan_16_128")?;
+
+    let scratch = alloc_metal_uninit(dev, (bh, num_chunks, REC_FLOATS), DType::F32, "gdn_wy_rec")?;
+    let output = alloc_metal_uninit(dev, (bh, seq_len, 128), DType::F32, "gdn_wy_out")?;
+
+    let (q_buf, q_off) = metal_buffer_and_offset(q)?;
+    let (k_buf, k_off) = metal_buffer_and_offset(k)?;
+    let (v_buf, v_off) = metal_buffer_and_offset(v)?;
+    let (g_buf, g_off) = metal_buffer_and_offset(g)?;
+    let (beta_buf, beta_off) = metal_buffer_and_offset(beta)?;
+    let (scratch_buf, scratch_off) = metal_buffer_and_offset(&scratch)?;
+    let (state_buf, state_off) = metal_buffer_and_offset(state)?;
+    let (out_buf, out_off) = metal_buffer_and_offset(&output)?;
+
+    let seq_len_i32 = seq_len as i32;
+    let num_chunks_i32 = num_chunks as i32;
+
+    // Stage 1: prepare (Tb, D, gates) in parallel across all (chunk, bh).
+    {
+        let encoder = dev.command_encoder()?;
+        let encoder: &ComputeCommandEncoder = encoder.as_ref();
+        encoder.set_compute_pipeline_state(&prep_pipeline);
+        encoder.set_input_buffer(0, Some(&q_buf), q_off);
+        encoder.set_input_buffer(1, Some(&k_buf), k_off);
+        encoder.set_input_buffer(2, Some(&g_buf), g_off);
+        encoder.set_input_buffer(3, Some(&beta_buf), beta_off);
+        encoder.set_output_buffer(4, Some(&scratch_buf), scratch_off);
+        encoder.set_bytes(5, &seq_len_i32);
+        encoder.set_bytes(6, &num_chunks_i32);
+        encoder.dispatch_thread_groups(
+            MTLSize {
+                width: num_chunks,
+                height: bh,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    // Stage 2: scan chunks with resident simdgroup_float8x8 state tiles (4 TGs x 32 V-cols per bh).
+    {
+        let encoder = dev.command_encoder()?;
+        let encoder: &ComputeCommandEncoder = encoder.as_ref();
+        encoder.set_compute_pipeline_state(&scan_pipeline);
+        encoder.set_input_buffer(0, Some(&q_buf), q_off);
+        encoder.set_input_buffer(1, Some(&k_buf), k_off);
+        encoder.set_input_buffer(2, Some(&v_buf), v_off);
+        encoder.set_input_buffer(3, Some(&scratch_buf), scratch_off);
+        encoder.set_output_buffer(4, Some(&state_buf), state_off);
+        encoder.set_output_buffer(5, Some(&out_buf), out_off);
+        encoder.set_bytes(6, &seq_len_i32);
+        encoder.set_bytes(7, &num_chunks_i32);
+        encoder.dispatch_thread_groups(
+            MTLSize {
+                width: 4,
+                height: bh,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
 
     Ok(output)
 }
@@ -1481,8 +1582,8 @@ mod tests {
     fn chunked_matches_sequential_reference() {
         let dev = Device::new_metal(0).unwrap();
         let mut rng = Lcg(0x9E37_79B9_7F4A_7C15);
-        // 33 and 515 end in a partial chunk; 64 is exactly two.
-        for s in [33usize, 64, 96, 515] {
+        // 33 and 515 end in a partial chunk; 64, 96, 2048 are exact multiples of 16.
+        for s in [33usize, 64, 96, 515, 2048] {
             let dims = (6usize, s, 128usize, 128usize);
             let [q, k, v, g, beta, st] = inputs(&mut rng, dims);
             let (want_out, want_st) = reference(&q, &k, &v, &g, &beta, &st, dims);
@@ -1509,40 +1610,55 @@ mod tests {
             };
             let (eo, es) = (err(&got_out, &want_out), err(&got_st, &want_st));
             println!("seq={s:4}  max|out err|={eo:.2e}  max|state err|={es:.2e}");
-            assert!(eo < 2e-3, "seq {s}: output differs by {eo}");
-            assert!(es < 2e-3, "seq {s}: state differs by {es}");
+            assert!(eo < 1e-3, "seq {s}: output differs by {eo}");
+            assert!(es < 1e-3, "seq {s}: state differs by {es}");
         }
     }
 
-    /// Prefill-shaped timing for the Bonsai 27B linear-attention layer: 48 value heads, K=V=128.
+    /// Prefill-shaped BEFORE vs AFTER timing across Zen 7 (32 heads x 30 layers) and
+    /// Bonsai 27B (48 heads x 48 layers) at seq_len = 512, 2048, 4096.
     #[test]
     #[ignore]
     fn chunked_prefill_timing() {
         let dev = Device::new_metal(0).unwrap();
         let mut rng = Lcg(7);
-        let dims = (48usize, 515usize, 128usize, 128usize);
-        let [q, k, v, g, beta, st] = inputs(&mut rng, dims);
-        let (bh, s, kd, vd) = dims;
-        let t = |x: &Vec<f32>, shape: &[usize]| Tensor::from_vec(x.clone(), shape, &dev).unwrap();
-        let (qt, kt, vt, gt, bt) = (
-            t(&q, &[bh, s, kd]),
-            t(&k, &[bh, s, kd]),
-            t(&v, &[bh, s, vd]),
-            t(&g, &[bh, s]),
-            t(&beta, &[bh, s]),
-        );
-        let mut state = t(&st, &[bh, kd, vd]);
-        for _ in 0..3 {
-            chunked_gated_delta_rule_recurrence_metal(&qt, &kt, &vt, &gt, &bt, &mut state).unwrap();
+        for &(bh, layers, seqs) in &[
+            (32usize, 30usize, [512usize, 2048, 4096].as_slice()),
+            (48usize, 48usize, [515usize].as_slice()),
+        ] {
+            for &s in seqs {
+                let dims = (bh, s, 128usize, 128usize);
+                let [q, k, v, g, beta, st] = inputs(&mut rng, dims);
+                let (bh, s, kd, vd) = dims;
+                let t = |x: &Vec<f32>, shape: &[usize]| {
+                    Tensor::from_vec(x.clone(), shape, &dev).unwrap()
+                };
+                let (qt, kt, vt, gt, bt) = (
+                    t(&q, &[bh, s, kd]),
+                    t(&k, &[bh, s, kd]),
+                    t(&v, &[bh, s, vd]),
+                    t(&g, &[bh, s]),
+                    t(&beta, &[bh, s]),
+                );
+                let mut state = t(&st, &[bh, kd, vd]);
+                for _ in 0..3 {
+                    chunked_gated_delta_rule_recurrence_metal(&qt, &kt, &vt, &gt, &bt, &mut state)
+                        .unwrap();
+                }
+                dev.synchronize().unwrap();
+                let n = 10;
+                let t0 = Instant::now();
+                for _ in 0..n {
+                    chunked_gated_delta_rule_recurrence_metal(&qt, &kt, &vt, &gt, &bt, &mut state)
+                        .unwrap();
+                }
+                dev.synchronize().unwrap();
+                let ms = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
+                println!(
+                    "TIMING chunked GDN prefill bh={bh:2} seq={s:4}: {ms:.3} ms/layer  ({:.2} ms across {layers} layers)",
+                    ms * layers as f64
+                );
+            }
         }
-        dev.synchronize().unwrap();
-        let n = 10;
-        let t0 = Instant::now();
-        for _ in 0..n {
-            chunked_gated_delta_rule_recurrence_metal(&qt, &kt, &vt, &gt, &bt, &mut state).unwrap();
-        }
-        dev.synchronize().unwrap();
-        let ms = t0.elapsed().as_secs_f64() * 1e3 / n as f64;
-        println!("TIMING chunked GDN prefill bh={bh} seq={s}: {ms:.2} ms/layer  ({:.1} ms across 48 layers)", ms * 48.0);
     }
 }

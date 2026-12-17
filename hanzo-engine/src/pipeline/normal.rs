@@ -1921,6 +1921,10 @@ impl Pipeline for NormalPipeline {
         };
         let logits = match self.model.is_xlora() {
             false => {
+                let max_passes = passes.iter().copied().max().unwrap_or(1);
+                if let Some((engine, _)) = paged_attn_meta.as_ref() {
+                    engine.ensure_passes(max_passes)?;
+                }
                 let paged_attn_meta = paged_attn_meta
                     .as_ref()
                     .map(|meta| (meta.0.get_kv_cache().clone(), meta.1.clone()));
