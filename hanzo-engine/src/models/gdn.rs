@@ -603,10 +603,10 @@ fn recurrence_unflatten(
         .to_dtype(q.dtype())
 }
 
-/// Fused ROCm recurrence: ONE `gdn_scan` launch (a thread per (b*head, v) column, sequential
-/// over the sequence, state in registers) replaces the host-side per-token ops loop. Prefill
-/// and decode both take this path; the state is flattened to f32, updated in place by the
-/// kernel, and folded back by `recurrence_unflatten`.
+/// Fused ROCm recurrence: uses 2-stage layout-native Chunked WY GDN prefill (`chunk=16`,
+/// `K=128`, `V=128`) for `seq_len >= 16` (skipping all transpose copies and saturating all CUs),
+/// and falls back to `hanzo_ml::rocm_backend::gdn_scan_rocm` for decode / short sequences / other
+/// head dims (or when `HANZO_GDN_ROCM_WY=0`).
 #[cfg(feature = "rocm")]
 fn recurrence_rocm(
     q: &Tensor,
@@ -616,6 +616,30 @@ fn recurrence_rocm(
     beta: &Tensor,
     state: &mut Tensor,
 ) -> Result<Tensor> {
+    let (b, s_len, nh, kd) = q.dims4()?;
+    let vd = v.dim(D::Minus1)?;
+
+    if s_len >= crate::rocm::gdn::WY_CHUNK
+        && kd == 128
+        && vd == 128
+        && crate::rocm::gdn::rocm_wy_enabled()
+    {
+        let dtype = q.dtype();
+        let q = q.to_dtype(DType::F32)?;
+        let k = k.to_dtype(DType::F32)?;
+        let v = v.to_dtype(DType::F32)?;
+        let g = g.to_dtype(DType::F32)?;
+        let beta = beta.to_dtype(DType::F32)?;
+        let mut s = state
+            .to_dtype(DType::F32)?
+            .reshape((b * nh, kd, vd))?
+            .contiguous()?;
+        let out =
+            crate::rocm::gdn::chunked_wy_gdn_recurrence_native(&q, &k, &v, &g, &beta, &mut s)?;
+        *state = s.reshape((b, nh, kd, vd))?.to_dtype(state.dtype())?;
+        return out.to_dtype(dtype);
+    }
+
     let (qf, kf, vf, gf, bf, statef) = recurrence_flatten(q, k, v, g, beta, state)?;
     let out = hanzo_ml::rocm_backend::gdn_scan_rocm(&qf, &kf, &vf, &gf, &bf, &statef)?;
     recurrence_unflatten(&out, &statef, q, v, state)
@@ -769,7 +793,7 @@ fn recurrence_metal_with_trail(
     Ok((out, states))
 }
 
-/// Fused Metal recurrence (mirrors the CUDA path).
+/// Fused Metal recurrence (mirrors the CUDA layout-native prefill path).
 #[cfg(feature = "metal")]
 fn recurrence_metal(
     q: &Tensor,
@@ -779,9 +803,38 @@ fn recurrence_metal(
     beta: &Tensor,
     state: &mut Tensor,
 ) -> Result<Tensor> {
+    const WY_NATIVE_THRESHOLD: usize = 16;
     const CHUNK_THRESHOLD: usize = 64;
+    let (b, s_len, nh, kd) = q.dims4()?;
+    let vd = v.dim(D::Minus1)?;
+
+    // Layout-native Chunked WY prefill fast path (`K=128, V=128, seq >= 16`):
+    // reads q/k/v/g/beta directly in `[B, S, H, D]` and scales q in-kernel, eliminating
+    // 6 full-tensor transpose+contiguous copies + `q * scale` per GDN layer.
+    if s_len >= WY_NATIVE_THRESHOLD
+        && kd == 128
+        && vd == 128
+        && crate::metal::gdn::metal_wy_enabled()
+    {
+        let dtype = q.dtype();
+        let q = q.to_dtype(DType::F32)?;
+        let k = k.to_dtype(DType::F32)?;
+        let v = v.to_dtype(DType::F32)?;
+        let g = g.to_dtype(DType::F32)?;
+        let beta = beta.to_dtype(DType::F32)?;
+        let mut s = state
+            .to_dtype(DType::F32)?
+            .reshape((b * nh, kd, vd))?
+            .contiguous()?;
+        let out = crate::metal::gdn::chunked_gated_delta_rule_recurrence_native_metal(
+            &q, &k, &v, &g, &beta, &mut s,
+        )?;
+        *state = s.reshape((b, nh, kd, vd))?.to_dtype(state.dtype())?;
+        return out.to_dtype(dtype);
+    }
+
     let (q_bh, k_bh, v_bh, g_bh, beta_bh, mut s) = recurrence_flatten(q, k, v, g, beta, state)?;
-    let out_bh = if q.dim(1)? >= CHUNK_THRESHOLD {
+    let out_bh = if s_len >= CHUNK_THRESHOLD {
         crate::metal::gdn::chunked_gated_delta_rule_recurrence_metal(
             &q_bh, &k_bh, &v_bh, &g_bh, &beta_bh, &mut s,
         )?

@@ -411,7 +411,8 @@ constant constexpr uint WY_V_COLS = 32u;      // 32 V-cols per TG (4 TGs/head ->
 constant constexpr uint WY_V_STRIDE = 36u;    // 32 + 4 pad (16-byte aligned, bank-conflict free)
 constant constexpr uint WY_REC_FLOATS = 548u; // 256 (Tb) + 256 (D) + 36 (gates)
 
-[[kernel]] void gdn_wy_prepare_16_128(
+template <bool NATIVE>
+[[kernel]] void gdn_wy_prepare_16_128_kernel(
     const device float *q [[buffer(0)]],
     const device float *k [[buffer(1)]],
     const device float *g [[buffer(2)]],
@@ -419,6 +420,8 @@ constant constexpr uint WY_REC_FLOATS = 548u; // 256 (Tb) + 256 (D) + 36 (gates)
     device float *scratch [[buffer(4)]],
     constant int &seq_len [[buffer(5)]],
     constant int &num_chunks [[buffer(6)]],
+    constant int &num_heads [[buffer(7)]],
+    constant float &qscale [[buffer(8)]],
     uint2 tgpig [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -433,11 +436,16 @@ constant constexpr uint WY_REC_FLOATS = 548u; // 256 (Tb) + 256 (D) + 36 (gates)
   if (len == 0u)
     return;
 
-  const ulong head_tok_off = ulong(bh) * ulong(seq_len) + ulong(chunk_start);
-  const device float *q_ch = q + head_tok_off * WY_DIM;
-  const device float *k_ch = k + head_tok_off * WY_DIM;
-  const device float *g_ch = g + head_tok_off;
-  const device float *b_ch = beta + head_tok_off;
+  const uint b_idx = NATIVE ? (bh / uint(num_heads)) : bh;
+  const uint head = NATIVE ? (bh % uint(num_heads)) : 0u;
+  const ulong tok_d = NATIVE ? (ulong(num_heads) * WY_DIM) : ulong(WY_DIM);
+  const ulong tok_gb = NATIVE ? ulong(num_heads) : ulong(1u);
+  const ulong row_base = ulong(b_idx) * ulong(seq_len) + ulong(chunk_start);
+
+  const device float *q_ch = q + row_base * tok_d + ulong(head) * WY_DIM;
+  const device float *k_ch = k + row_base * tok_d + ulong(head) * WY_DIM;
+  const device float *g_ch = g + row_base * tok_gb + ulong(head);
+  const device float *b_ch = beta + row_base * tok_gb + ulong(head);
 
   threadgroup float tg_q[WY_CHUNK * WY_QK_STRIDE];
   threadgroup float tg_k[WY_CHUNK * WY_QK_STRIDE];
@@ -454,16 +462,19 @@ constant constexpr uint WY_REC_FLOATS = 548u; // 256 (Tb) + 256 (D) + 36 (gates)
     float4 qv = float4(0.0f);
     float4 kv = float4(0.0f);
     if (t < len) {
-      qv = *reinterpret_cast<const device float4 *>(q_ch + t * WY_DIM + c4);
-      kv = *reinterpret_cast<const device float4 *>(k_ch + t * WY_DIM + c4);
+      qv = *reinterpret_cast<const device float4 *>(q_ch + ulong(t) * tok_d + c4);
+      if (NATIVE) {
+        qv *= qscale;
+      }
+      kv = *reinterpret_cast<const device float4 *>(k_ch + ulong(t) * tok_d + c4);
     }
     *reinterpret_cast<threadgroup float4 *>(tg_q + t * WY_QK_STRIDE + c4) = qv;
     *reinterpret_cast<threadgroup float4 *>(tg_k + t * WY_QK_STRIDE + c4) = kv;
   }
 
   if (tid < WY_CHUNK) {
-    tg_G[tid] = (tid < len) ? g_ch[tid] : 0.0f;
-    tg_beta[tid] = (tid < len) ? b_ch[tid] : 0.0f;
+    tg_G[tid] = (tid < len) ? g_ch[ulong(tid) * tok_gb] : 0.0f;
+    tg_beta[tid] = (tid < len) ? b_ch[ulong(tid) * tok_gb] : 0.0f;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -535,7 +546,20 @@ constant constexpr uint WY_REC_FLOATS = 548u; // 256 (Tb) + 256 (D) + 36 (gates)
   }
 }
 
-[[kernel]] void gdn_wy_scan_16_128(
+template [[host_name("gdn_wy_prepare_16_128")]] [[kernel]]
+void gdn_wy_prepare_16_128_kernel<false>(
+    const device float *, const device float *, const device float *, const device float *,
+    device float *, constant int &, constant int &, constant int &, constant float &,
+    uint2, uint, uint);
+
+template [[host_name("gdn_wy_prepare_16_128_native")]] [[kernel]]
+void gdn_wy_prepare_16_128_kernel<true>(
+    const device float *, const device float *, const device float *, const device float *,
+    device float *, constant int &, constant int &, constant int &, constant float &,
+    uint2, uint, uint);
+
+template <bool NATIVE>
+[[kernel]] void gdn_wy_scan_16_128_kernel(
     const device float *q [[buffer(0)]],
     const device float *k [[buffer(1)]],
     const device float *v [[buffer(2)]],
@@ -544,6 +568,8 @@ constant constexpr uint WY_REC_FLOATS = 548u; // 256 (Tb) + 256 (D) + 36 (gates)
     device float *output [[buffer(5)]],
     constant int &seq_len [[buffer(6)]],
     constant int &num_chunks [[buffer(7)]],
+    constant int &num_heads [[buffer(8)]],
+    constant float &qscale [[buffer(9)]],
     uint2 tgpig [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -558,11 +584,16 @@ constant constexpr uint WY_REC_FLOATS = 548u; // 256 (Tb) + 256 (D) + 36 (gates)
   const ushort sg_row = (quad & 4u) + ((lane >> 1) & 3u);
   const ushort sg_col = (quad & 2u) * 2u + (lane & 1u) * 2u;
 
+  const uint b_idx = NATIVE ? (bh / uint(num_heads)) : bh;
+  const uint head = NATIVE ? (bh % uint(num_heads)) : 0u;
+  const ulong tok_d = NATIVE ? (ulong(num_heads) * WY_DIM) : ulong(WY_DIM);
+  const ulong b_seq = ulong(b_idx) * ulong(seq_len);
+
   device float *state_bh = state + ulong(bh) * WY_DIM * WY_DIM;
-  const device float *q_bh = q + ulong(bh) * ulong(seq_len) * WY_DIM;
-  const device float *k_bh = k + ulong(bh) * ulong(seq_len) * WY_DIM;
-  const device float *v_bh = v + ulong(bh) * ulong(seq_len) * WY_DIM;
-  device float *out_bh = output + ulong(bh) * ulong(seq_len) * WY_DIM;
+  const device float *q_bh = q + b_seq * tok_d + ulong(head) * WY_DIM;
+  const device float *k_bh = k + b_seq * tok_d + ulong(head) * WY_DIM;
+  const device float *v_bh = v + b_seq * tok_d + ulong(head) * WY_DIM;
+  device float *out_bh = output + b_seq * tok_d + ulong(head) * WY_DIM;
   const device float *rec_bh = scratch + ulong(bh) * ulong(num_chunks) * WY_REC_FLOATS;
 
   threadgroup float tg_q[WY_CHUNK * WY_QK_STRIDE];
@@ -581,10 +612,10 @@ constant constexpr uint WY_REC_FLOATS = 548u; // 256 (Tb) + 256 (D) + 36 (gates)
   for (uint ch = 0u; ch < uint(num_chunks); ++ch) {
     const uint chunk_start = ch * WY_CHUNK;
     const uint len = min(WY_CHUNK, uint(seq_len) - chunk_start);
-    const device float *q_ch = q_bh + ulong(chunk_start) * WY_DIM;
-    const device float *k_ch = k_bh + ulong(chunk_start) * WY_DIM;
-    const device float *v_ch = v_bh + ulong(chunk_start) * WY_DIM;
-    device float *out_ch = out_bh + ulong(chunk_start) * WY_DIM;
+    const device float *q_ch = q_bh + ulong(chunk_start) * tok_d;
+    const device float *k_ch = k_bh + ulong(chunk_start) * tok_d;
+    const device float *v_ch = v_bh + ulong(chunk_start) * tok_d;
+    device float *out_ch = out_bh + ulong(chunk_start) * tok_d;
     const device float *rec = rec_bh + ulong(ch) * WY_REC_FLOATS;
 
     // Stage Q, K (512 float4s -> 4/thread) and V (128 float4s -> 1/thread).
@@ -594,8 +625,11 @@ constant constexpr uint WY_REC_FLOATS = 548u; // 256 (Tb) + 256 (D) + 36 (gates)
       float4 qv = float4(0.0f);
       float4 kv = float4(0.0f);
       if (t < len) {
-        qv = *reinterpret_cast<const device float4 *>(q_ch + t * WY_DIM + c4);
-        kv = *reinterpret_cast<const device float4 *>(k_ch + t * WY_DIM + c4);
+        qv = *reinterpret_cast<const device float4 *>(q_ch + ulong(t) * tok_d + c4);
+        if (NATIVE) {
+          qv *= qscale;
+        }
+        kv = *reinterpret_cast<const device float4 *>(k_ch + ulong(t) * tok_d + c4);
       }
       *reinterpret_cast<threadgroup float4 *>(tg_q + t * WY_QK_STRIDE + c4) = qv;
       *reinterpret_cast<threadgroup float4 *>(tg_k + t * WY_QK_STRIDE + c4) = kv;
@@ -604,7 +638,7 @@ constant constexpr uint WY_REC_FLOATS = 548u; // 256 (Tb) + 256 (D) + 36 (gates)
       const uint t = tid >> 3;
       const uint c4 = (tid & 7u) * 4u;
       float4 vv = (t < len)
-                      ? *reinterpret_cast<const device float4 *>(v_ch + t * WY_DIM + v_block + c4)
+                      ? *reinterpret_cast<const device float4 *>(v_ch + ulong(t) * tok_d + v_block + c4)
                       : float4(0.0f);
       *reinterpret_cast<threadgroup float4 *>(tg_v + t * WY_V_STRIDE + c4) = vv;
     }
@@ -675,11 +709,11 @@ constant constexpr uint WY_REC_FLOATS = 548u; // 256 (Tb) + 256 (D) + 36 (gates)
       const uint r0 = sg_row;
       const uint r1 = 8u + sg_row;
       if (r0 < len) {
-        *reinterpret_cast<device float2 *>(out_ch + ulong(r0) * WY_DIM + v0 + sg_col) =
+        *reinterpret_cast<device float2 *>(out_ch + ulong(r0) * tok_d + v0 + sg_col) =
             float2(out0.thread_elements()[0], out0.thread_elements()[1]);
       }
       if (r1 < len) {
-        *reinterpret_cast<device float2 *>(out_ch + ulong(r1) * WY_DIM + v0 + sg_col) =
+        *reinterpret_cast<device float2 *>(out_ch + ulong(r1) * tok_d + v0 + sg_col) =
             float2(out1.thread_elements()[0], out1.thread_elements()[1]);
       }
       const float tl0 = tg_gates[WY_CHUNK + r0];
@@ -711,6 +745,18 @@ constant constexpr uint WY_REC_FLOATS = 548u; // 256 (Tb) + 256 (D) + 36 (gates)
     simdgroup_store(st[c], state_bh + (8u * c) * WY_DIM + v0, WY_DIM);
   }
 }
+
+template [[host_name("gdn_wy_scan_16_128")]] [[kernel]]
+void gdn_wy_scan_16_128_kernel<false>(
+    const device float *, const device float *, const device float *, const device float *,
+    device float *, device float *, constant int &, constant int &, constant int &,
+    constant float &, uint2, uint, uint, uint);
+
+template [[host_name("gdn_wy_scan_16_128_native")]] [[kernel]]
+void gdn_wy_scan_16_128_kernel<true>(
+    const device float *, const device float *, const device float *, const device float *,
+    device float *, device float *, constant int &, constant int &, constant int &,
+    constant float &, uint2, uint, uint, uint);
 
 // ============================================================================
 // Kernel 2a: causal_conv1d_update (decode path, single step)

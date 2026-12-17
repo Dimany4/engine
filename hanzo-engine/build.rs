@@ -112,6 +112,7 @@ fn main() {
         println!("cargo:rerun-if-changed=build.rs");
         println!("cargo:rerun-if-changed=src/rocm/sort.hip.cpp");
         println!("cargo:rerun-if-changed=src/rocm/qsa.hip.cpp");
+        println!("cargo:rerun-if-changed=src/rocm/gdn.hip.cpp");
         let build_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
         let rocm_path = std::env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".to_string());
@@ -137,6 +138,7 @@ fn main() {
         let hip_sources = [
             ("src/rocm/sort.hip.cpp", "sort.hip.o"),
             ("src/rocm/qsa.hip.cpp", "qsa.hip.o"),
+            ("src/rocm/gdn.hip.cpp", "gdn.hip.o"),
         ];
         let mut objs = Vec::with_capacity(hip_sources.len());
         for (src, obj_name) in hip_sources {
