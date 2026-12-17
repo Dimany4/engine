@@ -34,7 +34,8 @@ use hanzo_engine::zen7_lora::{
     CompressedDeltaExportOptions, LoraSpec, Training,
 };
 use hanzo_engine::zen7_tier2::{
-    solve_tier2_alphaedit_compressed_delta, solve_tier2_woodbury_incremental, Tier2AlphaEditConfig,
+    solve_multilayer_alphaedit_compressed_delta, solve_tier2_alphaedit_compressed_delta,
+    solve_tier2_woodbury_incremental, Tier2AlphaEditConfig, EXPANDED_ANCHOR_PROMPTS,
 };
 use hanzo_engine::zen7_train::{
     AnchorExample, CompositeWeights, Config as TrainConfig, Example, PleRowTable, Schedule, Trainer,
@@ -176,6 +177,12 @@ struct Args {
     /// Optional persistent Woodbury RLS state `.safetensors` path for `< 1 ms` incremental Tier 2 updates.
     #[arg(long)]
     woodbury_state: Option<PathBuf>,
+    /// Number of upper decoder layers for Tier 2 `engine:neural_edit` (1 = single-layer; 4..=8 = multi-layer MEMIT-AlphaEdit).
+    #[arg(long, default_value_t = 1)]
+    num_layers: usize,
+    /// Ridge regularization `μ` for Tier 2 `engine:neural_edit` (default `0.25`).
+    #[arg(long, default_value_t = 0.25)]
+    ridge_mu: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -795,7 +802,7 @@ fn main() -> Result<()> {
 
     let unk_id_corpus = tok.token_to_id("<unk>");
     let mut anchor_seqs_corpus: Vec<Vec<u32>> = Vec::new();
-    for &prompt in GENERIC_ANCHOR_PROMPTS {
+    for &prompt in EXPANDED_ANCHOR_PROMPTS {
         let rendered = if has_chat_tokens_corpus {
             format_chat_prompt(prompt)
         } else {
@@ -851,6 +858,8 @@ fn main() -> Result<()> {
         };
         let t2_cfg = Tier2AlphaEditConfig {
             max_rank: args.rank,
+            ridge_mu: args.ridge_mu,
+            num_layers: args.num_layers.max(1),
             ..Tier2AlphaEditConfig::default()
         };
         let t2_rep = if let Some(ref wb_path) = args.woodbury_state {
@@ -872,6 +881,15 @@ fn main() -> Result<()> {
                 wb_path.display()
             );
             rep
+        } else if t2_cfg.num_layers > 1 {
+            solve_multilayer_alphaedit_compressed_delta(
+                model_ref,
+                &train_examples,
+                &anchor_seqs_corpus,
+                &args.out_bundle,
+                &export_opts,
+                &t2_cfg,
+            )?
         } else {
             solve_tier2_alphaedit_compressed_delta(
                 model_ref,

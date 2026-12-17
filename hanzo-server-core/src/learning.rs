@@ -192,6 +192,9 @@ pub struct CompileProjectRequest {
     /// Optional ridge regularization `μ` override for in-process Tier 2 Dual AlphaEdit (default `0.25`).
     #[serde(default)]
     pub ridge_mu: Option<f64>,
+    /// Optional number of upper decoder layers for multi-layer MEMIT-AlphaEdit (`1` default; `4..=8` multi-layer).
+    #[serde(default)]
+    pub edit_layers: Option<usize>,
 }
 
 fn default_scope() -> String {
@@ -2880,6 +2883,7 @@ pub(crate) async fn run_compile_job_with_engine(
                     null_threshold: 1e-3,
                     parent_base_sha256: identity.base_model_sha256.clone(),
                     base_model: Some(identity.model_id.clone()),
+                    edit_layers: req.edit_layers,
                 };
                 let rep = engine_state
                     .compile_tier2_alphaedit(req.model.as_deref(), &spec)

@@ -3097,6 +3097,7 @@ pub struct NeuralEdit<'a> {
     ridge_mu: f64,
     null_threshold: f64,
     parent_base_sha256: Option<String>,
+    edit_layers: Option<usize>,
 }
 
 impl<'a> NeuralEdit<'a> {
@@ -3112,6 +3113,7 @@ impl<'a> NeuralEdit<'a> {
             ridge_mu: 0.25,
             null_threshold: 1e-3,
             parent_base_sha256: None,
+            edit_layers: None,
         }
     }
 
@@ -3185,6 +3187,11 @@ impl<'a> NeuralEdit<'a> {
         self
     }
 
+    pub fn layers(mut self, num_layers: usize) -> Self {
+        self.edit_layers = Some(num_layers.max(1));
+        self
+    }
+
     pub async fn apply(
         self,
         out_bundle: impl Into<std::path::PathBuf>,
@@ -3200,6 +3207,7 @@ impl<'a> NeuralEdit<'a> {
             null_threshold: self.null_threshold,
             parent_base_sha256: self.parent_base_sha256,
             base_model: self.model_id.clone(),
+            edit_layers: self.edit_layers,
         };
         self.engine
             .compile_tier2_alphaedit(self.model_id.as_deref(), &spec)

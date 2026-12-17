@@ -33,6 +33,23 @@ use crate::models::zen7_lora::{
 };
 use crate::models::zen7_train::Example;
 
+/// Per-layer shared-expert activation and gate captured during multi-layer MEMIT-AlphaEdit.
+#[derive(Clone, Debug)]
+pub struct LayerAlphaEditIo {
+    pub layer_idx: usize,
+    /// Shared-expert `down_proj` unrotated input `[seq, shared_intermediate]`.
+    pub act_unrot: Tensor,
+    /// Post-sigmoid shared-expert scalar gate `[seq, 1]`.
+    pub shared_gate: Tensor,
+}
+
+/// Multi-layer frozen capture across `start_layer..=end_layer` plus exact final-layer tail.
+#[derive(Clone, Debug)]
+pub struct MultiLayerAlphaEditCapture {
+    pub layers: Vec<LayerAlphaEditIo>,
+    pub last_tail: LastLayerAlphaEditTail,
+}
+
 /// Detached last-layer MoE/head tail tensors captured by
 /// [`ModelWeights::capture_last_layer_alphaedit_tail`].
 #[derive(Clone, Debug)]
@@ -73,6 +90,10 @@ pub struct Tier2AlphaEditConfig {
     pub target_l2_reg: f64,
     /// Early-stop target-vector solve once every supervised position has logit margin >= this.
     pub target_margin: f32,
+    /// Number of upper decoder layers (`layers[last+1-num_layers..=last]`) to distribute the
+    /// MEMIT-AlphaEdit residual across (`1` = single-layer fast path; `4..=8` = multi-layer
+    /// sequential quantization-aware MEMIT-AlphaEdit).
+    pub num_layers: usize,
 }
 
 impl Default for Tier2AlphaEditConfig {
@@ -86,6 +107,7 @@ impl Default for Tier2AlphaEditConfig {
             target_opt_lr: 0.08,
             target_l2_reg: 1e-3,
             target_margin: 3.0,
+            num_layers: 1,
         }
     }
 }
@@ -141,6 +163,9 @@ pub struct InProcessTier2CompileSpec {
     pub parent_base_sha256: Option<String>,
     /// Optional base model name stamped in bundle metadata.
     pub base_model: Option<String>,
+    /// Optional number of upper decoder layers to spread `engine:neural_edit` across (`1` default;
+    /// `4..=8` enables sequential quantization-aware multi-layer MEMIT-AlphaEdit).
+    pub edit_layers: Option<usize>,
 }
 
 /// Runs Tier 2 Closed-Form Dual AlphaEdit (or persistent incremental Woodbury RLS when
@@ -228,6 +253,7 @@ pub fn compile_tier2_in_process(
         } else {
             1e-3
         },
+        num_layers: spec.edit_layers.unwrap_or(1).max(1),
         ..Tier2AlphaEditConfig::default()
     };
     let export_opts = CompressedDeltaExportOptions {
@@ -248,6 +274,15 @@ pub fn compile_tier2_in_process(
             &cfg,
         )?;
         Ok(rep)
+    } else if cfg.num_layers > 1 {
+        solve_multilayer_alphaedit_compressed_delta(
+            model,
+            &examples,
+            &anchor_seqs,
+            &spec.out_bundle,
+            &export_opts,
+            &cfg,
+        )
     } else {
         solve_tier2_alphaedit_compressed_delta(
             model,
@@ -585,6 +620,415 @@ pub fn solve_tier2_alphaedit_compressed_delta(
         edit_relative_error,
         preservation_drift: solved.preservation_drift,
         delta_frobenius: solved.delta_frobenius,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        export,
+    })
+}
+
+/// Solves for the minimal-norm additive residual `delta_down` (`[1, M, d_out]`) at the final
+/// decoder layer through ONLY `combine + head + lm_head` (zero decoder layers in backward).
+/// Returns `(edit_vals, steps_run, final_ce, min_margin, all_hit_before_opt)`.
+fn solve_tail_target_residual(
+    model: &ModelWeights,
+    x_mid_all: &Tensor,
+    inj_all: &Tensor,
+    base_moe_all: &Tensor,
+    gate_all: &Tensor,
+    targets: &[u32],
+    w_out_t: &Tensor,
+    cfg: &Tier2AlphaEditConfig,
+) -> Result<(Vec<Vec<f32>>, usize, f64, f32, bool)> {
+    let m_edits = targets.len();
+    let d_out = base_moe_all.dim(2)?;
+    let tail_dev = base_moe_all.device().clone();
+    let targets_t = Tensor::new(targets, &model.device)?;
+
+    let delta_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
+    let m_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
+    let v_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
+    let mut target_steps_run = 0usize;
+    let mut target_final_ce = f64::INFINITY;
+    let mut target_min_margin = f32::NEG_INFINITY;
+    let mut all_hit_before = false;
+
+    for step in 1..=cfg.target_opt_steps.max(1) {
+        let logits = model.eval_last_layer_tail_logits_cached(
+            x_mid_all,
+            inj_all,
+            base_moe_all,
+            gate_all,
+            delta_var.as_tensor(),
+            Some(w_out_t),
+        )?;
+        let logits_2d = logits.squeeze(0)?.to_dtype(DType::F32)?;
+        let log_probs = hanzo_nn::ops::log_softmax(&logits_2d, D::Minus1)?;
+        let nll = log_probs
+            .gather(&targets_t.unsqueeze(1)?, 1)?
+            .squeeze(1)?
+            .neg()?
+            .mean_all()?;
+        target_final_ce = f64::from(nll.to_scalar::<f32>()?);
+        let (min_margin, hits) = compute_min_margin(&logits_2d, targets)?;
+        target_min_margin = min_margin;
+        target_steps_run = step;
+
+        if hits == m_edits && min_margin >= cfg.target_margin {
+            if step == 1 {
+                all_hit_before = true;
+            }
+            break;
+        }
+
+        let loss = if cfg.target_l2_reg > 0.0 {
+            let reg = (delta_var.as_tensor().sqr()?.mean_all()? * cfg.target_l2_reg)?;
+            let reg = if !reg.device().same_device(nll.device()) {
+                reg.to_device(nll.device())?
+            } else {
+                reg
+            };
+            (nll + reg)?
+        } else {
+            nll
+        };
+        let grads = loss.backward()?;
+        let Some(g) = grads.get(delta_var.as_tensor()) else {
+            hanzo_ml::bail!(
+                "Tier 2 target solve received None gradient for delta_var at step {step}"
+            );
+        };
+        let g_f32 = g.to_dtype(DType::F32)?;
+        let step_i32 = step as i32;
+        let beta1 = 0.9f64;
+        let beta2 = 0.999f64;
+        let upd = Update {
+            lr: cfg.target_opt_lr,
+            beta1,
+            beta2,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            scale_m: 1.0 / (1.0 - beta1.powi(step_i32)),
+            scale_v: 1.0 / (1.0 - beta2.powi(step_i32)),
+            grad_scale: 1.0,
+        };
+        adamw(&delta_var, &g_f32, &m_var, &v_var, &upd)?;
+    }
+
+    let v_flat = delta_var
+        .as_tensor()
+        .squeeze(0)?
+        .to_dtype(DType::F32)?
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let mut edit_vals: Vec<Vec<f32>> = Vec::with_capacity(m_edits);
+    for i in 0..m_edits {
+        edit_vals.push(v_flat[i * d_out..(i + 1) * d_out].to_vec());
+    }
+    Ok((
+        edit_vals,
+        target_steps_run,
+        target_final_ce,
+        target_min_margin,
+        all_hit_before,
+    ))
+}
+
+/// Multi-layer sequential quantization-aware MEMIT-AlphaEdit (`engine:neural_edit`) across the
+/// upper `cfg.num_layers` decoder layers (`layers[last+1-K..=last].mlp.shared_expert.down_proj`).
+///
+/// Compared to single-layer `L_last` editing:
+/// - Spreads each edit across `K` layers (`1/rem` remaining residual per layer), shrinking per-layer
+///   `||ΔW_l||_F` and preserving general coding/reasoning/neutrality capabilities far better.
+/// - Re-captures through the **actual INT8-quantized partial `CompressedDeltaBundle`** from earlier
+///   layers `start..l`, so upper attention/GDN mixing layers attend to the edited representation AND
+///   later layers automatically compensate for both nonlinear cross-layer mixing and INT8 quantization.
+/// - Exports into the exact same zero-materialization `CompressedDeltaBundle` format with bit-exact
+///   rollback (`0.0` logit diff).
+pub fn solve_multilayer_alphaedit_compressed_delta(
+    model: &ModelWeights,
+    examples: &[Example],
+    anchor_sequences: &[Vec<u32>],
+    out_path: &Path,
+    export_opts: &CompressedDeltaExportOptions,
+    cfg: &Tier2AlphaEditConfig,
+) -> Result<Tier2AlphaEditReport> {
+    let total_layers = model.num_layers();
+    let k_layers = cfg.num_layers.clamp(1, total_layers);
+    if k_layers <= 1 {
+        return solve_tier2_alphaedit_compressed_delta(
+            model,
+            examples,
+            anchor_sequences,
+            out_path,
+            export_opts,
+            cfg,
+        );
+    }
+    let t0 = Instant::now();
+    if examples.is_empty() {
+        hanzo_ml::bail!("solve_multilayer_alphaedit_compressed_delta requires at least one example");
+    }
+
+    let last_idx = total_layers - 1;
+    let start_idx = last_idx + 1 - k_layers;
+    let dev = model.device.clone();
+
+    // 1. Single-pass anchor capture across ALL `start_idx..=last_idx` simultaneously.
+    let mut anchor_keys_by_layer: Vec<Vec<Vec<f32>>> = vec![Vec::new(); k_layers];
+    let mut d_in_opt: Option<usize> = None;
+    let mut d_out_opt: Option<usize> = None;
+    let mut tail_dtype_opt: Option<DType> = None;
+
+    for seq in anchor_sequences {
+        if seq.is_empty() {
+            continue;
+        }
+        let ids_t = Tensor::new(seq.as_slice(), &dev)?.unsqueeze(0)?;
+        let cap = model.capture_layers_alphaedit(&ids_t, start_idx, last_idx, None)?;
+        if d_out_opt.is_none() {
+            d_out_opt = Some(cap.last_tail.base_moe_out.dim(2)?);
+            tail_dtype_opt = Some(cap.last_tail.base_moe_out.dtype());
+        }
+        for (idx, l_io) in cap.layers.iter().enumerate() {
+            let act_cpu = l_io.act_unrot.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+            let (s_len, sff) = act_cpu.dims2()?;
+            let d_in = *d_in_opt.get_or_insert(sff);
+            if sff != d_in {
+                continue;
+            }
+            let max_anchor_cols = ((d_in as f64)
+                * cfg.max_anchor_subspace_fraction.clamp(0.0, 0.9))
+            .floor() as usize;
+            if max_anchor_cols == 0 || anchor_keys_by_layer[idx].len() >= max_anchor_cols {
+                continue;
+            }
+            let flat = act_cpu.flatten_all()?.to_vec1::<f32>()?;
+            let last_p = s_len - 1;
+            anchor_keys_by_layer[idx].push(flat[last_p * sff..(last_p + 1) * sff].to_vec());
+            for p in 0..last_p {
+                if anchor_keys_by_layer[idx].len() >= max_anchor_cols {
+                    break;
+                }
+                anchor_keys_by_layer[idx].push(flat[p * sff..(p + 1) * sff].to_vec());
+            }
+        }
+    }
+
+    // Ensure `d_in`, `d_out`, and `tail_dtype` are initialized even if `anchor_sequences` is empty.
+    if d_in_opt.is_none() || tail_dtype_opt.is_none() {
+        let first_ex = examples
+            .iter()
+            .find(|ex| ex.ids.len() >= 2)
+            .ok_or_else(|| hanzo_ml::Error::msg("examples contain no valid token sequences"))?;
+        let ids_t = Tensor::new(first_ex.ids.as_slice(), &dev)?.unsqueeze(0)?;
+        let cap = model.capture_layers_alphaedit(&ids_t, start_idx, last_idx, None)?;
+        d_in_opt = Some(cap.layers[0].act_unrot.dim(1)?);
+        d_out_opt = Some(cap.last_tail.base_moe_out.dim(2)?);
+        tail_dtype_opt = Some(cap.last_tail.base_moe_out.dtype());
+    }
+    let d_in = d_in_opt.unwrap();
+    let d_out = d_out_opt.unwrap();
+    let tail_dtype = tail_dtype_opt.unwrap();
+
+    let mut k_anchor_by_layer: Vec<Option<Mat>> = Vec::with_capacity(k_layers);
+    for keys in &anchor_keys_by_layer {
+        if keys.is_empty() {
+            k_anchor_by_layer.push(None);
+        } else {
+            k_anchor_by_layer.push(Some(mat_from_row_vectors(keys, d_in)?));
+        }
+    }
+
+    // Pre-dequantize `lm_head` once and reuse across all `K` sequential layers.
+    let w_out_t = model.dequantize_output_weight(tail_dtype)?.t()?.contiguous()?;
+
+    // 2. Sequential layer-by-layer MEMIT + Quantization-Aware Dual AlphaEdit.
+    let mut accumulated_modules: BTreeMap<String, Factors> = BTreeMap::new();
+    let mut partial_bundle: Option<std::sync::Arc<hanzo_quant::CompressedDeltaBundle>> = None;
+    let mut last_export: Option<CompressedDeltaExportReport> = None;
+
+    let mut total_steps = 0usize;
+    let mut final_ce = f64::INFINITY;
+    let mut final_min_margin = f32::NEG_INFINITY;
+    let mut sum_res_before = 0.0f64;
+    let mut sum_res_after = 0.0f64;
+    let mut max_pres_drift = 0.0f64;
+    let mut sum_delta_frob_sq = 0.0f64;
+    let mut max_eff_rank = 0usize;
+    let mut min_kept_protected = usize::MAX;
+    let mut m_edits_final = 0usize;
+
+    for step_idx in 0..k_layers {
+        let layer_l = start_idx + step_idx;
+        let rem = k_layers - step_idx;
+        let frac = 1.0 / (rem as f64);
+
+        let mut x_mid_slices: Vec<Tensor> = Vec::new();
+        let mut inj_slices: Vec<Tensor> = Vec::new();
+        let mut base_moe_slices: Vec<Tensor> = Vec::new();
+        let mut gate_last_slices: Vec<Tensor> = Vec::new();
+        let mut edit_keys_l: Vec<Vec<f32>> = Vec::new();
+        let mut gate_l_vals: Vec<f32> = Vec::new();
+        let mut gate_last_vals: Vec<f32> = Vec::new();
+        let mut targets: Vec<u32> = Vec::new();
+
+        for ex in examples {
+            let pairs: Vec<(usize, u32)> = (1..ex.ids.len())
+                .filter(|&t| ex.learn[t])
+                .map(|t| (t - 1, ex.ids[t]))
+                .collect();
+            if pairs.is_empty() {
+                continue;
+            }
+            let ids_t = Tensor::new(ex.ids.as_slice(), &dev)?.unsqueeze(0)?;
+            let cap = model.capture_layers_alphaedit(
+                &ids_t,
+                layer_l,
+                layer_l,
+                partial_bundle.clone(),
+            )?;
+            let l_io = &cap.layers[0];
+            let act_cpu = l_io.act_unrot.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+            let (_seq, sff) = act_cpu.dims2()?;
+            let act_flat = act_cpu.flatten_all()?.to_vec1::<f32>()?;
+            let gl_flat = l_io
+                .shared_gate
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let glast_flat = cap
+                .last_tail
+                .shared_gate
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            for (pos, target) in pairs {
+                x_mid_slices.push(cap.last_tail.x_mid.narrow(1, pos, 1)?);
+                inj_slices.push(cap.last_tail.inj.narrow(1, pos, 1)?);
+                base_moe_slices.push(cap.last_tail.base_moe_out.narrow(1, pos, 1)?);
+                gate_last_slices.push(cap.last_tail.shared_gate.narrow(0, pos, 1)?.unsqueeze(0)?);
+                edit_keys_l.push(act_flat[pos * sff..(pos + 1) * sff].to_vec());
+                gate_l_vals.push(gl_flat[pos]);
+                gate_last_vals.push(glast_flat[pos]);
+                targets.push(target);
+            }
+        }
+
+        let m_edits = targets.len();
+        if m_edits == 0 {
+            hanzo_ml::bail!(
+                "solve_multilayer_alphaedit_compressed_delta: examples contain zero learned tokens"
+            );
+        }
+        m_edits_final = m_edits;
+
+        let x_mid_all = Tensor::cat(&x_mid_slices, 1)?.contiguous()?;
+        let inj_all = Tensor::cat(&inj_slices, 1)?.contiguous()?;
+        let base_moe_all = Tensor::cat(&base_moe_slices, 1)?.contiguous()?;
+        let gate_all = Tensor::cat(&gate_last_slices, 1)?.contiguous()?;
+
+        let (rem_vals, steps_run, ce, min_margin, all_hit_before) = solve_tail_target_residual(
+            model,
+            &x_mid_all,
+            &inj_all,
+            &base_moe_all,
+            &gate_all,
+            &targets,
+            &w_out_t,
+            cfg,
+        )?;
+        total_steps += steps_run;
+        final_ce = ce;
+        final_min_margin = min_margin;
+
+        if all_hit_before && !accumulated_modules.is_empty() {
+            break;
+        }
+
+        let mut layer_vals: Vec<Vec<f32>> = Vec::with_capacity(m_edits);
+        for (i, rv) in rem_vals.iter().enumerate() {
+            let gate_ratio = if layer_l == last_idx {
+                1.0f64
+            } else {
+                let gl = f64::from(gate_l_vals[i]).abs().clamp(0.15, 10.0);
+                let glast = f64::from(gate_last_vals[i]).abs().clamp(0.15, 10.0);
+                (glast / gl).clamp(0.25, 4.0)
+            };
+            let scale = (frac * gate_ratio) as f32;
+            layer_vals.push(rv.iter().map(|&x| x * scale).collect());
+        }
+
+        let k_edit = mat_from_row_vectors(&edit_keys_l, d_in)?;
+        let v_edit = mat_from_row_vectors(&layer_vals, d_out)?;
+        let solved = solve_alpha_edit_dual_low_rank(
+            &k_edit,
+            &v_edit,
+            k_anchor_by_layer[step_idx].as_ref(),
+            cfg.max_rank,
+            cfg.ridge_mu,
+            cfg.null_threshold,
+        )?;
+
+        sum_res_before += solved.residual_before;
+        sum_res_after += solved.residual_after;
+        max_pres_drift = max_pres_drift.max(solved.preservation_drift);
+        sum_delta_frob_sq += solved.delta_frobenius * solved.delta_frobenius;
+        max_eff_rank = max_eff_rank.max(solved.rank);
+        min_kept_protected = min_kept_protected.min(solved.kept_protected);
+
+        let a_t = mat_to_f32_tensor(&solved.a, &Device::Cpu)?;
+        let b_t = mat_to_f32_tensor(&solved.b, &Device::Cpu)?;
+        let factors = Factors::from_tensors(&a_t, &b_t)?;
+        let module_key = format!("layers.{layer_l}.mlp.shared_expert.down_proj");
+        accumulated_modules.insert(module_key, factors);
+
+        let adapter = Adapter {
+            spec: LoraSpec {
+                rank: max_eff_rank.max(1),
+                alpha: max_eff_rank.max(1) as f64,
+                layers: start_idx..=layer_l,
+                attention: false,
+                shared: true,
+                routed: false,
+            },
+            modules: accumulated_modules.clone(),
+        };
+        let export = export_lora_to_compressed_delta_bundle(&adapter, out_path, export_opts)?;
+        last_export = Some(export);
+        if step_idx + 1 < k_layers {
+            partial_bundle = Some(std::sync::Arc::new(
+                hanzo_quant::CompressedDeltaBundle::load(out_path, &dev)?,
+            ));
+        }
+    }
+    drop(w_out_t);
+
+    let export = last_export.ok_or_else(|| {
+        hanzo_ml::Error::msg("solve_multilayer_alphaedit_compressed_delta exported zero layers")
+    })?;
+    let edit_relative_error = sum_res_after / sum_res_before.max(1e-12);
+    Ok(Tier2AlphaEditReport {
+        layer_idx: last_idx,
+        module_key: format!("layers.{start_idx}..={last_idx}.mlp.shared_expert.down_proj"),
+        num_edit_positions: m_edits_final,
+        num_anchor_keys: anchor_keys_by_layer.last().map_or(0, Vec::len),
+        kept_protected_dims: if min_kept_protected == usize::MAX {
+            0
+        } else {
+            min_kept_protected
+        },
+        effective_rank: max_eff_rank,
+        target_opt_steps_run: total_steps,
+        target_final_ce: final_ce,
+        target_min_margin: final_min_margin,
+        edit_residual_before: sum_res_before,
+        edit_residual_after: sum_res_after,
+        edit_relative_error,
+        preservation_drift: max_pres_drift,
+        delta_frobenius: sum_delta_frob_sq.sqrt(),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         export,
     })
@@ -1158,7 +1602,10 @@ mod tests {
             &[anchor_ids.clone()],
             &out_bundle,
             &export_opts,
-            &Tier2AlphaEditConfig::default(),
+            &Tier2AlphaEditConfig {
+                ridge_mu: 1e-3,
+                ..Tier2AlphaEditConfig::default()
+            },
         )?;
 
         assert_eq!(report.num_edit_positions, 1);
@@ -1309,6 +1756,101 @@ mod tests {
             anchor_drift < 1e-9,
             "incremental Woodbury violated anchor null-space: drift={anchor_drift:e}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn multilayer_memit_alphaedit_distributes_across_layers_and_rolls_back_exact() -> Result<()> {
+        let dev = Device::Cpu;
+        let (mut model, _cfg, dir) = tiny_model(&dev, DType::F32)?;
+        model.set_base_dir(dir.path().to_path_buf());
+        let n_layers = model.num_layers();
+        assert!(n_layers >= 2, "tiny_model must have >= 2 layers for multi-layer test");
+
+        let prompt_ids = vec![1u32, 7, 13, 21];
+        let anchor_ids = vec![2u32, 9, 14, 25];
+
+        let p_t = Tensor::new(prompt_ids.as_slice(), &dev)?.unsqueeze(0)?;
+        let base_logits = model.forward_train(&p_t)?;
+        let base_pred = argmax_last(&base_logits)?;
+        let target_tok = (base_pred + 19) % 100 + 3;
+        assert_ne!(target_tok, base_pred);
+
+        let ex = Example::from_turns(&[(prompt_ids.clone(), false), (vec![target_tok], true)]);
+        let out_bundle = dir.path().join("multilayer_memit_int8.safetensors");
+        let export_opts = CompressedDeltaExportOptions {
+            encoding: FactorEncoding::Int8PerRow,
+            parent_base_sha256: None,
+            base_model: Some("zen7-tiny-multilayer".into()),
+            gdn_tiled_v_heads: model.gdn_tiled_v_heads(),
+        };
+        let cfg = Tier2AlphaEditConfig {
+            num_layers: n_layers.min(2),
+            max_rank: 4,
+            ridge_mu: 0.05,
+            ..Tier2AlphaEditConfig::default()
+        };
+        let report = solve_multilayer_alphaedit_compressed_delta(
+            &model,
+            &[ex],
+            &[anchor_ids],
+            &out_bundle,
+            &export_opts,
+            &cfg,
+        )?;
+        assert!(
+            report.export.modules_exported >= 2,
+            "expected >= 2 layers exported in multi-layer MEMIT bundle, got {}",
+            report.export.modules_exported
+        );
+
+        let cspec = CompressedDeltaSpec::from_path("zen7-multilayer", &out_bundle)
+            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
+        model
+            .register_compressed_delta_bundle(cspec)
+            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
+
+        let eval_seq = |m: &ModelWeights, ids: &[u32], sku: Option<&str>| -> Result<Tensor> {
+            m.reset_single_slot_cache()?;
+            let t = Tensor::new(ids, &dev)?.unsqueeze(0)?;
+            let scopes = [crate::memory::RequestMemoryScope::none()];
+            let snaps = [None];
+            let adapters = [sku.map(str::to_string)];
+            m.forward_with_batch_memory_and_adapters(
+                &t,
+                &[vec![]],
+                &[0],
+                vec![(0, ids.len())],
+                None,
+                &scopes,
+                &snaps,
+                &[],
+                &adapters,
+            )
+        };
+
+        let edited_logits = eval_seq(&model, &prompt_ids, Some("zen7-multilayer"))?;
+        let edited_pred = argmax_last(&edited_logits)?;
+        assert_eq!(
+            edited_pred, target_tok,
+            "multi-layer MEMIT-AlphaEdit failed to flip argmax to target_tok"
+        );
+
+        let base_while_mounted = eval_seq(&model, &prompt_ids, None)?;
+        let base_diff = (base_while_mounted - &base_logits)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert_eq!(base_diff, 0.0, "base SKU must stay bit-exact 0.0 while mounted");
+
+        // Exact rollback check
+        assert!(model.unmount_compressed_delta_bundle("zen7-multilayer"));
+        let rb_logits = eval_seq(&model, &prompt_ids, None)?;
+        let rb_diff = (rb_logits - base_logits)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert_eq!(rb_diff, 0.0, "multi-layer rollback must be bit-exact 0.0");
         Ok(())
     }
 }

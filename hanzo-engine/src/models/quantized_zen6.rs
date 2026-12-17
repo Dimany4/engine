@@ -473,9 +473,15 @@ pub struct ModelWeights {
     /// Each layer's output with its zero probe, and the head's input, while a
     /// [`Self::forward_taps`] runs.
     taps: std::sync::Mutex<Option<Taps>>,
-    /// When `Some`, captures only the final decoder layer's post-mixing, pre-MoE streams `x_mid`
-    /// with zero autograd probes (used by Tier 2 closed-form AlphaEdit weight-space editing).
-    capture_last_mid: std::sync::Mutex<Option<Option<Tensor>>>,
+    /// When `Some`, captures post-mixing, pre-MoE streams `x_mid` for decoder layers in
+    /// `[start_layer..=end_layer]` with zero autograd probes (used by `engine:neural_edit`
+    /// single-layer and multi-layer MEMIT-AlphaEdit weight-space editing).
+    capture_layer_mids: std::sync::Mutex<Option<(usize, usize, Vec<(usize, Tensor)>)>>,
+    /// When `Some`, temporarily overlays an in-memory `CompressedDeltaBundle` strictly for the
+    /// duration of an isolated `capture_layers_alphaedit` pass without touching `compressed_deltas`
+    /// or active serving requests.
+    transient_delta_override:
+        std::sync::Mutex<Option<Arc<hanzo_quant::CompressedDeltaBundle>>>,
     ckpt: std::sync::Mutex<Option<Ckpt>>,
     /// The loop weights and the cache layout of its passes, when the checkpoint ships them and the
     /// server holds cache for more than one pass.
@@ -835,7 +841,8 @@ impl ModelWeights {
             mtp: Default::default(),
             spec_capture: crate::speculative::HiddenPrefixCapture::default(),
             taps: std::sync::Mutex::new(None),
-            capture_last_mid: std::sync::Mutex::new(None),
+            capture_layer_mids: std::sync::Mutex::new(None),
+            transient_delta_override: std::sync::Mutex::new(None),
             ckpt: std::sync::Mutex::new(None),
             looped,
             cache_layers,
@@ -1050,7 +1057,8 @@ impl ModelConfig::FromGGUF for ModelWeights {
             mtp: Default::default(),
             spec_capture: crate::speculative::HiddenPrefixCapture::default(),
             taps: std::sync::Mutex::new(None),
-            capture_last_mid: std::sync::Mutex::new(None),
+            capture_layer_mids: std::sync::Mutex::new(None),
+            transient_delta_override: std::sync::Mutex::new(None),
             ckpt: std::sync::Mutex::new(None),
             looped: None,
             cache_layers: props.block_count,
@@ -2119,13 +2127,25 @@ impl ModelWeights {
     /// Allocates an isolated temporary `HybridCache` recurrent slot (and saves/restores active
     /// `state_indices`) so running in-process inside a live `hanzo-server` never disturbs active
     /// concurrent requests or PagedAttention KV blocks.
-    pub fn capture_last_layer_alphaedit_tail(
+    /// Runs a pure frozen forward pass (zero autograd overhead) and captures post-mixing,
+    /// pre-MoE shared-expert activations for every layer in `start_layer..=end_layer` plus the
+    /// exact final-layer tail `(x_mid, inj, act_unrot, shared_gate, base_moe_out, base_logits)`.
+    ///
+    /// Allocates an isolated temporary recurrent slot from the `HybridCache` pool (and restores
+    /// `state_indices`) and optionally applies an isolated `delta_override` strictly for this
+    /// forward pass so live `hanzo-server` requests and PagedAttention KV blocks are never touched.
+    pub fn capture_layers_alphaedit(
         &self,
         input_ids: &Tensor,
-    ) -> Result<crate::models::zen7_tier2::LastLayerAlphaEditTail> {
+        start_layer: usize,
+        end_layer: usize,
+        delta_override: Option<Arc<hanzo_quant::CompressedDeltaBundle>>,
+    ) -> Result<crate::models::zen7_tier2::MultiLayerAlphaEditCapture> {
         let Some(last_idx) = self.layers.len().checked_sub(1) else {
             hanzo_ml::bail!("Zen 7 model has zero decoder layers");
         };
+        let end = end_layer.min(last_idx);
+        let start = start_layer.min(end);
         let seq = input_ids.dim(1)?;
 
         // Allocate an isolated temporary recurrent slot when the pool has free slots; fall back
@@ -2151,7 +2171,18 @@ impl ModelWeights {
             }
         };
 
-        *self.capture_last_mid.lock().expect("capture_last_mid") = Some(None);
+        // Always capture `last_idx` in addition to `start..=end` so the tail solve has exact
+        // final-layer tensors even when `end < last_idx`.
+        let cap_end = end.max(last_idx);
+        *self
+            .capture_layer_mids
+            .lock()
+            .expect("capture_layer_mids") = Some((start, cap_end, Vec::new()));
+        *self
+            .transient_delta_override
+            .lock()
+            .expect("transient_delta_override") = delta_override;
+
         let base_logits_res = self.forward_inner(
             input_ids,
             &[vec![]],
@@ -2165,12 +2196,18 @@ impl ModelWeights {
             &[],
             &[],
         );
-        let captured = self
-            .capture_last_mid
+
+        *self
+            .transient_delta_override
             .lock()
-            .expect("capture_last_mid")
+            .expect("transient_delta_override") = None;
+        let captured = self
+            .capture_layer_mids
+            .lock()
+            .expect("capture_layer_mids")
             .take()
-            .flatten();
+            .map(|(_, _, v)| v)
+            .unwrap_or_default();
 
         // Always release temporary slot and restore previous cache indices (even on error).
         if let Some(slot) = tmp_slot {
@@ -2186,7 +2223,11 @@ impl ModelWeights {
         }
 
         let base_logits = base_logits_res?.detach();
-        let x_mid = captured
+        let mut by_layer: std::collections::BTreeMap<usize, Tensor> =
+            captured.into_iter().collect();
+
+        let x_mid_last = by_layer
+            .get(&last_idx)
             .ok_or_else(|| {
                 hanzo_ml::Error::msg(format!(
                     "failed to capture last-layer x_mid at layer {last_idx}"
@@ -2194,18 +2235,62 @@ impl ModelWeights {
             })?
             .detach();
         let last = &self.layers[last_idx];
-        let (u_moe, inj) = last.ffn.mix(&x_mid)?;
-        let (u_moe, inj) = (u_moe.detach(), inj.detach());
-        let (act_unrot, shared_gate, base_moe_out) = last.moe.capture_shared_down_io(&u_moe)?;
-        Ok(crate::models::zen7_tier2::LastLayerAlphaEditTail {
+        let (u_moe_last, inj_last) = last.ffn.mix(&x_mid_last)?;
+        let (u_moe_last, inj_last) = (u_moe_last.detach(), inj_last.detach());
+        let (act_unrot_last, shared_gate_last, base_moe_out_last) =
+            last.moe.capture_shared_down_io(&u_moe_last)?;
+
+        let mut layers_io = Vec::with_capacity(end - start + 1);
+        for l in start..=end {
+            if l == last_idx {
+                layers_io.push(crate::models::zen7_tier2::LayerAlphaEditIo {
+                    layer_idx: l,
+                    act_unrot: act_unrot_last.clone(),
+                    shared_gate: shared_gate_last.clone(),
+                });
+            } else {
+                let x_mid_l = by_layer
+                    .remove(&l)
+                    .ok_or_else(|| {
+                        hanzo_ml::Error::msg(format!("failed to capture x_mid at layer {l}"))
+                    })?
+                    .detach();
+                let (u_moe_l, _) = self.layers[l].ffn.mix(&x_mid_l)?;
+                let (act_unrot_l, shared_gate_l, _) =
+                    self.layers[l].moe.capture_shared_down_io(&u_moe_l.detach())?;
+                layers_io.push(crate::models::zen7_tier2::LayerAlphaEditIo {
+                    layer_idx: l,
+                    act_unrot: act_unrot_l,
+                    shared_gate: shared_gate_l,
+                });
+            }
+        }
+
+        let last_tail = crate::models::zen7_tier2::LastLayerAlphaEditTail {
             layer_idx: last_idx,
-            x_mid,
-            inj,
-            act_unrot,
-            shared_gate,
-            base_moe_out,
+            x_mid: x_mid_last,
+            inj: inj_last,
+            act_unrot: act_unrot_last,
+            shared_gate: shared_gate_last,
+            base_moe_out: base_moe_out_last,
             base_logits,
+        };
+        Ok(crate::models::zen7_tier2::MultiLayerAlphaEditCapture {
+            layers: layers_io,
+            last_tail,
         })
+    }
+
+    pub fn capture_last_layer_alphaedit_tail(
+        &self,
+        input_ids: &Tensor,
+    ) -> Result<crate::models::zen7_tier2::LastLayerAlphaEditTail> {
+        let Some(last_idx) = self.layers.len().checked_sub(1) else {
+            hanzo_ml::bail!("Zen 7 model has zero decoder layers");
+        };
+        Ok(self
+            .capture_layers_alphaedit(input_ids, last_idx, last_idx, None)?
+            .last_tail)
     }
 
     /// Dequantizes `lm_head` (`self.output`) once into `[vocab, hidden]` of `dtype` for fast,
@@ -2740,9 +2825,18 @@ impl ModelWeights {
         }
         // Pin any CompressedDeltaBundle dense behavioral / null-space residuals for the full
         // forward pass using the same per-sequence SKU routing (or default_delta_sku).
+        // When `transient_delta_override` is active (multi-layer MEMIT-AlphaEdit capture), use the
+        // isolated transient bundle exclusively so live serving state is never disturbed.
         let mut _delta_pins: Vec<crate::models::zen7_adapters::CompressedDeltaPin> = Vec::new();
         let mut row_deltas: Vec<Option<Arc<hanzo_quant::CompressedDeltaBundle>>> = Vec::new();
-        if let Some(pool) = self.compressed_deltas.as_ref() {
+        let transient_override = self
+            .transient_delta_override
+            .lock()
+            .expect("transient_delta_override")
+            .clone();
+        if let Some(bundle) = transient_override {
+            row_deltas = vec![Some(bundle); b_sz];
+        } else if let Some(pool) = self.compressed_deltas.as_ref() {
             row_deltas.reserve(b_sz);
             for b in 0..b_sz {
                 let sku = adapter_skus
@@ -3012,13 +3106,13 @@ impl ModelWeights {
                 inputs.push(x.detach());
             }
             let tapping = self.taps.lock().expect("taps").is_some();
-            let capture_last = i + 1 == self.layers.len()
-                && self
-                    .capture_last_mid
-                    .lock()
-                    .expect("capture_last_mid")
-                    .is_some();
-            step.tap_mid = (tapping || capture_last).then_some(None);
+            let capture_mid_layer = self
+                .capture_layer_mids
+                .lock()
+                .expect("capture_layer_mids")
+                .as_ref()
+                .is_some_and(|(lo, hi, _)| i >= *lo && i <= *hi);
+            step.tap_mid = (tapping || capture_mid_layer).then_some(None);
             step.tap_block = tapping.then(BlockTap::default);
             if prof {
                 let is_attn = matches!(layer.mix, LayerImpl::FullAttention(_));
@@ -3060,14 +3154,15 @@ impl ModelWeights {
                 x = x.detach();
             }
             let mid = step.tap_mid.take().flatten();
-            if capture_last {
-                if let Some(slot) = self
-                    .capture_last_mid
-                    .lock()
-                    .expect("capture_last_mid")
-                    .as_mut()
-                {
-                    *slot = mid.clone();
+            if capture_mid_layer {
+                if let (Some(m), Some((_, _, ref mut vec))) = (
+                    mid.as_ref(),
+                    self.capture_layer_mids
+                        .lock()
+                        .expect("capture_layer_mids")
+                        .as_mut(),
+                ) {
+                    vec.push((i, m.detach()));
                 }
             }
             let block = step.tap_block.take();
