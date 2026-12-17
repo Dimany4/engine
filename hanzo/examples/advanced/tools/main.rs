@@ -2,8 +2,6 @@
 //!
 //! Run with: `cargo run --release --example tools -p hanzo`
 
-use std::collections::HashMap;
-
 use anyhow::Result;
 use hanzo::{
     Function, IsqBits, ModelBuilder, RequestBuilder, TextMessageRole, Tool, ToolChoice, ToolType,
@@ -27,7 +25,7 @@ async fn main() -> Result<()> {
         .build()
         .await?;
 
-    let parameters: HashMap<String, Value> = serde_json::from_value(json!({
+    let parameters: serde_json::Map<String, Value> = serde_json::from_value(json!({
         "type": "object",
         "properties": {
             "place": {

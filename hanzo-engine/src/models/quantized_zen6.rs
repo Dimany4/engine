@@ -1670,6 +1670,14 @@ impl ModelWeights {
             .map(|s| s as usize)
     }
 
+    /// Monotonic generation of the hybrid recurrent state pool buffers. Increments
+    /// whenever `grow()` or `reset()` reallocates `conv_state`/`recurrent_state`,
+    /// invalidating any captured CUDA/ROCm decode graph holding the old device pointers.
+    #[allow(dead_code)]
+    pub(crate) fn recurrent_pool_generation(&self) -> u64 {
+        self.cache.hybrid().recurrent_pool_generation()
+    }
+
     /// Advances host-tracked recurrent `seqlen_offset` metadata after a captured decode graph
     /// replay so multi-sequence batches (`PoolSlots::Many`) see up-to-date offsets.
     #[allow(dead_code)]
@@ -3170,6 +3178,10 @@ impl crate::pipeline::NormalModel for ModelWeights {
     #[cfg(feature = "cuda")]
     fn active_recurrent_slot(&self) -> Option<usize> {
         self.active_recurrent_slot()
+    }
+    #[cfg(feature = "cuda")]
+    fn recurrent_pool_generation(&self) -> u64 {
+        self.recurrent_pool_generation()
     }
     #[cfg(feature = "cuda")]
     fn effective_decode_passes(&self, passes: &[usize]) -> usize {
@@ -6520,7 +6532,8 @@ pub(crate) mod tests {
 
             let graph_logits = if graph_model.can_use_decode_graph(&[pos]) {
                 let key = CudaDecodeGraphKey::new(&ids, &meta, BLOCK_SIZE)?
-                    .with_recurrent_slot(graph_model.active_recurrent_slot());
+                    .with_recurrent_slot(graph_model.active_recurrent_slot())
+                    .with_recurrent_pool_gen(graph_model.recurrent_pool_generation());
                 let embed = graph_model.compute_decode_ngram_embed(&prior, &ids)?;
                 if let Some(idx) = entries.iter().position(|e| e.key == key) {
                     let entry = &mut entries[idx];
@@ -6703,6 +6716,7 @@ pub(crate) mod tests {
                 let g_out = if graph_m.can_use_decode_graph(&[pos]) {
                     let key = CudaDecodeGraphKey::new(&ids, &meta, BLOCK_SIZE)?
                         .with_recurrent_slot(graph_m.active_recurrent_slot())
+                        .with_recurrent_pool_gen(graph_m.recurrent_pool_generation())
                         .with_overlay_rev(snap.rev);
                     let embed = graph_m.compute_decode_ngram_embed_pinned(
                         &prior,

@@ -514,11 +514,11 @@ impl McpClient {
     /// Convert MCP tool input schema to Tool parameters format
     fn convert_mcp_schema_to_parameters(
         schema: &serde_json::Value,
-    ) -> Option<HashMap<String, serde_json::Value>> {
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
         // MCP tools can have various schema formats, we'll try to convert common ones
         match schema {
             serde_json::Value::Object(obj) => {
-                let mut params = HashMap::new();
+                let mut params = serde_json::Map::new();
 
                 // If it's a JSON schema object, extract properties
                 if let Some(properties) = obj.get("properties") {

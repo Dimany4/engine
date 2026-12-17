@@ -547,7 +547,7 @@ fn function_tool(name: String, description: Option<String>, schema: Value) -> Re
         function: Function {
             description,
             name,
-            parameters: Some(schema.into_iter().collect::<HashMap<_, _>>()),
+            parameters: Some(schema),
             strict: None,
         },
     })

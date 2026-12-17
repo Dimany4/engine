@@ -300,8 +300,10 @@ pub enum ToolType {
 pub struct Function {
     pub description: Option<String>,
     pub name: String,
+    /// JSON Schema, in a stable key order: chat templates write it into the prompt, so
+    /// equal requests must render equal tokens.
     #[serde(alias = "arguments")]
-    pub parameters: Option<HashMap<String, Value>>,
+    pub parameters: Option<serde_json::Map<String, Value>>,
     /// When `true`, the tool's `parameters` JSON schema is enforced on the
     /// generated arguments via constrained decoding (llguidance).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -355,4 +357,20 @@ pub struct Tool {
 pub struct CalledFunction {
     pub name: String,
     pub arguments: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_tools_serialize_identically() {
+        let body = r#"{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false,"title":"Read"}}"#;
+        let render =
+            || serde_json::to_string(&serde_json::from_str::<Function>(body).unwrap()).unwrap();
+        let first = render();
+        for _ in 0..64 {
+            assert_eq!(render(), first);
+        }
+    }
 }

@@ -244,6 +244,7 @@ pub mod error;
 pub mod files;
 pub mod handler_core;
 mod handlers;
+pub mod iam;
 pub mod image_generation;
 pub mod learning;
 pub mod memory_banks;

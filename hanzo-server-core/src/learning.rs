@@ -36,7 +36,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::memory_banks::{authorize_memory_admin, validate_mount_path};
+use crate::memory_banks::{
+    authorize_memory_admin, authorize_memory_admin_cached, validate_mount_path,
+};
 use crate::semantic_memory::{
     default_projector_digest, discover_default_jin_encoder_path,
     format_untrusted_zen_evidence_block, format_zen_evidence_envelope, load_optional_jin_encoder,
@@ -829,7 +831,8 @@ pub(crate) fn resolve_request_project_binding(
 
     if let Some(probe_id) = header_eval_probe(&headers) {
         // EvalProbe traffic requires explicit admin + project principal authorization!
-        if authorize_project_admin(&headers, caller_org.as_deref(), &caller_project).is_err() {
+        if authorize_project_admin_cached(&headers, caller_org.as_deref(), &caller_project).is_err()
+        {
             return Err((
                 StatusCode::FORBIDDEN,
                 "eval_probe routing requires authenticated admin and verified project membership"
@@ -1162,13 +1165,29 @@ fn is_synthetic_placeholder_digest(kind: &str, model: &str, digest: &str) -> boo
 ///   with `target_org.is_none()` and no gateway secret may omit the allowlist).
 /// - Strictly binds `target_org` to the authenticated `x-org-id` claim (cannot omit, forge, or
 ///   cross organizations).
-pub(crate) fn authorize_project_admin(
+pub(crate) async fn authorize_project_admin(
     headers: &HeaderMap,
     target_org: Option<&str>,
     target_project: &str,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    authorize_memory_admin(headers)?;
+    authorize_memory_admin(headers).await?;
+    authorize_project_scope(headers, target_org, target_project)
+}
 
+pub(crate) fn authorize_project_admin_cached(
+    headers: &HeaderMap,
+    target_org: Option<&str>,
+    target_project: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    authorize_memory_admin_cached(headers)?;
+    authorize_project_scope(headers, target_org, target_project)
+}
+
+fn authorize_project_scope(
+    headers: &HeaderMap,
+    target_org: Option<&str>,
+    target_project: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
     let gateway_configured = configured_gateway_secret().is_some();
     if gateway_configured && !is_trusted_gateway_context(headers) {
         return Err(err_resp(
@@ -1243,11 +1262,11 @@ pub(crate) fn authorize_project_admin(
 /// Filter `active_projects` for `GET /v1/learning/identity` strictly to the caller's authorized
 /// scope (fail-closed: unauthenticated callers or untrusted direct callers in hosted mode always
 /// receive an empty list).
-pub(crate) fn filter_active_projects_for_caller(
+pub(crate) async fn filter_active_projects_for_caller(
     headers: &HeaderMap,
     all_active: Vec<ActiveProjectSummary>,
 ) -> Vec<ActiveProjectSummary> {
-    if authorize_memory_admin(headers).is_err() {
+    if authorize_memory_admin(headers).await.is_err() {
         return Vec::new();
     }
     if configured_gateway_secret().is_some() && !is_trusted_gateway_context(headers) {
@@ -1624,48 +1643,16 @@ pub(crate) fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
 /// Trusted evaluator HMAC signing key.
 ///
 /// Authority separation invariant:
-/// - In **hosted mode** (`ENGINE_GATEWAY_SHARED_SECRET` / `HANZO_GATEWAY_SHARED_SECRET` set),
-///   this STRICTLY requires a dedicated `ENGINE_EVALUATOR_SECRET` / `HANZO_EVALUATOR_SECRET` that
-///   is **distinct** from the administrative bearer token (`ENGINE_MEMORY_ADMIN_TOKEN`), so neither
-///   ordinary Gen clients nor project administrators can forge qualification receipts.
-/// - In **local single-user mode** (no gateway secret configured), it prefers
-///   `ENGINE_EVALUATOR_SECRET` and may fall back to `ENGINE_MEMORY_ADMIN_TOKEN` for local dev.
-/// - Fails closed (`503`) whenever unconfigured or when hosted evaluator & admin secrets collide.
+/// - Strictly requires a dedicated `ENGINE_EVALUATOR_SECRET` / `HANZO_EVALUATOR_SECRET`
+///   (admin authentication flows exclusively through Hanzo IAM JWTs, never static tokens).
+/// - Fails closed (`503`) whenever `ENGINE_EVALUATOR_SECRET` is unconfigured.
 pub(crate) fn evaluator_signing_key() -> Result<String, (StatusCode, Json<Value>)> {
-    let hosted = configured_gateway_secret().is_some();
-    let eval_secret =
+    if let Some(key) =
         hanzo_engine::engine_env_var("ENGINE_EVALUATOR_SECRET", "HANZO_EVALUATOR_SECRET")
             .ok()
             .map(|v| v.trim().to_string())
-            .filter(|s| !s.is_empty());
-    let admin_secret =
-        hanzo_engine::engine_env_var("ENGINE_MEMORY_ADMIN_TOKEN", "HANZO_MEMORY_ADMIN_TOKEN")
-            .or_else(|_| hanzo_engine::engine_env_var("ENGINE_ADMIN_TOKEN", "HANZO_ADMIN_TOKEN"))
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-    if hosted {
-        let Some(key) = eval_secret else {
-            return Err(err_resp(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "evaluator_unconfigured",
-                "hosted deployments require a dedicated ENGINE_EVALUATOR_SECRET separate from ENGINE_MEMORY_ADMIN_TOKEN; refusing receipt verification",
-            ));
-        };
-        if let Some(ref adm) = admin_secret {
-            if constant_time_eq(key.as_bytes(), adm.as_bytes()) {
-                return Err(err_resp(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "evaluator_authority_collision",
-                    "ENGINE_EVALUATOR_SECRET must be distinct from ENGINE_MEMORY_ADMIN_TOKEN in hosted mode",
-                ));
-            }
-        }
-        return Ok(key);
-    }
-
-    if let Some(key) = eval_secret.or(admin_secret) {
+            .filter(|s| !s.is_empty())
+    {
         return Ok(key);
     }
     Err(err_resp(
@@ -2419,7 +2406,7 @@ pub async fn learning_identity(
                 .collect()
         })
         .unwrap_or_default();
-    let mut active_projects = filter_active_projects_for_caller(&headers, all_active);
+    let mut active_projects = filter_active_projects_for_caller(&headers, all_active).await;
     active_projects.sort_by(|a, b| a.namespace.cmp(&b.namespace));
 
     Ok(Json(LearningIdentityResponse {
@@ -2459,7 +2446,7 @@ pub async fn submit_compile_job(
         .map(str::to_string)
         .or_else(|| header_org(&headers));
 
-    authorize_project_admin(&headers, org_id.as_deref(), &project_id)?;
+    authorize_project_admin(&headers, org_id.as_deref(), &project_id).await?;
 
     if req.revision.trim().is_empty() {
         return Err(err_resp(
@@ -2818,7 +2805,7 @@ pub async fn get_compile_job(
     AxumPath(job_id): AxumPath<String>,
 ) -> Result<Json<CompileJobStatus>, (StatusCode, Json<Value>)> {
     let headers = sanitize_ingress_headers(&headers);
-    authorize_memory_admin(&headers)?;
+    authorize_memory_admin(&headers).await?;
 
     let job = {
         let guard = runtime().read().map_err(|_| {
@@ -2839,7 +2826,7 @@ pub async fn get_compile_job(
         ));
     };
 
-    authorize_project_admin(&headers, job.org_id.as_deref(), &job.project_id)?;
+    authorize_project_admin(&headers, job.org_id.as_deref(), &job.project_id).await?;
     Ok(Json(job))
 }
 
@@ -3191,7 +3178,7 @@ pub async fn activate_project_revision(
         .or_else(|| header_org(&headers));
 
     // 1. Fail-closed admin auth + verified principal & project membership.
-    authorize_project_admin(&headers, org_id.as_deref(), &project_id)?;
+    authorize_project_admin(&headers, org_id.as_deref(), &project_id).await?;
 
     let prod_ns = project_namespace(org_id.as_deref(), &project_id);
     let eval_probe_id = match req.mode {
@@ -3616,7 +3603,7 @@ pub async fn deactivate_project_revision(
         .map(str::to_string)
         .or_else(|| header_org(&headers));
 
-    authorize_project_admin(&headers, org_id.as_deref(), &project_id)?;
+    authorize_project_admin(&headers, org_id.as_deref(), &project_id).await?;
 
     let is_eval_probe = req
         .eval_probe_id
@@ -3788,8 +3775,9 @@ mod tests {
         let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
         std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
         std::env::remove_var("HANZO_GATEWAY_SHARED_SECRET");
-        let test_auth = "test";
-        std::env::set_var("HANZO_MEMORY_ADMIN_TOKEN", test_auth);
+        let _iam = crate::iam::test_support::TestIamGuard::install();
+        let test_auth = _iam.superadmin_jwt();
+        let test_auth = test_auth.as_str();
 
         let ns_a = project_namespace(Some("org-alpha"), "shared-proj");
         let ns_b = project_namespace(Some("org-beta"), "shared-proj");
@@ -3934,15 +3922,15 @@ mod tests {
         let mut g = runtime().write().unwrap();
         g.active_by_namespace.remove(&ns_a);
         g.active_by_namespace.remove(&ns_b);
-        std::env::remove_var("HANZO_MEMORY_ADMIN_TOKEN");
     }
 
     #[tokio::test]
     async fn job_ownership_and_identity_filtering_enforce_tenant_isolation() {
         let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
-        let test_auth = "test";
+        let _iam = crate::iam::test_support::TestIamGuard::install();
+        let test_auth = _iam.superadmin_jwt();
+        let test_auth = test_auth.as_str();
         let gw_auth = "gw-test";
-        std::env::set_var("HANZO_MEMORY_ADMIN_TOKEN", test_auth);
         std::env::set_var("ENGINE_GATEWAY_SHARED_SECRET", gw_auth);
 
         // Insert a job owned by org-alpha / proj-a.
@@ -4052,25 +4040,30 @@ mod tests {
                 activated_at: now_rfc3339(),
             },
         ];
-        assert!(filter_active_projects_for_caller(&HeaderMap::new(), all.clone()).is_empty());
+        assert!(
+            filter_active_projects_for_caller(&HeaderMap::new(), all.clone())
+                .await
+                .is_empty()
+        );
         assert!(
             filter_active_projects_for_caller(
                 &admin_headers(test_auth, Some(gw_auth), Some("org-alpha"), None),
                 all.clone()
             )
+            .await
             .is_empty(),
             "missing project membership must fail closed on identity endpoint"
         );
         let alpha_only = filter_active_projects_for_caller(
             &admin_headers(test_auth, Some(gw_auth), Some("org-alpha"), Some("shared")),
             all,
-        );
+        )
+        .await;
         assert_eq!(alpha_only.len(), 1);
         assert_eq!(alpha_only[0].org_id.as_deref(), Some("org-alpha"));
 
         runtime().write().unwrap().jobs.remove(&job_id);
         std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
-        std::env::remove_var("HANZO_MEMORY_ADMIN_TOKEN");
     }
 
     #[test]
@@ -4444,31 +4437,20 @@ mod tests {
         verify_server_eval_receipt(&eval_p, &expected)
             .expect("authentic evaluator-issued receipt passes");
 
-        // 7. Hosted mode strictly separates evaluation authority from administration:
-        //    missing ENGINE_EVALUATOR_SECRET -> 503 even when admin token is configured;
-        //    colliding ENGINE_EVALUATOR_SECRET == ENGINE_MEMORY_ADMIN_TOKEN -> 503;
-        //    admin-signed receipt -> 403; distinct evaluator key -> Ok!
+        // 7. Evaluation authority strictly requires ENGINE_EVALUATOR_SECRET (never falls back to
+        //    any static admin token): missing -> 503; wrong signing key -> 403; distinct evaluator key -> Ok!
         std::env::set_var("ENGINE_GATEWAY_SHARED_SECRET", "gw-hosted-check");
-        std::env::set_var("ENGINE_MEMORY_ADMIN_TOKEN", "admin-only-check");
         std::env::remove_var("ENGINE_EVALUATOR_SECRET");
         assert_eq!(
             verify_server_eval_receipt(&eval_p, &expected)
                 .unwrap_err()
                 .0,
             StatusCode::SERVICE_UNAVAILABLE,
-            "hosted mode must refuse fallback to ENGINE_MEMORY_ADMIN_TOKEN"
-        );
-        std::env::set_var("ENGINE_EVALUATOR_SECRET", "admin-only-check");
-        assert_eq!(
-            verify_server_eval_receipt(&eval_p, &expected)
-                .unwrap_err()
-                .0,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "hosted mode must reject evaluator secret colliding with admin bearer token"
+            "missing ENGINE_EVALUATOR_SECRET must fail closed with 503"
         );
         std::env::set_var("ENGINE_EVALUATOR_SECRET", eval_key);
-        let admin_signed = issue_authenticated_eval_receipt(
-            "admin-only-check",
+        let wrong_key_signed = issue_authenticated_eval_receipt(
+            "non-evaluator-secret",
             "rev-0001",
             "proj-a",
             Some("org-alpha"),
@@ -4490,19 +4472,18 @@ mod tests {
             true,
             false,
         );
-        std::fs::write(&eval_p, serde_json::to_vec(&admin_signed).unwrap()).unwrap();
+        std::fs::write(&eval_p, serde_json::to_vec(&wrong_key_signed).unwrap()).unwrap();
         assert_eq!(
             verify_server_eval_receipt(&eval_p, &expected)
                 .unwrap_err()
                 .0,
             StatusCode::FORBIDDEN,
-            "receipt signed with admin token must be rejected in hosted mode"
+            "receipt signed with non-evaluator key must be rejected"
         );
         std::fs::write(&eval_p, serde_json::to_vec(&authentic).unwrap()).unwrap();
         verify_server_eval_receipt(&eval_p, &expected)
             .expect("distinct evaluator secret passes in hosted mode");
         std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
-        std::env::remove_var("ENGINE_MEMORY_ADMIN_TOKEN");
 
         // 8. Tampering with receipt_sha256 after issuance -> 422!
         let mut tampered_digest = authentic;
@@ -4674,9 +4655,10 @@ mod tests {
     #[tokio::test]
     async fn linearizable_eval_probe_isolation_deactivate_failure_and_inflight_pinning() {
         let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
-        let test_auth = "test";
+        let _iam = crate::iam::test_support::TestIamGuard::install();
+        let test_auth = _iam.superadmin_jwt();
+        let test_auth = test_auth.as_str();
         let gw_auth = "gw-test";
-        std::env::set_var("HANZO_MEMORY_ADMIN_TOKEN", test_auth);
         std::env::set_var("ENGINE_GATEWAY_SHARED_SECRET", gw_auth);
 
         let prod_ns = project_namespace(Some("org-iso"), "proj-live");
@@ -4935,7 +4917,6 @@ mod tests {
             rt.revoked_delta_skus.remove(&sku_r2);
         }
         std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
-        std::env::remove_var("HANZO_MEMORY_ADMIN_TOKEN");
     }
 
     fn write_test_safetensors(
@@ -5260,9 +5241,10 @@ mod tests {
     #[test]
     fn shared_inference_dispatch_direct_sku_guard_and_attribution_headers() {
         let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
-        let test_auth = "dispatch-admin";
+        let _iam = crate::iam::test_support::TestIamGuard::install();
+        let test_auth = _iam.superadmin_jwt();
+        let test_auth = test_auth.as_str();
         let gw_auth = "dispatch-gw";
-        std::env::set_var("HANZO_MEMORY_ADMIN_TOKEN", test_auth);
         std::env::set_var("ENGINE_GATEWAY_SHARED_SECRET", gw_auth);
 
         let ns_a = project_namespace(Some("a"), "proj-a");
@@ -5485,7 +5467,6 @@ mod tests {
             g.eval_probes_by_namespace.remove(&probe_ns_a);
         }
         std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
-        std::env::remove_var("HANZO_MEMORY_ADMIN_TOKEN");
     }
 
     fn make_test_symbol_binding(
@@ -5797,9 +5778,10 @@ mod tests {
     #[test]
     fn jepa_semantic_retrieval_enforces_tenant_and_revision_pinning_isolation() {
         let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
-        let test_auth = "jepa-iso-admin";
+        let _iam = crate::iam::test_support::TestIamGuard::install();
+        let test_auth = _iam.superadmin_jwt();
+        let test_auth = test_auth.as_str();
         let gw_auth = "jepa-iso-gw";
-        std::env::set_var("HANZO_MEMORY_ADMIN_TOKEN", test_auth);
         std::env::set_var("ENGINE_GATEWAY_SHARED_SECRET", gw_auth);
         std::env::remove_var(crate::semantic_memory::ENGINE_RETRIEVAL_MODE_ENV);
         std::env::remove_var(crate::semantic_memory::RETRIEVAL_MODE_ENV);
@@ -5950,7 +5932,6 @@ mod tests {
             g.blocked_namespaces.remove(&ns_alpha);
         }
         std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
-        std::env::remove_var("HANZO_MEMORY_ADMIN_TOKEN");
     }
 
     #[test]

@@ -52,7 +52,7 @@ async fn main() -> Result<()> {
         .await?;
 
     // Define the JSON schema for the tool the model can call.
-    let parameters = std::collections::HashMap::from([(
+    let parameters = serde_json::Map::from_iter([(
         "query".to_string(),
         serde_json::json!({"type": "string", "description": "Query"}),
     )]);

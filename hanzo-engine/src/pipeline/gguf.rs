@@ -168,6 +168,15 @@ impl Model {
     }
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
+    fn recurrent_pool_generation(&self) -> u64 {
+        match self {
+            Model::Zen6(model) => model.recurrent_pool_generation(),
+            Model::Qwen35(model) => model.cache.hybrid().recurrent_pool_generation(),
+            _ => 0,
+        }
+    }
+
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[allow(dead_code)]
     fn overlay_rev(&self) -> u32 {
         match self {
@@ -1744,8 +1753,10 @@ impl GGUFPipeline {
             Model::Zen6(ref model) => model.effective_decode_passes(passes),
             _ => 1,
         };
+        let pool_gen = self.model.recurrent_pool_generation();
         let key = CudaDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
+            .with_recurrent_pool_gen(pool_gen)
             .with_overlay_rev(overlay_rev)
             .with_passes(effective_passes);
 
@@ -1753,6 +1764,14 @@ impl GGUFPipeline {
             .cuda_decode_graph
             .lock()
             .expect("CUDA graph mutex poisoned");
+        // Drop any graphs captured against an older recurrent pool allocation before
+        // checking the cache so freed device pointers are never replayed.
+        state
+            .entries
+            .retain(|entry| entry.key.recurrent_pool_gen() == pool_gen);
+        state
+            .denied
+            .retain(|denied| denied.recurrent_pool_gen() == pool_gen);
         if state.disabled || state.denied.contains(&key) {
             return Ok(None);
         }
@@ -2250,8 +2269,10 @@ impl GGUFPipeline {
             }
         }
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
+        let pool_gen = self.model.recurrent_pool_generation();
         let key = RocmDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
+            .with_recurrent_pool_gen(pool_gen)
             .with_overlay_rev(overlay_rev);
 
         let ngram_embed = match self.model {
@@ -2268,6 +2289,9 @@ impl GGUFPipeline {
             .rocm_decode_graph
             .lock()
             .expect("ROCm graph mutex poisoned");
+        state
+            .entries
+            .retain(|entry| entry.key.recurrent_pool_gen() == pool_gen);
         if state.disabled {
             return Ok(None);
         }

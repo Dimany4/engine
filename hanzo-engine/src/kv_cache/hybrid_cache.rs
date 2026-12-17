@@ -50,6 +50,10 @@ pub struct RecurrentStatePool {
     free_slots: Vec<usize>,
     /// Current capacity (grows dynamically)
     capacity: usize,
+    /// Monotonic generation counter incremented whenever `conv_state` / `recurrent_state`
+    /// storage is reallocated (`grow` or `reset`), so captured CUDA/ROCm decode graphs
+    /// holding raw pointers to the previous pool tensors are invalidated before replay.
+    generation: u64,
     /// Shapes and dtypes for growing and resetting
     config: RecurrentLayerConfig,
     device: Device,
@@ -74,6 +78,7 @@ impl RecurrentStatePool {
             trail: None,
             free_slots,
             capacity,
+            generation: 0,
             config,
             device: device.clone(),
         })
@@ -87,6 +92,9 @@ impl RecurrentStatePool {
         let (new_conv, new_recurrent) = self.config.zeros(new_capacity, &self.device)?;
         new_conv.slice_set(&self.conv_state, 0, 0)?;
         new_recurrent.slice_set(&self.recurrent_state, 0, 0)?;
+        // Drain any in-flight GPU work referencing the old pool buffers (including
+        // the slice_set copies above) before dropping the previous tensors.
+        self.device.synchronize()?;
 
         // Add new slots to free list
         self.free_slots.extend((self.capacity..new_capacity).rev());
@@ -95,8 +103,12 @@ impl RecurrentStatePool {
         self.conv_state = new_conv;
         self.recurrent_state = new_recurrent;
         self.capacity = new_capacity;
+        self.generation = self.generation.wrapping_add(1);
 
-        tracing::info!("Recurrent state pool grew to capacity {new_capacity}");
+        tracing::info!(
+            "Recurrent state pool grew to capacity {new_capacity} (generation {})",
+            self.generation
+        );
         Ok(())
     }
 
@@ -260,16 +272,25 @@ impl RecurrentStatePool {
 
     /// Reset all slots
     pub fn reset(&mut self) -> Result<()> {
-        self.conv_state = self.conv_state.zeros_like()?;
-        self.recurrent_state = self.recurrent_state.zeros_like()?;
+        let new_conv = self.conv_state.zeros_like()?;
+        let new_recurrent = self.recurrent_state.zeros_like()?;
+        self.device.synchronize()?;
+        self.conv_state = new_conv;
+        self.recurrent_state = new_recurrent;
         self.seqlen_offsets.fill(0);
         self.trail = None;
         self.free_slots = (0..self.capacity).rev().collect();
+        self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
 
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Generation counter incremented on every backing-storage reallocation (`grow`/`reset`).
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Whether the pool holds a conv state alone; its one scalar per slot never moves.
@@ -646,6 +667,19 @@ impl HybridCache {
     /// Get the host slot indices for the current batch (sync-free path).
     pub fn state_indices_host(&self) -> Option<&[u32]> {
         self.state_indices_host.as_deref()
+    }
+
+    /// Monotonic generation across all recurrent state pools. Advances whenever any
+    /// pool reallocates its backing tensors (`grow` or `reset`), so captured CUDA/ROCm
+    /// decode graphs referencing previous device pointers are invalidated before replay.
+    pub fn recurrent_pool_generation(&self) -> u64 {
+        self.caches
+            .iter()
+            .filter_map(|cache| match cache {
+                HybridLayerCache::Recurrent(pool) => Some(pool.generation()),
+                HybridLayerCache::Attention(_) => None,
+            })
+            .fold(0u64, u64::wrapping_add)
     }
 }
 
@@ -1167,6 +1201,63 @@ mod tests {
         assert!(cache.restore_recurrent_state(slot, &snaps[..1]).is_err());
         assert!(cache.restore_recurrent_state(slot, &[]).is_err());
         assert!(cache.restore_recurrent_state(slot, &snaps).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn recurrent_pool_generation_advances_on_grow_and_reset_and_preserves_state() -> Result<()> {
+        let mut cache = HybridCache::new(
+            HybridCacheConfig::uniform(
+                vec![
+                    HybridLayerType::Recurrent,
+                    HybridLayerType::Attention,
+                    HybridLayerType::Recurrent,
+                ],
+                16,
+                config(&STATE, DType::F32, DType::F32),
+            ),
+            &Device::Cpu,
+        )?;
+        assert_eq!(cache.recurrent_pool_generation(), 0);
+
+        // Allocating within INITIAL_POOL_CAPACITY (4) does not reallocate storage.
+        let mut slots = Vec::new();
+        for _ in 0..INITIAL_POOL_CAPACITY {
+            slots.push(cache.allocate_seq().expect("initial slot"));
+        }
+        assert_eq!(cache.recurrent_pool_generation(), 0);
+
+        // Seed slot 0 so we can confirm grow() preserves existing state across reallocation.
+        if let Some(HybridLayerCache::Recurrent(pool)) = cache.get_mut(0) {
+            let conv = Tensor::full(3.5f32, (1, CONV.0, CONV.1), &Device::Cpu)?;
+            let mut r_shape = vec![1];
+            r_shape.extend_from_slice(&STATE);
+            let rec = Tensor::full(-2.25f32, r_shape, &Device::Cpu)?;
+            pool.conv_state.slice_set(&conv, 0, slots[0])?;
+            pool.recurrent_state.slice_set(&rec, 0, slots[0])?;
+        }
+
+        // The 5th concurrent allocation triggers grow() on both recurrent pools (4 -> 8).
+        let grown_slot = cache.allocate_seq().expect("grown slot");
+        assert_eq!(grown_slot, INITIAL_POOL_CAPACITY);
+        let gen_after_grow = cache.recurrent_pool_generation();
+        assert_eq!(gen_after_grow, 2, "two recurrent pools each grew once");
+
+        if let Some(HybridLayerCache::Recurrent(pool)) = cache.get(0) {
+            let (conv, rec) = slot_values(pool, slots[0])?;
+            assert!(conv.iter().all(|&v| v == 3.5));
+            assert!(rec.iter().all(|&v| v == -2.25));
+        }
+
+        // Freeing and reallocating within the grown capacity keeps the generation steady.
+        cache.free_seq(grown_slot);
+        let reused = cache.allocate_seq().expect("reused slot");
+        assert_eq!(reused, grown_slot);
+        assert_eq!(cache.recurrent_pool_generation(), gen_after_grow);
+
+        // Resetting reallocates zero tensors and must also bump generation.
+        cache.reset();
+        assert!(cache.recurrent_pool_generation() > gen_after_grow);
         Ok(())
     }
 }

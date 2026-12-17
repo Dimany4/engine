@@ -150,6 +150,13 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn active_recurrent_slot(&self) -> Option<usize> {
         None
     }
+    /// Monotonic generation counter of the recurrent state pool backing storage.
+    /// Increments whenever the pool reallocates (`grow` or `reset`) so captured CUDA
+    /// decode graphs baking raw pool pointers are invalidated before replay.
+    #[cfg(feature = "cuda")]
+    fn recurrent_pool_generation(&self) -> u64 {
+        0
+    }
     /// Effective recurrence pass count for single-sequence decode graph keying.
     #[cfg(feature = "cuda")]
     fn effective_decode_passes(&self, _passes: &[usize]) -> usize {

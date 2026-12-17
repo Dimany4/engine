@@ -285,7 +285,7 @@ fn generate_tool_impl(args: ToolArgs, input_fn: ItemFn) -> syn::Result<TokenStre
 
                 let required: Vec<String> = vec![#(#required_array),*];
 
-                let parameters: std::collections::HashMap<String, serde_json::Value> = serde_json::from_value(
+                let parameters: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
                     serde_json::json!({
                         "type": "object",
                         "properties": properties,
@@ -348,7 +348,7 @@ fn generate_tool_impl(args: ToolArgs, input_fn: ItemFn) -> syn::Result<TokenStre
 
                 let required: Vec<String> = vec![#(#required_array),*];
 
-                let parameters: std::collections::HashMap<String, serde_json::Value> = serde_json::from_value(
+                let parameters: serde_json::Map<String, serde_json::Value> = serde_json::from_value(
                     serde_json::json!({
                         "type": "object",
                         "properties": properties,
