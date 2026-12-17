@@ -2077,7 +2077,22 @@ impl SequenceGroup {
                     lsa_active: self.execution_trace.lsa_active,
                     speculative_rounds: self.execution_trace.speculative_rounds,
                     speculative_committed_tokens: self.execution_trace.speculative_committed_tokens,
+                    accepted_draft_tokens: self.total_draft_accepted,
                     speculative_stand_down_reason: self.execution_trace.stand_down_reason.clone(),
+                    escalation_reason: lt
+                        .and_then(|l| l.selective_escalation.as_ref())
+                        .map(|s| s.decision_reason.clone()),
+                    extra_layer_tokens_used: lt
+                        .and_then(|l| l.selective_escalation.as_ref())
+                        .map(|s| s.extra_layer_tokens_used)
+                        .unwrap_or(0),
+                    extra_wall_ms: lt
+                        .and_then(|l| l.selective_escalation.as_ref())
+                        .map(|s| s.extra_wall_ms)
+                        .unwrap_or(0.0),
+                    fell_back_to_baseline: lt
+                        .and_then(|l| l.selective_escalation.as_ref())
+                        .is_some_and(|s| s.fell_back_to_baseline),
                 }
             }),
         }

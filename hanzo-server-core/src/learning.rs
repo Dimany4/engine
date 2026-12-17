@@ -4731,6 +4731,13 @@ mod tests {
                 tags: vec!["deploy".into()],
                 ..Default::default()
             }],
+            selection_probes: vec![CompileProbeInput {
+                id: "p1".into(),
+                prompt: "Deploy target is cluster-nova-9".into(),
+                expected_contains: vec!["cluster-nova-9".into()],
+                require_parametric: true,
+                require_weight_fit: false,
+            }],
             experiences: vec![],
             out_dir: out_t1.display().to_string(),
             git_rev: Some("deadbeef".into()),
