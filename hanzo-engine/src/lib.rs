@@ -49,6 +49,8 @@ pub mod poi_graph;
 pub mod poi_transcript;
 pub mod recurrence;
 pub mod resident_registry;
+#[cfg(feature = "rocm")]
+pub(crate) mod rocm;
 mod video_input;
 mod vulkan;
 pub use model_loader::{
