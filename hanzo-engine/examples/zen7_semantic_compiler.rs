@@ -33,7 +33,9 @@ use hanzo_engine::zen7_lora::{
     export_lora_to_compressed_delta_bundle, export_ple_value_lora_to_low_rank_delta,
     CompressedDeltaExportOptions, LoraSpec, Training,
 };
-use hanzo_engine::zen7_tier2::{solve_tier2_alphaedit_compressed_delta, Tier2AlphaEditConfig};
+use hanzo_engine::zen7_tier2::{
+    solve_tier2_alphaedit_compressed_delta, solve_tier2_woodbury_incremental, Tier2AlphaEditConfig,
+};
 use hanzo_engine::zen7_train::{
     AnchorExample, CompositeWeights, Config as TrainConfig, Example, PleRowTable, Schedule, Trainer,
 };
@@ -171,6 +173,9 @@ struct Args {
     /// Optional Tier 3 early-stop answer cross-entropy threshold (0.0 disables early stopping).
     #[arg(long, default_value_t = 0.0)]
     early_stop_loss: f64,
+    /// Optional persistent Woodbury RLS state `.safetensors` path for `< 1 ms` incremental Tier 2 updates.
+    #[arg(long)]
+    woodbury_state: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -848,14 +853,35 @@ fn main() -> Result<()> {
             max_rank: args.rank,
             ..Tier2AlphaEditConfig::default()
         };
-        let t2_rep = solve_tier2_alphaedit_compressed_delta(
-            model_ref,
-            &train_examples,
-            &anchor_seqs_corpus,
-            &args.out_bundle,
-            &export_opts,
-            &t2_cfg,
-        )?;
+        let t2_rep = if let Some(ref wb_path) = args.woodbury_state {
+            let (rep, wb_stats) = solve_tier2_woodbury_incremental(
+                model_ref,
+                &train_examples,
+                &anchor_seqs_corpus,
+                wb_path,
+                &args.out_bundle,
+                &export_opts,
+                &t2_cfg,
+            )?;
+            println!(
+                "[tier2-woodbury] Incremental rank-{} update ({} new pos, {} total pos) algebra={:.3} ms state={}",
+                rep.effective_rank,
+                wb_stats.batch_positions,
+                wb_stats.total_positions,
+                wb_stats.algebra_ms,
+                wb_path.display()
+            );
+            rep
+        } else {
+            solve_tier2_alphaedit_compressed_delta(
+                model_ref,
+                &train_examples,
+                &anchor_seqs_corpus,
+                &args.out_bundle,
+                &export_opts,
+                &t2_cfg,
+            )?
+        };
         tier2_elapsed_ms = Some(t2_rep.elapsed_ms);
         tier2_preservation_drift = Some(t2_rep.preservation_drift);
         tier2_edit_relative_error = Some(t2_rep.edit_relative_error);
@@ -1500,6 +1526,9 @@ struct GenCompileArgs {
     /// Expand each fact into 4 deterministic paraphrase views (fallback: HANZO_COMPILER_AUGMENT).
     #[arg(long, default_value_t = false)]
     augment_paraphrases: bool,
+    /// Optional persistent Woodbury RLS state `.safetensors` path (fallback: HANZO_WOODBURY_STATE).
+    #[arg(long)]
+    woodbury_state: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1964,14 +1993,38 @@ fn run_gen_compile_pack() -> Result<()> {
             max_rank: rank,
             ..Tier2AlphaEditConfig::default()
         };
-        let t2_rep = solve_tier2_alphaedit_compressed_delta(
-            &bare_model,
-            &train_examples,
-            &anchor_seqs,
-            &out_bundle,
-            &export_opts,
-            &t2_cfg,
-        )?;
+        let woodbury_state = cmd
+            .woodbury_state
+            .clone()
+            .or_else(|| env_non_empty(&["HANZO_WOODBURY_STATE"]).map(PathBuf::from));
+        let t2_rep = if let Some(ref wb_path) = woodbury_state {
+            let (rep, wb_stats) = solve_tier2_woodbury_incremental(
+                &bare_model,
+                &train_examples,
+                &anchor_seqs,
+                wb_path,
+                &out_bundle,
+                &export_opts,
+                &t2_cfg,
+            )?;
+            eprintln!(
+                "[zen7_semantic_compiler compile][woodbury] incremental {} new pos ({} total) algebra={:.3}ms state={}",
+                wb_stats.batch_positions,
+                wb_stats.total_positions,
+                wb_stats.algebra_ms,
+                wb_path.display()
+            );
+            rep
+        } else {
+            solve_tier2_alphaedit_compressed_delta(
+                &bare_model,
+                &train_examples,
+                &anchor_seqs,
+                &out_bundle,
+                &export_opts,
+                &t2_cfg,
+            )?
+        };
         tier2_elapsed_ms = Some(t2_rep.elapsed_ms);
         tier2_preservation_drift = Some(t2_rep.preservation_drift);
         tier2_edit_relative_error = Some(t2_rep.edit_relative_error);

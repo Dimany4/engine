@@ -236,6 +236,18 @@ impl Mixer {
         let r = self.down.forward(&xn.reshape((b, s, n * h))?)?;
         self.mix_from_r(xn, &r)
     }
+
+    /// Differentiable [`Self::mix`] that propagates gradients through quantized GGUF/NVFP4/FP8
+    /// `down` and `up` projections even when the model was loaded without `Training::load`.
+    pub(crate) fn mix_differentiable(&self, xn: &Tensor) -> Result<Tensor> {
+        let (b, s, n, h) = xn.dims4()?;
+        let flat = xn.reshape((b, s, n * h))?;
+        let down_q = crate::models::zen7_lora::LoraQuant::frozen(self.down.clone());
+        let up_q = crate::models::zen7_lora::LoraQuant::frozen(self.up.clone());
+        let r = down_q.forward(&flat)?;
+        let g = up_q.forward(&silu(&r, n)?)?;
+        mean(xn, &g.reshape((b, s, n, h))?)
+    }
 }
 
 /// A block inside a hyper-connection: its input comes from the [`Mixer`] and its output goes

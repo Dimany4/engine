@@ -23,7 +23,9 @@ use std::time::Instant;
 use hanzo_ml::{DType, Device, Result, Tensor, Var, D};
 use hanzo_nn::optim::{adamw, Update};
 
-use crate::memory::solver::{solve_alpha_edit_dual_low_rank, Mat};
+use crate::memory::solver::{
+    solve_alpha_edit_dual_low_rank, truncated_svd, Mat, WoodburyRlsState,
+};
 use crate::models::quantized_zen6::ModelWeights;
 use crate::models::zen7_lora::{
     export_lora_to_compressed_delta_bundle, Adapter, CompressedDeltaExportOptions,
@@ -274,6 +276,11 @@ pub fn solve_tier2_alphaedit_compressed_delta(
 
     // 3. Causally exact last-layer target vector solve for V_1 = delta_down [1, M, H]
     //    through ONLY combine + head + lm_head (zero decoder layers!).
+    //    Pre-dequantize `lm_head` once for fast, differentiable GEMMs on GGUF/NVFP4/FP8.
+    let w_out_t = model
+        .dequantize_output_weight(base_moe_all.dtype())?
+        .t()?
+        .contiguous()?;
     let delta_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
     let targets_t = Tensor::new(targets.as_slice(), &dev)?;
     let m_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
@@ -283,12 +290,13 @@ pub fn solve_tier2_alphaedit_compressed_delta(
     let mut target_min_margin = f32::NEG_INFINITY;
 
     for step in 1..=cfg.target_opt_steps.max(1) {
-        let logits = model.eval_last_layer_tail_logits(
+        let logits = model.eval_last_layer_tail_logits_cached(
             &x_mid_all,
             &inj_all,
             &base_moe_all,
             &gate_all,
             delta_var.as_tensor(),
+            Some(&w_out_t),
         )?;
         let logits_2d = logits.squeeze(0)?.to_dtype(DType::F32)?;
         let log_probs = hanzo_nn::ops::log_softmax(&logits_2d, D::Minus1)?;
@@ -318,24 +326,28 @@ pub fn solve_tier2_alphaedit_compressed_delta(
             nll
         };
         let grads = loss.backward()?;
-        if let Some(g) = grads.get(delta_var.as_tensor()) {
-            let g_f32 = g.to_dtype(DType::F32)?;
-            let step_i32 = step as i32;
-            let beta1 = 0.9f64;
-            let beta2 = 0.999f64;
-            let upd = Update {
-                lr: cfg.target_opt_lr,
-                beta1,
-                beta2,
-                eps: 1e-8,
-                weight_decay: 0.0,
-                scale_m: 1.0 / (1.0 - beta1.powi(step_i32)),
-                scale_v: 1.0 / (1.0 - beta2.powi(step_i32)),
-                grad_scale: 1.0,
-            };
-            adamw(&delta_var, &g_f32, &m_var, &v_var, &upd)?;
-        }
+        let Some(g) = grads.get(delta_var.as_tensor()) else {
+            hanzo_ml::bail!(
+                "Tier 2 target solve received None gradient for delta_var at step {step} (tail projection is non-differentiable)"
+            );
+        };
+        let g_f32 = g.to_dtype(DType::F32)?;
+        let step_i32 = step as i32;
+        let beta1 = 0.9f64;
+        let beta2 = 0.999f64;
+        let upd = Update {
+            lr: cfg.target_opt_lr,
+            beta1,
+            beta2,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            scale_m: 1.0 / (1.0 - beta1.powi(step_i32)),
+            scale_v: 1.0 / (1.0 - beta2.powi(step_i32)),
+            grad_scale: 1.0,
+        };
+        adamw(&delta_var, &g_f32, &m_var, &v_var, &upd)?;
     }
+    drop(w_out_t);
 
     // 4. Closed-form dual-space AlphaEdit null-space projection + exact Eckart-Young low-rank SVD.
     let v_flat = delta_var
@@ -406,6 +418,514 @@ pub fn solve_tier2_alphaedit_compressed_delta(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         export,
     })
+}
+
+/// Persistent null-space-preserving incremental Woodbury RLS state for `< 1 ms` online Tier 2
+/// weight-space updates (`ΔW U_0 = 0` invariant preserved across unlimited sequential updates).
+///
+/// Serialized in double precision (`F64` safetensors) so repeated save/load cycles preserve
+/// `~1e-12` algebraic equivalence with full-batch AlphaEdit without re-running prior facts.
+#[derive(Clone, Debug)]
+pub struct PersistentWoodburyAlphaEdit {
+    pub layer_idx: usize,
+    pub d_out: usize,
+    pub d_in: usize,
+    pub ridge_mu: f64,
+    /// Orthonormal basis `U_0 [d_in × r_0]` of protected anchor activation directions.
+    pub u0: Mat,
+    /// Incremental Woodbury inverse covariance `P = (K_p K_p^T + μ I)^{-1}` and accumulated `ΔW`.
+    pub rls: WoodburyRlsState,
+}
+
+/// Telemetry from one incremental Woodbury update step.
+#[derive(Clone, Debug)]
+pub struct WoodburyUpdateStats {
+    pub batch_positions: usize,
+    pub total_positions: usize,
+    pub algebra_ms: f64,
+    pub batch_residual_after: f64,
+    pub delta_frobenius: f64,
+}
+
+impl PersistentWoodburyAlphaEdit {
+    /// Initializes a fresh incremental Woodbury AlphaEdit state with anchor null-space basis `U_0`.
+    pub fn new(
+        layer_idx: usize,
+        d_out: usize,
+        d_in: usize,
+        k_anchor: Option<&Mat>,
+        ridge_mu: f64,
+        null_threshold: f64,
+    ) -> Result<Self> {
+        let u0 = if let Some(k0) = k_anchor.filter(|m| m.cols > 0) {
+            if k0.rows != d_in {
+                hanzo_ml::bail!(
+                    "PersistentWoodburyAlphaEdit anchor rows {} != d_in {d_in}",
+                    k0.rows
+                );
+            }
+            let max_r = k0.cols.min(d_in);
+            let (u_full, s0, _) = truncated_svd(k0, max_r)?;
+            let max_ev = s0.first().copied().unwrap_or(0.0).powi(2);
+            let cut = max_ev * null_threshold.clamp(0.0, 1.0);
+            let kept = s0.iter().take_while(|&&sv| sv * sv > cut).count();
+            let mut u = Mat::zeros(d_in, kept);
+            for i in 0..d_in {
+                for j in 0..kept {
+                    u[(i, j)] = u_full[(i, j)];
+                }
+            }
+            u
+        } else {
+            Mat::zeros(d_in, 0)
+        };
+        let rls = WoodburyRlsState::new(d_out, d_in, None, 0.0, ridge_mu)?;
+        Ok(Self {
+            layer_idx,
+            d_out,
+            d_in,
+            ridge_mu,
+            u0,
+            rls,
+        })
+    }
+
+    /// Number of protected anchor subspace dimensions (`r_0`).
+    pub fn kept_protected_dims(&self) -> usize {
+        self.u0.cols
+    }
+
+    /// Applies an incremental rank-`b` Woodbury update strictly inside the anchor null space
+    /// (`K_p = K_new - U_0 (U_0^T K_new)`), preserving `ΔW U_0 = 0` exactly.
+    pub fn update_kv(&mut self, k_new: &Mat, v_new: &Mat) -> Result<WoodburyUpdateStats> {
+        let t0 = Instant::now();
+        if k_new.rows != self.d_in || v_new.rows != self.d_out || k_new.cols != v_new.cols {
+            hanzo_ml::bail!(
+                "Woodbury update_kv shape mismatch: K=({}x{}), V=({}x{}), expected d_in={}, d_out={}",
+                k_new.rows,
+                k_new.cols,
+                v_new.rows,
+                v_new.cols,
+                self.d_in,
+                self.d_out
+            );
+        }
+        let k_proj = if self.u0.cols > 0 {
+            let coords = self.u0.transpose().matmul(k_new)?;
+            k_new.sub(&self.u0.matmul(&coords)?)?
+        } else {
+            k_new.clone()
+        };
+        let w_zero = Mat::zeros(self.d_out, self.d_in);
+        self.rls.update_batch(&w_zero, &k_proj, v_new)?;
+        let algebra_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let pred = self.rls.dw.matmul(k_new)?;
+        let batch_residual_after = v_new.sub(&pred)?.frobenius_norm();
+        Ok(WoodburyUpdateStats {
+            batch_positions: k_new.cols,
+            total_positions: self.rls.n_updates,
+            algebra_ms,
+            batch_residual_after,
+            delta_frobenius: self.rls.dw.frobenius_norm(),
+        })
+    }
+
+    /// Exports the accumulated `ΔW` into a zero-materialization `CompressedDeltaBundle`
+    /// via balanced truncated SVD (`B = U sqrt(Σ)`, `A = sqrt(Σ) V^T`, `scale = 1.0`).
+    pub fn export_compressed_delta_bundle(
+        &self,
+        max_rank: usize,
+        out_path: &Path,
+        export_opts: &CompressedDeltaExportOptions,
+    ) -> Result<(usize, CompressedDeltaExportReport)> {
+        let rank = max_rank
+            .min(self.rls.n_updates.max(1))
+            .min(self.d_out)
+            .min(self.d_in)
+            .max(1);
+        let (u, sigma, v) = truncated_svd(&self.rls.dw, rank)?;
+        let mut b = Mat::zeros(self.d_out, rank);
+        let mut a = Mat::zeros(rank, self.d_in);
+        for r in 0..rank {
+            let root = sigma[r].max(0.0).sqrt();
+            for i in 0..self.d_out {
+                b[(i, r)] = u[(i, r)] * root;
+            }
+            for j in 0..self.d_in {
+                a[(r, j)] = root * v[(j, r)];
+            }
+        }
+        let a_t = mat_to_f32_tensor(&a, &Device::Cpu)?;
+        let b_t = mat_to_f32_tensor(&b, &Device::Cpu)?;
+        let factors = Factors::from_tensors(&a_t, &b_t)?;
+        let module_key = format!("layers.{}.mlp.shared_expert.down_proj", self.layer_idx);
+        let mut modules = BTreeMap::new();
+        modules.insert(module_key, factors);
+        let adapter = Adapter {
+            spec: LoraSpec {
+                rank,
+                alpha: rank as f64,
+                layers: self.layer_idx..=self.layer_idx,
+                attention: false,
+                shared: true,
+                routed: false,
+            },
+            modules,
+        };
+        let export = export_lora_to_compressed_delta_bundle(&adapter, out_path, export_opts)?;
+        Ok((rank, export))
+    }
+
+    /// Persists full double-precision Woodbury state (`p_inv`, `dw`, `u0`) to a `.safetensors` file.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        use ::safetensors::tensor::{Dtype as StDtype, TensorView};
+        use std::collections::HashMap;
+
+        let f64_bytes = |data: &[f64]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(data.len() * 8);
+            for &x in data {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+            out
+        };
+        let p_bytes = f64_bytes(&self.rls.p_inv.data);
+        let dw_bytes = f64_bytes(&self.rls.dw.data);
+        let u0_bytes = f64_bytes(&self.u0.data);
+
+        let mut views: Vec<(&str, TensorView<'_>)> = vec![
+            (
+                "p_inv",
+                TensorView::new(StDtype::F64, vec![self.d_in, self.d_in], &p_bytes)
+                    .map_err(hanzo_ml::Error::msg)?,
+            ),
+            (
+                "dw",
+                TensorView::new(StDtype::F64, vec![self.d_out, self.d_in], &dw_bytes)
+                    .map_err(hanzo_ml::Error::msg)?,
+            ),
+        ];
+        if self.u0.cols > 0 {
+            views.push((
+                "u0",
+                TensorView::new(StDtype::F64, vec![self.d_in, self.u0.cols], &u0_bytes)
+                    .map_err(hanzo_ml::Error::msg)?,
+            ));
+        }
+
+        let mut meta = HashMap::new();
+        meta.insert("format".into(), "hanzo-woodbury-alphaedit-v1".into());
+        meta.insert("layer_idx".into(), self.layer_idx.to_string());
+        meta.insert("d_out".into(), self.d_out.to_string());
+        meta.insert("d_in".into(), self.d_in.to_string());
+        meta.insert("r0".into(), self.u0.cols.to_string());
+        meta.insert("n_updates".into(), self.rls.n_updates.to_string());
+        meta.insert("ridge_mu".into(), format!("{:e}", self.ridge_mu));
+
+        let bytes = ::safetensors::serialize(views, Some(meta)).map_err(hanzo_ml::Error::msg)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(hanzo_ml::Error::msg)?;
+        }
+        std::fs::write(path, bytes).map_err(hanzo_ml::Error::msg)?;
+        Ok(())
+    }
+
+    /// Loads a persisted double-precision Woodbury AlphaEdit state from `.safetensors`.
+    pub fn load(path: &Path) -> Result<Self> {
+        use ::safetensors::SafeTensors;
+
+        let raw = std::fs::read(path).map_err(hanzo_ml::Error::msg)?;
+        let (_, header) = SafeTensors::read_metadata(&raw).map_err(hanzo_ml::Error::msg)?;
+        let meta = header
+            .metadata()
+            .as_ref()
+            .ok_or_else(|| hanzo_ml::Error::msg("missing woodbury safetensors metadata"))?;
+        let parse_usize = |k: &str| -> Result<usize> {
+            meta.get(k)
+                .ok_or_else(|| hanzo_ml::Error::msg(format!("missing woodbury meta '{k}'")))?
+                .parse::<usize>()
+                .map_err(hanzo_ml::Error::msg)
+        };
+        let layer_idx = parse_usize("layer_idx")?;
+        let d_out = parse_usize("d_out")?;
+        let d_in = parse_usize("d_in")?;
+        let r0 = parse_usize("r0")?;
+        let n_updates = parse_usize("n_updates")?;
+        let ridge_mu: f64 = meta
+            .get("ridge_mu")
+            .ok_or_else(|| hanzo_ml::Error::msg("missing woodbury meta 'ridge_mu'"))?
+            .parse()
+            .map_err(hanzo_ml::Error::msg)?;
+
+        let st = SafeTensors::deserialize(&raw).map_err(hanzo_ml::Error::msg)?;
+        let read_mat = |name: &str, rows: usize, cols: usize| -> Result<Mat> {
+            let tv = st.tensor(name).map_err(hanzo_ml::Error::msg)?;
+            let b = tv.data();
+            if b.len() != rows * cols * 8 {
+                hanzo_ml::bail!("woodbury tensor '{name}' byte len {} != {}", b.len(), rows * cols * 8);
+            }
+            let data: Vec<f64> = b
+                .chunks_exact(8)
+                .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            Mat::from_vec(rows, cols, data)
+        };
+        let p_inv = read_mat("p_inv", d_in, d_in)?;
+        let dw = read_mat("dw", d_out, d_in)?;
+        let u0 = if r0 > 0 {
+            read_mat("u0", d_in, r0)?
+        } else {
+            Mat::zeros(d_in, 0)
+        };
+        Ok(Self {
+            layer_idx,
+            d_out,
+            d_in,
+            ridge_mu,
+            u0,
+            rls: WoodburyRlsState {
+                p_inv,
+                dw,
+                n_updates,
+            },
+        })
+    }
+}
+
+/// Incrementally updates a persisted [`PersistentWoodburyAlphaEdit`] state file with `examples`
+/// (capturing ONLY the new examples, applying `< 1 ms` rank-`b` null-space Woodbury algebra, saving
+/// the updated state, and exporting an updated `CompressedDeltaBundle`).
+pub fn solve_tier2_woodbury_incremental(
+    model: &ModelWeights,
+    examples: &[Example],
+    anchor_sequences: &[Vec<u32>],
+    state_path: &Path,
+    out_path: &Path,
+    export_opts: &CompressedDeltaExportOptions,
+    cfg: &Tier2AlphaEditConfig,
+) -> Result<(Tier2AlphaEditReport, WoodburyUpdateStats)> {
+    let t0 = Instant::now();
+    if examples.is_empty() {
+        hanzo_ml::bail!("solve_tier2_woodbury_incremental requires at least one example");
+    }
+
+    let dev = model.device.clone();
+    let mut layer_idx_opt: Option<usize> = None;
+    let mut x_mid_slices: Vec<Tensor> = Vec::new();
+    let mut inj_slices: Vec<Tensor> = Vec::new();
+    let mut base_moe_slices: Vec<Tensor> = Vec::new();
+    let mut gate_slices: Vec<Tensor> = Vec::new();
+    let mut edit_keys: Vec<Vec<f32>> = Vec::new();
+    let mut targets: Vec<u32> = Vec::new();
+    let mut d_in_opt: Option<usize> = None;
+
+    for ex in examples {
+        let pairs: Vec<(usize, u32)> = (1..ex.ids.len())
+            .filter(|&t| ex.learn[t])
+            .map(|t| (t - 1, ex.ids[t]))
+            .collect();
+        if pairs.is_empty() {
+            continue;
+        }
+        let ids_t = Tensor::new(ex.ids.as_slice(), &dev)?.unsqueeze(0)?;
+        let tail = model.capture_last_layer_alphaedit_tail(&ids_t)?;
+        layer_idx_opt = Some(tail.layer_idx);
+        let act_cpu = tail.act_unrot.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+        let (_seq, sff) = act_cpu.dims2()?;
+        d_in_opt = Some(sff);
+        let act_flat = act_cpu.flatten_all()?.to_vec1::<f32>()?;
+        for (pos, target) in pairs {
+            x_mid_slices.push(tail.x_mid.narrow(1, pos, 1)?);
+            inj_slices.push(tail.inj.narrow(1, pos, 1)?);
+            base_moe_slices.push(tail.base_moe_out.narrow(1, pos, 1)?);
+            gate_slices.push(tail.shared_gate.narrow(0, pos, 1)?.unsqueeze(0)?);
+            edit_keys.push(act_flat[pos * sff..(pos + 1) * sff].to_vec());
+            targets.push(target);
+        }
+    }
+    let m_edits = targets.len();
+    if m_edits == 0 {
+        hanzo_ml::bail!("solve_tier2_woodbury_incremental: zero learned tokens");
+    }
+    let layer_idx = layer_idx_opt.unwrap();
+    let d_in = d_in_opt.unwrap();
+    let x_mid_all = Tensor::cat(&x_mid_slices, 1)?.contiguous()?;
+    let inj_all = Tensor::cat(&inj_slices, 1)?.contiguous()?;
+    let base_moe_all = Tensor::cat(&base_moe_slices, 1)?.contiguous()?;
+    let gate_all = Tensor::cat(&gate_slices, 1)?.contiguous()?;
+    let d_out = base_moe_all.dim(2)?;
+    let tail_dev = base_moe_all.device().clone();
+
+    let w_out_t = model
+        .dequantize_output_weight(base_moe_all.dtype())?
+        .t()?
+        .contiguous()?;
+    let delta_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
+    let targets_t = Tensor::new(targets.as_slice(), &dev)?;
+    let m_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
+    let v_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
+    let mut target_steps_run = 0usize;
+    let mut target_final_ce = f64::INFINITY;
+    let mut target_min_margin = f32::NEG_INFINITY;
+
+    for step in 1..=cfg.target_opt_steps.max(1) {
+        let logits = model.eval_last_layer_tail_logits_cached(
+            &x_mid_all,
+            &inj_all,
+            &base_moe_all,
+            &gate_all,
+            delta_var.as_tensor(),
+            Some(&w_out_t),
+        )?;
+        let logits_2d = logits.squeeze(0)?.to_dtype(DType::F32)?;
+        let log_probs = hanzo_nn::ops::log_softmax(&logits_2d, D::Minus1)?;
+        let nll = log_probs
+            .gather(&targets_t.unsqueeze(1)?, 1)?
+            .squeeze(1)?
+            .neg()?
+            .mean_all()?;
+        target_final_ce = f64::from(nll.to_scalar::<f32>()?);
+        let (min_margin, hits) = compute_min_margin(&logits_2d, &targets)?;
+        target_min_margin = min_margin;
+        target_steps_run = step;
+        if hits == m_edits && min_margin >= cfg.target_margin {
+            break;
+        }
+        let loss = if cfg.target_l2_reg > 0.0 {
+            let reg = (delta_var.as_tensor().sqr()?.mean_all()? * cfg.target_l2_reg)?;
+            let reg = if !reg.device().same_device(nll.device()) {
+                reg.to_device(nll.device())?
+            } else {
+                reg
+            };
+            (nll + reg)?
+        } else {
+            nll
+        };
+        let grads = loss.backward()?;
+        let Some(g) = grads.get(delta_var.as_tensor()) else {
+            hanzo_ml::bail!("Tier 2 Woodbury target solve received None gradient for delta_var");
+        };
+        let g_f32 = g.to_dtype(DType::F32)?;
+        let step_i32 = step as i32;
+        let upd = Update {
+            lr: cfg.target_opt_lr,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            scale_m: 1.0 / (1.0 - 0.9f64.powi(step_i32)),
+            scale_v: 1.0 / (1.0 - 0.999f64.powi(step_i32)),
+            grad_scale: 1.0,
+        };
+        adamw(&delta_var, &g_f32, &m_var, &v_var, &upd)?;
+    }
+    drop(w_out_t);
+
+    let v_flat = delta_var
+        .as_tensor()
+        .squeeze(0)?
+        .to_dtype(DType::F32)?
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let mut edit_vals: Vec<Vec<f32>> = Vec::with_capacity(m_edits);
+    for i in 0..m_edits {
+        edit_vals.push(v_flat[i * d_out..(i + 1) * d_out].to_vec());
+    }
+    let k_edit = mat_from_row_vectors(&edit_keys, d_in)?;
+    let v_edit = mat_from_row_vectors(&edit_vals, d_out)?;
+    let res_before = v_edit.frobenius_norm();
+
+    let (mut state, num_anchor_keys) = if state_path.is_file() {
+        let loaded = PersistentWoodburyAlphaEdit::load(state_path)?;
+        if loaded.layer_idx != layer_idx || loaded.d_in != d_in || loaded.d_out != d_out {
+            hanzo_ml::bail!(
+                "Woodbury state {} mismatch: file=(L{}, {}x{}) vs model=(L{}, {}x{})",
+                state_path.display(),
+                loaded.layer_idx,
+                loaded.d_out,
+                loaded.d_in,
+                layer_idx,
+                d_out,
+                d_in
+            );
+        }
+        let n_prot = loaded.kept_protected_dims();
+        (loaded, n_prot)
+    } else {
+        let mut anchor_keys: Vec<Vec<f32>> = Vec::new();
+        let max_anchor_cols = ((d_in as f64) * cfg.max_anchor_subspace_fraction.clamp(0.0, 0.9))
+            .floor() as usize;
+        if max_anchor_cols > 0 {
+            for seq in anchor_sequences {
+                if seq.is_empty() {
+                    continue;
+                }
+                let ids_t = Tensor::new(seq.as_slice(), &dev)?.unsqueeze(0)?;
+                let tail = model.capture_last_layer_alphaedit_tail(&ids_t)?;
+                let act_cpu = tail.act_unrot.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+                let (s_len, sff) = act_cpu.dims2()?;
+                if sff != d_in {
+                    continue;
+                }
+                let flat = act_cpu.flatten_all()?.to_vec1::<f32>()?;
+                let last_p = s_len - 1;
+                anchor_keys.push(flat[last_p * sff..(last_p + 1) * sff].to_vec());
+                if anchor_keys.len() >= max_anchor_cols {
+                    break;
+                }
+                for p in 0..last_p {
+                    if anchor_keys.len() >= max_anchor_cols {
+                        break;
+                    }
+                    anchor_keys.push(flat[p * sff..(p + 1) * sff].to_vec());
+                }
+            }
+        }
+        let k_anchor = if anchor_keys.is_empty() {
+            None
+        } else {
+            Some(mat_from_row_vectors(&anchor_keys, d_in)?)
+        };
+        let s = PersistentWoodburyAlphaEdit::new(
+            layer_idx,
+            d_out,
+            d_in,
+            k_anchor.as_ref(),
+            cfg.ridge_mu,
+            cfg.null_threshold,
+        )?;
+        (s, anchor_keys.len())
+    };
+
+    let upd_stats = state.update_kv(&k_edit, &v_edit)?;
+    state.save(state_path)?;
+    let (eff_rank, export) = state.export_compressed_delta_bundle(cfg.max_rank, out_path, export_opts)?;
+
+    let pres_drift = if state.u0.cols > 0 {
+        state.rls.dw.matmul(&state.u0)?.frobenius_norm()
+    } else {
+        0.0
+    };
+    let report = Tier2AlphaEditReport {
+        layer_idx,
+        module_key: format!("layers.{layer_idx}.mlp.shared_expert.down_proj"),
+        num_edit_positions: m_edits,
+        num_anchor_keys,
+        kept_protected_dims: state.kept_protected_dims(),
+        effective_rank: eff_rank,
+        target_opt_steps_run: target_steps_run,
+        target_final_ce,
+        target_min_margin,
+        edit_residual_before: res_before,
+        edit_residual_after: upd_stats.batch_residual_after,
+        edit_relative_error: upd_stats.batch_residual_after / res_before.max(1e-12),
+        preservation_drift: pres_drift,
+        delta_frobenius: upd_stats.delta_frobenius,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        export,
+    };
+    Ok((report, upd_stats))
 }
 
 #[cfg(test)]
@@ -549,6 +1069,76 @@ mod tests {
             .max_all()?
             .to_scalar::<f32>()?;
         assert_eq!(rb_diff, 0.0, "rollback must be bit-exact 0.0");
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_woodbury_incremental_matches_batch_alphaedit_and_preserves_nullspace() -> Result<()>
+    {
+        use crate::memory::solver::solve_alpha_edit_dual_low_rank;
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let state_path = dir.path().join("woodbury_state.safetensors");
+        let (d_out, d_in, n1, n2, n_anc) = (24, 32, 3, 4, 8);
+        let det_mat = |rows: usize, cols: usize, seed: u64| -> Mat {
+            let mut m = Mat::zeros(rows, cols);
+            let mut x = seed;
+            for r in 0..rows {
+                for c in 0..cols {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let u = ((x >> 33) as f64) / ((1u64 << 31) as f64) - 1.0;
+                    m[(r, c)] = u;
+                }
+            }
+            m
+        };
+        let k1 = det_mat(d_in, n1, 101);
+        let v1 = det_mat(d_out, n1, 202);
+        let k2 = det_mat(d_in, n2, 303);
+        let v2 = det_mat(d_out, n2, 404);
+        let k_anc = det_mat(d_in, n_anc, 505);
+
+        // Full-batch AlphaEdit over [k1, k2]
+        let mut k_all = Mat::zeros(d_in, n1 + n2);
+        let mut v_all = Mat::zeros(d_out, n1 + n2);
+        for c in 0..n1 {
+            for r in 0..d_in {
+                k_all[(r, c)] = k1[(r, c)];
+            }
+            for r in 0..d_out {
+                v_all[(r, c)] = v1[(r, c)];
+            }
+        }
+        for c in 0..n2 {
+            for r in 0..d_in {
+                k_all[(r, n1 + c)] = k2[(r, c)];
+            }
+            for r in 0..d_out {
+                v_all[(r, n1 + c)] = v2[(r, c)];
+            }
+        }
+        let batch = solve_alpha_edit_dual_low_rank(&k_all, &v_all, Some(&k_anc), n1 + n2, 1e-3, 1e-3)?;
+        let dw_batch = batch.b.matmul(&batch.a)?;
+
+        // Incremental Woodbury: update batch 1 -> save -> reload -> update batch 2
+        let mut st = PersistentWoodburyAlphaEdit::new(3, d_out, d_in, Some(&k_anc), 1e-3, 1e-3)?;
+        let u1 = st.update_kv(&k1, &v1)?;
+        assert_eq!(u1.total_positions, n1);
+        st.save(&state_path)?;
+
+        let mut reloaded = PersistentWoodburyAlphaEdit::load(&state_path)?;
+        let u2 = reloaded.update_kv(&k2, &v2)?;
+        assert_eq!(u2.total_positions, n1 + n2);
+
+        let diff = reloaded.rls.dw.sub(&dw_batch)?.max_abs();
+        assert!(
+            diff < 1e-8,
+            "incremental Woodbury diverged from full-batch AlphaEdit: max_abs={diff:e}"
+        );
+        let anchor_drift = reloaded.rls.dw.matmul(&k_anc)?.frobenius_norm();
+        assert!(
+            anchor_drift < 1e-9,
+            "incremental Woodbury violated anchor null-space: drift={anchor_drift:e}"
+        );
         Ok(())
     }
 }

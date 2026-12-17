@@ -2148,11 +2148,19 @@ impl ModelWeights {
         })
     }
 
+    /// Dequantizes `lm_head` (`self.output`) once into `[vocab, hidden]` of `dtype` for fast,
+    /// differentiable Tier 2 target-vector optimization on quantized GGUF/NVFP4/FP8 checkpoints.
+    pub fn dequantize_output_weight(&self, dtype: DType) -> Result<Tensor> {
+        self.output.dequantize_w()?.to_dtype(dtype)
+    }
+
     /// Evaluates exact final logits from cached last-layer tail tensors plus an additive
     /// `shared_expert.down_proj` output residual `delta_down` (`[1, m, hidden]`).
     ///
     /// Because `layers[last].mlp` sits after the final attention/GDN mixing block, this tail
-    /// evaluation is 100% causally exact with zero backbone recomputation.
+    /// evaluation is 100% causally exact with zero backbone recomputation. When `w_out_t`
+    /// (`[hidden, vocab]`) is supplied, `lm_head` runs as a single differentiable dense GEMM
+    /// instead of re-dequantizing GGUF/NVFP4 weights on every step.
     pub fn eval_last_layer_tail_logits(
         &self,
         x_mid: &Tensor,
@@ -2160,6 +2168,27 @@ impl ModelWeights {
         base_moe_out: &Tensor,
         shared_gate: &Tensor,
         delta_down: &Tensor,
+    ) -> Result<Tensor> {
+        self.eval_last_layer_tail_logits_cached(
+            x_mid,
+            inj,
+            base_moe_out,
+            shared_gate,
+            delta_down,
+            None,
+        )
+    }
+
+    /// [`Self::eval_last_layer_tail_logits`] with an optional pre-transposed `lm_head` weight
+    /// `w_out_t` (`[hidden, vocab]`) cached across optimization steps.
+    pub fn eval_last_layer_tail_logits_cached(
+        &self,
+        x_mid: &Tensor,
+        inj: &Tensor,
+        base_moe_out: &Tensor,
+        shared_gate: &Tensor,
+        delta_down: &Tensor,
+        w_out_t: Option<&Tensor>,
     ) -> Result<Tensor> {
         let dtype = base_moe_out.dtype();
         let gated_delta = delta_down
@@ -2172,8 +2201,14 @@ impl ModelWeights {
         } else {
             x_final
         };
-        let h = self.head.mix(&self.head.norm(&x_final)?)?;
-        self.output.forward(&h.contiguous()?)
+        let h = self.head.mix_differentiable(&self.head.norm(&x_final)?)?;
+        let h_c = h.contiguous()?;
+        if let Some(wt) = w_out_t {
+            h_c.to_dtype(wt.dtype())?.broadcast_matmul(wt)
+        } else {
+            let out_q = crate::models::zen7_lora::LoraQuant::frozen(self.output.clone());
+            out_q.forward(&h_c)
+        }
     }
 
     /// Gather immutable base PLE embeddings `e_0` (`[seq, embed_dim]`, F32 CPU) and base
