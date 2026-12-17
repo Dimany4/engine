@@ -393,7 +393,12 @@ fn lsa_sparse_attention_crossover_and_usage_execution_shape() {
             lsa_active: true,
             speculative_rounds: 6,
             speculative_committed_tokens: 42,
+            accepted_draft_tokens: 36,
             speculative_stand_down_reason: None,
+            escalation_reason: None,
+            extra_layer_tokens_used: 0,
+            extra_wall_ms: 0.0,
+            fell_back_to_baseline: false,
         }),
         ..Usage::default()
     };
@@ -411,6 +416,10 @@ fn lsa_sparse_attention_crossover_and_usage_execution_shape() {
             "lsa_active": true,
             "speculative_rounds": 6,
             "speculative_committed_tokens": 42,
+            "accepted_draft_tokens": 36,
+            "extra_layer_tokens_used": 0,
+            "extra_wall_ms": 0.0,
+            "fell_back_to_baseline": false,
         })
     );
 }

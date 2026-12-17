@@ -330,14 +330,43 @@ async fn auto_policy_stops_at_lowest_sufficient_tier_0_1_2_and_blocks_unverified
     .expect_err("Tier 2 without nonlinear generated-answer probe must be blocked by policy");
     assert!(err_block.contains("BlockedByPolicy"));
 
-    // D. Tier 2 in Auto WITH passing nonlinear eval accepts at Tier 2 with real delta.
-    let out_t2_ok = dir.path().join("auto_t2_ok");
-    std::fs::create_dir_all(&out_t2_ok).unwrap();
-    let req_t2_ok = CompileProjectRequest {
+    // D. Auto with empty selection_probes MUST fail closed (never fabricate 100% Tier 1 recall).
+    let out_empty_probes = dir.path().join("auto_empty_probes");
+    std::fs::create_dir_all(&out_empty_probes).unwrap();
+    let req_empty_probes = CompileProjectRequest {
         project_id: "proj-310".into(),
         org_id: Some("acme".into()),
         scope: "project".into(),
-        revision: "rev-0004-t2ok".into(),
+        revision: "rev-0004-empty-probes".into(),
+        tier: CompilerTier::Auto,
+        facts: vec![CompileFactInput {
+            id: "f1".into(),
+            text: "Cluster omega listens on port 9888".into(),
+            ..Default::default()
+        }],
+        selection_probes: Vec::new(),
+        out_dir: out_empty_probes.display().to_string(),
+        ..Default::default()
+    };
+    let err_empty = run_compile_job(
+        "job-auto-empty-probes".into(),
+        req_empty_probes,
+        out_empty_probes,
+        test_identity(),
+    )
+    .await
+    .expect_err("Auto without selection_probes must fail closed");
+    assert!(err_empty.contains("invalid_measurement"), "err={err_empty}");
+
+    // E. Caller-supplied tier2_nonlinear_eval MUST be rejected fail-closed (never trusted as
+    //    qualification authority).
+    let out_t2_forged = dir.path().join("auto_t2_forged");
+    std::fs::create_dir_all(&out_t2_forged).unwrap();
+    let req_t2_forged = CompileProjectRequest {
+        project_id: "proj-310".into(),
+        org_id: Some("acme".into()),
+        scope: "project".into(),
+        revision: "rev-0005-t2forged".into(),
         tier: CompilerTier::Auto,
         facts: vec![CompileFactInput {
             id: "f1".into(),
@@ -351,7 +380,7 @@ async fn auto_policy_stops_at_lowest_sufficient_tier_0_1_2_and_blocks_unverified
             require_parametric: true,
             require_weight_fit: true,
         }],
-        out_dir: out_t2_ok.display().to_string(),
+        out_dir: out_t2_forged.display().to_string(),
         tier2_fit: Some(alpha_edit_fit_fixture()),
         tier2_nonlinear_eval: Some(TierProbeOutcome {
             generated_answer_recall: 0.98,
@@ -362,20 +391,56 @@ async fn auto_policy_stops_at_lowest_sufficient_tier_0_1_2_and_blocks_unverified
         }),
         ..Default::default()
     };
-    let r2 = run_compile_job(
-        "job-auto-t2-ok".into(),
-        req_t2_ok,
-        out_t2_ok,
+    let err_forged = run_compile_job(
+        "job-auto-t2-forged".into(),
+        req_t2_forged,
+        out_t2_forged,
         test_identity(),
     )
     .await
-    .unwrap();
-    assert_eq!(r2.tier_used, CompilerTier::Tier2Fitted);
-    assert!(r2.fitted_value_proj_delta);
-    assert_eq!(r2.changed_tensors.len(), 4);
-    assert_eq!(
-        r2.tier_decision.as_ref().unwrap().selected_tier,
-        Some(MemoryCompilationTier::Tier2ConstrainedLocalFit)
+    .expect_err("caller-supplied tier2_nonlinear_eval must be rejected fail-closed");
+    assert!(
+        err_forged.contains("invalid_measurement") && err_forged.contains("tier2_nonlinear_eval"),
+        "err={err_forged}"
+    );
+
+    // F. Auto reaching Tier 3 MUST NOT fabricate passing Tier 3 recall/retention/isolation/rollback.
+    let out_t3_synth = dir.path().join("auto_t3_no_synth");
+    std::fs::create_dir_all(&out_t3_synth).unwrap();
+    let req_t3_synth = CompileProjectRequest {
+        project_id: "proj-310".into(),
+        org_id: Some("acme".into()),
+        scope: "project".into(),
+        revision: "rev-0006-t3-nosynth".into(),
+        tier: CompilerTier::Auto,
+        max_tier: Some(CompilerTier::Tier3Autograd),
+        facts: vec![CompileFactInput {
+            id: "f1".into(),
+            text: "Cluster omega listens on port 9888".into(),
+            ..Default::default()
+        }],
+        selection_probes: vec![CompileProbeInput {
+            id: "p1".into(),
+            prompt: "Completely unrelated semantic inference query?".into(),
+            expected_contains: vec!["unmatched-answer".into()],
+            require_parametric: true,
+            require_weight_fit: true,
+        }],
+        out_dir: out_t3_synth.display().to_string(),
+        tier2_fit: None,
+        ..Default::default()
+    };
+    let err_t3 = run_compile_job(
+        "job-auto-t3-nosynth".into(),
+        req_t3_synth,
+        out_t3_synth,
+        test_identity(),
+    )
+    .await
+    .expect_err("Auto must never fabricate a passing Tier 3 outcome without real evaluation");
+    assert!(
+        err_t3.contains("tier escalation policy rejected compilation"),
+        "err={err_t3}"
     );
 }
 

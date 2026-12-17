@@ -61,35 +61,29 @@ impl BarrierLike for Barrier {
 }
 
 pub fn get_global_tp_size_from_devices() -> Result<usize> {
-    #[cfg(all(feature = "cuda", feature = "ring"))]
-    {
+    #[cfg(feature = "ring")]
+    if use_ring() {
         let config = RingConfig::load();
-        Ok(config.world_size)
-    }
-    #[cfg(all(not(feature = "cuda"), feature = "ring"))]
-    {
-        let config = RingConfig::load();
-        Ok(config.world_size)
+        return Ok(config.world_size);
     }
 
     #[cfg(all(feature = "cuda", feature = "nccl"))]
-    {
+    if use_nccl() {
         // In case we have manual set of TP size
         let local_ws = std::env::var("ENGINE_MN_LOCAL_WORLD_SIZE")
             .or_else(|_| std::env::var("MN_LOCAL_WORLD_SIZE"))
             .or_else(|_| std::env::var("HANZO_MN_LOCAL_WORLD_SIZE"));
         if let Ok(x) = local_ws {
             use std::str::FromStr;
-            Ok(usize::from_str(&x).expect("Not a number for ENGINE_MN_LOCAL_WORLD_SIZE!"))
+            return Ok(usize::from_str(&x).expect("Not a number for ENGINE_MN_LOCAL_WORLD_SIZE!"));
         } else {
             use hanzo_ml::cuda::WrapErr;
-            hanzo_ml::cuda::cudarc::driver::result::device::get_count()
+            return hanzo_ml::cuda::cudarc::driver::result::device::get_count()
                 .w()
-                .map(|x| x as usize)
+                .map(|x| x as usize);
         }
     }
 
-    #[cfg(all(not(feature = "ring"), not(feature = "nccl")))]
     Ok(1)
 }
 
@@ -133,7 +127,7 @@ impl Comm {
         }
 
         #[cfg(feature = "ring")]
-        {
+        if use_ring() {
             return Ok(Self::Ring(ring::RingComm::from_device(
                 id, dev, rank, world_size,
             )?));
@@ -935,5 +929,16 @@ mod dummy_ops {
         pub fn all_gather(&self, xs: &Tensor) -> Result<Tensor> {
             Ok(xs.clone())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_global_tp_size_compiles_and_defaults_to_positive() {
+        let tp = get_global_tp_size_from_devices().expect("tp size resolution");
+        assert!(tp >= 1);
     }
 }

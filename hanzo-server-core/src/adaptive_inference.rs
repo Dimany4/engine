@@ -391,8 +391,16 @@ fn stamp_selective_telemetry(
     lt.passes_executed = passes_executed;
     lt.trained_passes = Some(trained_passes);
     lt.exit_reason = Some(exit_reason.to_string());
+    let escalation_reason = selective.as_ref().map(|s| s.decision_reason.clone());
+    let extra_layer_tokens_used = selective
+        .as_ref()
+        .map(|s| s.extra_layer_tokens_used)
+        .unwrap_or(0);
+    let extra_wall_ms = selective.as_ref().map(|s| s.extra_wall_ms).unwrap_or(0.0);
+    let fell_back_to_baseline = selective.as_ref().is_some_and(|s| s.fell_back_to_baseline);
     lt.selective_escalation = selective;
 
+    let accepted_draft_tokens = resp.usage.draft_accepted;
     let exec = resp
         .usage
         .execution
@@ -411,13 +419,23 @@ fn stamp_selective_telemetry(
             lsa_active: false,
             speculative_rounds: 0,
             speculative_committed_tokens: 0,
+            accepted_draft_tokens,
             speculative_stand_down_reason: None,
+            escalation_reason: escalation_reason.clone(),
+            extra_layer_tokens_used,
+            extra_wall_ms,
+            fell_back_to_baseline,
         });
     exec.backend = backend.to_string();
     exec.passes_requested = passes_requested;
     exec.passes_selected = passes_selected;
     exec.passes_executed = passes_executed;
     exec.exit_reason = exit_reason.to_string();
+    exec.accepted_draft_tokens = accepted_draft_tokens;
+    exec.escalation_reason = escalation_reason;
+    exec.extra_layer_tokens_used = extra_layer_tokens_used;
+    exec.extra_wall_ms = extra_wall_ms;
+    exec.fell_back_to_baseline = fell_back_to_baseline;
 }
 
 /// Execute conservative selective adaptive recurrence (`#299`) over a served inference closure:

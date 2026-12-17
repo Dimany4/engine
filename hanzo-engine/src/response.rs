@@ -165,7 +165,7 @@ pub struct CompletionChunkChoice {
 generate_repr!(CompletionChunkChoice);
 
 /// Served request execution trace summary surfaced inside `Usage` and `timings.execution`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
 pub struct ExecutionUsageSummary {
     pub backend: String,
     pub attention_mode: String,
@@ -177,8 +177,18 @@ pub struct ExecutionUsageSummary {
     pub lsa_active: bool,
     pub speculative_rounds: usize,
     pub speculative_committed_tokens: usize,
+    #[serde(default)]
+    pub accepted_draft_tokens: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speculative_stand_down_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_reason: Option<String>,
+    #[serde(default)]
+    pub extra_layer_tokens_used: u64,
+    #[serde(default)]
+    pub extra_wall_ms: f64,
+    #[serde(default)]
+    pub fell_back_to_baseline: bool,
 }
 
 #[cfg_attr(feature = "pyo3_macros", pyclass)]

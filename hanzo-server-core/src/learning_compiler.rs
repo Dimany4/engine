@@ -242,10 +242,10 @@ fn evaluate_tier0_probes(bank: &MemoryBank, req: &CompileProjectRequest) -> Tier
     if req.selection_probes.is_empty() {
         return TierProbeOutcome {
             generated_answer_recall: 0.0,
-            control_retention: 1.0,
-            structural_ok: !bank.symbol_index.is_empty(),
-            isolation_ok: !bank.namespace.trim().is_empty(),
-            rollback_ok: true,
+            control_retention: 0.0,
+            structural_ok: false,
+            isolation_ok: false,
+            rollback_ok: false,
         };
     }
     let mut hits = 0usize;
@@ -313,11 +313,11 @@ fn evaluate_tier0_probes(bank: &MemoryBank, req: &CompileProjectRequest) -> Tier
 fn evaluate_tier1_probes(bank: &MemoryBank, req: &CompileProjectRequest) -> TierProbeOutcome {
     if req.selection_probes.is_empty() {
         return TierProbeOutcome {
-            generated_answer_recall: if !bank.rows.is_empty() { 1.0 } else { 0.0 },
-            control_retention: 1.0,
-            structural_ok: !bank.rows.is_empty(),
-            isolation_ok: !bank.namespace.trim().is_empty(),
-            rollback_ok: true,
+            generated_answer_recall: 0.0,
+            control_retention: 0.0,
+            structural_ok: false,
+            isolation_ok: false,
+            rollback_ok: false,
         };
     }
     let mut hits = 0usize;
@@ -570,7 +570,9 @@ impl TierStageRunner for AutoEscalationRunner<'_> {
                     bytes_written: bytes,
                     peak_memory_bytes: bytes,
                     wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    nonlinear_probe: self.req.tier2_nonlinear_eval.clone(),
+                    // Never trust caller-supplied evaluation outcomes as qualification authority;
+                    // Tier 2 behavioral qualification requires independent Engine evaluation.
+                    nonlinear_probe: None,
                 }
             }
             Err(err) => {
@@ -615,20 +617,24 @@ impl TierStageRunner for AutoEscalationRunner<'_> {
         step: usize,
         manifest: &TrainableVariableManifest,
     ) -> Tier3StepOutput {
+        // Tier 3 autograd is executed out-of-process by `zen7_semantic_compiler` and qualified
+        // asynchronously via independent Engine generated-answer evaluation. Never fabricate
+        // synthetic 1.0 recall/retention/isolation/rollback outcomes during synchronous policy
+        // selection.
         Tier3StepOutput {
             step,
             memory_bytes: manifest.total_memory_bytes(),
-            interference_norm: 0.0,
-            preservation_kl: 0.0,
+            interference_norm: f64::NAN,
+            preservation_kl: f64::NAN,
             bytes_written: 0,
-            parametric_writes: manifest.total_params(),
+            parametric_writes: 0,
             wall_ms: 0.0,
             probe: TierProbeOutcome {
-                generated_answer_recall: 1.0,
-                control_retention: 1.0,
-                structural_ok: true,
-                isolation_ok: true,
-                rollback_ok: true,
+                generated_answer_recall: 0.0,
+                control_retention: 0.0,
+                structural_ok: false,
+                isolation_ok: false,
+                rollback_ok: false,
             },
         }
     }
@@ -644,6 +650,18 @@ pub(crate) fn run_auto_tier_policy(
     identity: &hanzo_engine::LearningModelIdentity,
     corpus_sha256: Option<&str>,
 ) -> Result<AutoPolicyResult, String> {
+    if req.selection_probes.is_empty() {
+        return Err(
+            "invalid_measurement: auto tier escalation requires non-empty selection_probes; refusing synthetic recall without probes"
+                .to_string(),
+        );
+    }
+    if req.tier2_nonlinear_eval.is_some() {
+        return Err(
+            "invalid_measurement: caller-supplied tier2_nonlinear_eval is not accepted as qualification authority; run independent Engine generated-answer evaluation"
+                .to_string(),
+        );
+    }
     validate_disjoint_controls(req)?;
     let max_steps = req.tier3_max_steps.or(req.steps).unwrap_or(16).max(1);
     let config = TierEscalationConfig {
