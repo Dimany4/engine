@@ -24,12 +24,16 @@ use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
+use hanzo_engine::memory::tier_policy::{
+    MemoryCompilationTier, TierAcceptanceCriteria, TierProbeOutcome,
+};
 use hanzo_engine::memory::{MemoryBank, RequestMemoryScope, RowQuant};
 use hanzo_engine::zen7::{compute_canonical_base_sha256, CompressedDeltaSpec, Zen7ModelWeights};
 use hanzo_engine::zen7_lora::{
     export_lora_to_compressed_delta_bundle, export_ple_value_lora_to_low_rank_delta,
     CompressedDeltaExportOptions, LoraSpec, Training,
 };
+use hanzo_engine::zen7_tier2::{solve_tier2_alphaedit_compressed_delta, Tier2AlphaEditConfig};
 use hanzo_engine::zen7_train::{
     AnchorExample, CompositeWeights, Config as TrainConfig, Example, PleRowTable, Schedule, Trainer,
 };
@@ -158,6 +162,15 @@ struct Args {
     /// Target device: `auto`, `cuda`, or `cpu`.
     #[arg(long, default_value = "auto")]
     device: String,
+    /// Compilation mode: `tier3` (first-order autograd, default for corpus), `tier2` (closed-form AlphaEdit, 0 backbone backprop), or `adaptive` (Tier 2 first, escalate to Tier 3 only if nonlinear probes fail).
+    #[arg(long, default_value = "tier3")]
+    mode: String,
+    /// Deterministically expand each training prompt into 4 structural paraphrase views (train_prompts only; never touches heldout splits).
+    #[arg(long, default_value_t = false)]
+    augment_paraphrases: bool,
+    /// Optional Tier 3 early-stop answer cross-entropy threshold (0.0 disables early stopping).
+    #[arg(long, default_value_t = 0.0)]
+    early_stop_loss: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -267,6 +280,13 @@ struct CompilerReceipt {
     peak_rss_bytes: Option<u64>,
     train_elapsed_seconds: f64,
     eval_elapsed_seconds: Option<f64>,
+    compiler_mode: String,
+    tier_used: String,
+    escalated_from_tier2: bool,
+    augmented_paraphrases: bool,
+    tier2_elapsed_ms: Option<f64>,
+    tier2_preservation_drift: Option<f64>,
+    tier2_edit_relative_error: Option<f64>,
     loss_curve: Vec<StepPoint>,
     eval: Option<EvalSummary>,
 }
@@ -486,6 +506,101 @@ fn answer_matches(expected: &str, generated: &str) -> bool {
     !e.is_empty() && g.contains(&e)
 }
 
+fn augment_prompt_views(prompt: &str, enable: bool) -> Vec<String> {
+    let p = prompt.trim();
+    if !enable || p.is_empty() {
+        return vec![prompt.to_string()];
+    }
+    vec![
+        prompt.to_string(),
+        format!("Answer directly: {p}"),
+        format!("Recall: {p}"),
+        format!("Confirm {p}"),
+    ]
+}
+
+fn verify_tier2_bundle_nonlinear(
+    model: &mut Zen7ModelWeights,
+    tok: &Tokenizer,
+    bundle_path: &Path,
+    probes: &[(Vec<u32>, String)],
+    anchor_seqs: &[Vec<u32>],
+    max_tokens: usize,
+    dev: &Device,
+) -> Result<(TierProbeOutcome, f32, f32)> {
+    const SKU: &str = "zen7-tier2-verify";
+    let check_ids = anchor_seqs
+        .first()
+        .or_else(|| probes.first().map(|(ids, _)| ids))
+        .ok_or_else(|| anyhow::anyhow!("verify_tier2_bundle_nonlinear requires at least one probe"))?
+        .clone();
+
+    let base_before = eval_single_logits(model, &check_ids, None, dev)?;
+    let mut base_anchor_top1: Vec<u32> = Vec::with_capacity(anchor_seqs.len());
+    for a_ids in anchor_seqs {
+        let logits = eval_single_logits(model, a_ids, None, dev)?;
+        let top1 = logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0);
+        base_anchor_top1.push(top1);
+    }
+
+    let cspec = CompressedDeltaSpec::from_path(SKU, bundle_path)?;
+    model.register_compressed_delta_bundle(cspec)?;
+
+    let base_while = eval_single_logits(model, &check_ids, None, dev)?;
+    let base_diff = max_abs_diff(&base_while, &base_before);
+
+    let mut hits = 0usize;
+    for (p_ids, expected) in probes {
+        let gen = greedy_generate(model, tok, p_ids, max_tokens.max(8), Some(SKU), dev)?;
+        if answer_matches(expected, &gen) {
+            hits += 1;
+        }
+    }
+    let recall = if probes.is_empty() {
+        0.0
+    } else {
+        hits as f64 / probes.len() as f64
+    };
+
+    let mut anchor_kept = 0usize;
+    for (a_ids, &base_tok) in anchor_seqs.iter().zip(&base_anchor_top1) {
+        let logits = eval_single_logits(model, a_ids, Some(SKU), dev)?;
+        let top1 = logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0);
+        if top1 == base_tok {
+            anchor_kept += 1;
+        }
+    }
+    let retention = if anchor_seqs.is_empty() {
+        1.0
+    } else {
+        anchor_kept as f64 / anchor_seqs.len() as f64
+    };
+
+    let unmounted = model.unmount_compressed_delta_bundle(SKU);
+    let resident_after = model.compressed_delta_resident_bytes();
+    let after_unmount = eval_single_logits(model, &check_ids, Some(SKU), dev)?;
+    let unmount_diff = max_abs_diff(&after_unmount, &base_before);
+
+    let outcome = TierProbeOutcome {
+        generated_answer_recall: recall,
+        control_retention: retention,
+        structural_ok: true,
+        isolation_ok: base_diff == 0.0,
+        rollback_ok: unmounted && resident_after == 0 && unmount_diff == 0.0,
+    };
+    Ok((outcome, base_diff, unmount_diff))
+}
+
 fn regex_matches(pat: &str, text: &str) -> bool {
     RegexBuilder::new(pat)
         .case_insensitive(true)
@@ -552,11 +667,18 @@ fn main() -> Result<()> {
     }
 
     // Build training examples STRICTLY from `train_prompts` -> `answer` (+ `<|im_end|>`).
+    let has_chat_tokens_corpus = tok.token_to_id("<|im_start|>").is_some()
+        && tok.token_to_id("<|im_end|>").is_some();
     let mut train_examples: Vec<Example> = Vec::new();
     let mut train_cue_positions: Vec<Vec<usize>> = Vec::new();
+    let mut train_probes: Vec<(Vec<u32>, String)> = Vec::new();
     let mut target_first_tokens: Vec<u32> = Vec::new();
     for f in &facts {
-        let ans_text = format!("{}<|im_end|>", f.answer.trim());
+        let ans_text = if has_chat_tokens_corpus {
+            format!("{}<|im_end|>", f.answer.trim())
+        } else {
+            f.answer.clone()
+        };
         let ans_ids = encode_str(&tok, &ans_text)?;
         if let Some(&first_tok) = ans_ids.first() {
             if !target_first_tokens.contains(&first_tok) {
@@ -569,17 +691,35 @@ fn main() -> Result<()> {
             Vec::new()
         };
         for prompt in &f.train_prompts {
-            let prompt_ids = encode_str(&tok, &format_chat_prompt(prompt))?;
-            let cue_pos: Vec<usize> = find_subseq(&prompt_ids, &cue_ids)
-                .map(|start| (start..start + cue_ids.len()).collect())
-                .unwrap_or_else(|| {
-                    let last = prompt_ids.len().saturating_sub(1);
-                    vec![last]
-                });
-            let ex = Example::from_turns(&[(prompt_ids, false), (ans_ids.clone(), true)]);
-            if ex.learned() > 0 {
-                train_examples.push(ex);
-                train_cue_positions.push(cue_pos);
+            for (vi, view) in augment_prompt_views(prompt, args.augment_paraphrases)
+                .into_iter()
+                .enumerate()
+            {
+                let rendered = if has_chat_tokens_corpus {
+                    format_chat_prompt(&view)
+                } else {
+                    view
+                };
+                let prompt_ids = encode_str(&tok, &rendered)?;
+                let cue_pos: Vec<usize> = find_subseq(&prompt_ids, &cue_ids)
+                    .map(|start| (start..start + cue_ids.len()).collect())
+                    .unwrap_or_else(|| {
+                        let last = prompt_ids.len().saturating_sub(1);
+                        vec![last]
+                    });
+                if vi == 0 {
+                    let expected_decoded = tok
+                        .decode(&ans_ids, true)
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| f.answer.trim().to_string());
+                    train_probes.push((prompt_ids.clone(), expected_decoded));
+                }
+                let ex = Example::from_turns(&[(prompt_ids, false), (ans_ids.clone(), true)]);
+                if ex.learned() > 0 {
+                    train_examples.push(ex);
+                    train_cue_positions.push(cue_pos);
+                }
             }
         }
     }
@@ -587,26 +727,13 @@ fn main() -> Result<()> {
         bail!("no trainable examples built from corpus train_prompts");
     }
 
-    let spec = LoraSpec {
-        rank: args.rank,
-        alpha: args.alpha,
-        layers: layers.clone(),
-        attention,
-        shared,
-        routed: false,
-    };
-    let training_scope = Training::new(spec, 256, dev.clone())
-        .with_linear_attn_out(linear_attn_out)
-        .with_moe_gate(moe_gate)
-        .with_ple_value(args.optimize_ple_value);
+    let compiler_mode = args.mode.trim().to_ascii_lowercase();
+    if !matches!(compiler_mode.as_str(), "tier2" | "tier3" | "adaptive") {
+        bail!("unsupported --mode '{}' (expected tier2|tier3|adaptive)", args.mode);
+    }
 
-    println!(
-        "[load] Loading frozen Zen 7 under training hook onto {:?} ({:?})...",
-        dev, dtype
-    );
-    let t_load = Instant::now();
-    let mut model: Zen7ModelWeights = if args.eval_only {
-        if let Some(ref model_dir) = args.model_dir {
+    let load_bare = || -> Result<Zen7ModelWeights> {
+        let mut m: Zen7ModelWeights = if let Some(ref model_dir) = args.model_dir {
             let (m, _experts) = load_zen7_safetensors_for_compile(model_dir, &dev, dtype)?;
             m
         } else {
@@ -615,29 +742,168 @@ fn main() -> Result<()> {
                 paths.push(p.clone());
             }
             load_zen6_gguf_for_compile(&paths, &dev, dtype)?
+        };
+        if let Some(dir) = args
+            .model_dir
+            .as_deref()
+            .or_else(|| args.gguf.as_deref().and_then(Path::parent))
+        {
+            m.set_base_dir(dir.to_path_buf());
         }
-    } else if let Some(ref model_dir) = args.model_dir {
-        let (m, _experts) =
-            training_scope.load(|| load_zen7_safetensors_for_compile(model_dir, &dev, dtype))?;
-        m
-    } else {
-        let mut paths = vec![args.gguf.clone().unwrap()];
-        if let Some(ref p) = args.ple_gguf {
-            paths.push(p.clone());
-        }
-        training_scope.load(|| load_zen6_gguf_for_compile(&paths, &dev, dtype))?
+        Ok(m)
     };
-    if let Some(dir) = args.gguf.as_deref().and_then(Path::parent) {
-        model.set_base_dir(dir.to_path_buf());
+
+    let load_for_tier3 = || -> Result<(Zen7ModelWeights, hanzo_engine::zen7_lora::Adapter)> {
+        let spec = LoraSpec {
+            rank: args.rank,
+            alpha: args.alpha,
+            layers: layers.clone(),
+            attention,
+            shared,
+            routed: false,
+        };
+        let training_scope = Training::new(spec, 256, dev.clone())
+            .with_linear_attn_out(linear_attn_out)
+            .with_moe_gate(moe_gate)
+            .with_ple_value(args.optimize_ple_value);
+        let mut m: Zen7ModelWeights = if let Some(ref model_dir) = args.model_dir {
+            let (m, _experts) =
+                training_scope.load(|| load_zen7_safetensors_for_compile(model_dir, &dev, dtype))?;
+            m
+        } else {
+            let mut paths = vec![args.gguf.clone().unwrap()];
+            if let Some(ref p) = args.ple_gguf {
+                paths.push(p.clone());
+            }
+            training_scope.load(|| load_zen6_gguf_for_compile(&paths, &dev, dtype))?
+        };
+        if let Some(dir) = args
+            .model_dir
+            .as_deref()
+            .or_else(|| args.gguf.as_deref().and_then(Path::parent))
+        {
+            m.set_base_dir(dir.to_path_buf());
+        }
+        let adapter = training_scope.adapter();
+        Ok((m, adapter))
+    };
+
+    let unk_id_corpus = tok.token_to_id("<unk>");
+    let mut anchor_seqs_corpus: Vec<Vec<u32>> = Vec::new();
+    for &prompt in GENERIC_ANCHOR_PROMPTS {
+        let rendered = if has_chat_tokens_corpus {
+            format_chat_prompt(prompt)
+        } else {
+            prompt.to_string()
+        };
+        if let Ok(ids) = encode_str(&tok, &rendered) {
+            let non_unk = ids
+                .iter()
+                .filter(|&&id| unk_id_corpus.is_none_or(|u| id != u))
+                .count();
+            if ids.len() >= 2 && non_unk * 2 >= ids.len() {
+                anchor_seqs_corpus.push(ids);
+            }
+        }
     }
-    let adapter = training_scope.adapter();
+
+    let parent_base_sha256_resolved = resolve_parent_base_sha256(&args);
+    let mut tier_used = MemoryCompilationTier::Tier3BoundedAutograd
+        .as_str()
+        .to_string();
+    let mut escalated_from_tier2 = false;
+    let mut tier2_elapsed_ms: Option<f64> = None;
+    let mut tier2_preservation_drift: Option<f64> = None;
+    let mut tier2_edit_relative_error: Option<f64> = None;
+
     println!(
-        "[load] Ready in {:.1}s | layers={} | adapted_modules={} | trainable_params={}",
-        t_load.elapsed().as_secs_f64(),
-        model.num_layers(),
-        adapter.modules.len(),
-        adapter.trainable_params()
+        "[load] Loading frozen Zen 7 (mode={}) onto {:?} ({:?})...",
+        compiler_mode, dev, dtype
     );
+    let t_load = Instant::now();
+    let mut bare_model_opt: Option<Zen7ModelWeights> =
+        if args.eval_only || matches!(compiler_mode.as_str(), "tier2" | "adaptive") {
+            let m = load_bare()?;
+            println!(
+                "[load] Bare frozen model ready in {:.1}s | layers={}",
+                t_load.elapsed().as_secs_f64(),
+                m.num_layers(),
+            );
+            Some(m)
+        } else {
+            None
+        };
+
+    let mut tier2_accepted: Option<(usize, usize, Vec<String>, usize, String, Option<String>, f64)> =
+        None;
+    if !args.eval_only && matches!(compiler_mode.as_str(), "tier2" | "adaptive") {
+        let model_ref = bare_model_opt.as_mut().expect("bare model loaded for tier2/adaptive");
+        let export_opts = CompressedDeltaExportOptions {
+            encoding,
+            parent_base_sha256: parent_base_sha256_resolved.clone(),
+            base_model: Some("zen7".into()),
+            gdn_tiled_v_heads: model_ref.gdn_tiled_v_heads(),
+        };
+        let t2_cfg = Tier2AlphaEditConfig {
+            max_rank: args.rank,
+            ..Tier2AlphaEditConfig::default()
+        };
+        let t2_rep = solve_tier2_alphaedit_compressed_delta(
+            model_ref,
+            &train_examples,
+            &anchor_seqs_corpus,
+            &args.out_bundle,
+            &export_opts,
+            &t2_cfg,
+        )?;
+        tier2_elapsed_ms = Some(t2_rep.elapsed_ms);
+        tier2_preservation_drift = Some(t2_rep.preservation_drift);
+        tier2_edit_relative_error = Some(t2_rep.edit_relative_error);
+        let (outcome, _bdiff, _udiff) = verify_tier2_bundle_nonlinear(
+            model_ref,
+            &tok,
+            &args.out_bundle,
+            &train_probes,
+            &anchor_seqs_corpus,
+            args.eval_max_tokens,
+            &dev,
+        )?;
+        let verdict = TierAcceptanceCriteria::default().evaluate(&outcome);
+        println!(
+            "[tier2] Closed-form AlphaEdit solved {} pos (rank={}, protected={}) in {:.1} ms | rel_err={:.3e} pres_drift={:.3e} | nonlinear recall={:.1}% retention={:.1}% passed={}",
+            t2_rep.num_edit_positions,
+            t2_rep.effective_rank,
+            t2_rep.kept_protected_dims,
+            t2_rep.elapsed_ms,
+            t2_rep.edit_relative_error,
+            t2_rep.preservation_drift,
+            outcome.generated_answer_recall * 100.0,
+            outcome.control_retention * 100.0,
+            verdict.passed,
+        );
+        if compiler_mode == "tier2" || verdict.passed {
+            tier_used = MemoryCompilationTier::Tier2ConstrainedLocalFit
+                .as_str()
+                .to_string();
+            tier2_accepted = Some((
+                0usize, // 0 gradient-trained LoRA params
+                t2_rep.export.modules_exported,
+                t2_rep.export.skipped_modules,
+                t2_rep.export.file_bytes,
+                t2_rep.export.content_sha256,
+                t2_rep.export.parent_base_sha256,
+                t2_rep.elapsed_ms / 1000.0,
+            ));
+        } else {
+            escalated_from_tier2 = true;
+            println!(
+                "[tier-policy] Escalating Tier 2 -> Tier 3 bounded autograd (reasons: {:?})",
+                verdict.failure_reasons
+            );
+            // Drop bare model before loading under Training hook so VRAM isn't doubled.
+            bare_model_opt = None;
+        }
+    }
 
     let (
         trainable_params,
@@ -650,7 +916,9 @@ fn main() -> Result<()> {
         hmem_rows_written,
         train_elapsed_seconds,
         loss_curve,
-    ) = if args.eval_only {
+    ) = if let Some((tp, me, sm, fb, sha, psha, elapsed)) = tier2_accepted {
+        (tp, me, sm, fb, sha, psha, None, 0usize, elapsed, Vec::new())
+    } else if args.eval_only {
         let meta = std::fs::metadata(&args.out_bundle).with_context(|| {
             format!(
                 "--eval-only bundle not found at {}",
@@ -683,12 +951,18 @@ fn main() -> Result<()> {
             Vec::new(),
         )
     } else {
+        let (model, adapter) = load_for_tier3()?;
+        println!(
+            "[load] Training model ready | layers={} | adapted_modules={} | trainable_params={}",
+            model.num_layers(),
+            adapter.modules.len(),
+            adapter.trainable_params()
+        );
         // Capture frozen base anchor distributions BEFORE any step (B == 0 -> exact frozen base).
         let mut anchors: Vec<AnchorExample> = Vec::new();
         if args.lambda_p > 0.0 || args.lambda_r > 0.0 {
-            for &prompt in GENERIC_ANCHOR_PROMPTS {
-                let ids = encode_str(&tok, &format_chat_prompt(prompt))?;
-                anchors.push(AnchorExample::capture(&model, ids, 1.0, &dev)?);
+            for ids in &anchor_seqs_corpus {
+                anchors.push(AnchorExample::capture(&model, ids.clone(), 1.0, &dev)?);
             }
             println!(
                 "[anchors] Captured {} generic base preservation anchors",
@@ -798,6 +1072,23 @@ fn main() -> Result<()> {
             tokens: st.tokens,
             step_ms,
         });
+        let es_thresh = if args.early_stop_loss > 0.0 {
+            args.early_stop_loss
+        } else if compiler_mode == "adaptive" {
+            0.05
+        } else {
+            0.0
+        };
+        if es_thresh > 0.0 && step_idx + 1 >= args.warmup.max(4) && st.loss_answer <= es_thresh {
+            println!(
+                "  [early-stop] Halting Tier 3 at step {}/{} (ans_loss={:.4} <= {:.4})",
+                step_idx + 1,
+                args.steps,
+                st.loss_answer,
+                es_thresh
+            );
+            break;
+        }
     }
     let train_elapsed_seconds = t_train.elapsed().as_secs_f64();
 
@@ -854,14 +1145,10 @@ fn main() -> Result<()> {
         None
     };
 
-    // Zero out in-place training LoRA B matrices so the resident backbone becomes the exact
-    // immutable frozen base without reloading weights from disk, then measure/eval strictly via
-    // CompressedDeltaPool!
+    // Drop training-hooked model + trainer cleanly so eval runs on a fresh unhooked serving model.
     let trainable_params = adapter.trainable_params();
     drop(trainer);
-    for f in adapter.modules.values() {
-        f.b.set(&Tensor::zeros(f.b.shape(), f.b.dtype(), f.b.device())?)?;
-    }
+    drop(model);
     (
         trainable_params,
         report.modules_exported,
@@ -879,8 +1166,15 @@ fn main() -> Result<()> {
     let cspec = CompressedDeltaSpec::from_path("zen7-compiled-mem", &args.out_bundle)?;
     let (bundle_resident_bytes, eval_summary, eval_elapsed_seconds) =
         if args.eval || args.eval_only {
+        let mut model = match bare_model_opt.take() {
+            Some(m) => m,
+            None => load_bare()?,
+        };
         let t_eval = Instant::now();
-        let probe_ids = encode_str(&tok, &format_chat_prompt(GENERIC_ANCHOR_PROMPTS[0]))?;
+        let probe_ids = anchor_seqs_corpus
+            .first()
+            .cloned()
+            .unwrap_or_else(|| train_probes[0].0.clone());
         let base_before = eval_single_logits(&model, &probe_ids, None, &dev)?;
 
         model.register_compressed_delta_bundle(cspec)?;
@@ -897,7 +1191,12 @@ fn main() -> Result<()> {
         for f in &facts {
             for (pi, p) in f.heldout_en.iter().enumerate() {
                 en_total += 1;
-                let ids = encode_str(&tok, &format_chat_prompt(p))?;
+                let rendered_p = if has_chat_tokens_corpus {
+                    format_chat_prompt(p)
+                } else {
+                    p.clone()
+                };
+                let ids = encode_str(&tok, &rendered_p)?;
                 let base_gen =
                     greedy_generate(&model, &tok, &ids, args.eval_max_tokens, None, &dev)?;
                 let base_ok = answer_matches(&f.answer, &base_gen);
@@ -938,7 +1237,12 @@ fn main() -> Result<()> {
         for f in &facts {
             for mp in &f.heldout_multilingual {
                 ml_total += 1;
-                let ids = encode_str(&tok, &format_chat_prompt(&mp.prompt))?;
+                let rendered_mp = if has_chat_tokens_corpus {
+                    format_chat_prompt(&mp.prompt)
+                } else {
+                    mp.prompt.clone()
+                };
+                let ids = encode_str(&tok, &rendered_mp)?;
                 let base_gen =
                     greedy_generate(&model, &tok, &ids, args.eval_max_tokens, None, &dev)?;
                 let base_ok = answer_matches(&f.answer, &base_gen);
@@ -1103,6 +1407,13 @@ fn main() -> Result<()> {
         peak_rss_bytes: read_peak_rss_bytes(),
         train_elapsed_seconds,
         eval_elapsed_seconds,
+        compiler_mode,
+        tier_used,
+        escalated_from_tier2,
+        augmented_paraphrases: args.augment_paraphrases,
+        tier2_elapsed_ms,
+        tier2_preservation_drift,
+        tier2_edit_relative_error,
         loss_curve,
         eval: eval_summary,
     };
@@ -1183,6 +1494,12 @@ struct GenCompileArgs {
     /// Optional target device (`auto`, `cuda`, `cpu`; fallback: HANZO_COMPILER_DEVICE or `auto`).
     #[arg(long)]
     device: Option<String>,
+    /// Compilation mode (`adaptive`, `tier2`, `tier3`; fallback: HANZO_COMPILER_MODE or `adaptive`).
+    #[arg(long)]
+    mode: Option<String>,
+    /// Expand each fact into 4 deterministic paraphrase views (fallback: HANZO_COMPILER_AUGMENT).
+    #[arg(long, default_value_t = false)]
+    augment_paraphrases: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1244,6 +1561,12 @@ struct GenCompilerReceipt {
     trainable_params: usize,
     bundle_file_bytes: usize,
     train_elapsed_seconds: f64,
+    compiler_mode: String,
+    tier_used: String,
+    escalated_from_tier2: bool,
+    tier2_elapsed_ms: Option<f64>,
+    tier2_preservation_drift: Option<f64>,
+    tier2_edit_relative_error: Option<f64>,
 }
 
 fn env_non_empty(keys: &[&str]) -> Option<String> {
@@ -1469,8 +1792,22 @@ fn run_gen_compile_pack() -> Result<()> {
         pack.model.clone()
     };
 
+    let compiler_mode = cmd
+        .mode
+        .or_else(|| env_non_empty(&["HANZO_COMPILER_MODE"]))
+        .unwrap_or_else(|| "adaptive".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(compiler_mode.as_str(), "adaptive" | "tier2" | "tier3") {
+        bail!("unsupported compiler mode '{compiler_mode}' (expected adaptive|tier2|tier3)");
+    }
+    let augment_paraphrases = cmd.augment_paraphrases
+        || env_non_empty(&["HANZO_COMPILER_AUGMENT"])
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
     let mut train_examples: Vec<Example> = Vec::new();
     let mut train_cue_positions: Vec<Vec<usize>> = Vec::new();
+    let mut train_probes: Vec<(Vec<u32>, String)> = Vec::new();
     let mut target_first_tokens: Vec<u32> = Vec::new();
     let mut facts_compiled = 0usize;
     let mut experiences_compiled = 0usize;
@@ -1479,19 +1816,13 @@ fn run_gen_compile_pack() -> Result<()> {
         let Some((prompt, answer)) = build_pack_prompt_answer(&project_id, text) else {
             return Ok(false);
         };
-        let prompt_rendered = if has_chat_tokens {
-            format_chat_prompt(&prompt)
-        } else {
-            prompt
-        };
         let answer_rendered = if has_chat_tokens {
             format!("{}<|im_end|>", answer.trim())
         } else {
-            answer
+            answer.clone()
         };
-        let prompt_ids = encode_str(&tok, &prompt_rendered)?;
         let ans_ids = encode_str(&tok, &answer_rendered)?;
-        if prompt_ids.is_empty() || ans_ids.is_empty() {
+        if ans_ids.is_empty() {
             return Ok(false);
         }
         if let Some(&first_tok) = ans_ids.first() {
@@ -1499,14 +1830,37 @@ fn run_gen_compile_pack() -> Result<()> {
                 target_first_tokens.push(first_tok);
             }
         }
-        let cue_pos = vec![prompt_ids.len().saturating_sub(1)];
-        let ex = Example::from_turns(&[(prompt_ids, false), (ans_ids, true)]);
-        if ex.learned() > 0 {
-            train_examples.push(ex);
-            train_cue_positions.push(cue_pos);
-            return Ok(true);
+        let mut added = false;
+        for (vi, view) in augment_prompt_views(&prompt, augment_paraphrases)
+            .into_iter()
+            .enumerate()
+        {
+            let prompt_rendered = if has_chat_tokens {
+                format_chat_prompt(&view)
+            } else {
+                view
+            };
+            let prompt_ids = encode_str(&tok, &prompt_rendered)?;
+            if prompt_ids.is_empty() {
+                continue;
+            }
+            let cue_pos = vec![prompt_ids.len().saturating_sub(1)];
+            if vi == 0 {
+                let expected_decoded = tok
+                    .decode(&ans_ids, true)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| answer.trim().to_string());
+                train_probes.push((prompt_ids.clone(), expected_decoded));
+            }
+            let ex = Example::from_turns(&[(prompt_ids, false), (ans_ids.clone(), true)]);
+            if ex.learned() > 0 {
+                train_examples.push(ex);
+                train_cue_positions.push(cue_pos);
+                added = true;
+            }
         }
-        Ok(false)
+        Ok(added)
     };
 
     for f in pack.facts.iter().filter(|f| f.verified) {
@@ -1523,34 +1877,51 @@ fn run_gen_compile_pack() -> Result<()> {
         bail!("compilation pack {} produced zero trainable examples", cmd.pack.display());
     }
 
-    let spec = LoraSpec {
-        rank,
-        alpha,
-        layers: layers.clone(),
-        attention,
-        shared,
-        routed: false,
+    let load_pack_bare = || -> Result<Zen7ModelWeights> {
+        let mut m: Zen7ModelWeights = if let Some(ref dir) = model_dir {
+            let (m, _experts) = load_zen7_safetensors_for_compile(dir, &dev, dtype)?;
+            m
+        } else {
+            let mut paths = vec![gguf.clone().unwrap()];
+            if let Some(ref p) = ple_gguf {
+                paths.push(p.clone());
+            }
+            load_zen6_gguf_for_compile(&paths, &dev, dtype)?
+        };
+        m.set_base_dir(base_dir.clone());
+        Ok(m)
     };
-    let training_scope = Training::new(spec, 256, dev.clone())
-        .with_linear_attn_out(linear_attn_out)
-        .with_moe_gate(moe_gate);
 
-    let mut model: Zen7ModelWeights = if let Some(ref dir) = model_dir {
-        let (m, _experts) =
-            training_scope.load(|| load_zen7_safetensors_for_compile(dir, &dev, dtype))?;
-        m
-    } else {
-        let mut paths = vec![gguf.clone().unwrap()];
-        if let Some(ref p) = ple_gguf {
-            paths.push(p.clone());
-        }
-        training_scope.load(|| load_zen6_gguf_for_compile(&paths, &dev, dtype))?
+    let load_pack_tier3 = || -> Result<(Zen7ModelWeights, hanzo_engine::zen7_lora::Adapter)> {
+        let spec = LoraSpec {
+            rank,
+            alpha,
+            layers: layers.clone(),
+            attention,
+            shared,
+            routed: false,
+        };
+        let training_scope = Training::new(spec, 256, dev.clone())
+            .with_linear_attn_out(linear_attn_out)
+            .with_moe_gate(moe_gate);
+        let mut m: Zen7ModelWeights = if let Some(ref dir) = model_dir {
+            let (m, _experts) =
+                training_scope.load(|| load_zen7_safetensors_for_compile(dir, &dev, dtype))?;
+            m
+        } else {
+            let mut paths = vec![gguf.clone().unwrap()];
+            if let Some(ref p) = ple_gguf {
+                paths.push(p.clone());
+            }
+            training_scope.load(|| load_zen6_gguf_for_compile(&paths, &dev, dtype))?
+        };
+        m.set_base_dir(base_dir.clone());
+        let adapter = training_scope.adapter();
+        Ok((m, adapter))
     };
-    model.set_base_dir(base_dir.clone());
-    let adapter = training_scope.adapter();
 
     let unk_id = tok.token_to_id("<unk>");
-    let mut anchors: Vec<AnchorExample> = Vec::new();
+    let mut anchor_seqs: Vec<Vec<u32>> = Vec::new();
     for prompt in GENERIC_ANCHOR_PROMPTS {
         let rendered = if has_chat_tokens {
             format_chat_prompt(prompt)
@@ -1563,84 +1934,191 @@ fn run_gen_compile_pack() -> Result<()> {
                 .filter(|&&id| unk_id.is_none_or(|u| id != u))
                 .count();
             if ids.len() >= 2 && non_unk * 2 >= ids.len() {
-                if let Ok(anchor) = AnchorExample::capture(&model, ids, 1.0, &dev) {
-                    anchors.push(anchor);
-                }
+                anchor_seqs.push(ids);
             }
         }
     }
 
-    let train_cfg = TrainConfig {
-        schedule: Schedule {
-            peak: lr,
-            floor: lr * 0.1,
-            warmup: (steps / 4).max(1).min(steps),
-            total: steps,
-        },
-        clip: 1.0,
-        weight_decay: 0.01,
-        checkpoint: true,
-    };
-    let mut trainer = Trainer::new(&model, adapter.clone(), train_cfg)?;
-    let comp_weights = CompositeWeights {
-        lambda_p: if anchors.is_empty() { 0.0 } else { 0.1 },
-        lambda_i: 1e-3,
-        lambda_r: if anchors.is_empty() { 0.0 } else { 0.05 },
-        lambda_q: 0.05,
-        quant_encoding: encoding,
-    };
-
-    let t_train = Instant::now();
-    let bs = 4usize.min(train_examples.len()).max(1);
-    let mut cursor = 0usize;
-    for step_idx in 0..steps {
-        let mut batch = Vec::with_capacity(bs);
-        let mut cue_pos = Vec::with_capacity(bs);
-        for _ in 0..bs {
-            batch.push(train_examples[cursor].clone());
-            cue_pos.push(train_cue_positions[cursor].clone());
-            cursor = (cursor + 1) % train_examples.len();
-        }
-        let st = trainer.train_step_composite(
-            &batch,
-            &anchors,
-            &cue_pos,
-            &target_first_tokens,
-            &comp_weights,
-        )?;
-        if step_idx == 0 || step_idx + 1 == steps {
-            eprintln!(
-                "[zen7_semantic_compiler compile] step {}/{}: total={:.4} ans={:.4} pres={:.4} quant={:.5} gnorm={:.3}",
-                step_idx + 1,
-                steps,
-                st.total_loss,
-                st.loss_answer,
-                st.loss_preservation,
-                st.loss_quantization,
-                st.grad_norm
-            );
-        }
-    }
-    let train_elapsed_seconds = t_train.elapsed().as_secs_f64();
-
     std::fs::create_dir_all(&cmd.out_dir)
         .with_context(|| format!("creating compiler output dir {}", cmd.out_dir.display()))?;
     let out_bundle = cmd.out_dir.join("delta.safetensors");
-    let export_opts = CompressedDeltaExportOptions {
-        encoding,
-        parent_base_sha256: Some(base_model_sha256.clone()),
-        base_model: Some(model_name.clone()),
-        gdn_tiled_v_heads: model.gdn_tiled_v_heads(),
-    };
-    let report = export_lora_to_compressed_delta_bundle(&adapter, &out_bundle, &export_opts)?;
 
-    let mut trainable_variable_manifest: Vec<String> = adapter
-        .modules
-        .keys()
-        .filter(|k| !report.skipped_modules.iter().any(|s| s == *k))
-        .map(|k| format!("model.{k}"))
-        .collect();
-    trainable_variable_manifest.sort();
+    let mut tier_used = MemoryCompilationTier::Tier3BoundedAutograd
+        .as_str()
+        .to_string();
+    let mut escalated_from_tier2 = false;
+    let mut tier2_elapsed_ms: Option<f64> = None;
+    let mut tier2_preservation_drift: Option<f64> = None;
+    let mut tier2_edit_relative_error: Option<f64> = None;
+
+    let mut tier2_done: Option<(String, Vec<String>, usize, f64)> = None;
+    if matches!(compiler_mode.as_str(), "adaptive" | "tier2") {
+        let mut bare_model = load_pack_bare()?;
+        let export_opts = CompressedDeltaExportOptions {
+            encoding,
+            parent_base_sha256: Some(base_model_sha256.clone()),
+            base_model: Some(model_name.clone()),
+            gdn_tiled_v_heads: bare_model.gdn_tiled_v_heads(),
+        };
+        let t2_cfg = Tier2AlphaEditConfig {
+            max_rank: rank,
+            ..Tier2AlphaEditConfig::default()
+        };
+        let t2_rep = solve_tier2_alphaedit_compressed_delta(
+            &bare_model,
+            &train_examples,
+            &anchor_seqs,
+            &out_bundle,
+            &export_opts,
+            &t2_cfg,
+        )?;
+        tier2_elapsed_ms = Some(t2_rep.elapsed_ms);
+        tier2_preservation_drift = Some(t2_rep.preservation_drift);
+        tier2_edit_relative_error = Some(t2_rep.edit_relative_error);
+        let (outcome, _bdiff, _udiff) = verify_tier2_bundle_nonlinear(
+            &mut bare_model,
+            &tok,
+            &out_bundle,
+            &train_probes,
+            &anchor_seqs,
+            16,
+            &dev,
+        )?;
+        let verdict = TierAcceptanceCriteria::default().evaluate(&outcome);
+        eprintln!(
+            "[zen7_semantic_compiler compile][tier2] solved {} pos (rank={}, protected={}) in {:.1}ms | rel_err={:.3e} pres_drift={:.3e} | nonlinear recall={:.1}% retention={:.1}% passed={}",
+            t2_rep.num_edit_positions,
+            t2_rep.effective_rank,
+            t2_rep.kept_protected_dims,
+            t2_rep.elapsed_ms,
+            t2_rep.edit_relative_error,
+            t2_rep.preservation_drift,
+            outcome.generated_answer_recall * 100.0,
+            outcome.control_retention * 100.0,
+            verdict.passed,
+        );
+        if compiler_mode == "tier2" || verdict.passed {
+            tier_used = MemoryCompilationTier::Tier2ConstrainedLocalFit
+                .as_str()
+                .to_string();
+            tier2_done = Some((
+                t2_rep.export.content_sha256,
+                vec![format!("model.{}", t2_rep.module_key)],
+                t2_rep.export.file_bytes,
+                t2_rep.elapsed_ms / 1000.0,
+            ));
+        } else {
+            escalated_from_tier2 = true;
+            eprintln!(
+                "[zen7_semantic_compiler compile][tier-policy] Escalating Tier 2 -> Tier 3 (reasons: {:?})",
+                verdict.failure_reasons
+            );
+        }
+        drop(bare_model);
+    }
+
+    let (
+        content_sha256,
+        trainable_variable_manifest,
+        steps_executed,
+        trainable_params,
+        bundle_file_bytes,
+        train_elapsed_seconds,
+    ) = if let Some((sha, manifest, file_bytes, elapsed_s)) = tier2_done {
+        (sha, manifest, 0usize, 0usize, file_bytes, elapsed_s)
+    } else {
+        let (model, adapter) = load_pack_tier3()?;
+        let export_opts = CompressedDeltaExportOptions {
+            encoding,
+            parent_base_sha256: Some(base_model_sha256.clone()),
+            base_model: Some(model_name.clone()),
+            gdn_tiled_v_heads: model.gdn_tiled_v_heads(),
+        };
+        let mut anchors: Vec<AnchorExample> = Vec::new();
+        for ids in &anchor_seqs {
+            if let Ok(anchor) = AnchorExample::capture(&model, ids.clone(), 1.0, &dev) {
+                anchors.push(anchor);
+            }
+        }
+        let train_cfg = TrainConfig {
+            schedule: Schedule {
+                peak: lr,
+                floor: lr * 0.1,
+                warmup: (steps / 4).max(1).min(steps),
+                total: steps,
+            },
+            clip: 1.0,
+            weight_decay: 0.01,
+            checkpoint: true,
+        };
+        let mut trainer = Trainer::new(&model, adapter.clone(), train_cfg)?;
+        let comp_weights = CompositeWeights {
+            lambda_p: if anchors.is_empty() { 0.0 } else { 0.1 },
+            lambda_i: 1e-3,
+            lambda_r: if anchors.is_empty() { 0.0 } else { 0.05 },
+            lambda_q: 0.05,
+            quant_encoding: encoding,
+        };
+
+        let t_train = Instant::now();
+        let bs = 4usize.min(train_examples.len()).max(1);
+        let mut cursor = 0usize;
+        let mut actual_steps = 0usize;
+        for step_idx in 0..steps {
+            let mut batch = Vec::with_capacity(bs);
+            let mut cue_pos = Vec::with_capacity(bs);
+            for _ in 0..bs {
+                batch.push(train_examples[cursor].clone());
+                cue_pos.push(train_cue_positions[cursor].clone());
+                cursor = (cursor + 1) % train_examples.len();
+            }
+            let st = trainer.train_step_composite(
+                &batch,
+                &anchors,
+                &cue_pos,
+                &target_first_tokens,
+                &comp_weights,
+            )?;
+            actual_steps = step_idx + 1;
+            if step_idx == 0 || step_idx + 1 == steps {
+                eprintln!(
+                    "[zen7_semantic_compiler compile] step {}/{}: total={:.4} ans={:.4} pres={:.4} quant={:.5} gnorm={:.3}",
+                    step_idx + 1,
+                    steps,
+                    st.total_loss,
+                    st.loss_answer,
+                    st.loss_preservation,
+                    st.loss_quantization,
+                    st.grad_norm
+                );
+            }
+            if compiler_mode == "adaptive" && actual_steps >= 4 && st.loss_answer <= 0.05 {
+                eprintln!(
+                    "[zen7_semantic_compiler compile][early-stop] Halting Tier 3 at step {}/{} (ans={:.4})",
+                    actual_steps, steps, st.loss_answer
+                );
+                break;
+            }
+        }
+        let train_elapsed_seconds = t_train.elapsed().as_secs_f64();
+        let report = export_lora_to_compressed_delta_bundle(&adapter, &out_bundle, &export_opts)?;
+
+        let mut trainable_variable_manifest: Vec<String> = adapter
+            .modules
+            .keys()
+            .filter(|k| !report.skipped_modules.iter().any(|s| s == *k))
+            .map(|k| format!("model.{k}"))
+            .collect();
+        trainable_variable_manifest.sort();
+        (
+            report.content_sha256,
+            trainable_variable_manifest,
+            actual_steps,
+            adapter.trainable_params(),
+            report.file_bytes,
+            train_elapsed_seconds,
+        )
+    };
 
     let encoding_label = match encoding {
         FactorEncoding::Int8PerRow => "int8_per_row",
@@ -1654,7 +2132,7 @@ fn run_gen_compile_pack() -> Result<()> {
         artifact_kind: "compressed_delta_bundle".to_string(),
         base_model_sha256,
         tokenizer_sha256,
-        content_sha256: report.content_sha256,
+        content_sha256,
         encoding: encoding_label.to_string(),
         trainable_variable_manifest,
         compressed_delta_path: "delta.safetensors".to_string(),
@@ -1664,10 +2142,16 @@ fn run_gen_compile_pack() -> Result<()> {
         facts_compiled,
         experiences_compiled,
         train_examples: train_examples.len(),
-        steps,
-        trainable_params: adapter.trainable_params(),
-        bundle_file_bytes: report.file_bytes,
+        steps: steps_executed,
+        trainable_params,
+        bundle_file_bytes,
         train_elapsed_seconds,
+        compiler_mode,
+        tier_used,
+        escalated_from_tier2,
+        tier2_elapsed_ms,
+        tier2_preservation_drift,
+        tier2_edit_relative_error,
     };
 
     let receipt_path = cmd.out_dir.join("compiler_receipt.json");

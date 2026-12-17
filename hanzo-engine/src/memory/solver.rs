@@ -572,6 +572,156 @@ pub fn solve_alpha_edit(
     Ok((dw, kept_protected, diag))
 }
 
+/// Low-rank balanced factors returned by [`solve_alpha_edit_dual_low_rank`]:
+/// `ΔW ≈ B A` (`B: [d_out × r]`, `A: [r × d_in]`), ready for direct zero-materialization export
+/// into [`hanzo_quant::CompressedDeltaBundle`] with `scale = 1.0`.
+#[derive(Clone, Debug)]
+pub struct DualAlphaEditLowRank {
+    /// Left factor `B = U_m diag(sqrt(σ))` with shape `[d_out × rank]`.
+    pub b: Mat,
+    /// Right factor `A = diag(sqrt(σ)) V^T` with shape `[rank × d_in]`.
+    pub a: Mat,
+    /// Effective rank `r <= min(max_rank, n_edits, d_out, d_in)`.
+    pub rank: usize,
+    /// Number of protected preservation directions orthogonalized out of `K_1`.
+    pub kept_protected: usize,
+    /// Edit residual `||V_1||_F` before applying `ΔW`.
+    pub residual_before: f64,
+    /// Edit residual `||V_1 - (B A) K_1||_F` after low-rank truncation.
+    pub residual_after: f64,
+    /// Anchor preservation drift `||(B A) K_0||_F` (exact `~0` along protected subspace).
+    pub preservation_drift: f64,
+    /// Frobenius norm `||B A||_F`.
+    pub delta_frobenius: f64,
+}
+
+/// Fast Gram-space (dual) AlphaEdit null-space constrained low-rank solver for additive residuals
+/// `ΔW ∈ R^{d_out × d_in}`:
+///
+/// Given edit keys `K_1 [d_in × n_1]`, target additive outputs `V_1 [d_out × n_1]`, and optional
+/// preservation anchor keys `K_0 [d_in × n_0]`:
+/// 1. Compute thin orthonormal basis `U_0 [d_in × r_0]` of `K_0` (`σ^2 > null_threshold * σ_max^2`).
+/// 2. Project edit keys into the null space: `K_p = K_1 - U_0 (U_0^T K_1)`.
+/// 3. Solve the compact `n_1 × n_1` SPD dual system `(K_p^T K_p + μ I) Y^T = V_1^T` via Cholesky.
+///    By the Woodbury push-through identity, `ΔW = Y K_p^T` is algebraically identical to
+///    [`solve_alpha_edit`] (with `W = 0`, `C = K_0 K_0^T`) while running in `O((d_in + d_out) n^2)`
+///    instead of `O(d_in^3)` — enabling millisecond solves on 35B hidden widths (`d_in >= 2048`).
+/// 4. Compute the exact Eckart-Young rank-`r` balanced SVD factorization `ΔW ≈ B A` (`B = U sqrt(Σ)`,
+///    `A = sqrt(Σ) V^T`) in `O((d_in + d_out) n_1^2)` without ever materializing dense `d_out × d_in`.
+pub fn solve_alpha_edit_dual_low_rank(
+    k_edit: &Mat,
+    v_edit: &Mat,
+    k_anchor: Option<&Mat>,
+    max_rank: usize,
+    mu: f64,
+    null_threshold: f64,
+) -> Result<DualAlphaEditLowRank> {
+    let d_in = k_edit.rows;
+    let n_edits = k_edit.cols;
+    let d_out = v_edit.rows;
+    if d_in == 0 || d_out == 0 || n_edits == 0 || v_edit.cols != n_edits {
+        bail!(
+            "solve_alpha_edit_dual_low_rank invalid shapes: K=({d_in}x{n_edits}), V=({d_out}x{})",
+            v_edit.cols
+        );
+    }
+    if max_rank == 0 {
+        bail!("solve_alpha_edit_dual_low_rank requires max_rank >= 1");
+    }
+
+    // 1. Null-space projection against anchor subspace U_0 (thin SVD of K_0).
+    let (k_proj, kept_protected) = if let Some(k0) = k_anchor.filter(|m| m.cols > 0) {
+        if k0.rows != d_in {
+            bail!(
+                "solve_alpha_edit_dual_low_rank anchor rows {} != d_in {d_in}",
+                k0.rows
+            );
+        }
+        let max_k0_rank = k0.cols.min(d_in);
+        let (u0_full, s0, _) = truncated_svd(k0, max_k0_rank)?;
+        let max_ev = s0.first().copied().unwrap_or(0.0).powi(2);
+        let cut = max_ev * null_threshold.clamp(0.0, 1.0);
+        let kept = s0.iter().take_while(|&&sv| sv * sv > cut).count();
+        if kept == 0 {
+            (k_edit.clone(), 0)
+        } else {
+            let mut u0 = Mat::zeros(d_in, kept);
+            for i in 0..d_in {
+                for j in 0..kept {
+                    u0[(i, j)] = u0_full[(i, j)];
+                }
+            }
+            // K_p = K_1 - U_0 (U_0^T K_1)
+            let proj_coords = u0.transpose().matmul(k_edit)?; // [kept × n_edits]
+            let in_subspace = u0.matmul(&proj_coords)?; // [d_in × n_edits]
+            (k_edit.sub(&in_subspace)?, kept)
+        }
+    } else {
+        (k_edit.clone(), 0)
+    };
+
+    // 2. Solve compact n_1 × n_1 SPD Gram system: (K_p^T K_p + μ I) Y^T = V_1^T.
+    let mut gram = k_proj.transpose().matmul(&k_proj)?; // [n_edits × n_edits]
+    let reg = mu.max(1e-10);
+    for i in 0..n_edits {
+        gram[(i, i)] += reg;
+    }
+    let y_t = cholesky_solve(&gram, &v_edit.transpose())?; // [n_edits × d_out]
+    let y = y_t.transpose(); // [d_out × n_edits]
+
+    // 3. Exact Eckart-Young balanced low-rank SVD of ΔW = Y K_p^T without materializing [d_out × d_in].
+    let k_eff = n_edits.min(d_in);
+    let (u_k, s_k, v_k) = truncated_svd(&k_proj, k_eff)?; // K_p = U_k diag(s_k) V_k^T
+    // M = Y V_k diag(s_k)  [d_out × k_eff]
+    let mut m = y.matmul(&v_k)?;
+    for i in 0..d_out {
+        for j in 0..k_eff {
+            m[(i, j)] *= s_k[j];
+        }
+    }
+    let rank = max_rank.min(k_eff).min(d_out).max(1);
+    let (u_m, sigma, w_m) = truncated_svd(&m, rank)?; // M ≈ U_m diag(sigma) W_m^T
+    let v_right = u_k.matmul(&w_m)?; // [d_in × rank] orthonormal columns
+
+    // Symmetrically distribute singular values: B = U_m sqrt(Σ) [d_out × r], A = sqrt(Σ) V_right^T [r × d_in].
+    let mut b = Mat::zeros(d_out, rank);
+    let mut a = Mat::zeros(rank, d_in);
+    let mut fro_sq = 0.0f64;
+    for r in 0..rank {
+        let sv = sigma[r].max(0.0);
+        fro_sq += sv * sv;
+        let root = sv.sqrt();
+        for i in 0..d_out {
+            b[(i, r)] = u_m[(i, r)] * root;
+        }
+        for j in 0..d_in {
+            a[(r, j)] = root * v_right[(j, r)];
+        }
+    }
+
+    // 4. Exact low-rank diagnostics without materializing dense ΔW.
+    let residual_before = v_edit.frobenius_norm();
+    let pred_edit = b.matmul(&a.matmul(k_edit)?)?;
+    let residual_after = v_edit.sub(&pred_edit)?.frobenius_norm();
+    let preservation_drift = if let Some(k0) = k_anchor.filter(|m| m.cols > 0) {
+        let pred_anchor = b.matmul(&a.matmul(k0)?)?;
+        pred_anchor.frobenius_norm()
+    } else {
+        0.0
+    };
+
+    Ok(DualAlphaEditLowRank {
+        b,
+        a,
+        rank,
+        kept_protected,
+        residual_before,
+        residual_after,
+        preservation_drift,
+        delta_frobenius: fro_sq.sqrt(),
+    })
+}
+
 /// Incremental Woodbury / Recursive Least Squares (RLS) state for `O(d^2 b)` online memory updates.
 ///
 /// Maintains `P = (K K^T + λ C + μ I)^{-1}` and `ΔW = R P` where `R = Σ_t (v_t - W k_t) k_t^T`,
@@ -1411,6 +1561,43 @@ mod tests {
         assert!(r_had.rel_err_quant_plus_lowrank < r_had.rel_err_quant_only);
         assert!(r_had.rel_err_full < r_had.rel_err_quant_plus_lowrank);
         assert!(r_had.compression_ratio > 2.5);
+        Ok(())
+    }
+
+    #[test]
+    fn dual_alpha_edit_low_rank_matches_dense_alpha_edit_exactly() -> Result<()> {
+        let mut rng = StdRng::seed_from_u64(42);
+        let (d_out, d_in, n_edit, n_anchor) = (32, 48, 6, 12);
+        let w_zero = Mat::zeros(d_out, d_in);
+        let k_edit = rand_mat(&mut rng, d_in, n_edit, 1.0);
+        let v_edit = rand_mat(&mut rng, d_out, n_edit, 1.0);
+        let k_anchor = rand_mat(&mut rng, d_in, n_anchor, 1.0);
+        let cov = k_anchor.matmul(&k_anchor.transpose())?;
+
+        let (dw_dense, kept_dense, diag_dense) =
+            solve_alpha_edit(&w_zero, &k_edit, &v_edit, &cov, 1e-4, 1e-3)?;
+        let dual =
+            solve_alpha_edit_dual_low_rank(&k_edit, &v_edit, Some(&k_anchor), n_edit, 1e-4, 1e-3)?;
+
+        assert_eq!(dual.kept_protected, kept_dense);
+        assert_eq!(dual.rank, n_edit);
+        let dw_dual = dual.b.matmul(&dual.a)?;
+        let diff = dw_dense.sub(&dw_dual)?.max_abs();
+        assert!(
+            diff < 1e-7,
+            "dual low-rank AlphaEdit diverged from dense solve_alpha_edit: max_abs={diff:e}"
+        );
+        assert!(
+            dual.preservation_drift < 1e-9,
+            "anchor drift not zero: {:e}",
+            dual.preservation_drift
+        );
+        assert!(
+            (dual.residual_after - diag_dense.residual_after).abs() < 1e-7,
+            "residual mismatch: dual={} dense={}",
+            dual.residual_after,
+            diag_dense.residual_after
+        );
         Ok(())
     }
 }

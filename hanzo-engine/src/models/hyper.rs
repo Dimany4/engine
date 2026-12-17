@@ -333,7 +333,6 @@ impl Branch {
     }
 
     /// The block input `[b, s, h]` and the injection logits `[b, s, n]` from the streams.
-    #[cfg(test)]
     pub(crate) fn mix(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
         let xn = self.mixer.norm(x)?;
         self.mix_and_inject(&xn)

@@ -1635,6 +1635,66 @@ impl FusedMoe {
         self.forward_biased(xs, None)
     }
 
+    /// Captures the exact `(act_unrot, shared_gate, base_moe_out)` tensors for Tier 2 closed-form
+    /// weight-space editing of `shared_expert.down_proj`.
+    ///
+    /// - `act_unrot`: `[batch * seq_len, shared_intermediate]` — exact input fed into
+    ///   `CompressedDeltaTarget::SharedExpertDown`.
+    /// - `shared_gate`: `[batch * seq_len, 1]` — post-sigmoid scalar gate multiplying
+    ///   `shared_down_proj(act) + delta(act_unrot)`.
+    /// - `base_moe_out`: `[batch, seq_len, hidden]` — exact unmodified MoE block output.
+    pub(crate) fn capture_shared_down_io(&self, xs: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+        let (batch, seq_len, hidden_dim) = xs.dims3()?;
+        let base_moe_out = self.forward(xs)?.detach();
+        let xs_2d = xs.detach().reshape((batch * seq_len, hidden_dim))?;
+        let xs_rot = if let Some(ref had) = self.shexp_gate_had {
+            Some(had.forward(&xs_2d)?)
+        } else if let Some(ref had) = self.shexp_up_had {
+            Some(had.forward(&xs_2d)?)
+        } else {
+            None
+        };
+        let gate_in = if self.shexp_gate_had.is_some() {
+            xs_rot.as_ref().unwrap()
+        } else {
+            &xs_2d
+        };
+        let up_in = if self.shexp_up_had.is_some() {
+            xs_rot.as_ref().unwrap()
+        } else {
+            &xs_2d
+        };
+        let g = self.shared_gate_proj.forward(gate_in)?;
+        let u = self.shared_up_proj.forward(up_in)?;
+        if self.router_dtype == DType::F32 {
+            let act_unrot =
+                crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?.detach();
+            let gate = sigmoid(&self.shared_gate_batched(&xs_2d, batch, seq_len, true)?)?
+                .to_dtype(base_moe_out.dtype())?
+                .detach();
+            return Ok((act_unrot, gate, base_moe_out));
+        }
+        let dtype = xs_2d.dtype();
+        let act_unrot = if xs_2d.device().is_metal() {
+            crate::ops::mul_and_act(
+                &g.to_dtype(dtype)?,
+                &u.to_dtype(dtype)?,
+                crate::layers::Activation::Silu,
+            )?
+        } else {
+            swiglu_rounded(&g.to_dtype(dtype)?, &u.to_dtype(dtype)?, dtype)?
+        }
+        .detach();
+        let gate = sigmoid(
+            &self
+                .shared_gate_batched(&xs_2d, batch, seq_len, false)?
+                .to_dtype(DType::F32)?,
+        )?
+        .to_dtype(dtype)?
+        .detach();
+        Ok((act_unrot, gate, base_moe_out))
+    }
+
     /// [`Self::forward`] with `bias` `[experts]` f32 added to the router logits before the top k.
     pub(crate) fn forward_biased(&self, xs: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
         self.forward_biased_with_single_adapter(xs, bias, None, None)

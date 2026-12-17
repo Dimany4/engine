@@ -69,5 +69,6 @@ pub mod zen7_adapters;
 pub(crate) mod zen7_loop;
 pub mod zen7_lora;
 pub mod zen7_merge;
+pub mod zen7_tier2;
 pub mod zen7_train;
 pub mod zen_family;

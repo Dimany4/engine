@@ -473,6 +473,9 @@ pub struct ModelWeights {
     /// Each layer's output with its zero probe, and the head's input, while a
     /// [`Self::forward_taps`] runs.
     taps: std::sync::Mutex<Option<Taps>>,
+    /// When `Some`, captures only the final decoder layer's post-mixing, pre-MoE streams `x_mid`
+    /// with zero autograd probes (used by Tier 2 closed-form AlphaEdit weight-space editing).
+    capture_last_mid: std::sync::Mutex<Option<Option<Tensor>>>,
     ckpt: std::sync::Mutex<Option<Ckpt>>,
     /// The loop weights and the cache layout of its passes, when the checkpoint ships them and the
     /// server holds cache for more than one pass.
@@ -832,6 +835,7 @@ impl ModelWeights {
             mtp: Default::default(),
             spec_capture: crate::speculative::HiddenPrefixCapture::default(),
             taps: std::sync::Mutex::new(None),
+            capture_last_mid: std::sync::Mutex::new(None),
             ckpt: std::sync::Mutex::new(None),
             looped,
             cache_layers,
@@ -1046,6 +1050,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             mtp: Default::default(),
             spec_capture: crate::speculative::HiddenPrefixCapture::default(),
             taps: std::sync::Mutex::new(None),
+            capture_last_mid: std::sync::Mutex::new(None),
             ckpt: std::sync::Mutex::new(None),
             looped: None,
             cache_layers: props.block_count,
@@ -2102,6 +2107,75 @@ impl ModelWeights {
         Ok((taps, logits?))
     }
 
+    /// Runs a pure frozen forward pass (zero backbone autograd graph) and captures the exact
+    /// last-layer `mlp.shared_expert.down_proj` inputs, scalar gate, MoE base output, and
+    /// hyper-connection injection logits for Tier 2 closed-form AlphaEdit weight-space editing.
+    pub fn capture_last_layer_alphaedit_tail(
+        &self,
+        input_ids: &Tensor,
+    ) -> Result<crate::models::zen7_tier2::LastLayerAlphaEditTail> {
+        let Some(last_idx) = self.layers.len().checked_sub(1) else {
+            hanzo_ml::bail!("Zen 7 model has zero decoder layers");
+        };
+        *self.capture_last_mid.lock().expect("capture_last_mid") = Some(None);
+        let base_logits_res = self.forward_train(input_ids);
+        let captured = self
+            .capture_last_mid
+            .lock()
+            .expect("capture_last_mid")
+            .take()
+            .flatten();
+        let base_logits = base_logits_res?.detach();
+        let x_mid = captured
+            .ok_or_else(|| {
+                hanzo_ml::Error::msg(format!(
+                    "failed to capture last-layer x_mid at layer {last_idx}"
+                ))
+            })?
+            .detach();
+        let last = &self.layers[last_idx];
+        let (u_moe, inj) = last.ffn.mix(&x_mid)?;
+        let (u_moe, inj) = (u_moe.detach(), inj.detach());
+        let (act_unrot, shared_gate, base_moe_out) = last.moe.capture_shared_down_io(&u_moe)?;
+        Ok(crate::models::zen7_tier2::LastLayerAlphaEditTail {
+            layer_idx: last_idx,
+            x_mid,
+            inj,
+            act_unrot,
+            shared_gate,
+            base_moe_out,
+            base_logits,
+        })
+    }
+
+    /// Evaluates exact final logits from cached last-layer tail tensors plus an additive
+    /// `shared_expert.down_proj` output residual `delta_down` (`[1, m, hidden]`).
+    ///
+    /// Because `layers[last].mlp` sits after the final attention/GDN mixing block, this tail
+    /// evaluation is 100% causally exact with zero backbone recomputation.
+    pub fn eval_last_layer_tail_logits(
+        &self,
+        x_mid: &Tensor,
+        inj: &Tensor,
+        base_moe_out: &Tensor,
+        shared_gate: &Tensor,
+        delta_down: &Tensor,
+    ) -> Result<Tensor> {
+        let dtype = base_moe_out.dtype();
+        let gated_delta = delta_down
+            .to_dtype(dtype)?
+            .broadcast_mul(&shared_gate.to_dtype(dtype)?)?;
+        let moe_out = (base_moe_out + gated_delta)?;
+        let x_final = crate::models::hyper::combine(x_mid, &moe_out, inj)?;
+        let x_final = if !x_final.device().same_device(&self.device) {
+            x_final.to_device(&self.device)?
+        } else {
+            x_final
+        };
+        let h = self.head.mix(&self.head.norm(&x_final)?)?;
+        self.output.forward(&h.contiguous()?)
+    }
+
     /// Gather immutable base PLE embeddings `e_0` (`[seq, embed_dim]`, F32 CPU) and base
     /// `ple_value(e_0)` (`[seq, hidden]`, F32 CPU) without mounted overlays.
     pub fn ple_base_embed_and_value(
@@ -2843,7 +2917,13 @@ impl ModelWeights {
                 inputs.push(x.detach());
             }
             let tapping = self.taps.lock().expect("taps").is_some();
-            step.tap_mid = tapping.then_some(None);
+            let capture_last = i + 1 == self.layers.len()
+                && self
+                    .capture_last_mid
+                    .lock()
+                    .expect("capture_last_mid")
+                    .is_some();
+            step.tap_mid = (tapping || capture_last).then_some(None);
             step.tap_block = tapping.then(BlockTap::default);
             if prof {
                 let is_attn = matches!(layer.mix, LayerImpl::FullAttention(_));
@@ -2885,6 +2965,16 @@ impl ModelWeights {
                 x = x.detach();
             }
             let mid = step.tap_mid.take().flatten();
+            if capture_last {
+                if let Some(slot) = self
+                    .capture_last_mid
+                    .lock()
+                    .expect("capture_last_mid")
+                    .as_mut()
+                {
+                    *slot = mid.clone();
+                }
+            }
             let block = step.tap_block.take();
             if let Some(taps) = self.taps.lock().expect("taps").as_mut() {
                 taps.mids.extend(mid);
@@ -3628,7 +3718,7 @@ pub(crate) mod tests {
         vb as snapshot_vb, weights, Recorder, Tol, CHUNKS,
     };
 
-    fn tiny_model(
+    pub(crate) fn tiny_model(
         dev: &Device,
         dtype: DType,
     ) -> Result<(
