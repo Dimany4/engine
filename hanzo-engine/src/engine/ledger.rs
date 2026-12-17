@@ -493,6 +493,7 @@ mod tests {
             cuda_decode_graph_replays: 0,
             cuda_prefill_graph_captures: 0,
             cuda_prefill_graph_replays: 0,
+            ..RequestExecutionTrace::default()
         };
         let s = super::trace_line(&u, Some("dflash"), &trace);
         assert!(s.contains("mode=dflash+lsa->lsa "), "got: {s}");
@@ -525,6 +526,7 @@ mod tests {
             cuda_decode_graph_replays: 88,
             cuda_prefill_graph_captures: 1,
             cuda_prefill_graph_replays: 0,
+            ..RequestExecutionTrace::default()
         };
         let r = super::trace_line(&u, Some("dflash"), &recovered);
         assert!(r.contains("mode=dflash->dense "), "got: {r}");

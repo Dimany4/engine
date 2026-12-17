@@ -227,6 +227,7 @@
 //! }
 //! ```
 
+pub mod adaptive_inference;
 pub mod animate;
 pub mod anthropic;
 pub mod approvals;

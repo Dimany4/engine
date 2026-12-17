@@ -1363,6 +1363,16 @@ pub trait Pipeline:
         None
     }
 
+    /// Number of decoder layers inside the looped core span (`core_end - core_start`); `None` when unlooped.
+    fn recurrence_span_layers(&self) -> Option<usize> {
+        None
+    }
+
+    /// Returns `true` when this pipeline natively implements masked-diffusion generation (e.g. LLaDA).
+    fn is_masked_diffusion(&self) -> bool {
+        false
+    }
+
     /// Capture an immutable request-pinned snapshot of the model's active programmable memory
     /// overlay (if any) at request admission time.
     fn memory_overlay_snapshot(

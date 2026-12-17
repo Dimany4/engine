@@ -121,9 +121,17 @@ pub fn compute_canonical_base_sha256(
         });
     }
 
+    // Hash shards in parallel across CPU cores while preserving exact BTreeMap order when
+    // feeding the outer digest (bit-for-bit identical to sequential canonical_base_sha256).
+    use rayon::prelude::*;
+    let ordered: Vec<(String, PathBuf)> = selected.into_iter().collect();
+    let hashed: Vec<(&str, String)> = ordered
+        .par_iter()
+        .map(|(name, path)| sha256_file_streaming(path).map(|digest| (name.as_str(), digest)))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
     let mut outer = Sha256::new();
-    for (name, path) in &selected {
-        let digest = sha256_file_streaming(path)?;
+    for (name, digest) in hashed {
         outer.update(name.as_bytes());
         outer.update(b"\0");
         outer.update(digest.as_bytes());
@@ -1227,7 +1235,10 @@ impl CompressedDeltaPool {
         }
     }
 
-    fn verify_spec(&self, spec: &CompressedDeltaSpec) -> std::result::Result<(), AdapterLineageError> {
+    fn verify_spec(
+        &self,
+        spec: &CompressedDeltaSpec,
+    ) -> std::result::Result<(), AdapterLineageError> {
         if self.allow_unverified {
             return Ok(());
         }
@@ -2009,5 +2020,49 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(max_err < 1e-4, "Metal apply_routed parity error: {max_err}");
         Ok(())
+    }
+
+    #[test]
+    fn parallel_canonical_base_sha256_matches_sequential_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            ("config.json", b"{\"arch\":\"zen7\"}" as &[u8]),
+            ("tokenizer.json", b"{\"version\":\"1.0\"}"),
+            (
+                "model-00001-of-00003.safetensors",
+                b"shard-one-payload-0001",
+            ),
+            (
+                "model-00002-of-00003.safetensors",
+                b"shard-two-payload-0002",
+            ),
+            (
+                "model-00003-of-00003.safetensors",
+                b"shard-three-payload-0003",
+            ),
+            ("adapters.safetensors", b"must-be-excluded"),
+        ];
+        for (name, bytes) in files {
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+        }
+        let got = compute_canonical_base_sha256(dir.path()).unwrap();
+
+        let mut expected_map = BTreeMap::new();
+        for (name, bytes) in files {
+            if name == "adapters.safetensors" {
+                continue;
+            }
+            let d = hex::encode(Sha256::digest(bytes));
+            expected_map.insert(name, d);
+        }
+        let mut outer = Sha256::new();
+        for (name, d) in expected_map {
+            outer.update(name.as_bytes());
+            outer.update(b"\0");
+            outer.update(d.as_bytes());
+            outer.update(b"\n");
+        }
+        let want = hex::encode(outer.finalize());
+        assert_eq!(got, want);
     }
 }

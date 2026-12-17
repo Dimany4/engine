@@ -19,6 +19,7 @@ struct SeqGuardState {
     // Wall-clock net-throughput tracking (ms per committed token).
     last_step_at: Option<std::time::Instant>,
     plain_samples: u32,
+    plain_warmup_seen: bool,
     spec_samples: u32,
     ewma_plain_ms_per_tok: f64,
     ewma_spec_ms_per_tok: f64,
@@ -156,6 +157,7 @@ impl AdaptiveSpeculativeGuard {
         let valid_elapsed = elapsed_ms.filter(|&ms| ms.is_finite() && ms >= MIN_REAL_STEP_MS);
 
         if st.armed && delta_prop > 0 {
+            st.plain_warmup_seen = false;
             let acc_f = f32::from(u16::try_from(delta_acc).unwrap_or(u16::MAX));
             if !st.has_sample {
                 st.ewma_accepted = acc_f;
@@ -194,9 +196,10 @@ impl AdaptiveSpeculativeGuard {
             // on this hardware, schedule a 2-step plain calibration window after 2 real spec rounds.
             if use_tp_guard && trigger_reason.is_none() && valid_elapsed.is_some() {
                 if st.plain_samples == 0 && st.spec_samples == 2 && st.cooldown_left == 0 {
-                    // Two plain steps: step 1 pauses capture & runs full-speed plain decode;
-                    // step 2 measures plain latency and re-arms capture for the next probe.
-                    st.cooldown_left = 2;
+                    // Three plain steps: step 0 settles / captures CUDA decode graph (skipped so
+                    // graph-capture latency cannot poison the baseline); steps 1 & 2 measure true
+                    // steady-state plain decode latency before re-arming capture for the next probe.
+                    st.cooldown_left = 3;
                     st.last_stand_down_reason = Some("plain_baseline_calibration");
                 } else if st.plain_samples > 0 && st.spec_samples >= 2 {
                     if st.ewma_spec_ms_per_tok > st.ewma_plain_ms_per_tok * NET_SPEEDUP_RATIO {
@@ -227,9 +230,12 @@ impl AdaptiveSpeculativeGuard {
                 st.last_stand_down_reason = Some(reason);
             }
         } else if !st.armed && delta_prop == 0 {
-            // Plain 1-token decode step: update plain baseline ms/token once capture is paused
-            // (ignore step 0 right after cooldown entry while the previous capture step settles).
-            if let Some(ms) = valid_elapsed {
+            // Plain 1-token decode step: skip step 0 right after speculation (while capture settles
+            // and the CUDA/ROCm decode graph captures) so one-off capture spikes never poison the
+            // steady-state plain baseline ms/token.
+            if !st.plain_warmup_seen {
+                st.plain_warmup_seen = true;
+            } else if let Some(ms) = valid_elapsed {
                 if st.plain_samples == 0 {
                     st.ewma_plain_ms_per_tok = ms;
                 } else {
@@ -568,10 +574,12 @@ mod tests {
         assert!(guard.check_or_tick_cooldown(1));
         guard.mark_proposed(1);
         guard.observe_with_elapsed(1, (4, 4), Some(120.0));
-        // Schedules 2-step plain baseline calibration window.
+        // Schedules 3-step plain baseline calibration window (1 warmup/graph-capture + 2 steady).
         assert!(!guard.check_or_tick_cooldown(1));
         assert_eq!(guard.stand_down_reason(1), "plain_baseline_calibration");
-        // Plain step 1 & 2 measure 23.5 ms/tok (< 40 ms/tok!).
+        // Plain step 0 (graph-capture spike 250ms) is ignored; steps 1 & 2 measure 23.5 ms/tok.
+        guard.observe_with_elapsed(1, (4, 4), Some(250.0));
+        assert!(!guard.check_or_tick_cooldown(1));
         guard.observe_with_elapsed(1, (4, 4), Some(23.5));
         assert!(!guard.check_or_tick_cooldown(1));
         guard.observe_with_elapsed(1, (4, 4), Some(23.5));
@@ -585,7 +593,7 @@ mod tests {
         guard.observe_with_elapsed(1, (8, 8), Some(120.0));
         assert!(
             guard.in_cooldown(1),
-            "positive acceptance that is net slower than plain decode must enter cooldown"
+            "positive acceptance that is net slower than steady-state plain decode must enter cooldown even after a 250ms graph-capture spike"
         );
         assert_eq!(guard.stand_down_reason(1), "slower_than_plain_probe");
         assert!(guard.global_in_cooldown());

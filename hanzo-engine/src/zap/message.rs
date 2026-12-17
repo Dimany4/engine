@@ -476,6 +476,7 @@ mod tests {
                 draft_tokens: 0,
                 draft_accepted: 0,
                 loop_telemetry: None,
+                execution: None,
             },
             agentic_tool_calls: None,
             files: None,

@@ -193,22 +193,18 @@ impl Engine {
             let p = get_mut_arcmutex!(self.pipeline);
             (p.recurrence(), p.recurrence_trained_passes())
         };
-        let (passes, auto_passes) = match resolve_passes(
-            limits,
-            trained_passes,
-            request.passes,
-            req_reasoning_effort,
-        ) {
-            Ok(pair) => pair,
-            Err(refusal) => {
-                request
-                    .response
-                    .send(Response::ValidationError(refusal.into()))
-                    .await
-                    .unwrap_or_else(|_| warn!("Receiver disconnected"));
-                return;
-            }
-        };
+        let (passes, auto_passes) =
+            match resolve_passes(limits, trained_passes, request.passes, req_reasoning_effort) {
+                Ok(pair) => pair,
+                Err(refusal) => {
+                    request
+                        .response
+                        .send(Response::ValidationError(refusal.into()))
+                        .await
+                        .unwrap_or_else(|_| warn!("Receiver disconnected"));
+                    return;
+                }
+            };
         if auto_passes {
             crate::recurrence::LAP_METRICS.record_auto_request();
         }
@@ -782,7 +778,13 @@ impl Engine {
             };
             seq.set_memory_scope(memory_scope);
 
-            let (pinned_memory_snapshot, active_adapter_sku, has_switch_adapter, delta_salt_tag) = {
+            let (
+                pinned_memory_snapshot,
+                active_adapter_sku,
+                has_switch_adapter,
+                delta_salt_tag,
+                exec_backend,
+            ) = {
                 let pipeline = get_mut_arcmutex!(self.pipeline);
                 let snap = pipeline.memory_overlay_snapshot().ok().flatten();
                 let req_id = request.model_id.as_deref();
@@ -794,7 +796,8 @@ impl Engine {
                     None
                 };
                 let delta_tag = pipeline.compressed_delta_cache_tag(sku.as_deref());
-                (snap, sku, has_sw, delta_tag)
+                let backend = crate::recurrence::device_backend_name(&pipeline.device());
+                (snap, sku, has_sw, delta_tag, backend)
             };
             let memory_salt_tag = pinned_memory_snapshot
                 .as_ref()
@@ -802,6 +805,7 @@ impl Engine {
             seq.set_memory_snapshot(pinned_memory_snapshot);
             seq.set_passes(passes);
             seq.set_auto_passes(auto_passes);
+            seq.set_execution_admission(exec_backend, passes, auto_passes);
             seq.set_adapter_sku(active_adapter_sku.clone());
             // A prefix block holds the KV of the passes, SwitchLinear adapter, and
             // CompressedDeltaBundle that wrote it, so only equal pass counts, equal adapter SKUs,
@@ -1151,9 +1155,17 @@ fn resolve_passes(
             trained_passes,
             allow_effort_loops,
         ),
-        None => crate::recurrence::Limits { default: 1, max: 1 }
-            .resolve_request_with_policy(request, reasoning_effort, None, allow_effort_loops)
-            .map_err(|e| format!("{e}; this model has no loop")),
+        None => {
+            if matches!(request, Some(crate::recurrence::Passes::Auto)) {
+                return Err(
+                    "passes=\"auto\" requires compatible loop weights; this model has no loop"
+                        .to_string(),
+                );
+            }
+            crate::recurrence::Limits { default: 1, max: 1 }
+                .resolve_request_with_policy(request, reasoning_effort, None, allow_effort_loops)
+                .map_err(|e| format!("{e}; this model has no loop"))
+        }
     }
 }
 
@@ -1224,5 +1236,38 @@ mod tests {
             check_fit(5000, 4096, Some(1)),
             Err("the prompt does not fit: it is 5000 tokens and the context is 4096, 904 tokens over. Shorten the prompt, or raise the context.".to_string())
         );
+    }
+
+    #[test]
+    fn resolve_passes_keeps_l1_default_and_refuses_auto_on_unlooped_model() {
+        use super::resolve_passes;
+        use crate::recurrence::{Limits, Passes};
+
+        // Unlooped model: default is L=1, explicit L=1 succeeds, Auto and L=2 fail closed.
+        assert_eq!(resolve_passes(None, None, None, None), Ok((1, false)));
+        assert_eq!(
+            resolve_passes(None, None, Some(Passes::Count(1)), None),
+            Ok((1, false))
+        );
+        let auto_err = resolve_passes(None, None, Some(Passes::Auto), None)
+            .expect_err("passes=auto on unlooped model must fail closed");
+        assert!(auto_err.contains("this model has no loop"));
+        assert!(resolve_passes(None, None, Some(Passes::Count(2)), None).is_err());
+
+        // Looped model with default=1, max=3, trained=3: default stays L=1, Auto resolves to 3.
+        let lim = Limits { default: 1, max: 3 };
+        assert_eq!(
+            resolve_passes(Some(lim), Some(3), None, None),
+            Ok((1, false))
+        );
+        assert_eq!(
+            resolve_passes(Some(lim), Some(3), Some(Passes::Auto), None),
+            Ok((3, true))
+        );
+        assert_eq!(
+            resolve_passes(Some(lim), Some(3), Some(Passes::Count(2)), None),
+            Ok((2, false))
+        );
+        assert!(resolve_passes(Some(lim), Some(3), Some(Passes::Count(4)), None).is_err());
     }
 }

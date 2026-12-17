@@ -1296,6 +1296,11 @@ impl ModelWeights {
         self.looped.as_ref().map(|l| l.mixer.trained_passes())
     }
 
+    /// Number of decoder layers inside the looped core span (`core_end - core_start`).
+    pub(crate) fn recurrence_span_layers(&self) -> Option<usize> {
+        self.looped.as_ref().map(|l| l.mixer.span_layers())
+    }
+
     /// Expanded paged-attention metadata when a loop sidecar is attached (or safetensors load).
     pub(crate) fn paged_meta(
         &self,
@@ -2590,6 +2595,9 @@ impl crate::pipeline::NormalModel for ModelWeights {
     }
     fn recurrence_trained_passes(&self) -> Option<usize> {
         self.looped.as_ref().map(|l| l.mixer.trained_passes())
+    }
+    fn recurrence_span_layers(&self) -> Option<usize> {
+        self.looped.as_ref().map(|l| l.mixer.span_layers())
     }
     fn forward(
         &self,

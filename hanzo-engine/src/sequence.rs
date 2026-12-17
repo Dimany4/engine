@@ -963,10 +963,52 @@ impl Sequence {
 
     pub fn record_loop_step(&self, step: &crate::recurrence::StepLapTrace, selected: usize) {
         let mut group = self.get_mut_group();
-        let entry = group
-            .loop_telemetry
-            .get_or_insert_with(crate::recurrence::LoopTelemetry::default);
-        entry.merge_step(step, self.passes, selected, self.auto_passes);
+        let backend = group.execution_trace.backend.clone();
+        let (passes_selected, passes_executed, exit_reason) = {
+            let entry = group
+                .loop_telemetry
+                .get_or_insert_with(crate::recurrence::LoopTelemetry::default);
+            if entry.backend.is_none() {
+                entry.backend = backend;
+            }
+            entry.merge_step(step, self.passes, selected, self.auto_passes);
+            (
+                entry.passes_selected,
+                entry.passes_executed,
+                entry.exit_reason.clone(),
+            )
+        };
+        group.execution_trace.passes_selected = passes_selected;
+        group.execution_trace.passes_executed = passes_executed;
+        group.execution_trace.exit_reason = exit_reason;
+    }
+
+    /// Record request-admission backend and pass-policy telemetry so every served request
+    /// (including default `L=1` single-pass models) reports chosen backend, passes, and exit reason.
+    pub fn set_execution_admission(
+        &self,
+        backend: &str,
+        passes_requested: usize,
+        auto_passes: bool,
+    ) {
+        let mut group = get_mut_group!(self);
+        let trace = &mut group.execution_trace;
+        trace.backend = Some(backend.to_string());
+        trace.passes_requested = passes_requested;
+        trace.passes_selected = passes_requested;
+        trace.passes_executed = passes_requested;
+        if trace.exit_reason.is_none() {
+            trace.exit_reason = Some(
+                if auto_passes {
+                    "auto_pending"
+                } else if passes_requested <= 1 {
+                    "single_pass_default"
+                } else {
+                    "fixed_depth"
+                }
+                .to_string(),
+            );
+        }
     }
 
     pub fn set_adapter_sku(&mut self, sku: Option<String>) {
@@ -1851,6 +1893,11 @@ pub struct ForwardStepTelemetry {
 /// sparse attention engagement, and CUDA graph capture/replay counts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestExecutionTrace {
+    pub backend: Option<String>,
+    pub passes_requested: usize,
+    pub passes_selected: usize,
+    pub passes_executed: usize,
+    pub exit_reason: Option<String>,
     pub lsa_active: bool,
     pub speculative_rounds: usize,
     pub speculative_committed_tokens: usize,
@@ -1994,6 +2041,45 @@ impl SequenceGroup {
             draft_tokens: self.total_draft_toks,
             draft_accepted: self.total_draft_accepted,
             loop_telemetry: self.loop_telemetry.clone(),
+            execution: self.execution_trace.backend.as_ref().map(|backend| {
+                let lt = self.loop_telemetry.as_ref();
+                let passes_requested = lt
+                    .map(|l| l.passes_requested)
+                    .unwrap_or(self.execution_trace.passes_requested.max(1));
+                let passes_selected = lt
+                    .map(|l| l.passes_selected)
+                    .unwrap_or(self.execution_trace.passes_selected.max(1));
+                let passes_executed = lt
+                    .map(|l| l.passes_executed)
+                    .unwrap_or(self.execution_trace.passes_executed.max(1));
+                let exit_reason = lt
+                    .and_then(|l| l.exit_reason.clone())
+                    .or_else(|| self.execution_trace.exit_reason.clone())
+                    .unwrap_or_else(|| "single_pass_default".to_string());
+                let is_spec =
+                    self.execution_trace.speculative_rounds > 0 || self.total_draft_toks > 0;
+                crate::response::ExecutionUsageSummary {
+                    backend: backend.clone(),
+                    attention_mode: if self.execution_trace.lsa_active {
+                        "lsa_sparse".to_string()
+                    } else {
+                        "dense".to_string()
+                    },
+                    generation_mode: if is_spec {
+                        "speculative".to_string()
+                    } else {
+                        "autoregressive".to_string()
+                    },
+                    passes_requested,
+                    passes_selected,
+                    passes_executed,
+                    exit_reason,
+                    lsa_active: self.execution_trace.lsa_active,
+                    speculative_rounds: self.execution_trace.speculative_rounds,
+                    speculative_committed_tokens: self.execution_trace.speculative_committed_tokens,
+                    speculative_stand_down_reason: self.execution_trace.stand_down_reason.clone(),
+                }
+            }),
         }
     }
 

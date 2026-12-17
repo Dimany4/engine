@@ -712,6 +712,17 @@ pub struct ChatCompletionRequest {
     #[schema(example = json!(Option::None::<String>))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_salt: Option<String>,
+    /// Optional per-request conservative selective adaptive recurrence policy (`L=1` default,
+    /// `L=1 -> L=2` only on measurable operational triggers within explicit compute/latency
+    /// budget, `L=3` experimental only).
+    #[schema(value_type = Option<Object>)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_recurrence: Option<crate::adaptive_inference::AdaptiveRecurrenceRequest>,
+    /// Optional explicit execution mode (`standard`, `speculative`, `masked_diffusion`,
+    /// `sparse_attention`). Fails closed if unsupported by the loaded model.
+    #[schema(value_type = Option<Object>)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_mode: Option<crate::adaptive_inference::RequestedExecutionMode>,
 }
 
 /// Function for ChatCompletionRequest.messages Schema generation to handle `Either`

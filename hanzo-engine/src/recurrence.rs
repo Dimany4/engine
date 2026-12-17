@@ -80,9 +80,29 @@ pub struct LapStat {
     pub duration_ms: f32,
 }
 
+/// Canonical lowercase backend identifier for a `hanzo_ml::Device`.
+pub fn device_backend_name(dev: &Device) -> &'static str {
+    if dev.is_cuda() {
+        "cuda"
+    } else if dev.is_metal() {
+        "metal"
+    } else if dev.is_rocm() {
+        "rocm"
+    } else if dev.is_vulkan() {
+        "vulkan"
+    } else if dev.is_cpu() {
+        "cpu"
+    } else {
+        "unknown"
+    }
+}
+
 /// Request-scoped per-lap loop telemetry attached to `Usage` and surfaced in `timings.loop`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct LoopTelemetry {
+    /// Execution backend that served the request (`"cuda"`, `"metal"`, `"rocm"`, `"vulkan"`, `"cpu"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
     /// The most passes the request may run: the fixed count, or the Auto ceiling.
     pub passes_requested: usize,
     /// Whether the request asked for `passes="auto"` (the requested mode).
@@ -94,6 +114,9 @@ pub struct LoopTelemetry {
     pub passes_executed: usize,
     /// Whether `passes="auto"` halted before reaching `passes_requested`.
     pub halted_early: bool,
+    /// Explicit reason the recurrent loop exited or settled at `passes_selected`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_reason: Option<String>,
     /// Convergence threshold used when `auto == true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub halt_threshold: Option<f32>,
@@ -108,6 +131,9 @@ pub struct LoopTelemetry {
     pub steps: usize,
     /// Aggregated per-lap metrics (pass 0..passes_executed).
     pub laps: Vec<LapStat>,
+    /// Conservative selective `L=1 -> L=2` adaptive escalation record when invoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selective_escalation: Option<crate::models::zen7_loop::EscalationTelemetryRecord>,
 }
 
 impl LoopTelemetry {
@@ -133,6 +159,18 @@ impl LoopTelemetry {
             self.halt_delta_rms = step.laps.last().and_then(|l| l.delta_rms);
         }
         self.halted_early |= step.halted_early;
+        self.exit_reason = Some(
+            if auto && self.halted_early {
+                "auto_converged_delta_rms"
+            } else if auto {
+                "auto_cap_reached"
+            } else if self.passes_requested <= 1 {
+                "single_pass_default"
+            } else {
+                "fixed_depth"
+            }
+            .to_string(),
+        );
         let prev_steps = self.steps as f32;
         self.steps += 1;
         let new_steps = self.steps as f32;

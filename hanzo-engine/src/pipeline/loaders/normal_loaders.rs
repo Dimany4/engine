@@ -97,6 +97,10 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn recurrence_trained_passes(&self) -> Option<usize> {
         None
     }
+    /// Number of decoder layers inside the looped core span (`core_end - core_start`).
+    fn recurrence_span_layers(&self) -> Option<usize> {
+        None
+    }
     /// Registers a per-expert SwitchLinear MoE LoRA adapter on this model.
     fn register_switch_linear_adapter(
         &mut self,

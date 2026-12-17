@@ -206,6 +206,9 @@ pub fn timings(u: &Usage) -> Value {
     if let Some(ref lt) = u.loop_telemetry {
         out["loop"] = json!(lt);
     }
+    if let Some(ref exec) = u.execution {
+        out["execution"] = json!(exec);
+    }
     out
 }
 
@@ -387,6 +390,7 @@ mod tests {
                         duration_ms: 11.8,
                     },
                 ],
+                ..Default::default()
             }),
             ..usage_of(10, 0, 5)
         };
