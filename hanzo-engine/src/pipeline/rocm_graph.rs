@@ -153,6 +153,7 @@ pub(crate) struct RocmDecodeGraphKey {
     input_shape: Vec<usize>,
     input_dtype: DType,
     max_context_len: Option<usize>,
+    full_max_context_len: Option<usize>,
     recurrent_slot: Option<usize>,
     recurrent_pool_gen: u64,
     overlay_rev: u32,
@@ -229,6 +230,10 @@ impl RocmDecodeGraphKey {
             input_shape: input_ids.dims().to_vec(),
             input_dtype: input_ids.dtype(),
             max_context_len: bucket_context_len(metadata.block_tables.as_ref(), block_size),
+            full_max_context_len: bucket_context_len(
+                metadata.full_block_tables.as_ref(),
+                block_size,
+            ),
             recurrent_slot: None,
             recurrent_pool_gen: 0,
             overlay_rev: 0,

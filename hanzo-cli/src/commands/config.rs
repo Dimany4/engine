@@ -100,6 +100,8 @@ pub(crate) async fn start_serve_config(
         .with_paged_attn_block_size_optional(paged_attn_block_size)
         .with_mtp_config_optional(runtime.mtp_config())
         .with_prompt_lookup_optional(prompt_lookup_ngram, gamma)
+        .with_dflash_optional(runtime.dflash.clone(), runtime.dflash_block_size)
+        .with_lsa_optional(runtime.lsa_config())
         .with_paged_attn_cache_type(paged_cache_type);
 
     for config in model_configs {
@@ -264,6 +266,8 @@ async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {
         .with_paged_attn_block_size_optional(paged_attn_block_size)
         .with_mtp_config_optional(runtime.mtp_config())
         .with_prompt_lookup_optional(prompt_lookup_ngram, gamma)
+        .with_dflash_optional(runtime.dflash.clone(), runtime.dflash_block_size)
+        .with_lsa_optional(runtime.lsa_config())
         .with_paged_attn_cache_type(paged_cache_type);
 
     for config in model_configs {
@@ -439,5 +443,23 @@ mod tests {
         let err = prompt_lookup(&runtime_of("prompt_lookup_ngram = 3\ngamma = 9"))
             .expect_err("gamma = 9 must be refused");
         assert!(err.to_string().contains("gamma = 9 exceeds 7"), "{err}");
+    }
+
+    #[test]
+    fn dflash_and_lsa_options_parse_and_wire_from_config() {
+        let runtime = runtime_of(
+            "dflash = \"/data/models/zen7-dflash2\"\ndflash_block_size = 16\nlsa = true\nlsa_min_seq_len = 16384\nlsa_top_k = 4096\nlsa_top_p = 1024",
+        );
+        assert_eq!(runtime.dflash.as_deref(), Some("/data/models/zen7-dflash2"));
+        assert_eq!(runtime.dflash_block_size, 16);
+        let lsa = runtime.lsa_config().expect("lsa = true must produce LsaConfig");
+        assert_eq!(lsa.min_seq_len, 16384);
+        assert_eq!(lsa.top_k, 4096);
+        assert_eq!(lsa.top_p, 1024);
+
+        // Verify ServerBuilder accepts the exact wiring used by `from-config`.
+        let _builder = ServerBuilder::new()
+            .with_dflash_optional(runtime.dflash.clone(), runtime.dflash_block_size)
+            .with_lsa_optional(runtime.lsa_config());
     }
 }
