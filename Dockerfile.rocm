@@ -51,8 +51,10 @@ ENV RUSTFLAGS="" \
     CARGO_NET_RETRY=5 \
     CARGO_BUILD_JOBS=2 \
     RAYON_NUM_THREADS=4
-# Only the two binaries the runtime stage copies (hanzo-server, hanzo-bench).
-RUN cargo build --release -p hanzo-server -p hanzo-bench --features "${WITH_FEATURES}"
+# Only the binary the runtime stage copies (hanzo-server) — hanzo-bench has had
+# no `hanzo-bench` binary since b2832f1c5, so building/copying
+# `target/release/hanzo-bench` fails the image.
+RUN cargo build --release -p hanzo-server --features "${WITH_FEATURES}"
 
 
 # Stage 2: Minimal runtime environment
@@ -72,7 +74,6 @@ RUN <<HEREDOC
     rm -rf /var/lib/apt/lists/*
 HEREDOC
 
-COPY --chmod=755 --from=builder /hanzo/target/release/hanzo-bench /usr/local/bin/hanzo-bench
 COPY --chmod=755 --from=builder /hanzo/target/release/hanzo-server /usr/local/bin/hanzo-server
 # Copy chat templates for users running models which may not include them
 COPY --from=builder /hanzo/chat_templates /chat_templates
