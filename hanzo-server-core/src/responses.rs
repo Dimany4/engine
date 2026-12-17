@@ -1669,6 +1669,8 @@ async fn parse_openresponses_request(
         enable_thinking: None,
         truncate_sequence,
         passes: None,
+        adaptive_recurrence: None,
+        execution_mode: None,
         reasoning_effort: None,
         preserve_thinking: None,
         max_thinking_tokens: oairequest.max_thinking_tokens,

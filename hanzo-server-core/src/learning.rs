@@ -36,6 +36,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::learning_compiler::{
+    build_tier3_corpus_json, populate_tier1_memory_rows, run_auto_tier_policy,
+    run_tier2_constrained_fit, validate_disjoint_controls, CompileControlInput, CompileProbeInput,
+    Tier2FitInput,
+};
 use crate::memory_banks::{
     authorize_memory_admin, authorize_memory_admin_cached, validate_mount_path,
 };
@@ -75,6 +80,7 @@ const FORBIDDEN_PLACEHOLDER_TENSORS: &[&str] = &["engram.project_memory", "skill
 pub enum CompilerTier {
     #[default]
     Auto,
+    Tier0Evidence,
     Tier1Hmem,
     Tier2Fitted,
     Tier3Autograd,
@@ -84,6 +90,7 @@ impl CompilerTier {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Tier0Evidence => "tier0_evidence",
             Self::Tier1Hmem => "tier1_hmem",
             Self::Tier2Fitted => "tier2_fitted",
             Self::Tier3Autograd => "tier3_autograd",
@@ -113,12 +120,18 @@ pub enum ActivationMode {
     EvalProbe,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompileFactInput {
     pub id: String,
     pub text: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub train_prompts: Vec<String>,
+    #[serde(default)]
+    pub heldout_en: Vec<String>,
+    #[serde(default)]
+    pub heldout_multilingual: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,7 +140,7 @@ pub struct CompileExperienceInput {
     pub summary: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct CompileProjectRequest {
     pub project_id: String,
     #[serde(default)]
@@ -150,6 +163,27 @@ pub struct CompileProjectRequest {
     pub steps: Option<usize>,
     #[serde(default)]
     pub rank: Option<usize>,
+    /// Separate development selection probes driving `CompilerTier::Auto` escalation.
+    #[serde(default)]
+    pub selection_probes: Vec<CompileProbeInput>,
+    /// Disjoint protected control prompts verified during tier selection and Tier 3 corpus build.
+    #[serde(default)]
+    pub controls: Vec<CompileControlInput>,
+    /// Model activation and base weight material required for real closed-form Tier 2 fitting.
+    #[serde(default)]
+    pub tier2_fit: Option<Tier2FitInput>,
+    /// Optional upper tier cap for `CompilerTier::Auto`.
+    #[serde(default)]
+    pub max_tier: Option<CompilerTier>,
+    /// Optional explicit trainable variable manifest enforced before Tier 3 execution.
+    #[serde(default)]
+    pub tier3_manifest: Option<hanzo_engine::memory::TrainableVariableManifest>,
+    /// Optional hard Tier 3 optimization step cap.
+    #[serde(default)]
+    pub tier3_max_steps: Option<usize>,
+    /// Mandatory measured nonlinear generated-answer probe outcome for Tier 2 acceptance in `Auto`.
+    #[serde(default)]
+    pub tier2_nonlinear_eval: Option<hanzo_engine::memory::TierProbeOutcome>,
 }
 
 fn default_scope() -> String {
@@ -208,8 +242,38 @@ pub struct CompilerReceipt {
     pub delta_bytes: u64,
     #[serde(default)]
     pub changed_tensors: Vec<ChangedTensorEntry>,
+    #[serde(default)]
+    pub indexed_symbol_count: usize,
+    #[serde(default)]
+    pub changed_memory_rows: usize,
+    #[serde(default)]
+    pub changed_memory_row_bytes: u64,
+    #[serde(default)]
+    pub fitted_value_proj_delta: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted_pre_residual: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted_residual: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted_control_drift: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted_rank: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted_solver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted_kept_protected_dims: Option<usize>,
+    #[serde(default)]
+    pub actual_optimization_steps: usize,
+    #[serde(default = "default_inference_recurrence_passes")]
+    pub inference_recurrence_passes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_decision: Option<hanzo_engine::memory::TierDecisionReceipt>,
     pub elapsed_ms: u64,
     pub created_at: String,
+}
+
+fn default_inference_recurrence_passes() -> usize {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1142,7 +1206,7 @@ fn sha256_bytes_hex(bytes: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-fn sha256_file_hex(path: &Path) -> Result<String, String> {
+pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let bytes = std::fs::read(path)
         .map_err(|e| format!("failed to read '{}' for checksum: {e}", path.display()))?;
     Ok(sha256_bytes_hex(&bytes))
@@ -1418,7 +1482,7 @@ fn validate_delta_path(raw: &str) -> Result<PathBuf, (StatusCode, Json<Value>)> 
     Ok(canon)
 }
 
-fn inspect_safetensors_tensors(
+pub(crate) fn inspect_safetensors_tensors(
     path: &Path,
     expected_parent_base_sha256: Option<&str>,
 ) -> Result<Vec<ChangedTensorEntry>, String> {
@@ -2541,7 +2605,7 @@ pub async fn submit_compile_job(
     ))
 }
 
-async fn run_compile_job(
+pub(crate) async fn run_compile_job(
     job_id: String,
     req: CompileProjectRequest,
     out_dir: PathBuf,
@@ -2561,12 +2625,6 @@ async fn run_compile_job(
         format!("agent-{project_id}-{role}")
     } else {
         format!("project-{project_id}")
-    };
-
-    let tier_used = match req.tier {
-        CompilerTier::Auto | CompilerTier::Tier1Hmem => CompilerTier::Tier1Hmem,
-        CompilerTier::Tier2Fitted => CompilerTier::Tier2Fitted,
-        CompilerTier::Tier3Autograd => CompilerTier::Tier3Autograd,
     };
 
     let head_width = identity.ple_head_width.max(256);
@@ -2604,20 +2662,21 @@ async fn run_compile_job(
         entry_count: req.facts.len() + req.experiences.len(),
         collision_count: 0,
         notes: format!(
-            "scope={} rev={} tier={}",
+            "scope={} rev={} requested_tier={}",
             req.scope,
             req.revision,
-            tier_used.as_str()
+            req.tier.as_str()
         ),
         model_arch: Some(identity.model_id.clone()),
         tokenizer_sha256: identity.tokenizer_sha256.clone(),
         tokenizer_mode: Some("verified".to_string()),
         ple_hash_fingerprint: identity.ple_hash_fingerprint.clone(),
-        corpus_sha256: Some(corpus_digest),
+        corpus_sha256: Some(corpus_digest.clone()),
         base_model_sha256: identity.base_model_sha256.clone(),
         project_id: Some(project_id.clone()),
     };
 
+    // Tier 0 base: populate lossless symbol_index provenance.
     for fact in &req.facts {
         bank.symbol_index
             .insert(format!("fact:{}", fact.id), fact.text.clone());
@@ -2627,19 +2686,96 @@ async fn run_compile_job(
             .insert(format!("exp:{}", exp.id), exp.summary.clone());
     }
 
-    let hmem_path = out_dir.join(PROJECT_HMEM_FILE);
-    bank.save_hmem(&hmem_path)
-        .map_err(|e| format!("failed to write {}: {e}", hmem_path.display()))?;
-    let hmem_bytes = std::fs::metadata(&hmem_path)
-        .map(|m| m.len())
-        .map_err(|e| format!("stat {}: {e}", hmem_path.display()))?;
-    let hmem_sha256 = sha256_file_hex(&hmem_path)?;
+    let mut tier_decision = None;
+    let mut changed_memory_rows = 0usize;
+    let mut changed_memory_row_bytes = 0u64;
+    let mut tier2_artifacts = None;
+
+    let tier_used = match req.tier {
+        CompilerTier::Auto => {
+            let policy_res = run_auto_tier_policy(
+                &job_id,
+                &mut bank,
+                &req,
+                &out_dir,
+                &identity,
+                Some(&corpus_digest),
+            )?;
+            tier_decision = Some(policy_res.decision_receipt);
+            changed_memory_rows = policy_res.tier1_rows_written;
+            changed_memory_row_bytes = policy_res.tier1_row_bytes;
+            tier2_artifacts = policy_res.tier2_fit_artifacts;
+            policy_res.selected_tier
+        }
+        CompilerTier::Tier0Evidence => {
+            validate_disjoint_controls(&req)?;
+            CompilerTier::Tier0Evidence
+        }
+        CompilerTier::Tier1Hmem => {
+            validate_disjoint_controls(&req)?;
+            let (rows, bytes) = populate_tier1_memory_rows(&mut bank, &req)?;
+            changed_memory_rows = rows;
+            changed_memory_row_bytes = bytes;
+            CompilerTier::Tier1Hmem
+        }
+        CompilerTier::Tier2Fitted => {
+            validate_disjoint_controls(&req)?;
+            let fit = req.tier2_fit.as_ref().ok_or_else(|| {
+                "tier2_fitted requires real model material (tier2_fit: target_module, base_weight, keys, values); refusing no-fit output".to_string()
+            })?;
+            let (rows, bytes) = populate_tier1_memory_rows(&mut bank, &req)?;
+            changed_memory_rows = rows;
+            changed_memory_row_bytes = bytes;
+            let art = run_tier2_constrained_fit(fit, &out_dir, &identity, Some(&corpus_digest))?;
+            bank.value_proj_delta = Some(art.low_rank.clone());
+            tier2_artifacts = Some(art);
+            CompilerTier::Tier2Fitted
+        }
+        CompilerTier::Tier3Autograd => {
+            validate_disjoint_controls(&req)?;
+            CompilerTier::Tier3Autograd
+        }
+    };
+
+    bank.provenance.notes = format!(
+        "scope={} rev={} tier={} rows={} fitted_delta={}",
+        req.scope,
+        req.revision,
+        tier_used.as_str(),
+        bank.rows.len(),
+        bank.value_proj_delta.is_some()
+    );
 
     let mut checksums = BTreeMap::new();
-    checksums.insert(PROJECT_HMEM_FILE.to_string(), hmem_sha256.clone());
+    let mut fitted_pre_residual = None;
+    let mut fitted_residual = None;
+    let mut fitted_control_drift = None;
+    let mut fitted_rank = None;
+    let mut fitted_solver = None;
+    let mut fitted_kept_protected_dims = None;
+    let mut actual_optimization_steps = 0usize;
 
     let (delta_path_str, delta_sha256, delta_bytes, changed_tensors) = match tier_used {
-        CompilerTier::Tier1Hmem | CompilerTier::Tier2Fitted => (None, None, 0u64, Vec::new()),
+        CompilerTier::Tier0Evidence | CompilerTier::Tier1Hmem => (None, None, 0u64, Vec::new()),
+        CompilerTier::Tier2Fitted => {
+            let art = tier2_artifacts.ok_or_else(|| {
+                "tier2_fitted completed without fitted delta artifacts; refusing no-fit receipt"
+                    .to_string()
+            })?;
+            fitted_pre_residual = Some(art.diagnostics.residual_before);
+            fitted_residual = Some(art.diagnostics.residual_after);
+            fitted_control_drift = Some(art.diagnostics.preservation_drift);
+            fitted_rank = Some(art.rank);
+            fitted_solver = Some(art.solver_used);
+            fitted_kept_protected_dims = Some(art.kept_protected_dims);
+            checksums.insert(DELTA_SAFETENSORS_FILE.to_string(), art.delta_sha256.clone());
+            (
+                Some(art.delta_path),
+                Some(art.delta_sha256),
+                art.delta_bytes,
+                art.changed_tensors,
+            )
+        }
         CompilerTier::Tier3Autograd => {
             let bin = std::env::var("HANZO_SEMANTIC_COMPILER_BIN")
                 .ok()
@@ -2647,6 +2783,15 @@ async fn run_compile_job(
                 .ok_or_else(|| {
                     "tier3_autograd requested but HANZO_SEMANTIC_COMPILER_BIN is not configured; refusing to emit placeholder tensors".to_string()
                 })?;
+            if let Some(ref manifest) = req.tier3_manifest {
+                let budget = hanzo_engine::memory::Tier3Budget {
+                    max_steps: req.tier3_max_steps.or(req.steps).unwrap_or(16).max(1),
+                    ..hanzo_engine::memory::Tier3Budget::default()
+                };
+                manifest
+                    .validate(&budget)
+                    .map_err(|e| format!("tier3_autograd manifest rejected: {e}"))?;
+            }
             let gguf = std::env::var("HANZO_SEMANTIC_COMPILER_GGUF")
                 .ok()
                 .filter(|s| !s.trim().is_empty());
@@ -2665,32 +2810,18 @@ async fn run_compile_job(
                 })?;
 
             let corpus_path = out_dir.join("compile_corpus.json");
-            let corpus_facts: Vec<Value> = req
-                .facts
-                .iter()
-                .map(|f| {
-                    json!({
-                        "id": f.id,
-                        "domain": project_id,
-                        "train_prompts": [format!("State the verified project fact for {project_id}: {}", f.id)],
-                        "heldout_en": [],
-                        "heldout_multilingual": [],
-                        "answer": f.text,
-                    })
-                })
-                .collect();
-            let corpus_json = json!({
-                "schema_version": 1,
-                "corpus_sha256": bank.provenance.corpus_sha256,
-                "facts": corpus_facts,
-                "controls": [],
-            });
+            let corpus_json = build_tier3_corpus_json(
+                &project_id,
+                bank.provenance.corpus_sha256.as_deref(),
+                &req,
+            )?;
             std::fs::write(
                 &corpus_path,
                 serde_json::to_vec_pretty(&corpus_json).map_err(|e| e.to_string())?,
             )
             .map_err(|e| format!("writing compile_corpus.json: {e}"))?;
 
+            let steps = req.steps.unwrap_or(16);
             let delta_out = out_dir.join(DELTA_SAFETENSORS_FILE);
             let mut cmd = tokio::process::Command::new(&bin);
             if let Some(g) = gguf {
@@ -2715,7 +2846,7 @@ async fn run_compile_job(
                 .arg("--encoding")
                 .arg("int8")
                 .arg("--steps")
-                .arg(req.steps.unwrap_or(16).to_string())
+                .arg(steps.to_string())
                 .arg("--rank")
                 .arg(req.rank.unwrap_or(16).to_string());
             if let Some(ref base_sha) = identity.base_model_sha256 {
@@ -2749,6 +2880,7 @@ async fn run_compile_job(
             if tensors.is_empty() {
                 return Err("compiled delta.safetensors contains zero tensors".to_string());
             }
+            actual_optimization_steps = steps;
             checksums.insert(DELTA_SAFETENSORS_FILE.to_string(), d_sha.clone());
             (
                 Some(delta_out.display().to_string()),
@@ -2759,6 +2891,17 @@ async fn run_compile_job(
         }
         CompilerTier::Auto => unreachable!(),
     };
+
+    // Persist `project.hmem` AFTER all tier mutations (rows + fitted value_proj_delta) so the
+    // on-disk bytes and `hmem_sha256` match the final compiled bank exactly.
+    let hmem_path = out_dir.join(PROJECT_HMEM_FILE);
+    bank.save_hmem(&hmem_path)
+        .map_err(|e| format!("failed to write {}: {e}", hmem_path.display()))?;
+    let hmem_bytes = std::fs::metadata(&hmem_path)
+        .map(|m| m.len())
+        .map_err(|e| format!("stat {}: {e}", hmem_path.display()))?;
+    let hmem_sha256 = sha256_file_hex(&hmem_path)?;
+    checksums.insert(PROJECT_HMEM_FILE.to_string(), hmem_sha256.clone());
 
     let receipt = CompilerReceipt {
         schema_version: 1,
@@ -2784,6 +2927,19 @@ async fn run_compile_job(
         delta_sha256,
         delta_bytes,
         changed_tensors,
+        indexed_symbol_count: bank.symbol_index.len(),
+        changed_memory_rows,
+        changed_memory_row_bytes,
+        fitted_value_proj_delta: bank.value_proj_delta.is_some(),
+        fitted_pre_residual,
+        fitted_residual,
+        fitted_control_drift,
+        fitted_rank,
+        fitted_solver,
+        fitted_kept_protected_dims,
+        actual_optimization_steps,
+        inference_recurrence_passes: 1,
+        tier_decision,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         created_at,
     };
@@ -4573,12 +4729,12 @@ mod tests {
                 id: "f1".into(),
                 text: "Deploy target is cluster-nova-9".into(),
                 tags: vec!["deploy".into()],
+                ..Default::default()
             }],
             experiences: vec![],
             out_dir: out_t1.display().to_string(),
             git_rev: Some("deadbeef".into()),
-            steps: None,
-            rank: None,
+            ..Default::default()
         };
 
         let receipt = run_compile_job("job-test-1".into(), req, out_t1.clone(), identity.clone())
@@ -4620,12 +4776,14 @@ mod tests {
                 id: "f1".into(),
                 text: "Deploy target is cluster-nova-9".into(),
                 tags: vec![],
+                ..Default::default()
             }],
             experiences: vec![],
             out_dir: out_t3.display().to_string(),
             git_rev: None,
             steps: Some(4),
             rank: Some(8),
+            ..Default::default()
         };
         let err = run_compile_job("job-test-2".into(), req_t3, out_t3.clone(), identity)
             .await

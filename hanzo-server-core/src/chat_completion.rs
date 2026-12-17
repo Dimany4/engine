@@ -1271,6 +1271,24 @@ pub async fn chatcompletions(
 
     let model_id = dispatch.effective_model_id.clone();
 
+    // Fail-closed capability admission for explicit execution modes (`speculative`,
+    // `masked_diffusion`, `sparse_attention`), loop pass requests (`passes`), and selective
+    // `adaptive_recurrence` before dispatching any inference work.
+    let model_cfg = state.config(model_id.as_deref()).ok();
+    if let Some(ref cfg) = model_cfg {
+        if let Err(msg) = crate::adaptive_inference::validate_execution_capabilities(
+            model_id.as_deref().unwrap_or("default"),
+            cfg,
+            oairequest.passes,
+            oairequest.adaptive_recurrence.as_ref(),
+            oairequest.execution_mode,
+            is_streaming,
+        ) {
+            return ChatCompletionResponder::ValidationError(Box::new(JsonError::new(msg)))
+                .into_response();
+        }
+    }
+
     // If the caller's authorized (org, project) — or authorized isolated eval_probe — has grounded
     // `.hmem` facts mounted, attach bounded untrusted retrieval evidence strictly as a
     // `user` reference turn (never a system prompt), skipping dense-only bindings cleanly.
@@ -1284,6 +1302,76 @@ pub async fn chatcompletions(
     }
 
     let requested_salt = oairequest.cache_salt.take();
+    let adaptive_req = oairequest.adaptive_recurrence.take();
+    let response_format_snapshot = oairequest.response_format.clone();
+
+    // Conservative selective adaptive recurrence (#299/#313): always runs `L=1` baseline first,
+    // evaluates measurable operational triggers, escalates to `L=2` (or experimental `L=3`) only
+    // within `EscalationBudget`, and falls back cleanly to the exact `L=1` answer when the check
+    // does not improve or budget is exceeded.
+    if !is_streaming {
+        if let (Some(adapt), Some(cfg)) = (adaptive_req.as_ref(), model_cfg.as_ref()) {
+            let base_req = oairequest;
+            let request_id = format!(
+                "chatcmpl-adaptive-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let result = crate::adaptive_inference::execute_served_adaptive_recurrence(
+                &request_id,
+                cfg,
+                adapt,
+                response_format_snapshot.as_ref(),
+                |pass_override| {
+                    let mut pass_req = base_req.clone();
+                    pass_req.passes = Some(pass_override);
+                    let state_c = state.clone();
+                    let defaults_c = defaults.clone();
+                    let headers_c = headers.clone();
+                    let salt_c = requested_salt.clone();
+                    let dispatch_c = dispatch.clone();
+                    let model_id_c = model_id.clone();
+                    let tool_url_c = agentic_defaults.tool_dispatch_url.clone();
+                    async move {
+                        let (tx_pass, mut rx_pass) = create_response_channel(None);
+                        let (mut req, _) = parse_request(
+                            pass_req,
+                            state_c.clone(),
+                            &defaults_c,
+                            tx_pass,
+                            tool_url_c,
+                            None,
+                            None,
+                        )
+                        .await
+                        .map_err(|e| handle_request_error(state_c.clone(), e))?;
+                        crate::tenant::partition_for_headers(&mut req, &headers_c, salt_c);
+                        crate::learning::apply_project_dispatch_to_request(&mut req, &dispatch_c);
+                        send_request_with_model(&state_c, req, model_id_c.as_deref())
+                            .await
+                            .map_err(|e| handle_error(state_c.clone(), e.into()))?;
+                        match process_non_streaming_response(&mut rx_pass, state_c).await {
+                            ChatCompletionResponder::Json(resp) => Ok(resp),
+                            other => Err(other),
+                        }
+                    }
+                },
+            )
+            .await;
+
+            let mut resp = match result {
+                Ok(completed) => ChatCompletionResponder::Json(completed)
+                    .framed(&framing)
+                    .into_response(),
+                Err(responder) => responder.framed(&framing).into_response(),
+            };
+            crate::learning::attach_delta_attribution_headers(resp.headers_mut(), &dispatch);
+            return resp;
+        }
+    }
+
     // tool_dispatch_url is server-level only (not settable per-request via HTTP API) for security
     let (mut request, is_streaming) = match parse_request(
         oairequest,

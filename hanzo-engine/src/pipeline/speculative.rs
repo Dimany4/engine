@@ -589,9 +589,7 @@ impl Pipeline for SpeculativePipeline {
             #[allow(irrefutable_let_patterns)]
             let ForwardInputsResult::CausalGeneration { logits } = logits
             else {
-                hanzo_ml::bail!(
-                    "Speculative decoding requires `CausalGeneration` forward results"
-                );
+                hanzo_ml::bail!("Speculative decoding requires `CausalGeneration` forward results");
             };
 
             let sample = sample_sequence(
@@ -708,6 +706,11 @@ impl Pipeline for SpeculativePipeline {
         .await?;
 
         let accepted_tokens = samples.into_iter().map(|s| s.sample).collect::<Vec<_>>();
+        seq.record_drafts(gamma, accepted_tokens.len());
+        seq.begin_speculative_round();
+        for _ in 0..accepted_tokens.len() {
+            seq.record_speculative_committed_token();
+        }
 
         // ======================= Narrow caches to account for rejections ============================
         let n_not_accepted = gamma - accepted_tokens.len();
@@ -795,9 +798,7 @@ impl Pipeline for SpeculativePipeline {
                     }
                 }
                 EitherCache::Normal(_) | EitherCache::Hybrid(_) => {
-                    hanzo_ml::bail!(
-                        "Speculative decoding X-LoRA path requires full cache backend."
-                    )
+                    hanzo_ml::bail!("Speculative decoding X-LoRA path requires full cache backend.")
                 }
             }
         }
@@ -878,9 +879,7 @@ impl Pipeline for SpeculativePipeline {
                     }
                 }
                 EitherCache::Normal(_) | EitherCache::Hybrid(_) => {
-                    hanzo_ml::bail!(
-                        "Speculative decoding X-LoRA path requires full cache backend."
-                    )
+                    hanzo_ml::bail!("Speculative decoding X-LoRA path requires full cache backend.")
                 }
             }
         }

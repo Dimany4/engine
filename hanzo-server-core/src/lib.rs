@@ -227,6 +227,7 @@
 //! }
 //! ```
 
+pub mod adaptive_inference;
 pub mod animate;
 pub mod anthropic;
 pub mod approvals;
@@ -247,6 +248,8 @@ mod handlers;
 pub mod iam;
 pub mod image_generation;
 pub mod learning;
+pub mod learning_compiler;
+mod learning_tier2_fit;
 pub mod memory_banks;
 pub mod model_registry;
 pub mod music_generation;

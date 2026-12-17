@@ -3221,6 +3221,13 @@ impl Pipeline for GGUFPipeline {
         }
     }
 
+    fn recurrence_span_layers(&self) -> Option<usize> {
+        match self.model {
+            Model::Zen6(ref model) => model.recurrence_span_layers(),
+            _ => None,
+        }
+    }
+
     fn note_forward_sequences(&self, seq_ids: &[usize]) {
         let paused = !seq_ids.is_empty()
             && self.draft_proposer.as_ref().is_some_and(|p| {

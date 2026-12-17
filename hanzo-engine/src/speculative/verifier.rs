@@ -265,3 +265,61 @@ fn normalize_probs(probs: &mut [f32]) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use hanzo_ml::Device;
+
+    use super::*;
+
+    #[test]
+    fn lossless_speculative_rejection_and_residual_recover_target_distribution() {
+        let p = [0.50f32, 0.25, 0.15, 0.08, 0.02];
+        let q = [0.20f32, 0.45, 0.05, 0.25, 0.05];
+
+        let accept_mass: f32 = p
+            .iter()
+            .zip(q.iter())
+            .map(|(&pi, &qi)| qi * (pi / qi).min(1.0))
+            .sum();
+        let reject_mass = 1.0 - accept_mass;
+
+        let mut residual: Vec<f32> = p
+            .iter()
+            .zip(q.iter())
+            .map(|(&pi, &qi)| (pi - qi).max(0.0))
+            .collect();
+        normalize_probs(&mut residual).expect("non-empty residual must normalize");
+
+        for i in 0..p.len() {
+            let emitted_i = q[i] * (p[i] / q[i]).min(1.0) + reject_mass * residual[i];
+            assert!(
+                (emitted_i - p[i]).abs() < 1e-6,
+                "token {i}: emitted={emitted_i} != target={}",
+                p[i]
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_probs_rejects_degenerate_and_sanitizes_non_finite() {
+        let mut zeros = vec![0.0f32, -1.0, f32::NAN];
+        assert!(normalize_probs(&mut zeros).is_err());
+
+        let mut mixed = vec![0.25f32, f32::NAN, -0.5, 0.75];
+        normalize_probs(&mut mixed).expect("positive entries normalize");
+        assert!((mixed[0] - 0.25).abs() < 1e-6);
+        assert_eq!(mixed[1], 0.0);
+        assert_eq!(mixed[2], 0.0);
+        assert!((mixed[3] - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn logit_row_and_flat_logits_validate_bounds() {
+        let t = Tensor::zeros((1, 3, 4), DType::F32, &Device::Cpu).unwrap();
+        let r = logit_row(&t, 2).unwrap();
+        let flat = flat_logits(r).unwrap();
+        assert_eq!(flat.dims(), &[4]);
+        assert!(logit_row(&t, 3).is_err());
+    }
+}

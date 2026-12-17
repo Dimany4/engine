@@ -1803,6 +1803,10 @@ impl Pipeline for NormalPipeline {
         self.model.recurrence_trained_passes()
     }
 
+    fn recurrence_span_layers(&self) -> Option<usize> {
+        self.model.recurrence_span_layers()
+    }
+
     fn memory_overlay_snapshot(
         &self,
     ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {

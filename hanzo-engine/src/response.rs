@@ -164,6 +164,23 @@ pub struct CompletionChunkChoice {
 
 generate_repr!(CompletionChunkChoice);
 
+/// Served request execution trace summary surfaced inside `Usage` and `timings.execution`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct ExecutionUsageSummary {
+    pub backend: String,
+    pub attention_mode: String,
+    pub generation_mode: String,
+    pub passes_requested: usize,
+    pub passes_selected: usize,
+    pub passes_executed: usize,
+    pub exit_reason: String,
+    pub lsa_active: bool,
+    pub speculative_rounds: usize,
+    pub speculative_committed_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_stand_down_reason: Option<String>,
+}
+
 #[cfg_attr(feature = "pyo3_macros", pyclass)]
 #[cfg_attr(feature = "pyo3_macros", pyo3(get_all))]
 #[derive(Debug, Clone, Default, Serialize)]
@@ -190,6 +207,9 @@ pub struct Usage {
     /// Per-lap recurrent loop telemetry when a looped model served this request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loop_telemetry: Option<crate::recurrence::LoopTelemetry>,
+    /// Request-level backend, attention, generation, pass, and exit-reason trace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionUsageSummary>,
 }
 
 generate_repr!(Usage);
