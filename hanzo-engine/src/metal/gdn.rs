@@ -297,6 +297,18 @@ pub fn gated_delta_rule_recurrence_metal(
 // Public API: chunked_gated_delta_rule_recurrence (prefill optimization)
 // ============================================================================
 
+/// Whether Metal Chunked WY GDN prefill (`chunk=16`, `K=128`, `V=128`) is enabled
+/// (default: `true`; set `HANZO_GDN_METAL_WY=0` to revert to row-parallel recurrence).
+#[cfg(feature = "metal")]
+pub fn metal_wy_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("HANZO_GDN_METAL_WY")
+            .map(|val| val != "0" && val != "false")
+            .unwrap_or(true)
+    })
+}
+
 /// Chunked gated delta rule recurrence on Metal (prefill optimization).
 ///
 /// For `k_dim == 128 && v_dim == 128` (Zen 7 / Qwen 3.5), dispatches the 2-stage
@@ -329,11 +341,10 @@ pub fn chunked_gated_delta_rule_recurrence_metal(
         hanzo_ml::bail!("chunked_gated_delta_rule_recurrence_metal: expected Metal device");
     };
 
-    let use_wy = std::env::var("HANZO_GDN_METAL_WY")
-        .map(|val| val != "0")
-        .unwrap_or(true);
-    if use_wy && k_dim == 128 && v_dim == 128 && seq_len >= 16 {
-        return chunked_wy_gated_delta_rule_16_128_metal(dev, &q, &k, &v, &g, &beta, state);
+    if metal_wy_enabled() && k_dim == 128 && v_dim == 128 && seq_len >= 16 {
+        return chunked_wy_gated_delta_rule_16_128_metal(
+            dev, &q, &k, &v, &g, &beta, state, false, bh, 1, seq_len, 1.0f32,
+        );
     }
 
     // Four simdgroups per threadgroup, each covering four V rows (eight lanes per row).
@@ -396,9 +407,60 @@ pub fn chunked_gated_delta_rule_recurrence_metal(
     Ok(output)
 }
 
+/// Layout-native 2-stage chunked WY GDN prefill (`chunk=16`, `K=128`, `V=128`) on Metal.
+///
+/// Reads `q, k, v` directly in `[B, S, H, 128]` and `g, beta` in `[B, S, H]` (scaling `q` by
+/// `1/sqrt(128)` inside the kernel), eliminating 6 full-tensor transpose+contiguous copies and
+/// the `q * scale` launch per GDN layer. Mutates `state` `[B*H, 128, 128]` in place and returns
+/// output `[B, S, H, 128]` F32.
+#[cfg(feature = "metal")]
+pub fn chunked_gated_delta_rule_recurrence_native_metal(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    state: &mut Tensor,
+) -> Result<Tensor> {
+    let q = q.contiguous()?;
+    let k = k.contiguous()?;
+    let v = v.contiguous()?;
+    let g = g.contiguous()?;
+    let beta = beta.contiguous()?;
+
+    let (batch, seq_len, num_heads, k_dim) = q.dims4()?;
+    let v_dim = v.dim(3)?;
+    if k_dim != 128 || v_dim != 128 {
+        hanzo_ml::bail!(
+            "chunked_gated_delta_rule_recurrence_native_metal requires k_dim=v_dim=128, got ({k_dim}, {v_dim})"
+        );
+    }
+
+    let Device::Metal(dev) = q.device() else {
+        hanzo_ml::bail!("chunked_gated_delta_rule_recurrence_native_metal: expected Metal device");
+    };
+
+    let qscale = 1.0f32 / (k_dim as f32).sqrt();
+    chunked_wy_gated_delta_rule_16_128_metal(
+        dev,
+        &q,
+        &k,
+        &v,
+        &g,
+        &beta,
+        state,
+        true,
+        batch * num_heads,
+        num_heads,
+        seq_len,
+        qscale,
+    )
+}
+
 /// 2-stage chunked WY GDN prefill (`chunk=16`, `K=128`, `V=128`) using native F32
 /// `simdgroup_float8x8` MMA on Apple Silicon.
 #[cfg(feature = "metal")]
+#[allow(clippy::too_many_arguments)]
 fn chunked_wy_gated_delta_rule_16_128_metal(
     dev: &hanzo_ml::MetalDevice,
     q: &Tensor,
@@ -407,18 +469,37 @@ fn chunked_wy_gated_delta_rule_16_128_metal(
     g: &Tensor,
     beta: &Tensor,
     state: &mut Tensor,
+    native: bool,
+    bh: usize,
+    num_heads: usize,
+    seq_len: usize,
+    qscale: f32,
 ) -> Result<Tensor> {
     const CHUNK: usize = 16;
     const REC_FLOATS: usize = 548; // 256 (Tb) + 256 (D) + 36 (gates)
 
-    let (bh, seq_len, _k_dim) = q.dims3()?;
     let num_chunks = seq_len.div_ceil(CHUNK);
 
-    let prep_pipeline = load_pipeline(dev.device(), "gdn_wy_prepare_16_128")?;
-    let scan_pipeline = load_pipeline(dev.device(), "gdn_wy_scan_16_128")?;
+    let (prep_name, scan_name) = if native {
+        ("gdn_wy_prepare_16_128_native", "gdn_wy_scan_16_128_native")
+    } else {
+        ("gdn_wy_prepare_16_128", "gdn_wy_scan_16_128")
+    };
+    let prep_pipeline = load_pipeline(dev.device(), prep_name)?;
+    let scan_pipeline = load_pipeline(dev.device(), scan_name)?;
 
     let scratch = alloc_metal_uninit(dev, (bh, num_chunks, REC_FLOATS), DType::F32, "gdn_wy_rec")?;
-    let output = alloc_metal_uninit(dev, (bh, seq_len, 128), DType::F32, "gdn_wy_out")?;
+    let output = if native {
+        let batch = bh / num_heads;
+        alloc_metal_uninit(
+            dev,
+            (batch, seq_len, num_heads, 128),
+            DType::F32,
+            "gdn_wy_out",
+        )?
+    } else {
+        alloc_metal_uninit(dev, (bh, seq_len, 128), DType::F32, "gdn_wy_out")?
+    };
 
     let (q_buf, q_off) = metal_buffer_and_offset(q)?;
     let (k_buf, k_off) = metal_buffer_and_offset(k)?;
@@ -431,6 +512,7 @@ fn chunked_wy_gated_delta_rule_16_128_metal(
 
     let seq_len_i32 = seq_len as i32;
     let num_chunks_i32 = num_chunks as i32;
+    let num_heads_i32 = num_heads as i32;
 
     // Stage 1: prepare (Tb, D, gates) in parallel across all (chunk, bh).
     {
@@ -444,6 +526,8 @@ fn chunked_wy_gated_delta_rule_16_128_metal(
         encoder.set_output_buffer(4, Some(&scratch_buf), scratch_off);
         encoder.set_bytes(5, &seq_len_i32);
         encoder.set_bytes(6, &num_chunks_i32);
+        encoder.set_bytes(7, &num_heads_i32);
+        encoder.set_bytes(8, &qscale);
         encoder.dispatch_thread_groups(
             MTLSize {
                 width: num_chunks,
@@ -471,6 +555,8 @@ fn chunked_wy_gated_delta_rule_16_128_metal(
         encoder.set_output_buffer(5, Some(&out_buf), out_off);
         encoder.set_bytes(6, &seq_len_i32);
         encoder.set_bytes(7, &num_chunks_i32);
+        encoder.set_bytes(8, &num_heads_i32);
+        encoder.set_bytes(9, &qscale);
         encoder.dispatch_thread_groups(
             MTLSize {
                 width: 4,
@@ -1500,7 +1586,9 @@ pub fn mul_sigmoid_metal(y: &Tensor, gate: &Tensor) -> Result<Tensor> {
 
 #[cfg(all(test, feature = "metal"))]
 mod tests {
-    use super::chunked_gated_delta_rule_recurrence_metal;
+    use super::{
+        chunked_gated_delta_rule_recurrence_metal, chunked_gated_delta_rule_recurrence_native_metal,
+    };
     use hanzo_ml::{Device, Tensor};
     use std::time::Instant;
 
@@ -1612,6 +1700,49 @@ mod tests {
             println!("seq={s:4}  max|out err|={eo:.2e}  max|state err|={es:.2e}");
             assert!(eo < 1e-3, "seq {s}: output differs by {eo}");
             assert!(es < 1e-3, "seq {s}: state differs by {es}");
+
+            // Also verify layout-native [B, S, H, 128] (batch=2, heads=3, unscaled q).
+            let (batch, nh) = (2usize, 3usize);
+            let scale = 1.0f32 / (kd as f32).sqrt();
+            let mut qn = vec![0f32; bh * s * kd];
+            let mut kn = vec![0f32; bh * s * kd];
+            let mut vn = vec![0f32; bh * s * vd];
+            let mut gn = vec![0f32; bh * s];
+            let mut bn = vec![0f32; bh * s];
+            let mut want_nat = vec![0f32; bh * s * vd];
+            for b_i in 0..batch {
+                for h_i in 0..nh {
+                    let bh_i = b_i * nh + h_i;
+                    for t_i in 0..s {
+                        let dst_gb = (b_i * s + t_i) * nh + h_i;
+                        let src_gb = bh_i * s + t_i;
+                        gn[dst_gb] = g[src_gb];
+                        bn[dst_gb] = beta[src_gb];
+                        for d_i in 0..kd {
+                            qn[dst_gb * kd + d_i] = q[src_gb * kd + d_i] / scale;
+                            kn[dst_gb * kd + d_i] = k[src_gb * kd + d_i];
+                            vn[dst_gb * vd + d_i] = v[src_gb * vd + d_i];
+                            want_nat[dst_gb * vd + d_i] = want_out[src_gb * vd + d_i];
+                        }
+                    }
+                }
+            }
+            let mut st_nat = t(&st, &[bh, kd, vd]);
+            let out_nat = chunked_gated_delta_rule_recurrence_native_metal(
+                &t(&qn, &[batch, s, nh, kd]),
+                &t(&kn, &[batch, s, nh, kd]),
+                &t(&vn, &[batch, s, nh, vd]),
+                &t(&gn, &[batch, s, nh]),
+                &t(&bn, &[batch, s, nh]),
+                &mut st_nat,
+            )
+            .unwrap();
+            let got_nat: Vec<f32> = out_nat.flatten_all().unwrap().to_vec1().unwrap();
+            let got_st_nat: Vec<f32> = st_nat.flatten_all().unwrap().to_vec1().unwrap();
+            let (eon, esn) = (err(&got_nat, &want_nat), err(&got_st_nat, &want_st));
+            println!("seq={s:4} (native)  max|out err|={eon:.2e}  max|state err|={esn:.2e}");
+            assert!(eon < 1e-3, "seq {s} native: output differs by {eon}");
+            assert!(esn < 1e-3, "seq {s} native: state differs by {esn}");
         }
     }
 

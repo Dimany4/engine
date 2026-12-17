@@ -1473,6 +1473,33 @@ inline void qouter(const thread uint8_t *w, U x, U scale, U bias,
   }
 }
 
+// Branchless FP16-exponent bit-OR 4-bit nibble pair decode:
+//   n in [0..15] -> (0x6400 | n) is exact IEEE binary16 (1024.0h + n);
+//   subtracting 1024.0h yields exact half(n) with 0 ULP error and zero int->float casts.
+template <typename U>
+inline void dequantize_q4_byte(uint8_t packed, U scale, U bias,
+                               threadgroup U *dst) {
+  const uint32_t pair =
+      uint32_t(packed & 0x0fu) | (uint32_t(packed >> 4) << 16);
+  const float2 q2 =
+      float2(as_type<half2>(pair | 0x64006400u) - half2(1024.0h));
+  const float s = static_cast<float>(scale);
+  const float b = static_cast<float>(bias);
+  dst[0] = static_cast<U>(metal::fma(q2.x, s, b));
+  dst[1] = static_cast<U>(metal::fma(q2.y, s, b));
+}
+
+template <>
+inline void dequantize_q4_byte<half>(uint8_t packed, half scale, half bias,
+                                     threadgroup half *dst) {
+  const uint32_t pair =
+      uint32_t(packed & 0x0fu) | (uint32_t(packed >> 4) << 16);
+  const half2 q2 = as_type<half2>(pair | 0x64006400u) - half2(1024.0h);
+  const half2 v2 = metal::fma(q2, half2(scale), half2(bias));
+  dst[0] = v2.x;
+  dst[1] = v2.y;
+}
+
 template <typename U, int N, int bits>
 inline void dequantize(const device uint8_t *w, U scale, U bias,
                        threadgroup U *w_local) {
@@ -1508,10 +1535,8 @@ inline void dequantize(const device uint8_t *w, U scale, U bias,
   }
 
   else if (bits == 4) {
-    U s[2] = {scale, scale / static_cast<U>(16.0f)};
     for (int i = 0; i < (N / 2); i++) {
-      w_local[2 * i] = s[0] * (w[i] & 0x0f) + bias;
-      w_local[2 * i + 1] = s[1] * (w[i] & 0xf0) + bias;
+      dequantize_q4_byte<U>(w[i], scale, bias, w_local + 2 * i);
     }
   }
 

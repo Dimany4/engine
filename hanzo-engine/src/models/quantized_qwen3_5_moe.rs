@@ -3549,19 +3549,39 @@ impl QGatedDeltaNet {
             #[cfg(feature = "rocm")]
             {
                 let f32s = |t: &Tensor| t.to_dtype(DType::F32)?.contiguous();
-                let y = hanzo_ml::rocm_backend::gdn_mixer_rocm(
+                let a_f32 = f32s(&a)?;
+                let b_f32 = f32s(&b)?;
+                let z_f32 = f32s(&z.reshape((batch_size, seq_len, self.value_dim))?)?;
+                let eps = self.norm.eps() as f32;
+                let sigmoid_gate = self.norm.gates_with_sigmoid();
+                let y = match crate::rocm::gdn::try_chunked_wy_gdn_mixer_prefill_rocm(
                     &mixed_qkv,
-                    &f32s(&a)?,
-                    &f32s(&b)?,
-                    &f32s(&z.reshape((batch_size, seq_len, self.value_dim))?)?,
+                    &a_f32,
+                    &b_f32,
+                    &z_f32,
                     &self.a,
                     &self.dt_bias,
                     &self.norm.weight,
                     &cache.recurrent_state,
                     self.num_k_heads,
-                    self.norm.eps() as f32,
-                    self.norm.gates_with_sigmoid(),
-                )?;
+                    eps,
+                    sigmoid_gate,
+                )? {
+                    Some(y) => y,
+                    None => hanzo_ml::rocm_backend::gdn_mixer_rocm(
+                        &mixed_qkv,
+                        &a_f32,
+                        &b_f32,
+                        &z_f32,
+                        &self.a,
+                        &self.dt_bias,
+                        &self.norm.weight,
+                        &cache.recurrent_state,
+                        self.num_k_heads,
+                        eps,
+                        sigmoid_gate,
+                    )?,
+                };
                 cache.seqlen_offset += seq_len;
                 y
             }
