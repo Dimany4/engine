@@ -6514,5 +6514,178 @@ mod tests {
         Ok(())
     }
 
+    /// Metal parity + crossover test for Zen7-35B-A3B AFQ-4bit MoE small-batch verify
+    /// (`S = 1, 4, 8, 16, 32, 64, 128`): compares zero-sort fused `afq_moe_*_decode`
+    /// (routed + shared) against sorted STEEL (`2x arg_sort + 2x index_select + gather_qmm_rhs_sorted`)
+    /// under both correlated (DFlash-2 verify) and uniform routing, and verifies live
+    /// `FusedMoe::forward_biased` dispatch at `S = 16` and `S = 32`.
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_afq_moe_small_batch_verify_crossover() -> Result<()> {
+        let Ok(dev) = Device::new_metal(0) else {
+            return Ok(());
+        };
+        let num_experts = 256usize;
+        let topk = 8usize;
+        let hidden = 2048usize;
+        let inter = 512usize;
+        let bits = 4usize;
+        let gs = 64usize;
+        let dt = DType::BF16;
 
+        let mk_bank = |experts: usize, rows: usize, cols: usize, seed: u32| -> Result<Arc<dyn QuantMethod>> {
+            let qw = (cols * bits) / 32;
+            let ng = cols / gs;
+            let shape_w = if experts == 1 {
+                vec![rows, qw]
+            } else {
+                vec![experts, rows, qw]
+            };
+            let shape_s = if experts == 1 {
+                vec![rows, ng]
+            } else {
+                vec![experts, rows, ng]
+            };
+            let n_w: usize = shape_w.iter().product();
+            let w_q = Tensor::from_vec(
+                (0..n_w)
+                    .map(|i| (i as u32).wrapping_mul(2654435761).wrapping_add(seed))
+                    .collect::<Vec<_>>(),
+                shape_w,
+                &dev,
+            )?;
+            let scales = Tensor::full(0.01f32, shape_s.clone(), &dev)?.to_dtype(dt)?;
+            let biases = Tensor::full(-0.075f32, shape_s, &dev)?.to_dtype(dt)?;
+            Ok(hanzo_quant::AfqLayer::from_parts(
+                w_q, scales, biases, None, bits, gs,
+            )?)
+        };
+
+        let gate = mk_bank(num_experts, inter, hidden, 1)?;
+        let up = mk_bank(num_experts, inter, hidden, 2)?;
+        let down = mk_bank(num_experts, hidden, inter, 3)?;
+        let sh_gate_proj = mk_bank(1, inter, hidden, 4)?;
+        let sh_up_proj = mk_bank(1, inter, hidden, 5)?;
+        let sh_down_proj = mk_bank(1, hidden, inter, 6)?;
+        let sh_gate_w = Tensor::full(0.01f32, (1, hidden), &dev)?.to_dtype(dt)?;
+        let sh_gate = Arc::new(hanzo_quant::UnquantLinear::new(
+            hanzo_quant::QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(sh_gate_w, None)),
+        )?) as Arc<dyn QuantMethod>;
+        let dummy_router = Arc::new(hanzo_quant::UnquantLinear::new(
+            hanzo_quant::QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(
+                Tensor::zeros((num_experts, hidden), dt, &dev)?,
+                None,
+            )),
+        )?) as Arc<dyn QuantMethod>;
+
+        let gi = gate.afq_inner().unwrap();
+        let ui = up.afq_inner().unwrap();
+        let di = down.afq_inner().unwrap();
+        let sgi = sh_gate_proj.afq_inner().unwrap();
+        let sui = sh_up_proj.afq_inner().unwrap();
+        let sdi = sh_down_proj.afq_inner().unwrap();
+
+        let moe = FusedMoe {
+            gate: Gemm::Quant(dummy_router),
+            banks: Banks::Quant([gate.clone(), up.clone(), down.clone()]),
+            shared_gate: Gemm::Quant(sh_gate.clone()),
+            shared_gate_proj: sh_gate_proj.clone(),
+            shared_up_proj: sh_up_proj.clone(),
+            shared_down_proj: sh_down_proj.clone(),
+            norm_topk_prob: true,
+            num_experts_per_tok: topk,
+            layer: 0,
+            router_dtype: dt,
+            gate_exps_had: None,
+            up_exps_had: None,
+            down_exps_had: None,
+            shexp_gate_had: None,
+            shexp_up_had: None,
+            shexp_down_had: None,
+        };
+
+        let run_zero_sort = |xs: &Tensor, ids: &Tensor, weights: &Tensor| -> Result<Tensor> {
+            let act = hanzo_quant::afq_moe_gate_up_silu_decode(
+                xs, gi.w_q, gi.scales, gi.biases, ui.w_q, ui.scales, ui.biases, Some(ids),
+                gi.group_size, gi.bits,
+            )?;
+            let sact = hanzo_quant::afq_moe_gate_up_silu_decode(
+                xs, sgi.w_q, sgi.scales, sgi.biases, sui.w_q, sui.scales, sui.biases, None,
+                sgi.group_size, sgi.bits,
+            )?;
+            let sgate = moe.shared_gate.forward(xs)?;
+            hanzo_quant::afq_moe_down_weighted_decode(
+                &act,
+                di.w_q,
+                di.scales,
+                di.biases,
+                ids,
+                weights,
+                Some((sdi.w_q, sdi.scales, sdi.biases, &sact, &sgate)),
+                di.group_size,
+                di.bits,
+            )
+        };
+
+        let run_sorted_steel = |xs: &Tensor, ids: &Tensor, weights: &Tensor, seq_len: usize| -> Result<Tensor> {
+            let shared = moe.shared_with_rot(xs, None, 1, seq_len, None)?;
+            moe.experts_with_rot(xs, None, ids, weights, Some(&shared), None)
+        };
+
+        for (mode, correlated) in [("dflash_correlated", true), ("uniform_random", false)] {
+            for &num_tokens in &[1usize, 4, 8, 16, 32, 64, 128] {
+                let x_vals: Vec<f32> = (0..num_tokens * hidden)
+                    .map(|i| (((i * 37 + 13) % 101) as f32 - 50.0) * 0.005)
+                    .collect();
+                let xs = Tensor::from_vec(x_vals, (num_tokens, hidden), &dev)?.to_dtype(dt)?;
+                let mut id_vals = Vec::with_capacity(num_tokens * topk);
+                let mut w_vals = Vec::with_capacity(num_tokens * topk);
+                for t in 0..num_tokens {
+                    for k in 0..topk {
+                        let e = if correlated {
+                            if k < 4 {
+                                (k * 17 + (t / 4) * 5) % num_experts
+                            } else {
+                                (t * 19 + k * 31 + 7) % num_experts
+                            }
+                        } else {
+                            (t * 29 + k * 37 + 11) % num_experts
+                        };
+                        id_vals.push(e as u32);
+                        w_vals.push(1.0 / topk as f32);
+                    }
+                }
+                let ids = Tensor::from_vec(id_vals, (num_tokens, topk), &dev)?;
+                let w = Tensor::from_vec(w_vals, (num_tokens, topk), &dev)?;
+
+                let y_zero = run_zero_sort(&xs, &ids, &w)?;
+                let y_steel = run_sorted_steel(&xs, &ids, &w, num_tokens)?;
+                let y0_f32 = y_zero.to_dtype(DType::F32)?;
+                let y1_f32 = y_steel.to_dtype(DType::F32)?;
+                let max_diff = (&y0_f32 - &y1_f32)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                let max_val = y1_f32.abs()?.max_all()?.to_scalar::<f32>()?.max(1e-6);
+                let rel_diff = max_diff / max_val;
+                assert!(
+                    rel_diff < 2e-2 && max_diff < 1e-2,
+                    "MoE parity failed mode={mode} S={num_tokens}: max_diff={max_diff} rel_diff={rel_diff} max_val={max_val}"
+                );
+
+                if correlated && matches!(num_tokens, 16 | 32) {
+                    let x3 = xs.unsqueeze(0)?;
+                    let y_live = moe.forward_biased(&x3, None)?;
+                    assert_eq!(y_live.dims3()?, (1, num_tokens, hidden));
+                    assert!(
+                        y_live
+                            .to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?
+                            .iter()
+                            .all(|v| v.is_finite()),
+                        "forward_biased S={num_tokens} produced non-finite output"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }
