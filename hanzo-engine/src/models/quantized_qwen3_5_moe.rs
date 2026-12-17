@@ -1788,14 +1788,18 @@ impl FusedMoe {
             Some(b) => self.route(&logits.to_dtype(DType::F32)?.broadcast_add(b)?)?,
         };
 
-        // Metal fused AFQ MoE decode fast path (M <= 8, no Hadamard, no active SwitchLinear LoRA):
+        // Metal fused zero-sort AFQ MoE fast path (no Hadamard, no active SwitchLinear LoRA):
         // 1) moe_qmv_fast_gate_up_silu (routed: reads xs once for gate+up+SiLU)
         // 2) moe_qmv_fast_gate_up_silu (shared: reads xs once for gate+up+SiLU)
         // 3) moe_qmv_fast_down_weighted (routed down + weighted reduce + shared down + gate in 1 launch!)
+        //
+        // Eliminates 2x `metal_arg_sort_u32_1d` + 2x `index_select().contiguous()` + separate
+        // shared-expert GEMMs during DFlash-2 speculative verify (S=16: 20.1ms vs 201.5ms / 40L =
+        // 10.0x faster on M4 Max) and short prompts / small concurrent batches (avg <= 4 tok/expert).
         #[cfg(feature = "metal")]
         if !has_adapter
             && xs.device().is_metal()
-            && xs.dim(0)? <= 8
+            && xs.dim(0)? <= 128
             && xs_rot.is_none()
             && self.down_exps_had.is_none()
             && self.shexp_down_had.is_none()
@@ -6505,4 +6509,6 @@ mod tests {
         );
         Ok(())
     }
+
+
 }
