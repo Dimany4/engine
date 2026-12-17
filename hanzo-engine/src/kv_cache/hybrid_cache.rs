@@ -57,6 +57,10 @@ pub struct RecurrentStatePool {
     /// Shapes and dtypes for growing and resetting
     config: RecurrentLayerConfig,
     device: Device,
+    /// Whether `conv_state` and `recurrent_state` have allocated backing GPU storage.
+    /// Higher recurrence passes (`passes > 1`) start unmaterialized (`0` device bytes)
+    /// and allocate on first actual forward/restore for that pass.
+    materialized: bool,
 }
 
 /// Initial pool capacity before dynamic growth.
@@ -81,12 +85,71 @@ impl RecurrentStatePool {
             generation: 0,
             config,
             device: device.clone(),
+            materialized: true,
         })
+    }
+
+    /// Create an unmaterialized recurrent state pool holding `0` device bytes until
+    /// [`ensure_materialized`](Self::ensure_materialized) is called on first real use.
+    pub fn new_lazy(config: RecurrentLayerConfig, device: &Device) -> Result<Self> {
+        let capacity = INITIAL_POOL_CAPACITY;
+        let conv_state = Tensor::zeros((0,), config.conv_dtype, &Device::Cpu)?;
+        let recurrent_state = Tensor::zeros((0,), config.state_dtype, &Device::Cpu)?;
+
+        let free_slots: Vec<usize> = (0..capacity).rev().collect();
+        let seqlen_offsets = vec![0; capacity];
+
+        Ok(Self {
+            conv_state,
+            recurrent_state,
+            seqlen_offsets,
+            trail: None,
+            free_slots,
+            capacity,
+            generation: 0,
+            config,
+            device: device.clone(),
+            materialized: false,
+        })
+    }
+
+    /// Whether backing device tensors have been allocated for this pool.
+    pub fn is_materialized(&self) -> bool {
+        self.materialized
+    }
+
+    /// Allocate zero-initialized backing tensors on `self.device` if this pool is lazy.
+    pub fn ensure_materialized(&mut self) -> Result<()> {
+        if self.materialized {
+            return Ok(());
+        }
+        let (conv_state, recurrent_state) = self.config.zeros(self.capacity, &self.device)?;
+        self.conv_state = conv_state;
+        self.recurrent_state = recurrent_state;
+        self.materialized = true;
+        self.generation = self.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Device bytes currently allocated by this pool (`0` while unmaterialized).
+    pub fn allocated_bytes(&self) -> usize {
+        if !self.materialized {
+            return 0;
+        }
+        self.conv_state.elem_count() * self.conv_state.dtype().size_in_bytes()
+            + self.recurrent_state.elem_count() * self.recurrent_state.dtype().size_in_bytes()
     }
 
     /// Grow the pool by doubling capacity.
     fn grow(&mut self) -> Result<()> {
         let new_capacity = self.capacity * 2;
+
+        if !self.materialized {
+            self.free_slots.extend((self.capacity..new_capacity).rev());
+            self.seqlen_offsets.resize(new_capacity, 0);
+            self.capacity = new_capacity;
+            return Ok(());
+        }
 
         // Allocate larger pools and copy existing data
         let (new_conv, new_recurrent) = self.config.zeros(new_capacity, &self.device)?;
@@ -261,10 +324,12 @@ impl RecurrentStatePool {
 
     /// Reset a specific slot's state to zeros
     pub fn reset_slot(&mut self, slot_idx: usize) -> Result<()> {
-        let (zero_conv, zero_recurrent) = self.config.zeros(1, &self.device)?;
-        self.conv_state.slice_set(&zero_conv, 0, slot_idx)?;
-        self.recurrent_state
-            .slice_set(&zero_recurrent, 0, slot_idx)?;
+        if self.materialized {
+            let (zero_conv, zero_recurrent) = self.config.zeros(1, &self.device)?;
+            self.conv_state.slice_set(&zero_conv, 0, slot_idx)?;
+            self.recurrent_state
+                .slice_set(&zero_recurrent, 0, slot_idx)?;
+        }
         self.seqlen_offsets[slot_idx] = 0;
         self.trail = None;
         Ok(())
@@ -272,15 +337,17 @@ impl RecurrentStatePool {
 
     /// Reset all slots
     pub fn reset(&mut self) -> Result<()> {
-        let new_conv = self.conv_state.zeros_like()?;
-        let new_recurrent = self.recurrent_state.zeros_like()?;
-        self.device.synchronize()?;
-        self.conv_state = new_conv;
-        self.recurrent_state = new_recurrent;
+        if self.materialized {
+            let new_conv = self.conv_state.zeros_like()?;
+            let new_recurrent = self.recurrent_state.zeros_like()?;
+            self.device.synchronize()?;
+            self.conv_state = new_conv;
+            self.recurrent_state = new_recurrent;
+            self.generation = self.generation.wrapping_add(1);
+        }
         self.seqlen_offsets.fill(0);
         self.trail = None;
         self.free_slots = (0..self.capacity).rev().collect();
-        self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
 
@@ -407,6 +474,9 @@ pub struct HybridCacheConfig {
     /// keeps beside its own K/V (zen6's sparse-attention index). They batch, split, trim and
     /// reset with the attention layers' caches.
     pub side_kv: usize,
+    /// Optional recurrent-layer index from which layer pools are allocated lazily (`0` device
+    /// bytes until first actual forward/restore). Side pools (e.g. n-gram) remain eager.
+    pub lazy_recurrent_from: Option<usize>,
 }
 
 impl HybridCacheConfig {
@@ -425,6 +495,7 @@ impl HybridCacheConfig {
             layer_types,
             max_seq_len,
             side_kv: 0,
+            lazy_recurrent_from: None,
         }
     }
 }
@@ -457,6 +528,7 @@ impl HybridCache {
     pub fn new(config: HybridCacheConfig, device: &Device) -> Result<Self> {
         let mut pools = config.pools.iter();
         let mut caches = Vec::with_capacity(config.layer_types.len() + config.pools.len());
+        let mut recurrent_idx = 0usize;
 
         for layer_type in &config.layer_types {
             let cache = match layer_type {
@@ -469,7 +541,16 @@ impl HybridCache {
                     let Some(pool) = pools.next() else {
                         hanzo_ml::bail!("hybrid cache: more recurrent layers than pools");
                     };
-                    HybridLayerCache::Recurrent(RecurrentStatePool::new(pool.clone(), device)?)
+                    let lazy = config
+                        .lazy_recurrent_from
+                        .is_some_and(|from| recurrent_idx >= from);
+                    recurrent_idx += 1;
+                    let state_pool = if lazy {
+                        RecurrentStatePool::new_lazy(pool.clone(), device)?
+                    } else {
+                        RecurrentStatePool::new(pool.clone(), device)?
+                    };
+                    HybridLayerCache::Recurrent(state_pool)
                 }
             };
             caches.push(cache);
@@ -510,20 +591,35 @@ impl HybridCache {
     }
 
     /// Tokens the recurrent pools have consumed for `slot_idx`. `None` without a recurrent
-    /// pool, or when the pools disagree.
+    /// pool, or when active pools disagree. Untouched higher-pass pools (at offset `0`) are
+    /// allowed so looped models running fewer than `max_passes` still report their active offset.
     pub fn recurrent_offset(&self, slot_idx: usize) -> Option<usize> {
         let mut offsets = self.caches.iter().filter_map(|cache| match cache {
             HybridLayerCache::Recurrent(pool) => Some(pool.get_seqlen_offset(slot_idx)),
             HybridLayerCache::Attention(_) => None,
         });
         let first = offsets.next()?;
-        offsets.all(|offset| offset == first).then_some(first)
+        offsets
+            .all(|offset| offset == first || offset == 0)
+            .then_some(first)
     }
 
-    /// Undo the last `rejected` positions of the latest forward, in every recurrent pool.
+    /// Total device bytes currently allocated across all materialized recurrent pools.
+    pub fn allocated_recurrent_bytes(&self) -> usize {
+        self.caches
+            .iter()
+            .filter_map(HybridLayerCache::as_recurrent_pool)
+            .map(RecurrentStatePool::allocated_bytes)
+            .sum()
+    }
+
+    /// Undo the last `rejected` positions of the latest forward, in every active recurrent pool.
     pub fn rewind_recurrent(&mut self, slot_idx: usize, rejected: usize) -> Result<()> {
         for cache in &mut self.caches {
             if let HybridLayerCache::Recurrent(pool) = cache {
+                if !pool.is_materialized() || pool.get_seqlen_offset(slot_idx) == 0 {
+                    continue;
+                }
                 pool.rewind(slot_idx, rejected)?;
             }
         }
@@ -718,8 +814,39 @@ pub struct RecurrentStateSnapshot {
 }
 
 impl RecurrentStateSnapshot {
+    /// Zero-byte placeholder snapshot for an untouched or unmaterialized recurrent pool slot
+    /// (`seqlen_offset == 0`). Preserves configured dtypes without allocating device memory.
+    pub fn empty(conv_dtype: DType, state_dtype: DType) -> Result<Self> {
+        Ok(Self {
+            conv_state: Tensor::zeros((0,), conv_dtype, &Device::Cpu)?,
+            recurrent_state: Tensor::zeros((0,), state_dtype, &Device::Cpu)?,
+            seqlen_offset: 0,
+        })
+    }
+
+    /// Whether this snapshot represents an untouched zero state holding `0` device bytes.
+    pub fn is_empty(&self) -> bool {
+        self.seqlen_offset == 0 && self.conv_state.elem_count() == 0
+    }
+
+    /// Deep-copy the snapshot tensors (zero-allocation clone when `is_empty()`).
+    pub fn deep_copy(&self) -> Result<Self> {
+        if self.is_empty() {
+            Ok(self.clone())
+        } else {
+            Ok(Self {
+                conv_state: self.conv_state.copy()?,
+                recurrent_state: self.recurrent_state.copy()?,
+                seqlen_offset: self.seqlen_offset,
+            })
+        }
+    }
+
     /// Device bytes this snapshot holds.
     pub fn bytes(&self) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
         [&self.conv_state, &self.recurrent_state]
             .into_iter()
             .map(|t| t.elem_count() * t.dtype().size_in_bytes())
@@ -729,20 +856,28 @@ impl RecurrentStateSnapshot {
 
 impl HybridCache {
     /// Snapshot the recurrent state for a sequence at the given slot index.
-    /// Returns one snapshot per recurrent pool, in cache order.
+    /// Returns one snapshot per recurrent pool, in cache order. Untouched / unmaterialized
+    /// pools (e.g. unused higher recurrence passes) emit a zero-byte empty snapshot.
     #[allow(clippy::cast_possible_truncation)]
     pub fn snapshot_recurrent_state(&self, slot_idx: usize) -> Result<Vec<RecurrentStateSnapshot>> {
         let mut snapshots = Vec::new();
         for cache in &self.caches {
             if let HybridLayerCache::Recurrent(pool) = cache {
-                let idx_tensor = Tensor::from_vec(vec![slot_idx as u32], (1,), pool.device())?;
-                let conv = pool.gather_conv_state(&idx_tensor)?;
-                let recurrent = pool.gather_recurrent_state(&idx_tensor)?;
-                snapshots.push(RecurrentStateSnapshot {
-                    conv_state: conv,
-                    recurrent_state: recurrent,
-                    seqlen_offset: pool.get_seqlen_offset(slot_idx),
-                });
+                if !pool.is_materialized() || pool.get_seqlen_offset(slot_idx) == 0 {
+                    snapshots.push(RecurrentStateSnapshot::empty(
+                        pool.config().conv_dtype,
+                        pool.config().state_dtype,
+                    )?);
+                } else {
+                    let idx_tensor = Tensor::from_vec(vec![slot_idx as u32], (1,), pool.device())?;
+                    let conv = pool.gather_conv_state(&idx_tensor)?;
+                    let recurrent = pool.gather_recurrent_state(&idx_tensor)?;
+                    snapshots.push(RecurrentStateSnapshot {
+                        conv_state: conv,
+                        recurrent_state: recurrent,
+                        seqlen_offset: pool.get_seqlen_offset(slot_idx),
+                    });
+                }
             }
         }
         Ok(snapshots)
@@ -772,12 +907,22 @@ impl HybridCache {
         for cache in &mut self.caches {
             if let HybridLayerCache::Recurrent(pool) = cache {
                 if let Some(snap) = snap_iter.next() {
-                    let conv = snap.conv_state.to_device(pool.device())?;
-                    let recurrent = snap.recurrent_state.to_device(pool.device())?;
-                    pool.scatter_conv_state(&[slot_idx as u32], &conv)?;
-                    pool.scatter_recurrent_state(&[slot_idx as u32], &recurrent)?;
-                    pool.set_seqlen_offset(slot_idx, snap.seqlen_offset);
-                    pool.set_trail(None);
+                    if snap.is_empty() {
+                        if pool.is_materialized() {
+                            pool.reset_slot(slot_idx)?;
+                        } else {
+                            pool.set_seqlen_offset(slot_idx, 0);
+                            pool.set_trail(None);
+                        }
+                    } else {
+                        pool.ensure_materialized()?;
+                        let conv = snap.conv_state.to_device(pool.device())?;
+                        let recurrent = snap.recurrent_state.to_device(pool.device())?;
+                        pool.scatter_conv_state(&[slot_idx as u32], &conv)?;
+                        pool.scatter_recurrent_state(&[slot_idx as u32], &recurrent)?;
+                        pool.set_seqlen_offset(slot_idx, snap.seqlen_offset);
+                        pool.set_trail(None);
+                    }
                 }
             }
         }
@@ -1099,6 +1244,7 @@ mod tests {
             max_seq_len: 16,
             pools: vec![config(&STATE, DType::BF16, DType::F32)],
             side_kv: 0,
+            lazy_recurrent_from: None,
         };
         assert!(HybridCache::new(short, &Device::Cpu).is_err());
         Ok(())
@@ -1191,6 +1337,7 @@ mod tests {
                     config(&[], DType::F32, DType::F32),
                 ],
                 side_kv: 0,
+                lazy_recurrent_from: None,
             },
             &Device::Cpu,
         )?;
@@ -1258,6 +1405,108 @@ mod tests {
         // Resetting reallocates zero tensors and must also bump generation.
         cache.reset();
         assert!(cache.recurrent_pool_generation() > gen_after_grow);
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_higher_pass_pools_hold_zero_bytes_until_used_and_snapshot_zero_bytes() -> Result<()> {
+        let base_pool_cfg = config(&STATE, DType::BF16, DType::F32);
+        let side_pool_cfg = config(&[], DType::BF16, DType::F32);
+
+        // Model with 1 base recurrent layer + 2 higher-pass recurrent layers + 1 eager side pool.
+        let mut cache = HybridCache::new(
+            HybridCacheConfig {
+                layer_types: vec![
+                    HybridLayerType::Recurrent, // pass 0 (eager)
+                    HybridLayerType::Recurrent, // pass 1 (lazy)
+                    HybridLayerType::Recurrent, // pass 2 (lazy)
+                ],
+                max_seq_len: 32,
+                pools: vec![
+                    base_pool_cfg.clone(),
+                    base_pool_cfg.clone(),
+                    base_pool_cfg.clone(),
+                    side_pool_cfg.clone(),
+                ],
+                side_kv: 0,
+                lazy_recurrent_from: Some(1),
+            },
+            &Device::Cpu,
+        )?;
+        let baseline = HybridCache::new(
+            HybridCacheConfig {
+                layer_types: vec![HybridLayerType::Recurrent],
+                max_seq_len: 32,
+                pools: vec![base_pool_cfg, side_pool_cfg],
+                side_kv: 0,
+                lazy_recurrent_from: None,
+            },
+            &Device::Cpu,
+        )?;
+
+        // Startup: 0 bytes allocated for pass 1 & pass 2 -> byte-exact match with 1-pass baseline.
+        assert_eq!(
+            cache.allocated_recurrent_bytes(),
+            baseline.allocated_recurrent_bytes()
+        );
+        assert!(pool_at(&cache, 0).is_materialized());
+        assert!(!pool_at(&cache, 1).is_materialized());
+        assert!(!pool_at(&cache, 2).is_materialized());
+        assert!(pool_at(&cache, 3).is_materialized()); // side pool remains eager
+
+        // Growing past INITIAL_POOL_CAPACITY keeps lazy pools at 0 bytes and aligned slot ids.
+        let mut slots = Vec::new();
+        for _ in 0..=INITIAL_POOL_CAPACITY {
+            slots.push(cache.allocate_seq().expect("slot"));
+        }
+        assert_eq!(pool_at(&cache, 1).capacity(), INITIAL_POOL_CAPACITY * 2);
+        assert!(!pool_at(&cache, 1).is_materialized());
+        assert_eq!(pool_at(&cache, 1).allocated_bytes(), 0);
+        assert_eq!(pool_at(&cache, 2).allocated_bytes(), 0);
+
+        // Advance pass 0 and side pool on slot 0 (passes=1 forward).
+        for idx in [0, 3] {
+            let pool = cache
+                .get_mut(idx)
+                .and_then(HybridLayerCache::as_recurrent_pool_mut)
+                .unwrap();
+            let conv = seeded(&[1, CONV.0, CONV.1], 11)?;
+            pool.scatter_conv_state(&[0], &conv)?;
+            pool.set_seqlen_offset(0, 7);
+        }
+        // Untouched lazy pools at offset 0 do not break recurrent_offset().
+        assert_eq!(cache.recurrent_offset(0), Some(7));
+
+        // Snapshotting slot 0 produces 0-byte empty snapshots for untouched lazy pools.
+        let snaps = cache.snapshot_recurrent_state(0)?;
+        assert_eq!(snaps.len(), 4);
+        assert!(!snaps[0].is_empty());
+        assert!(snaps[1].is_empty());
+        assert_eq!(snaps[1].bytes(), 0);
+        assert!(snaps[2].is_empty());
+        assert_eq!(snaps[2].bytes(), 0);
+        assert!(!snaps[3].is_empty());
+
+        // Restoring into slot 1 keeps lazy pools unmaterialized (0 bytes).
+        cache.restore_recurrent_state(1, &snaps)?;
+        assert!(!pool_at(&cache, 1).is_materialized());
+        assert!(!pool_at(&cache, 2).is_materialized());
+        assert_eq!(cache.recurrent_offset(1), Some(7));
+
+        // Materializing ONLY pass 1 via ensure_materialized allocates pass 1 at grown capacity
+        // while pass 2 remains at 0 bytes.
+        {
+            let pool1 = cache
+                .get_mut(1)
+                .and_then(HybridLayerCache::as_recurrent_pool_mut)
+                .unwrap();
+            pool1.ensure_materialized()?;
+            assert!(pool1.is_materialized());
+            assert_eq!(pool1.conv_state.dim(0)?, INITIAL_POOL_CAPACITY * 2);
+            pool1.set_seqlen_offset(0, 7);
+        }
+        assert!(!pool_at(&cache, 2).is_materialized());
+        assert_eq!(pool_at(&cache, 2).allocated_bytes(), 0);
         Ok(())
     }
 }

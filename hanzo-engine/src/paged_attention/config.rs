@@ -112,6 +112,12 @@ pub trait ModelConfigLike {
     fn kv_reader(&self, layer_idx: usize) -> Option<usize> {
         (layer_idx < self.num_layers()).then_some(layer_idx)
     }
+    /// Zero-based recurrence pass that owns cache entry `layer_idx` (`0` for stock/pass-0
+    /// layers; `1..max_passes` for higher looped passes). Entries with pass `> 0` are allocated
+    /// lazily by [`CacheEngine`](super::CacheEngine) on the first forward requesting that pass.
+    fn kv_layer_pass(&self, _layer_idx: usize) -> usize {
+        0
+    }
     fn attention_layer_spec(&self, layer_idx: usize) -> AttentionLayerSpec {
         AttentionLayerSpec {
             q_heads: self.num_attn_heads_for_layer(layer_idx),
@@ -253,6 +259,7 @@ pub struct KvLayers<C> {
     inner: C,
     layers: Vec<usize>,
     index: Option<IndexEntries>,
+    loop_span: Option<(usize, usize)>,
 }
 
 impl<C> KvLayers<C> {
@@ -261,6 +268,7 @@ impl<C> KvLayers<C> {
             inner,
             layers,
             index: None,
+            loop_span: None,
         }
     }
 
@@ -270,7 +278,16 @@ impl<C> KvLayers<C> {
             inner,
             layers: index.layers(attention),
             index: Some(index),
+            loop_span: None,
         }
+    }
+
+    /// Mark decoder layers `>= base_layers` as belonging to looped recurrence passes of width
+    /// `span_width`, so [`CacheEngine`](super::CacheEngine) allocates pass `p >= 1` lazily on
+    /// first use instead of bloating startup memory when only `passes=1` is served.
+    pub fn with_loop_span(mut self, base_layers: usize, span_width: usize) -> Self {
+        self.loop_span = Some((base_layers, span_width));
+        self
     }
 
     pub fn inner(&self) -> &C {
@@ -291,6 +308,19 @@ impl<C: ModelConfigLike> ModelConfigLike for KvLayers<C> {
         match self.index_entry(layer_idx) {
             Some(index) => index.reader(layer_idx),
             None => self.inner.kv_reader(layer_idx),
+        }
+    }
+    fn kv_layer_pass(&self, layer_idx: usize) -> usize {
+        let Some((base_layers, span_width)) = self.loop_span else {
+            return 0;
+        };
+        let Some(reader) = self.kv_reader(layer_idx) else {
+            return 0;
+        };
+        if reader < base_layers || span_width == 0 {
+            0
+        } else {
+            1 + (reader - base_layers) / span_width
         }
     }
     fn max_seq_len(&self) -> usize {

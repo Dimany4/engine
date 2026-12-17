@@ -2079,6 +2079,7 @@ mod tests {
             max_seq_len: 64,
             pools: vec![ngram.pool(DType::F32)?],
             side_kv: 0,
+            lazy_recurrent_from: None,
         };
         HybridCache::new(cfg, &Device::Cpu)
     }

@@ -224,7 +224,11 @@ impl<Backer: FcfsBacker> DefaultScheduler<Backer> {
             }
             (_, 0) => {
                 for seq in waiting.into_iter() {
-                    seq.set_state(SequenceState::RunningPrompt);
+                    if seq.is_waiting()
+                        || matches!(seq.getstate(), SequenceState::RunningPrefillPrompt)
+                    {
+                        seq.set_state(SequenceState::RunningPrompt);
+                    }
                     self.running.push(seq);
                 }
                 self.waiting = Backer::new();
@@ -232,9 +236,11 @@ impl<Backer: FcfsBacker> DefaultScheduler<Backer> {
                 self.running = self.bucket_and_waitlist_seqs(running);
                 logger.set_num_running(self.running.len());
                 logger.set_num_waiting(self.waiting.len());
+                let (prompt, completion): (Vec<_>, Vec<_>) =
+                    self.running.iter_mut().partition(|seq| seq.is_prompt());
                 return DefaultSchedulerOutput {
-                    prompt: self.running.iter_mut().collect::<Vec<_>>().into(),
-                    completion: vec![].into(),
+                    prompt: prompt.into(),
+                    completion: completion.into(),
                 };
             }
             (0, _) => {
@@ -264,7 +270,9 @@ impl<Backer: FcfsBacker> DefaultScheduler<Backer> {
         let mut new_waiting = Backer::new();
         for seq in waiting.into_iter() {
             if self.sequence_fits(&running, &seq) {
-                if seq.is_waiting() {
+                if seq.is_waiting()
+                    || matches!(seq.getstate(), SequenceState::RunningPrefillPrompt)
+                {
                     seq.set_state(SequenceState::RunningPrompt);
                 }
                 running.push(seq);
@@ -358,5 +366,111 @@ impl Scheduler for DefaultScheduler<VecDeque<Sequence>> {
     }
     fn set_prefix_caching_enabled(&mut self, _enabled: bool) {
         // DefaultScheduler doesn't use PagedAttention prefix caching
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        sampler::Sampler,
+        sequence::{SeqStepType, SequenceGroup, SequenceRecognizer},
+    };
+    use tokio::sync::{mpsc::channel, Mutex};
+
+    fn make_seq(id: usize, prompt_len: usize) -> Sequence {
+        let (tx, _rx) = channel(1);
+        let sampler =
+            Sampler::new(None, 0, None, None, None, None, None, 32, 1.0, 0.0, vec![]).unwrap();
+        let group = Arc::new(Mutex::new(SequenceGroup::new(1, false, false, None)));
+        Sequence::new_waiting(
+            (0..u32::try_from(prompt_len).unwrap()).collect(),
+            "prompt".to_string(),
+            id,
+            0,
+            1,
+            tx,
+            sampler,
+            vec![],
+            vec![],
+            None,
+            false,
+            false,
+            group,
+            0,
+            0,
+            SequenceRecognizer::None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            SeqStepType::PromptAndDecode,
+            None,
+            None,
+            None,
+            false,
+            vec![],
+        )
+    }
+
+    #[test]
+    fn concurrent_prefill_prompt_is_promoted_and_never_dropped() {
+        let logger = IntervalLogger::new(std::time::Duration::from_secs(60), None);
+        let mut sched = DefaultScheduler::<VecDeque<Sequence>>::new(DefaultSchedulerMethod::Fixed(
+            NonZeroUsize::new(4).unwrap(),
+        ));
+
+        // Seq 1 is already decoding (RunningCompletion).
+        let seq1 = make_seq(1, 30);
+        seq1.set_state(SequenceState::RunningCompletion);
+        sched.add_seq(seq1);
+
+        // Seq 2 arrives concurrently with a prefix cache hit (RunningPrefillPrompt).
+        let seq2 = make_seq(2, 100).prefill_v2_normal(vec![None], vec![10, 11, 12], 50);
+        assert!(matches!(seq2.getstate(), SequenceState::RunningPrefillPrompt));
+        sched.add_seq(seq2);
+
+        // Step 1: admit seq 2 alongside running seq 1; seq 2 must transition to RunningPrompt
+        // so after_prompt_step and subsequent schedule() ticks never drop it.
+        {
+            let out = sched.schedule(&logger);
+            assert!(
+                !out.prompt.is_empty() || !out.completion.is_empty(),
+                "scheduler must schedule work"
+            );
+            for s in out.prompt.iter() {
+                assert!(
+                    s.is_running(),
+                    "scheduled prompt seq {} must be running, got {:?}",
+                    s.id(),
+                    s.getstate()
+                );
+                s.set_state(SequenceState::RunningCompletion);
+            }
+        }
+
+        // Neither sequence may have been dropped; both must remain tracked across ticks.
+        assert_eq!(sched.running_len() + sched.waiting_len(), 2);
+
+        // Mark seq 1 done while seq 2 is waitlisted, then verify seq 2 resumes cleanly in its
+        // proper completion/prompt bucket without losing state or getting dropped.
+        for s in sched.running.iter() {
+            if *s.id() == 1 {
+                s.set_state(SequenceState::Done(StopReason::Eos));
+            }
+        }
+        let out2 = sched.schedule(&logger);
+        assert_eq!(out2.prompt.len() + out2.completion.len(), 1);
+        let remaining = out2
+            .prompt
+            .first()
+            .or_else(|| out2.completion.first())
+            .expect("seq 2 must still be alive");
+        assert_eq!(*remaining.id(), 2);
+        assert!(remaining.is_running());
     }
 }

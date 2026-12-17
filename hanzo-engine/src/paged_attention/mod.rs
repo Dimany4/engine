@@ -261,7 +261,7 @@ pub fn calculate_cache_config(
                 demand: max_num_tokens
                     .unwrap_or(config.max_seq_len())
                     .max(config.max_seq_len()),
-                floor: config.max_seq_len(),
+                floor: max_num_tokens.map_or(config.max_seq_len(), |m| m.min(config.max_seq_len())),
             },
         };
         let kv = plan_unified(ceiling, weights, 0, request, per_token)?;
@@ -580,5 +580,93 @@ mod tests {
             .map(|(k, v)| k.elem_count() + v.elem_count())
             .sum();
         assert_eq!(held, 3 * 32 * row);
+    }
+
+    #[test]
+    fn lazy_looped_cache_engine_allocates_pass0_only_until_higher_passes_requested() {
+        // Zen7-Coder-35B-A3B shape: 40 base layers (10 full attn at 3,7,...,39), loop span 12..28
+        // (width 16, 4 full attn per pass), max_passes = 9 -> 168 cache layers, 42 attn + 42 index.
+        let base_layers = 40usize;
+        let span_start = 12usize;
+        let span_width = 16usize;
+        let max_passes = 9usize;
+        let cache_layers = base_layers + (max_passes - 1) * span_width;
+        let is_attn = |l: usize| (l + 1) % 4 == 0;
+        let mut attn_layers: Vec<usize> = (0..base_layers).filter(|&l| is_attn(l)).collect();
+        for p in 1..max_passes {
+            for off in 0..span_width {
+                if is_attn(span_start + off) {
+                    attn_layers.push(base_layers + (p - 1) * span_width + off);
+                }
+            }
+        }
+        assert_eq!(attn_layers.len(), 42);
+
+        let cfg = KvLayers::indexed(
+            ModelConfigMetadata {
+                max_seq_len: 1_048_576,
+                num_layers: cache_layers,
+                hidden_size: 2048,
+                num_kv_heads: 2,
+                num_attn_heads: 16,
+                sliding_window: None,
+                k_head_dim: 256,
+                v_head_dim: 256,
+                kv_cache_layout: KvCacheLayout::Standard,
+            },
+            &attn_layers,
+            IndexEntries {
+                num_layers: cache_layers,
+                width: 128,
+            },
+        )
+        .with_loop_span(base_layers, span_width);
+
+        assert_eq!(cfg.kv_layers().len(), 84);
+        // 42 * (2*2*256) + 42 * (2*1*128) = 42 * 1280 = 53,760 elements = 105 KiB/tok in BF16.
+        assert_eq!(cfg.kv_cache_elements_per_token() * 2, 105 * 1024);
+
+        let cache = CacheConfig {
+            block_size: 32,
+            num_gpu_blocks: 4,
+            cache_type: PagedCacheType::Auto,
+        };
+        let engine = CacheEngine::new(&cfg, &cache, DType::BF16, &Device::Cpu, vec![]).unwrap();
+        let tokens = cache.num_gpu_blocks * cache.block_size;
+
+        // Startup (passes=1): ONLY pass 0 (10 attn + 10 index = 25 KiB/tok) allocated; passes 1..8 = 0 B.
+        assert_eq!(engine.allocated_bytes(), tokens * 25 * 1024);
+        engine.ensure_passes(1).unwrap();
+        assert_eq!(engine.allocated_bytes(), tokens * 25 * 1024);
+
+        // Requesting passes=3 materializes ONLY pass 1 & pass 2 (+20 KiB/tok -> 45 KiB/tok).
+        engine.ensure_passes(3).unwrap();
+        assert_eq!(engine.allocated_bytes(), tokens * 45 * 1024);
+
+        // Requesting passes=9 materializes all 9 passes (105 KiB/tok).
+        engine.ensure_passes(9).unwrap();
+        assert_eq!(engine.allocated_bytes(), tokens * 105 * 1024);
+
+        // Unified memory 128 GB (ceiling=120 GiB, weights=20.84 GiB) with max_passes=9 (105 KiB/tok):
+        // Explicit 65,536 context fits at 6.72 GiB, and Auto with floor=4096 caps cleanly to room
+        // instead of crashing at 105 GiB.
+        let ceiling = 120usize << 30;
+        let weights = (20.84 * (1u64 << 30) as f64) as usize;
+        let per_token = 105 * 1024;
+        let kv_64k = plan_unified(ceiling, weights, 0, KvRequest::Tokens(65_536), per_token)
+            .expect("64K context must fit on 128 GB unified memory");
+        assert_eq!(kv_64k, 65_536 * per_token);
+        let kv_auto = plan_unified(
+            ceiling,
+            weights,
+            0,
+            KvRequest::Auto {
+                demand: 1_048_576,
+                floor: 4096,
+            },
+            per_token,
+        )
+        .expect("Auto unified plan must fit room instead of OOMing at 105 GiB");
+        assert_eq!(kv_auto, ceiling - weights);
     }
 }

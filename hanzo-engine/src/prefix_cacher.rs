@@ -67,9 +67,14 @@ impl CacheElement {
         let Some(consumed) = snapshots.first().map(|snapshot| snapshot.seqlen_offset) else {
             return shared;
         };
+        if consumed == 0 {
+            return 0;
+        }
+        // Inactive higher-pass loop banks (`p >= active_passes`) stay at offset 0 while active
+        // banks advance uniformly to `consumed`; `cache_salt` isolates pass counts.
         let uniform = snapshots
             .iter()
-            .all(|snapshot| snapshot.seqlen_offset == consumed);
+            .all(|snapshot| snapshot.seqlen_offset == consumed || snapshot.seqlen_offset == 0);
         if uniform && consumed <= shared {
             consumed
         } else {
@@ -78,10 +83,19 @@ impl CacheElement {
     }
 
     fn can_rewind_to(&self, len: usize) -> bool {
-        self.cache
-            .iter()
-            .flatten()
-            .all(|layer| layer.try_set_len(len).is_ok())
+        let mut has_layers = false;
+        let mut any_active = false;
+        for layer in self.cache.iter().flatten() {
+            has_layers = true;
+            if layer.current_seq_len() == 0 {
+                continue;
+            }
+            any_active = true;
+            if layer.try_set_len(len).is_err() {
+                return false;
+            }
+        }
+        !has_layers || any_active || len == 0
     }
 
     /// Serialize a whole prefix — every layer in order, recurrent-state snapshots,
@@ -796,11 +810,17 @@ impl PrefixCacheManagerV2 {
                 0
             };
             for layer in cache.cache.iter_mut().flatten() {
+                if layer.current_seq_len() == 0 {
+                    continue;
+                }
                 if layer.try_set_len(match_len).is_err() {
                     return Ok(None);
                 }
             }
             for layer in cache.cache.iter_mut().flatten() {
+                if layer.current_seq_len() == 0 {
+                    continue;
+                }
                 layer.set_len(match_len)?;
                 detach_kv_layer(layer, match_len)?;
             }
@@ -875,11 +895,7 @@ fn deep_copy_recurrent_snapshots(
 ) -> Result<Vec<RecurrentStateSnapshot>> {
     let mut out = Vec::with_capacity(snaps.len());
     for s in snaps {
-        out.push(RecurrentStateSnapshot {
-            conv_state: s.conv_state.copy()?,
-            recurrent_state: s.recurrent_state.copy()?,
-            seqlen_offset: s.seqlen_offset,
-        });
+        out.push(s.deep_copy()?);
     }
     Ok(out)
 }
@@ -912,6 +928,11 @@ fn deep_copy_recurrent_snapshots(
 const PREFIX_PAYLOAD_VERSION: u8 = 1;
 
 fn write_recurrent_snapshot(out: &mut Vec<u8>, snap: &RecurrentStateSnapshot) -> Result<()> {
+    if snap.is_empty() {
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        return Ok(());
+    }
     // narrow()/gather views may be non-contiguous; safetensors needs a flat copy.
     let conv = snap.conv_state.contiguous()?;
     let recurrent = snap.recurrent_state.contiguous()?;
@@ -935,6 +956,15 @@ fn read_recurrent_snapshot(
     limits: &RestoreLimits,
 ) -> Result<RecurrentStateSnapshot> {
     let blob_len = usize_from_u64(r.read_u64()?)?;
+    if blob_len == 0 {
+        let seqlen_offset = usize_from_u64(r.read_u64()?)?;
+        if seqlen_offset != 0 {
+            hanzo_ml::bail!(
+                "prefix payload: empty recurrent blob has non-zero offset {seqlen_offset}"
+            );
+        }
+        return RecurrentStateSnapshot::empty(hanzo_ml::DType::BF16, hanzo_ml::DType::F32);
+    }
     if blob_len as u64 > limits.max_payload_bytes {
         hanzo_ml::bail!(
             "prefix payload: recurrent blob_len {blob_len} exceeds budget {}",
@@ -1191,6 +1221,63 @@ mod tests {
             miss.is_none(),
             "restored recurrent state past the shared prefix"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn looped_model_prefix_cache_hits_with_unused_higher_pass_banks() -> hanzo_ml::Result<()> {
+        let snap = |consumed: usize| -> hanzo_ml::Result<RecurrentStateSnapshot> {
+            Ok(RecurrentStateSnapshot {
+                conv_state: Tensor::zeros((1, 2, 3), DType::F32, &Device::Cpu)?,
+                recurrent_state: Tensor::zeros((1, 1, 2, 2), DType::F32, &Device::Cpu)?,
+                seqlen_offset: consumed,
+            })
+        };
+        let mut active_kv = KvCache::new_normal(2, 32, 32);
+        let k = Tensor::zeros((1, 1, 8, 4), DType::F32, &Device::Cpu)?;
+        let v = Tensor::zeros((1, 1, 8, 4), DType::F32, &Device::Cpu)?;
+        active_kv.append(&k, &v)?;
+        // Higher-pass attention bank untouched on passes=1 (seq_len == 0).
+        let unused_kv = KvCache::new_normal(2, 32, 32);
+
+        let mut prefix_cacher = PrefixCacheManagerV2::new(4, false, false);
+        prefix_cacher.caches.insert(
+            vec![1, 2, 3, 4, 5, 6, 7, 8].into(),
+            CacheElement {
+                cache: vec![Some(active_kv), Some(unused_kv)],
+                recurrent_snapshots: Some(vec![snap(7)?, snap(0)?, snap(7)?]),
+                audio_hashes: None,
+                image_hashes: None,
+                video_hashes: None,
+            },
+        );
+
+        let hit = prefix_cacher.search_for_matching_cache(
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            None,
+            None,
+            None,
+            None,
+        )?;
+        match hit {
+            Some(MatchingCache::Normal {
+                normal,
+                toks,
+                offset,
+                recurrent_snapshots,
+                ..
+            }) => {
+                assert_eq!(offset, 7);
+                assert_eq!(toks, vec![8, 9, 10]);
+                assert_eq!(normal[0].as_ref().unwrap().current_seq_len(), 7);
+                assert_eq!(normal[1].as_ref().unwrap().current_seq_len(), 0);
+                let snaps = recurrent_snapshots.unwrap();
+                assert_eq!(snaps[0].seqlen_offset, 7);
+                assert_eq!(snaps[1].seqlen_offset, 0);
+                assert_eq!(snaps[2].seqlen_offset, 7);
+            }
+            None => panic!("looped model prefix cache with unused higher-pass banks must hit"),
+        }
         Ok(())
     }
 

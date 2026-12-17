@@ -591,9 +591,25 @@ impl TokEmbedding {
         hidden_size: usize,
         device: &Device,
     ) -> Result<Self> {
+        // On ROCm, `QTensor::embedding` has no quantized row-gather kernel (it dequantizes the
+        // entire table per call) while `QuantizedHost` forces a synchronous `ids.to_device(Cpu)`
+        // round-trip every token and breaks HIP decode-graph capture. Keep embeddings up to 2 GiB
+        // (e.g. 248,320 x 2,048 BF16 = 970 MiB) device-resident in BF16 once at load time.
+        const ROCM_RESIDENT_EMBED_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
         let block_aligned = hidden_size.is_multiple_of(q.dtype().block_size());
         if matches!(device, Device::Cpu | Device::Cuda(_) | Device::Metal(_)) && block_aligned {
             Ok(Self::Quantized(q))
+        } else if device.is_rocm()
+            && q.shape().elem_count().saturating_mul(2) <= ROCM_RESIDENT_EMBED_MAX_BYTES
+        {
+            let dense = if q.device().is_cpu() {
+                q.dequantize(&Device::Cpu)?
+                    .to_dtype(DType::BF16)?
+                    .to_device(device)?
+            } else {
+                q.dequantize(device)?.to_dtype(DType::BF16)?
+            };
+            Ok(Self::Dense(Embedding::new(dense, hidden_size)))
         } else if let Some(hq) = host_q.filter(|_| block_aligned) {
             Ok(Self::QuantizedHost {
                 q: hq,
@@ -1083,11 +1099,17 @@ impl FusedMoe {
                         rt.record_gguf_moe_dispatch();
                     }
                 }
-                let mut g = gate.indexed_moe_forward(gate_in, ids)?;
+                let (mut g, mut u) = if self.gate_exps_had.is_some() == self.up_exps_had.is_some() {
+                    hanzo_ml::quantized::moe_gate_up(gate_in, ids, gate, up)?
+                } else {
+                    (
+                        gate.indexed_moe_forward(gate_in, ids)?,
+                        up.indexed_moe_forward(up_in, ids)?,
+                    )
+                };
                 if let Some(d) = gate_delta {
                     g = (g + d.apply_routed(gate_in, ids)?)?;
                 }
-                let mut u = up.indexed_moe_forward(up_in, ids)?;
                 if let Some(d) = up_delta {
                     u = (u + d.apply_routed(up_in, ids)?)?;
                 }
@@ -1114,7 +1136,6 @@ impl FusedMoe {
                 if !has_adapter_delta
                     && xs.device().is_metal()
                     && num_tokens > 1
-                    && num_tokens * self.num_experts_per_tok <= 4096
                     && self.gate_exps_had.is_none()
                     && self.up_exps_had.is_none()
                     && self.down_exps_had.is_none()
@@ -1144,47 +1165,80 @@ impl FusedMoe {
                         {
                             let topk = self.num_experts_per_tok;
                             let mm_dtype = gi.scales.dtype();
-                            let flat_ids = ids.flatten_all()?.contiguous()?;
-                            let perm = hanzo_quant::metal_arg_sort_u32_1d(&flat_ids)?;
-                            let sorted_ids = flat_ids.index_select(&perm, 0)?.contiguous()?;
-                            let token_idx = (perm.to_dtype(DType::F32)? / (topk as f64))?
-                                .floor()?
-                                .to_dtype(DType::U32)?;
-                            let x_mm = if xs.dtype() == mm_dtype {
-                                xs.clone()
+                            // Keep each GPU arg_sort slice <= 4096 elements so `metal_arg_sort_u32_1d`
+                            // stays 100% on-GPU while `simdgroup_matrix` `afq_gather_qmm_rhs_sorted*`
+                            // runs at ALL prompt lengths (eliminating the >512-token scalar fallback).
+                            let chunk_tokens = (4096 / topk.max(1)).max(1);
+                            let mut chunks_out =
+                                Vec::with_capacity(num_tokens.div_ceil(chunk_tokens));
+                            let mut start = 0usize;
+                            while start < num_tokens {
+                                let len = (num_tokens - start).min(chunk_tokens);
+                                let xs_c = if len == num_tokens {
+                                    xs.clone()
+                                } else {
+                                    xs.narrow(0, start, len)?
+                                };
+                                let ids_c = if len == num_tokens {
+                                    ids.clone()
+                                } else {
+                                    ids.narrow(0, start, len)?
+                                };
+                                let w_c = if len == num_tokens {
+                                    weights.clone()
+                                } else {
+                                    weights.narrow(0, start, len)?
+                                };
+                                let flat_ids = ids_c.flatten_all()?.contiguous()?;
+                                let perm = hanzo_quant::metal_arg_sort_u32_1d(&flat_ids)?;
+                                let sorted_ids = flat_ids.index_select(&perm, 0)?.contiguous()?;
+                                let token_idx = (perm.to_dtype(DType::F32)? / (topk as f64))?
+                                    .floor()?
+                                    .to_dtype(DType::U32)?;
+                                let x_mm = if xs_c.dtype() == mm_dtype {
+                                    xs_c
+                                } else {
+                                    xs_c.to_dtype(mm_dtype)?
+                                };
+                                let x_sorted = x_mm.index_select(&token_idx, 0)?.contiguous()?;
+                                let act_sorted = hanzo_quant::afq_gather_qmm_rhs_sorted_gate_up(
+                                    &x_sorted,
+                                    gi.w_q,
+                                    gi.scales,
+                                    gi.biases,
+                                    ui.w_q,
+                                    ui.scales,
+                                    ui.biases,
+                                    &sorted_ids,
+                                    gi.group_size,
+                                    gi.bits,
+                                    0, // SiLU
+                                )?;
+                                let out_sorted = hanzo_quant::afq_gather_qmm_rhs_sorted(
+                                    &act_sorted,
+                                    di.w_q,
+                                    di.scales,
+                                    di.biases,
+                                    &sorted_ids,
+                                    di.group_size,
+                                    di.bits,
+                                )?;
+                                let inv_perm = hanzo_quant::metal_arg_sort_u32_1d(&perm)?;
+                                let flat_out =
+                                    out_sorted.index_select(&inv_perm, 0)?.contiguous()?;
+                                let flat_w =
+                                    w_c.to_dtype(DType::F32)?.flatten_all()?.contiguous()?;
+                                let reduced = hanzo_quant::metal_moe_weighted_reduce_flat(
+                                    &flat_out, &flat_w, len, topk,
+                                )?;
+                                chunks_out.push(reduced);
+                                start += len;
+                            }
+                            let reduced = if chunks_out.len() == 1 {
+                                chunks_out.pop().unwrap()
                             } else {
-                                xs.to_dtype(mm_dtype)?
+                                Tensor::cat(&chunks_out, 0)?
                             };
-                            let x_sorted = x_mm.index_select(&token_idx, 0)?.contiguous()?;
-                            let act_sorted = hanzo_quant::afq_gather_qmm_rhs_sorted_gate_up(
-                                &x_sorted,
-                                gi.w_q,
-                                gi.scales,
-                                gi.biases,
-                                ui.w_q,
-                                ui.scales,
-                                ui.biases,
-                                &sorted_ids,
-                                gi.group_size,
-                                gi.bits,
-                                0, // SiLU
-                            )?;
-                            let out_sorted = hanzo_quant::afq_gather_qmm_rhs_sorted(
-                                &act_sorted,
-                                di.w_q,
-                                di.scales,
-                                di.biases,
-                                &sorted_ids,
-                                di.group_size,
-                                di.bits,
-                            )?;
-                            let inv_perm = hanzo_quant::metal_arg_sort_u32_1d(&perm)?;
-                            let flat_out = out_sorted.index_select(&inv_perm, 0)?.contiguous()?;
-                            let flat_w =
-                                weights.to_dtype(DType::F32)?.flatten_all()?.contiguous()?;
-                            let reduced = hanzo_quant::metal_moe_weighted_reduce_flat(
-                                &flat_out, &flat_w, num_tokens, topk,
-                            )?;
                             let reduced = if reduced.dtype() != xs.dtype() {
                                 reduced.to_dtype(xs.dtype())?
                             } else {
@@ -1849,14 +1903,18 @@ impl FusedMoe {
             Some(b) => self.route(&logits.to_dtype(DType::F32)?.broadcast_add(b)?)?,
         };
 
-        // Metal fused AFQ MoE decode fast path (M <= 8, no Hadamard, no active SwitchLinear LoRA):
+        // Metal fused zero-sort AFQ MoE fast path (no Hadamard, no active SwitchLinear LoRA):
         // 1) moe_qmv_fast_gate_up_silu (routed: reads xs once for gate+up+SiLU)
         // 2) moe_qmv_fast_gate_up_silu (shared: reads xs once for gate+up+SiLU)
         // 3) moe_qmv_fast_down_weighted (routed down + weighted reduce + shared down + gate in 1 launch!)
+        //
+        // Eliminates 2x `metal_arg_sort_u32_1d` + 2x `index_select().contiguous()` + separate
+        // shared-expert GEMMs during DFlash-2 speculative verify (S=16: 20.1ms vs 201.5ms / 40L =
+        // 10.0x faster on M4 Max) and short prompts / small concurrent batches (avg <= 4 tok/expert).
         #[cfg(feature = "metal")]
         if !has_adapter
             && xs.device().is_metal()
-            && xs.dim(0)? <= 8
+            && xs.dim(0)? <= 128
             && xs_rot.is_none()
             && self.down_exps_had.is_none()
             && self.shexp_down_had.is_none()
@@ -3218,10 +3276,11 @@ impl QGatedDeltaNet {
             }
         };
         let rd = x.dtype();
-        let fast_cuda =
-            !is_probed && !x.track_op() && (x.device().is_cuda() || x.device().is_metal());
+        let fast_gpu = !is_probed
+            && !x.track_op()
+            && (x.device().is_cuda() || x.device().is_metal() || x.device().is_rocm());
         let store = |t: Tensor| -> Result<Tensor> {
-            if fast_cuda {
+            if fast_gpu {
                 if t.dtype() == DType::F32 {
                     Ok(t)
                 } else {
@@ -3232,7 +3291,7 @@ impl QGatedDeltaNet {
             }
         };
         let x_f32_buf;
-        let x: &Tensor = if fast_cuda {
+        let x: &Tensor = if fast_gpu {
             x
         } else {
             x_f32_buf = x.to_dtype(DType::F32)?;
@@ -3243,7 +3302,7 @@ impl QGatedDeltaNet {
 
         // 1-2. Projections: qkv is merged [q | k | v]; z is the gate; b and a are bf16 GEMMs.
         let conv_dim = 2 * self.key_dim + self.value_dim;
-        let proj_out_dt = if fast_cuda { DType::F32 } else { rd };
+        let proj_out_dt = if fast_gpu { DType::F32 } else { rd };
         let (mixed_qkv, z, b, a) = if let (
             Some(ref qkv_had),
             QkvGateProj::Split { qkv, z: z_proj },
@@ -3353,7 +3412,7 @@ impl QGatedDeltaNet {
         cache.trail_conv(&mixed_qkv)?;
 
         // 3. Causal conv1d over the concatenated qkv, then silu.
-        let mixed_qkv = if fast_cuda || rd == DType::F32 {
+        let mixed_qkv = if fast_gpu || rd == DType::F32 {
             self.conv(&mixed_qkv, cache)?
         } else {
             self.causal_conv1d_served(&mixed_qkv, cache, rd)?
@@ -3371,9 +3430,7 @@ impl QGatedDeltaNet {
 
         const DSL_GDN_VERIFY_MAX_TOKENS: usize = 8;
         let use_dsl_decode_mixer = !is_probed
-            && (fast_cuda
-                || (cache.trail.is_some() && mixed_qkv.device().is_rocm())
-                || mixed_qkv.device().is_vulkan())
+            && (fast_gpu || mixed_qkv.device().is_vulkan())
             && batch_size >= 1
             && (1..=DSL_GDN_VERIFY_MAX_TOKENS).contains(&seq_len)
             && self.head_k_dim == 128
@@ -3518,7 +3575,7 @@ impl QGatedDeltaNet {
 
             let (beta, g) = {
                 #[cfg(feature = "metal")]
-                let metal_gated = if fast_cuda && b.device().is_metal() {
+                let metal_gated = if fast_gpu && b.device().is_metal() {
                     let b_flat = b.contiguous()?.flatten_all()?;
                     let a_flat = a.contiguous()?.flatten_all()?;
                     let (beta_flat, g_flat) = crate::metal::gdn::fused_gdn_gating_neg_exp_metal(
@@ -3540,7 +3597,7 @@ impl QGatedDeltaNet {
                 } else {
                     #[cfg(feature = "cuda")]
                     {
-                        if fast_cuda && b.device().is_cuda() {
+                        if fast_gpu && b.device().is_cuda() {
                             let b_flat = b.contiguous()?.flatten_all()?;
                             let a_flat = a.contiguous()?.flatten_all()?;
                             let (beta_flat, g_flat) = crate::cuda::gdn::fused_gdn_gating_cuda(
@@ -3586,7 +3643,7 @@ impl QGatedDeltaNet {
             note("g", &g);
             note("beta", &beta);
 
-            let (q, k) = if fast_cuda {
+            let (q, k) = if fast_gpu {
                 let q = l2_norm(&q, L2_NORM_EPS)?;
                 let k = l2_norm(&k, L2_NORM_EPS)?;
                 if v_per_group > 1 {
@@ -6494,4 +6551,164 @@ mod tests {
         }
         Ok(())
     }
+
+    #[cfg(feature = "rocm")]
+    #[test]
+    fn rocm_tok_embedding_is_device_resident_bf16_and_matches_cpu() -> Result<()> {
+        let Ok(dev) = Device::new_rocm(0) else {
+            return Ok(());
+        };
+        let (vocab, hidden) = (64usize, 256usize);
+        let data: Vec<f32> = (0..vocab * hidden)
+            .map(|i| (((i * 37 + 11) % 251) as f32 - 125.0) * 0.01)
+            .collect();
+        let cpu_t = Tensor::from_vec(data, (vocab, hidden), &Device::Cpu)?;
+        let q_cpu = Arc::new(hanzo_ml::quantized::QTensor::quantize(
+            &cpu_t,
+            hanzo_ml::quantized::GgmlDType::Q8_0,
+        )?);
+        let emb_rocm = TokEmbedding::from_gguf_qtensor(
+            Arc::clone(&q_cpu),
+            Some(Arc::clone(&q_cpu)),
+            hidden,
+            &dev,
+        )?;
+        assert!(
+            matches!(emb_rocm, TokEmbedding::Dense(_)),
+            "ROCm TokEmbedding must be device-resident Dense BF16, not QuantizedHost"
+        );
+        assert_eq!(emb_rocm.dtype(), DType::BF16);
+
+        let ids_cpu = Tensor::new(&[0u32, 7, 31, 63], &Device::Cpu)?;
+        let ids_rocm = ids_cpu.to_device(&dev)?;
+        let got = emb_rocm.forward(&ids_rocm)?;
+        assert!(got.device().is_rocm());
+        let want = q_cpu.embedding(&ids_cpu)?;
+        let diff = (got.to_dtype(DType::F32)?.to_device(&Device::Cpu)? - want)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(diff < 2e-2, "ROCm BF16 TokEmbedding max_diff={diff}");
+        Ok(())
+    }
+
+    #[cfg(feature = "rocm")]
+    #[test]
+    fn rocm_gdn_fast_gpu_prefill_and_decode_match_reference() -> Result<()> {
+        let Ok(dev) = Device::new_rocm(0) else {
+            return Ok(());
+        };
+        let (kh, vh, dk, dv, hidden, kw) = (2usize, 4usize, 128usize, 128usize, 256usize, 4usize);
+        let (key_dim, value_dim) = (kh * dk, vh * dv);
+        let conv_dim = 2 * key_dim + value_dim;
+        let mk_linear = |out_d: usize, in_d: usize, seed: usize| -> Result<Arc<dyn QuantMethod>> {
+            let n = out_d * in_d;
+            let vals: Vec<f32> = (0..n)
+                .map(|i| ((((i * 19 + seed * 97) % 199) as f32) - 99.0) * 0.002)
+                .collect();
+            let w = Tensor::from_vec(vals, (out_d, in_d), &dev)?.to_dtype(DType::BF16)?;
+            Ok(Arc::new(UnquantLinear::new(
+                QuantMethodConfig::Unquantized(Linear::new(w, None)),
+            )?))
+        };
+        let conv_vals: Vec<f32> = (0..conv_dim * kw)
+            .map(|i| (((i * 29 + 5) % 101) as f32 - 50.0) * 0.005)
+            .collect();
+        let conv1d_weight = Tensor::from_vec(conv_vals, (conv_dim, kw), &dev)?;
+        let dt_bias = Tensor::from_vec(vec![0.1f32, -0.2, 0.3, -0.1], vh, &dev)?;
+        let a_log = Tensor::from_vec(vec![-0.4f32, -0.1, 0.2, -0.3], vh, &dev)?;
+        let a = a_log.exp()?.neg()?;
+        let norm_w = Tensor::from_vec(
+            (0..dv).map(|i| 0.8 + (i % 7) as f32 * 0.05).collect::<Vec<f32>>(),
+            dv,
+            &dev,
+        )?;
+        let gdn = QGatedDeltaNet {
+            qkv_gate: QkvGateProj::Split {
+                qkv: mk_linear(conv_dim, hidden, 1)?,
+                z: mk_linear(value_dim, hidden, 2)?,
+            },
+            beta_alpha: BetaAlphaProj::Split {
+                b: mk_linear(vh, hidden, 3)?,
+                a: mk_linear(vh, hidden, 4)?,
+            },
+            conv1d_weight,
+            dt_bias,
+            a,
+            a_log,
+            norm: RmsNormGated::from_weight(norm_w, f64::from(EPS)).sigmoid(),
+            out_proj: mk_linear(hidden, value_dim, 5)?,
+            num_k_heads: kh,
+            num_v_heads: vh,
+            head_k_dim: dk,
+            head_v_dim: dv,
+            conv_kernel_size: kw,
+            key_dim,
+            value_dim,
+            qkv_had: None,
+            z_had: None,
+            b_had: None,
+            a_had: None,
+            out_had: None,
+            out_v_grouped: false,
+        };
+        let mk_cache = || -> Result<GdnLayerCache> {
+            Ok(GdnLayerCache {
+                conv_state: Tensor::zeros((1, conv_dim, kw), DType::BF16, &dev)?,
+                recurrent_state: Tensor::zeros((1, vh, dk, dv), DType::F32, &dev)?,
+                seqlen_offset: 0,
+                trail: None,
+            })
+        };
+        let mut cache_fast = mk_cache()?;
+        let mut cache_ref = mk_cache()?;
+
+        // Prefill (seq_len=12 > 8 -> gdn_conv_rocm + gdn_mixer_rocm)
+        let x_pre_vals: Vec<f32> = (0..12 * hidden)
+            .map(|i| (((i * 41 + 13) % 173) as f32 - 86.0) * 0.01)
+            .collect();
+        let x_pre = Tensor::from_vec(x_pre_vals, (1, 12, hidden), &dev)?.to_dtype(DType::BF16)?;
+        let y_pre_fast = gdn.forward(&x_pre, &mut cache_fast)?;
+        let mut probe = Vec::new();
+        let y_pre_ref = gdn.forward_probed(&x_pre, &mut cache_ref, Some(&mut probe))?;
+        let pre_diff = (y_pre_fast.to_dtype(DType::F32)? - y_pre_ref.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        println!("ROCM_GDN_PARITY prefill(S=12) max_diff={pre_diff:.6}");
+        assert!(pre_diff < 5e-2, "ROCm GDN prefill parity drift: {pre_diff}");
+
+        // 3 single-token decode steps (seq_len=1 -> gdn_conv_rocm + try_gdn_decode_mixer_128)
+        for step in 0..3usize {
+            let x_dec_vals: Vec<f32> = (0..hidden)
+                .map(|i| (((i * 53 + step * 31 + 7) % 157) as f32 - 78.0) * 0.01)
+                .collect();
+            let x_dec =
+                Tensor::from_vec(x_dec_vals, (1, 1, hidden), &dev)?.to_dtype(DType::BF16)?;
+            let y_dec_fast = gdn.forward(&x_dec, &mut cache_fast)?;
+            let mut p = Vec::new();
+            let y_dec_ref = gdn.forward_probed(&x_dec, &mut cache_ref, Some(&mut p))?;
+            let dec_diff = (y_dec_fast.to_dtype(DType::F32)? - y_dec_ref.to_dtype(DType::F32)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            println!("ROCM_GDN_PARITY decode(step={step}) max_diff={dec_diff:.6}");
+            assert!(
+                dec_diff < 5e-2,
+                "ROCm GDN decode step {step} parity drift: {dec_diff}"
+            );
+        }
+        let state_diff = (cache_fast.recurrent_state - cache_ref.recurrent_state)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        println!("ROCM_GDN_PARITY final_state max_diff={state_diff:.6}");
+        assert!(
+            state_diff < 5e-2,
+            "ROCm GDN final recurrent_state parity drift: {state_diff}"
+        );
+        Ok(())
+    }
+
+
 }

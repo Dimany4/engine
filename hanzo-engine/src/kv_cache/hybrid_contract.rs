@@ -477,11 +477,7 @@ impl HybridStateContract {
                         });
                         replay_snapshots.push(Some(rpool.snapshot_slot(slot)?));
                     } else {
-                        recurrent_snapshots.push(RecurrentStateSnapshot {
-                            conv_state: raw.conv_state.copy()?,
-                            recurrent_state: raw.recurrent_state.copy()?,
-                            seqlen_offset: raw.seqlen_offset,
-                        });
+                        recurrent_snapshots.push(raw.deep_copy()?);
                         replay_snapshots.push(None);
                     }
                 }
@@ -516,11 +512,7 @@ impl HybridStateContract {
 
         let mut rec_copy = Vec::with_capacity(ckpt.recurrent_snapshots.len());
         for snap in &ckpt.recurrent_snapshots {
-            rec_copy.push(RecurrentStateSnapshot {
-                conv_state: snap.conv_state.copy()?,
-                recurrent_state: snap.recurrent_state.copy()?,
-                seqlen_offset: snap.seqlen_offset,
-            });
+            rec_copy.push(snap.deep_copy()?);
         }
         self.cache.restore_recurrent_state(slot, &rec_copy)?;
 
@@ -565,11 +557,7 @@ impl HybridStateContract {
 
         let mut rec_copy = Vec::with_capacity(ckpt.recurrent_snapshots.len());
         for snap in &ckpt.recurrent_snapshots {
-            rec_copy.push(RecurrentStateSnapshot {
-                conv_state: snap.conv_state.copy()?,
-                recurrent_state: snap.recurrent_state.copy()?,
-                seqlen_offset: snap.seqlen_offset,
-            });
+            rec_copy.push(snap.deep_copy()?);
         }
         self.cache.restore_recurrent_state(dst_slot, &rec_copy)?;
         for (idx, rsnap_opt) in ckpt.replay_snapshots.iter().enumerate() {
@@ -608,6 +596,8 @@ impl HybridStateContract {
                 if let Some(Some(rpool)) = self.replay_pools.get_mut(idx) {
                     let snap = rpool.fork_slot(src_slot, dst_slot)?;
                     pool.set_seqlen_offset(dst_slot, snap.seqlen_offset());
+                } else if !pool.is_materialized() {
+                    pool.set_seqlen_offset(dst_slot, pool.get_seqlen_offset(src_slot));
                 } else {
                     #[allow(clippy::cast_possible_truncation)]
                     let src_t = Tensor::from_vec(vec![src_slot as u32], (1,), pool.device())?;
@@ -783,17 +773,13 @@ impl HybridStateContract {
         let mut recurrent_snapshots = Vec::with_capacity(raw_rec.len());
         let mut recurrent_bytes = 0usize;
         for snap in raw_rec {
-            if snap.seqlen_offset != token_len {
+            if !snap.is_empty() && snap.seqlen_offset != token_len {
                 hanzo_ml::bail!(
                     "export_prefix_checkpoint: non-uniform recurrent offset {} != {token_len}",
                     snap.seqlen_offset
                 );
             }
-            recurrent_snapshots.push(RecurrentStateSnapshot {
-                conv_state: snap.conv_state.copy()?,
-                recurrent_state: snap.recurrent_state.copy()?,
-                seqlen_offset: snap.seqlen_offset,
-            });
+            recurrent_snapshots.push(snap.deep_copy()?);
             if let Some(last) = recurrent_snapshots.last() {
                 recurrent_bytes += last.bytes();
             }
@@ -860,11 +846,7 @@ impl HybridStateContract {
 
         let mut rec_copy = Vec::with_capacity(ckpt.recurrent_snapshots.len());
         for snap in &ckpt.recurrent_snapshots {
-            rec_copy.push(RecurrentStateSnapshot {
-                conv_state: snap.conv_state.copy()?,
-                recurrent_state: snap.recurrent_state.copy()?,
-                seqlen_offset: snap.seqlen_offset,
-            });
+            rec_copy.push(snap.deep_copy()?);
         }
         self.cache.restore_recurrent_state(slot, &rec_copy)?;
 
