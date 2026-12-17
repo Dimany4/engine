@@ -184,6 +184,9 @@ struct Args {
     /// Ridge regularization `μ` for Tier 2 `engine:neural_edit` (default `0.25`).
     #[arg(long, default_value_t = 0.25)]
     ridge_mu: f64,
+    /// Full-covariance Tikhonov anchor weight `λ_0` for Tier 2 `engine:neural_edit` (default `10.0`; `0.0` = hard null-space).
+    #[arg(long, default_value_t = 10.0)]
+    anchor_lambda: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -852,6 +855,7 @@ fn main() -> Result<()> {
             max_rank: args.rank,
             ridge_mu: args.ridge_mu,
             num_layers: args.num_layers.max(1),
+            anchor_lambda: args.anchor_lambda,
             ..Tier2AlphaEditConfig::default()
         };
         let t2_rep = if let Some(ref wb_path) = args.woodbury_state {
