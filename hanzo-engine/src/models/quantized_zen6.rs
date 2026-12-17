@@ -3045,7 +3045,14 @@ impl ModelWeights {
             adapters: &row_adapters,
             deltas: &row_deltas,
         };
-        let capture_layers = self.spec_capture.layers_for(b_sz);
+        // Hidden-state capture for DFlash/DSpark drafts is single-pass only; looped forwards
+        // (`passes > 1`) bypass speculative drafting (`add_request` marks the sequence serial)
+        // and skip target hidden capture here instead of failing the request.
+        let capture_layers = if looping.is_some() {
+            Vec::new()
+        } else {
+            self.spec_capture.layers_for(b_sz)
+        };
         let mut captured: Vec<Option<Tensor>> = vec![None; capture_layers.len()];
         static PROF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let prof = *PROF_ENABLED.get_or_init(|| std::env::var_os("HANZO_ZEN6_PROF").is_some())
@@ -3060,9 +3067,6 @@ impl ModelWeights {
         } else {
             None
         };
-        if looping.is_some() && !capture_layers.is_empty() {
-            hanzo_ml::bail!("hidden-state capture for a draft is unavailable with passes > 1");
-        }
         let mut ckpt = self.ckpt.lock().expect("ckpt").take();
         if ckpt.is_some() && looping.is_some() {
             hanzo_ml::bail!("activation checkpointing does not cover a looped forward");

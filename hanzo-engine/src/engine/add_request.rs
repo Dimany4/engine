@@ -784,6 +784,7 @@ impl Engine {
                 has_switch_adapter,
                 delta_salt_tag,
                 exec_backend,
+                attached_drafter,
             ) = {
                 let pipeline = get_mut_arcmutex!(self.pipeline);
                 let snap = pipeline.memory_overlay_snapshot().ok().flatten();
@@ -797,7 +798,8 @@ impl Engine {
                 };
                 let delta_tag = pipeline.compressed_delta_cache_tag(sku.as_deref());
                 let backend = crate::recurrence::device_backend_name(&pipeline.device());
-                (snap, sku, has_sw, delta_tag, backend)
+                let drafter = pipeline.drafter();
+                (snap, sku, has_sw, delta_tag, backend, drafter)
             };
             let memory_salt_tag = pinned_memory_snapshot
                 .as_ref()
@@ -902,7 +904,11 @@ impl Engine {
                 // Each choice draws its own stream, so n > 1 does not repeat one answer.
                 seq.set_seed(seed.wrapping_add(response_index as u64));
             }
-            seq.set_serial(request.sampling_params.serial);
+            seq.set_serial(should_force_serial_for_request(
+                request.sampling_params.serial,
+                passes,
+                attached_drafter.as_ref(),
+            ));
             if let (Some(budget), Some(close)) =
                 (request.sampling_params.thinking_budget, &thinking_close)
             {
@@ -1141,6 +1147,19 @@ impl Engine {
 /// The refusal for an input the model has no encoder for. An image sent to a text embedder would
 /// otherwise run as its one placeholder token and answer a vector of zeros.
 /// The pass count of a request against what the model holds; the refusal when it asks for more.
+/// Bypass hidden-state-capturing drafters (DFlash 2 / DSpark) for looped `passes > 1` sequences
+/// so they decode serially at the requested loop depth instead of failing with a hidden-capture
+/// error, while keeping `passes == 1` requests on full-speed speculative decoding.
+fn should_force_serial_for_request(
+    explicit_serial: bool,
+    passes: usize,
+    drafter: Option<&crate::speculative::SpeculativeAttachInfo>,
+) -> bool {
+    explicit_serial
+        || (passes > 1
+            && drafter.is_some_and(crate::speculative::SpeculativeAttachInfo::requires_hidden_capture))
+}
+
 fn resolve_passes(
     limits: Option<crate::recurrence::Limits>,
     trained_passes: Option<usize>,
@@ -1269,5 +1288,59 @@ mod tests {
             Ok((2, false))
         );
         assert!(resolve_passes(Some(lim), Some(3), Some(Passes::Count(4)), None).is_err());
+    }
+
+    #[test]
+    fn dflash_bypasses_speculation_when_passes_gt_1_and_keeps_dflash_at_passes_1() {
+        use super::should_force_serial_for_request;
+        use crate::speculative::SpeculativeAttachInfo;
+
+        let dflash = SpeculativeAttachInfo::dflash(16);
+        let dspark = SpeculativeAttachInfo::dspark(8, 0.5);
+        let lookup = SpeculativeAttachInfo::prompt_lookup(2, 4, 5);
+
+        // passes == 1 stays on full-speed DFlash 2 unless caller explicitly asked for serial.
+        assert!(!should_force_serial_for_request(false, 1, Some(&dflash)));
+        assert!(should_force_serial_for_request(true, 1, Some(&dflash)));
+
+        // passes > 1 automatically bypasses DFlash / DSpark (decodes serially, no capture crash).
+        assert!(should_force_serial_for_request(false, 2, Some(&dflash)));
+        assert!(should_force_serial_for_request(false, 3, Some(&dflash)));
+        assert!(should_force_serial_for_request(false, 9, Some(&dflash)));
+        assert!(should_force_serial_for_request(false, 3, Some(&dspark)));
+
+        // Non-capture drafters (PromptLookup) and no-drafter servers are unaffected.
+        assert!(!should_force_serial_for_request(false, 3, Some(&lookup)));
+        assert!(!should_force_serial_for_request(false, 3, None));
+    }
+
+    #[test]
+    fn effort_xhigh_clamps_to_loaded_max_passes_without_error() {
+        use super::resolve_passes;
+        use crate::recurrence::{Limits, Passes};
+
+        // Model loaded with num_loops=3 (Limits { default: 1, max: 3 }):
+        // Omitted `passes` + `reasoning_effort="xhigh"` clamps cleanly to 3 (no 400).
+        let lim3 = Limits { default: 1, max: 3 };
+        if std::env::var_os("ENGINE_ZEN7_EFFORT_LOOPS").is_none() {
+            assert_eq!(
+                resolve_passes(Some(lim3), Some(3), None, Some("low")),
+                Ok((1, false))
+            );
+            assert_eq!(
+                resolve_passes(Some(lim3), Some(3), None, Some("medium")),
+                Ok((2, false))
+            );
+            assert_eq!(
+                resolve_passes(Some(lim3), Some(3), None, Some("high")),
+                Ok((3, false))
+            );
+            assert_eq!(
+                resolve_passes(Some(lim3), Some(3), None, Some("xhigh")),
+                Ok((3, false))
+            );
+        }
+        // Explicit out-of-range passes=9 on a max=3 server still fails closed.
+        assert!(resolve_passes(Some(lim3), Some(3), Some(Passes::Count(9)), None).is_err());
     }
 }
