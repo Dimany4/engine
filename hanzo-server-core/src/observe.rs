@@ -333,8 +333,13 @@ pub fn health(s: &Snapshot, d: &Defaults) -> (bool, Value) {
     );
     put("drafters_available", json!(drafters));
     put("drafter_default", json!(drafter.unwrap_or("serial")));
+    let auto_profile = crate::auto_profile::AutoHardwareProfile::detect_host();
+    let speculative_encoding =
+        crate::auto_profile::speculative_encoding_summary(&s.prefix, &auto_profile);
     put("prompt_lookup", prompt_lookup);
     put("prompt_cache", prompt_cache);
+    put("speculative_encoding", json!(speculative_encoding));
+    put("auto_profile", json!(auto_profile));
     put("tool_calls", tool_calls);
     put("supported", json!(SUPPORTED));
     put("token_budget_aliases", json!(TOKEN_BUDGET_ALIASES));
@@ -1063,5 +1068,21 @@ hanzo:kv_pool_positions 8000
         assert_eq!(body["hit_rate"], Value::Null);
         assert_eq!(body["token_hit_rate"], Value::Null);
         assert!(body.get("block_size").is_none());
+    }
+
+    #[test]
+    fn health_exposes_auto_profile_and_speculative_encoding() {
+        let mut snap = snapshot();
+        snap.prefix.mode = PrefixMode::Blocks(16);
+        snap.prefix.hits = 96;
+        snap.prefix.misses = 4;
+        let (ok, body) = health(&snap, &Defaults::default());
+        assert!(ok);
+        assert!(body["auto_profile"]["profile_name"].is_string());
+        assert!(body["auto_profile"]["backend"].is_string());
+        assert!(body["auto_profile"]["kv_cache_dtype"].is_string());
+        assert!(body["speculative_encoding"]["lsa"]["min_seq_len"].is_u64());
+        assert_eq!(body["speculative_encoding"]["prefix_cache_enabled"], true);
+        assert_eq!(body["speculative_encoding"]["prefix_cache_hit_rate"], 0.96);
     }
 }

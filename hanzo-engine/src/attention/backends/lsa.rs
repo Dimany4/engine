@@ -129,9 +129,11 @@ impl Default for LsaConfig {
 fn global_lsa_slot() -> &'static RwLock<Option<Arc<LsaConfig>>> {
     static GLOBAL_LSA: OnceLock<RwLock<Option<Arc<LsaConfig>>>> = OnceLock::new();
     GLOBAL_LSA.get_or_init(|| {
-        let env_on = crate::engine_env_bool("ENGINE_LSA", "HANZO_LSA", false);
+        // Default ON for long-context prefill/decode (`min_seq_len=16384, top_k=4096, top_p=1024`);
+        // opt out via `--no-lsa` or `ENGINE_LSA=0`.
+        let env_on = crate::engine_env_bool("ENGINE_LSA", "HANZO_LSA", true);
         let initial = if env_on {
-            let mut cfg = LsaConfig::zen_27b();
+            let mut cfg = LsaConfig::zen_27b().with_min_seq_len(16_384);
             if let Ok(ms) = crate::engine_env_var("ENGINE_LSA_MIN_SEQ_LEN", "HANZO_LSA_MIN_SEQ_LEN")
             {
                 if let Ok(val) = ms.trim().parse::<usize>() {

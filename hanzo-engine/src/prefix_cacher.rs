@@ -1990,3 +1990,54 @@ mod tests {
         assert_ne!(h_coder, h_cyber);
     }
 }
+
+#[cfg(test)]
+mod speculative_encoding_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn multi_turn_prefix_reuse_exceeds_95_percent_for_looped_and_non_looped() {
+        // 20-turn conversation sharing a 4000-token system/repo prefix + 100 new tokens per turn.
+        let base_prefix: Vec<u32> = (1..=4000).collect();
+
+        // Non-looped salt = None
+        let mut prev_tokens = Tokens::new(None, &base_prefix);
+        let mut total_prompt_tokens = 0usize;
+        let mut total_reused_tokens = 0usize;
+        for turn in 1..=20u32 {
+            let mut next_toks = prev_tokens.toks.clone();
+            next_toks.extend((0..100).map(|i| 10_000 + turn * 100 + i));
+            let cur = Tokens::new(None, &next_toks);
+            let reused = prev_tokens.shared_prefix_len(&cur);
+            total_prompt_tokens += cur.toks.len();
+            total_reused_tokens += reused;
+            prev_tokens = cur;
+        }
+        let non_looped_hit = total_reused_tokens as f64 / total_prompt_tokens as f64;
+        assert!(
+            non_looped_hit > 0.95,
+            "non-looped multi-turn prefix reuse {non_looped_hit:.4} must exceed 0.95"
+        );
+
+        // Looped salt = Some("passes=3"): identical pass count reuses >95%, different salt isolates cleanly (0).
+        let mut prev_loop = Tokens::new(Some("passes=3"), &base_prefix);
+        let mut loop_total = 0usize;
+        let mut loop_reused = 0usize;
+        for turn in 1..=20u32 {
+            let mut next_toks = prev_loop.toks.clone();
+            next_toks.extend((0..100).map(|i| 20_000 + turn * 100 + i));
+            let cur = Tokens::new(Some("passes=3"), &next_toks);
+            let cross_pass = Tokens::new(Some("passes=9"), &next_toks);
+            assert_eq!(prev_loop.shared_prefix_len(&cross_pass), 0);
+            let reused = prev_loop.shared_prefix_len(&cur);
+            loop_total += cur.toks.len();
+            loop_reused += reused;
+            prev_loop = cur;
+        }
+        let looped_hit = loop_reused as f64 / loop_total as f64;
+        assert!(
+            looped_hit > 0.95,
+            "looped multi-turn prefix reuse {looped_hit:.4} must exceed 0.95"
+        );
+    }
+}

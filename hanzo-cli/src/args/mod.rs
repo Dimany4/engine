@@ -984,10 +984,20 @@ pub struct RuntimeOptions {
     #[serde(default)]
     pub dflash_block_size: usize,
 
+    /// Disable automatic Zen 7 DFlash 2 drafter discovery (`ENGINE_DFLASH=0`).
+    #[arg(long = "no-dflash", default_value_t = false)]
+    #[serde(default)]
+    pub no_dflash: bool,
+
     /// Enable Latent Sparse Attention (Paged-LSA) on full-attention layers without disabling PagedAttention.
     #[arg(long, default_value_t = false)]
     #[serde(default)]
     pub lsa: bool,
+
+    /// Disable default-on Latent Sparse Attention (`ENGINE_LSA=0`).
+    #[arg(long = "no-lsa", default_value_t = false)]
+    #[serde(default)]
+    pub no_lsa: bool,
 
     /// Minimum context length before routing to LSA (implies `--lsa` when set).
     #[arg(long)]
@@ -1184,9 +1194,17 @@ pub struct BenchRuntimeOptions {
     #[arg(long, default_value_t = 0)]
     pub dflash_block_size: usize,
 
+    /// Disable automatic Zen 7 DFlash 2 drafter discovery (`ENGINE_DFLASH=0`).
+    #[arg(long = "no-dflash", default_value_t = false)]
+    pub no_dflash: bool,
+
     /// Enable Latent Sparse Attention (Paged-LSA) on full-attention layers without disabling PagedAttention.
     #[arg(long, default_value_t = false)]
     pub lsa: bool,
+
+    /// Disable default-on Latent Sparse Attention (`ENGINE_LSA=0`).
+    #[arg(long = "no-lsa", default_value_t = false)]
+    pub no_lsa: bool,
 
     /// Minimum context length before routing to LSA (implies `--lsa` when set).
     #[arg(long)]
@@ -1236,6 +1254,7 @@ impl BenchRuntimeOptions {
     pub fn lsa_config(&self) -> Option<hanzo_engine::LsaConfig> {
         build_lsa_config(
             self.lsa,
+            self.no_lsa,
             self.lsa_min_seq_len,
             self.lsa_top_k,
             self.lsa_top_p,
@@ -1313,6 +1332,7 @@ impl RuntimeOptions {
     pub fn lsa_config(&self) -> Option<hanzo_engine::LsaConfig> {
         build_lsa_config(
             self.lsa,
+            self.no_lsa,
             self.lsa_min_seq_len,
             self.lsa_top_k,
             self.lsa_top_p,
@@ -1322,14 +1342,18 @@ impl RuntimeOptions {
 
 fn build_lsa_config(
     enabled: bool,
+    disabled: bool,
     min_seq_len: Option<usize>,
     top_k: Option<usize>,
     top_p: Option<usize>,
 ) -> Option<hanzo_engine::LsaConfig> {
+    if disabled {
+        return None;
+    }
     if !enabled && min_seq_len.is_none() && top_k.is_none() && top_p.is_none() {
         return None;
     }
-    let mut cfg = hanzo_engine::LsaConfig::zen_27b();
+    let mut cfg = hanzo_engine::LsaConfig::zen_27b().with_min_seq_len(16_384);
     if let Some(v) = min_seq_len {
         cfg.min_seq_len = v;
     }
@@ -1412,7 +1436,9 @@ impl Default for RuntimeOptions {
             sa_bypass_threshold: None,
             dflash: None,
             dflash_block_size: 0,
+            no_dflash: false,
             lsa: false,
+            no_lsa: false,
             lsa_min_seq_len: None,
             lsa_top_k: None,
             lsa_top_p: None,

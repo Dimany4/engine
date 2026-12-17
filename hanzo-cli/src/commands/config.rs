@@ -100,8 +100,11 @@ pub(crate) async fn start_serve_config(
         .with_paged_attn_block_size_optional(paged_attn_block_size)
         .with_mtp_config_optional(runtime.mtp_config())
         .with_prompt_lookup_optional(prompt_lookup_ngram, gamma)
+        .with_sa_bypass_threshold_optional(runtime.sa_bypass_threshold)
         .with_dflash_optional(runtime.dflash.clone(), runtime.dflash_block_size)
+        .with_no_dflash(runtime.no_dflash)
         .with_lsa_optional(runtime.lsa_config())
+        .with_no_lsa(runtime.no_lsa)
         .with_paged_attn_cache_type(paged_cache_type);
 
     for config in model_configs {
@@ -139,9 +142,14 @@ pub(crate) async fn start_serve_config(
     let default_zen7_model = default_model_id
         .clone()
         .or_else(|| hanzo.get_default_model_id().ok().flatten());
-    let kai_cfg =
-        kai.with_env_fallbacks()
-            .with_server_defaults(cpu, server.port, default_zen7_model);
+    let kai_cfg = resolve_config_kai(
+        kai,
+        server.no_ui,
+        is_managed_by_hanzod(),
+        cpu,
+        server.port,
+        default_zen7_model,
+    );
     let kai_runtime = if kai_cfg.is_enabled() {
         let rt = tokio::task::spawn_blocking(move || KaiRuntime::load(&kai_cfg)).await??;
         let ids: Vec<&str> = rt.models().iter().map(|m| m.id.as_str()).collect();
@@ -266,8 +274,11 @@ async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {
         .with_paged_attn_block_size_optional(paged_attn_block_size)
         .with_mtp_config_optional(runtime.mtp_config())
         .with_prompt_lookup_optional(prompt_lookup_ngram, gamma)
+        .with_sa_bypass_threshold_optional(runtime.sa_bypass_threshold)
         .with_dflash_optional(runtime.dflash.clone(), runtime.dflash_block_size)
+        .with_no_dflash(runtime.no_dflash)
         .with_lsa_optional(runtime.lsa_config())
+        .with_no_lsa(runtime.no_lsa)
         .with_paged_attn_cache_type(paged_cache_type);
 
     for config in model_configs {
@@ -406,6 +417,48 @@ async fn build_model_configs(
     Ok((configs, cpu))
 }
 
+
+fn is_managed_by_hanzod() -> bool {
+    std::env::var("HANZO_MANAGED_BY_HANZOD")
+        .ok()
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "" | "0" | "false" | "no" | "off"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Resolve Kai runtime configuration for `hanzo-engine from-config`.
+///
+/// Unlike interactive `hanzo serve`, `from-config` is declarative and frequently spawned as a
+/// child process by `hanzod` (which owns Kai on `:8082` and exports `HANZO_KAI_MODELS` /
+/// `HANZO_KAI_ADDR` in its environment). Inheriting `HANZO_KAI_*` env vars unconditionally causes
+/// double-loading Kai models and crashing with `EADDRINUSE` on `:8082`.
+///
+/// Rules:
+/// - Only enable Kai in `from-config` when `[kai]` is explicitly configured in the TOML.
+/// - Never inherit `HANZO_KAI_*` env vars when `[kai]` is empty, or when `managed_by_hanzod` or
+///   `no_ui` indicates `hanzod` already owns Kai.
+pub(crate) fn resolve_config_kai(
+    kai: hanzo_server_core::decisions::KaiConfig,
+    no_ui: bool,
+    managed_by_hanzod: bool,
+    cpu: bool,
+    server_port: u16,
+    default_zen7_model: Option<String>,
+) -> hanzo_server_core::decisions::KaiConfig {
+    if !kai.is_enabled() {
+        return kai;
+    }
+    if managed_by_hanzod || no_ui {
+        return kai.with_server_defaults(cpu, server_port, default_zen7_model);
+    }
+    kai.with_env_fallbacks()
+        .with_server_defaults(cpu, server_port, default_zen7_model)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,5 +514,68 @@ mod tests {
         let _builder = ServerBuilder::new()
             .with_dflash_optional(runtime.dflash.clone(), runtime.dflash_block_size)
             .with_lsa_optional(runtime.lsa_config());
+    }
+
+    #[test]
+    fn from_config_does_not_inherit_hanzod_kai_env_when_toml_omits_kai() {
+        // Simulate hanzod spawning `hanzo-engine from-config` with HANZO_KAI_MODELS in env
+        // while the TOML has no `[kai]` section.
+        let empty_kai = hanzo_server_core::decisions::KaiConfig::default();
+        assert!(!empty_kai.is_enabled());
+
+        // Even with env vars present, empty TOML `[kai]` MUST stay disabled (prevents double-load
+        // and port 8082 EADDRINUSE crash).
+        let resolved_managed = resolve_config_kai(
+            empty_kai.clone(),
+            true,
+            true,
+            false,
+            36900,
+            Some("zen7".into()),
+        );
+        assert!(
+            !resolved_managed.is_enabled(),
+            "from-config must never inherit HANZO_KAI_* env vars when [kai] is absent from TOML"
+        );
+
+        let resolved_standalone = resolve_config_kai(
+            empty_kai,
+            false,
+            false,
+            false,
+            36900,
+            Some("zen7".into()),
+        );
+        assert!(
+            !resolved_standalone.is_enabled(),
+            "from-config without explicit [kai] must remain disabled"
+        );
+
+        // Explicit `[kai]` models in TOML remain enabled and receive server defaults.
+        let mut explicit_kai = hanzo_server_core::decisions::KaiConfig::default();
+        explicit_kai.models = vec!["kai-2".to_string()];
+        let resolved_explicit = resolve_config_kai(
+            explicit_kai,
+            true,
+            true,
+            false,
+            36900,
+            Some("zen7".into()),
+        );
+        assert!(resolved_explicit.is_enabled());
+        assert_eq!(resolved_explicit.models, vec!["kai-2".to_string()]);
+        assert_eq!(
+            resolved_explicit.zen7_url.as_deref(),
+            Some("http://127.0.0.1:36900")
+        );
+    }
+
+    #[test]
+    fn no_dflash_and_no_lsa_flags_parse_from_toml() {
+        let runtime = runtime_of("no_dflash = true
+no_lsa = true");
+        assert!(runtime.no_dflash);
+        assert!(runtime.no_lsa);
+        assert!(runtime.lsa_config().is_none());
     }
 }
