@@ -2115,6 +2115,10 @@ impl ModelWeights {
     /// Runs a pure frozen forward pass (zero backbone autograd graph) and captures the exact
     /// last-layer `mlp.shared_expert.down_proj` inputs, scalar gate, MoE base output, and
     /// hyper-connection injection logits for Tier 2 closed-form AlphaEdit weight-space editing.
+    ///
+    /// Allocates an isolated temporary `HybridCache` recurrent slot (and saves/restores active
+    /// `state_indices`) so running in-process inside a live `hanzo-server` never disturbs active
+    /// concurrent requests or PagedAttention KV blocks.
     pub fn capture_last_layer_alphaedit_tail(
         &self,
         input_ids: &Tensor,
@@ -2122,14 +2126,65 @@ impl ModelWeights {
         let Some(last_idx) = self.layers.len().checked_sub(1) else {
             hanzo_ml::bail!("Zen 7 model has zero decoder layers");
         };
+        let seq = input_ids.dim(1)?;
+
+        // Allocate an isolated temporary recurrent slot when the pool has free slots; fall back
+        // to `reset_single_slot_cache()` for standalone single-slot offline/test models.
+        let (prev_indices, prev_host, tmp_slot) = {
+            let mut cache = self.cache.hybrid();
+            let prev_idx = cache.state_indices().cloned();
+            let prev_h = cache.state_indices_host().map(|s| s.to_vec());
+            if let Some(slot) = cache.allocate_seq() {
+                cache.reset_seq(slot)?;
+                for layer_cache in &mut cache.caches {
+                    if let crate::kv_cache::HybridLayerCache::Attention(attn) = layer_cache {
+                        attn.reset();
+                    }
+                }
+                cache.set_state_indices(Some(Tensor::new(&[slot as u32], &self.device)?));
+                cache.set_state_indices_host(Some(vec![slot as u32]));
+                (prev_idx, prev_h, Some(slot))
+            } else {
+                drop(cache);
+                self.reset_single_slot_cache()?;
+                (prev_idx, prev_h, None)
+            }
+        };
+
         *self.capture_last_mid.lock().expect("capture_last_mid") = Some(None);
-        let base_logits_res = self.forward_train(input_ids);
+        let base_logits_res = self.forward_inner(
+            input_ids,
+            &[vec![]],
+            None,
+            &[0],
+            vec![(0, seq)],
+            None,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
         let captured = self
             .capture_last_mid
             .lock()
             .expect("capture_last_mid")
             .take()
             .flatten();
+
+        // Always release temporary slot and restore previous cache indices (even on error).
+        if let Some(slot) = tmp_slot {
+            let mut cache = self.cache.hybrid();
+            cache.free_seq(slot);
+            for layer_cache in &mut cache.caches {
+                if let crate::kv_cache::HybridLayerCache::Attention(attn) = layer_cache {
+                    attn.reset();
+                }
+            }
+            cache.set_state_indices(prev_indices);
+            cache.set_state_indices_host(prev_host);
+        }
+
         let base_logits = base_logits_res?.detach();
         let x_mid = captured
             .ok_or_else(|| {
@@ -3244,6 +3299,14 @@ impl crate::pipeline::NormalModel for ModelWeights {
     }
     fn compressed_delta_resident_bytes(&self) -> usize {
         ModelWeights::compressed_delta_resident_bytes(self)
+    }
+    fn compile_tier2_alphaedit(
+        &self,
+        tokenizer: &tokenizers::Tokenizer,
+        spec: &crate::models::zen7_tier2::InProcessTier2CompileSpec,
+    ) -> anyhow::Result<crate::models::zen7_tier2::Tier2AlphaEditReport> {
+        crate::models::zen7_tier2::compile_tier2_in_process(self, tokenizer, spec)
+            .map_err(|e| anyhow::anyhow!("in-process Tier 2 AlphaEdit compile failed: {e}"))
     }
     fn has_default_compressed_delta_bundle(&self) -> bool {
         ModelWeights::has_default_compressed_delta_bundle(self)

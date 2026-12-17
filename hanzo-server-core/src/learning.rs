@@ -184,6 +184,13 @@ pub struct CompileProjectRequest {
     /// Mandatory measured nonlinear generated-answer probe outcome for Tier 2 acceptance in `Auto`.
     #[serde(default)]
     pub tier2_nonlinear_eval: Option<hanzo_engine::memory::TierProbeOutcome>,
+    /// Optional persistent Woodbury RLS state `.safetensors` path for `< 1 ms` incremental Tier 2
+    /// updates on the resident model weights (must stay within `out_dir` or allowed bank dir).
+    #[serde(default)]
+    pub woodbury_state: Option<String>,
+    /// Optional ridge regularization `μ` override for in-process Tier 2 Dual AlphaEdit (default `0.25`).
+    #[serde(default)]
+    pub ridge_mu: Option<f64>,
 }
 
 fn default_scope() -> String {
@@ -2568,13 +2575,21 @@ pub async fn submit_compile_job(
     let job_id_bg = job_id.clone();
     let project_id_bg = project_id.clone();
     let rev_bg = req_bound.revision.clone();
+    let engine_bg = state.clone();
     tokio::spawn(async move {
         if let Ok(mut g) = runtime().write() {
             if let Some(j) = g.jobs.get_mut(&job_id_bg) {
                 j.status = CompileJobState::Compiling;
             }
         }
-        let outcome = run_compile_job(job_id_bg.clone(), req_bound, out_dir, identity).await;
+        let outcome = run_compile_job_with_engine(
+            Some(engine_bg),
+            job_id_bg.clone(),
+            req_bound,
+            out_dir,
+            identity,
+        )
+        .await;
         if let Ok(mut g) = runtime().write() {
             if let Some(j) = g.jobs.get_mut(&job_id_bg) {
                 match outcome {
@@ -2605,7 +2620,72 @@ pub async fn submit_compile_job(
     ))
 }
 
+fn parse_prompt_answer_pair(project_id: &str, text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for sep in [" => ", " -> ", " : "] {
+        if let Some((lhs, rhs)) = trimmed.split_once(sep) {
+            let q = lhs.trim();
+            let a = rhs.trim();
+            if !q.is_empty() && !a.is_empty() {
+                return Some((q.to_string(), a.to_string()));
+            }
+        }
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() >= 4 {
+        let split = (words.len() / 2).max(2);
+        let prefix = words[..split].join(" ");
+        let suffix = words[split..].join(" ");
+        Some((
+            format!("Project {project_id}: {prefix}"),
+            format!(" {suffix}"),
+        ))
+    } else {
+        Some((
+            format!("Project {project_id} convention:"),
+            format!(" {trimmed}"),
+        ))
+    }
+}
+
+fn extract_in_process_tier2_examples(
+    project_id: &str,
+    req: &CompileProjectRequest,
+) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for f in &req.facts {
+        if !f.train_prompts.is_empty() {
+            for p in &f.train_prompts {
+                if !p.trim().is_empty() && !f.text.trim().is_empty() {
+                    pairs.push((p.trim().to_string(), f.text.trim().to_string()));
+                }
+            }
+        } else if let Some(pair) = parse_prompt_answer_pair(project_id, &f.text) {
+            pairs.push(pair);
+        }
+    }
+    for e in &req.experiences {
+        if let Some(pair) = parse_prompt_answer_pair(project_id, &e.summary) {
+            pairs.push(pair);
+        }
+    }
+    pairs
+}
+
 pub(crate) async fn run_compile_job(
+    job_id: String,
+    req: CompileProjectRequest,
+    out_dir: PathBuf,
+    identity: hanzo_engine::LearningModelIdentity,
+) -> Result<CompilerReceipt, String> {
+    run_compile_job_with_engine(None, job_id, req, out_dir, identity).await
+}
+
+pub(crate) async fn run_compile_job_with_engine(
+    engine: Option<crate::types::SharedState>,
     job_id: String,
     req: CompileProjectRequest,
     out_dir: PathBuf,
@@ -2720,16 +2800,122 @@ pub(crate) async fn run_compile_job(
         }
         CompilerTier::Tier2Fitted => {
             validate_disjoint_controls(&req)?;
-            let fit = req.tier2_fit.as_ref().ok_or_else(|| {
-                "tier2_fitted requires real model material (tier2_fit: target_module, base_weight, keys, values); refusing no-fit output".to_string()
-            })?;
-            let (rows, bytes) = populate_tier1_memory_rows(&mut bank, &req)?;
-            changed_memory_rows = rows;
-            changed_memory_row_bytes = bytes;
-            let art = run_tier2_constrained_fit(fit, &out_dir, &identity, Some(&corpus_digest))?;
-            bank.value_proj_delta = Some(art.low_rank.clone());
-            tier2_artifacts = Some(art);
-            CompilerTier::Tier2Fitted
+            if let Some(fit) = req.tier2_fit.as_ref() {
+                let (rows, bytes) = populate_tier1_memory_rows(&mut bank, &req)?;
+                changed_memory_rows = rows;
+                changed_memory_row_bytes = bytes;
+                let art =
+                    run_tier2_constrained_fit(fit, &out_dir, &identity, Some(&corpus_digest))?;
+                if let Some(ref lr) = art.low_rank {
+                    bank.value_proj_delta = Some(lr.clone());
+                }
+                tier2_artifacts = Some(art);
+                CompilerTier::Tier2Fitted
+            } else if let Some(ref engine_state) = engine {
+                // Zero-double-load in-process Tier 2 Closed-Form Dual AlphaEdit (+ optional
+                // persistent Woodbury RLS) directly on the already-resident Zen 7 weights!
+                let examples = extract_in_process_tier2_examples(&project_id, &req);
+                if examples.is_empty() {
+                    return Err(
+                        "in-process tier2_fitted produced zero trainable (prompt, answer) examples"
+                            .to_string(),
+                    );
+                }
+                let delta_out = out_dir.join(DELTA_SAFETENSORS_FILE);
+                let woodbury_state = if let Some(ref raw_wb) = req.woodbury_state {
+                    let wb_path = PathBuf::from(raw_wb.trim());
+                    for comp in wb_path.components() {
+                        if matches!(comp, std::path::Component::ParentDir) {
+                            return Err(
+                                "woodbury_state must not contain '..' path traversal components"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    let wb_parent = wb_path.parent().unwrap_or(&out_dir);
+                    std::fs::create_dir_all(wb_parent).map_err(|e| {
+                        format!("creating woodbury_state dir '{}': {e}", wb_parent.display())
+                    })?;
+                    let canon_parent = std::fs::canonicalize(wb_parent).map_err(|e| {
+                        format!("canonicalizing woodbury_state dir '{}': {e}", wb_parent.display())
+                    })?;
+                    enforce_bank_dir_containment(&canon_parent, wb_parent)
+                        .map_err(|(_, body)| body.to_string())?;
+                    Some(canon_parent.join(
+                        wb_path
+                            .file_name()
+                            .unwrap_or_else(|| std::ffi::OsStr::new("woodbury_state.safetensors")),
+                    ))
+                } else {
+                    None
+                };
+                let anchor_prompts: Vec<String> = req
+                    .controls
+                    .iter()
+                    .map(|c| c.prompt.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                let spec = hanzo_engine::zen7_tier2::InProcessTier2CompileSpec {
+                    examples,
+                    anchor_prompts,
+                    out_bundle: delta_out.clone(),
+                    woodbury_state: woodbury_state.clone(),
+                    max_rank: req.rank.unwrap_or(16),
+                    encoding: hanzo_quant::FactorEncoding::Int8PerRow,
+                    ridge_mu: req.ridge_mu.unwrap_or(0.25),
+                    null_threshold: 1e-3,
+                    parent_base_sha256: identity.base_model_sha256.clone(),
+                    base_model: Some(identity.model_id.clone()),
+                };
+                let rep = engine_state
+                    .compile_tier2_alphaedit(req.model.as_deref(), &spec)
+                    .await?;
+                if !delta_out.is_file() {
+                    return Err(
+                        "in-process tier2_fitted completed without writing delta.safetensors"
+                            .to_string(),
+                    );
+                }
+                let d_sha = sha256_file_hex(&delta_out)?;
+                let d_bytes = std::fs::metadata(&delta_out)
+                    .map(|m| m.len())
+                    .map_err(|e| format!("stat {}: {e}", delta_out.display()))?;
+                let tensors = inspect_safetensors_tensors(
+                    &delta_out,
+                    identity.base_model_sha256.as_deref(),
+                )?;
+                if tensors.is_empty() {
+                    return Err(
+                        "in-process tier2_fitted delta.safetensors contains zero tensors"
+                            .to_string(),
+                    );
+                }
+                tier2_artifacts = Some(crate::learning_compiler::Tier2FitArtifacts {
+                    low_rank: None,
+                    delta_path: delta_out.display().to_string(),
+                    delta_sha256: d_sha,
+                    delta_bytes: d_bytes,
+                    changed_tensors: tensors,
+                    diagnostics: hanzo_engine::memory::solver::EditDiagnostics {
+                        residual_before: rep.edit_residual_before,
+                        residual_after: rep.edit_residual_after,
+                        preservation_drift: rep.preservation_drift,
+                        delta_frobenius: rep.delta_frobenius,
+                    },
+                    solver_used: if woodbury_state.is_some() {
+                        "in_process_woodbury_alpha_edit".to_string()
+                    } else {
+                        "in_process_dual_alpha_edit".to_string()
+                    },
+                    kept_protected_dims: rep.kept_protected_dims,
+                    rank: rep.effective_rank,
+                });
+                CompilerTier::Tier2Fitted
+            } else {
+                return Err(
+                    "tier2_fitted requires real model material (tier2_fit: target_module, base_weight, keys, values) or a live resident Zen 7 engine; refusing no-fit output".to_string()
+                );
+            }
         }
         CompilerTier::Tier3Autograd => {
             validate_disjoint_controls(&req)?;

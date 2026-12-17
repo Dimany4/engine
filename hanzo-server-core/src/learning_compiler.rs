@@ -102,7 +102,7 @@ pub struct Tier2FitInput {
 
 /// Output of a verified real Tier 2 closed-form constrained fit.
 pub(crate) struct Tier2FitArtifacts {
-    pub low_rank: LowRankWeightDelta,
+    pub low_rank: Option<LowRankWeightDelta>,
     pub delta_path: String,
     pub delta_sha256: String,
     pub delta_bytes: u64,
@@ -555,8 +555,14 @@ impl TierStageRunner for AutoEscalationRunner<'_> {
             Ok(art) => {
                 let residual = art.diagnostics.residual_after;
                 let bytes = art.delta_bytes;
-                let writes = (art.low_rank.u.len() + art.low_rank.v.len()) as u64;
-                self.bank.value_proj_delta = Some(art.low_rank.clone());
+                let writes = art
+                    .low_rank
+                    .as_ref()
+                    .map(|lr| (lr.u.len() + lr.v.len()) as u64)
+                    .unwrap_or(art.delta_bytes);
+                if let Some(ref lr) = art.low_rank {
+                    self.bank.value_proj_delta = Some(lr.clone());
+                }
                 self.tier2_fit_artifacts = Some(art);
                 Tier2StageOutput {
                     closed_form_residual: residual,

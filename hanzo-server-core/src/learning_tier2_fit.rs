@@ -358,7 +358,7 @@ pub(crate) fn run_tier2_constrained_fit(
         .map_err(|e| format!("stat delta.safetensors: {e}"))?;
 
     Ok(Tier2FitArtifacts {
-        low_rank,
+        low_rank: Some(low_rank),
         delta_path: delta_out.display().to_string(),
         delta_sha256,
         delta_bytes,

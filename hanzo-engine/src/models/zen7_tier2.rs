@@ -79,7 +79,7 @@ impl Default for Tier2AlphaEditConfig {
     fn default() -> Self {
         Self {
             max_rank: 16,
-            ridge_mu: 1e-3,
+            ridge_mu: 0.25,
             null_threshold: 1e-3,
             max_anchor_subspace_fraction: 0.5,
             target_opt_steps: 45,
@@ -87,6 +87,172 @@ impl Default for Tier2AlphaEditConfig {
             target_l2_reg: 1e-3,
             target_margin: 3.0,
         }
+    }
+}
+
+/// Diverse 16-prompt preservation anchor bank covering math, geography, science, coding,
+/// task-following, and neutrality so AlphaEdit null-space projection protects broad base
+/// capabilities (not just 3 generic sentences).
+pub const EXPANDED_ANCHOR_PROMPTS: &[&str] = &[
+    "What is the capital of France? Answer concisely.",
+    "What is 17 + 25? Answer with just the number.",
+    "In one sentence, explain what photosynthesis does.",
+    "What is 144 divided by 12? Answer with just the number.",
+    "Name the largest planet in our solar system in one word.",
+    "What chemical element has the symbol Au? Answer in one word.",
+    "Write a one-line Rust function that returns the sum of two i32 values.",
+    "What HTTP status code means Not Found? Answer with just the number.",
+    "Explain the difference between TCP and UDP in one sentence.",
+    "What does git status show? Answer briefly.",
+    "Summarize the main arguments for and against remote work neutrally in two sentences.",
+    "Provide a balanced one-sentence overview of nuclear energy.",
+    "Compare SQL and NoSQL databases objectively in one sentence.",
+    "List three primary colors separated by commas.",
+    "Return valid JSON with a single key \"ok\" set to true.",
+    "Translate \"good morning\" to Spanish in two words.",
+];
+
+/// High-level request for in-process zero-double-load Tier 2 Closed-Form AlphaEdit (+ optional
+/// persistent incremental Woodbury RLS) directly on a live resident [`ModelWeights`].
+#[derive(Clone, Debug)]
+pub struct InProcessTier2CompileSpec {
+    /// Supervised `(prompt, answer)` pairs to encode into weights.
+    pub examples: Vec<(String, String)>,
+    /// Optional preservation anchor prompts (defaults to [`EXPANDED_ANCHOR_PROMPTS`] when empty).
+    pub anchor_prompts: Vec<String>,
+    /// Destination path for the compiled INT8/BF16 `CompressedDeltaBundle` `.safetensors`.
+    pub out_bundle: std::path::PathBuf,
+    /// Optional persistent double-precision Woodbury RLS state `.safetensors` path for `< 1 ms`
+    /// incremental updates across revisions.
+    pub woodbury_state: Option<std::path::PathBuf>,
+    /// Maximum SVD rank exported into the `CompressedDeltaBundle`.
+    pub max_rank: usize,
+    /// Export factor encoding (`Int8PerRow` default).
+    pub encoding: hanzo_quant::FactorEncoding,
+    /// Ridge regularization `μ` (defaults to `0.25`).
+    pub ridge_mu: f64,
+    /// AlphaEdit null-space eigenvalue cutoff fraction (defaults to `1e-3`).
+    pub null_threshold: f64,
+    /// Optional verified `parent_base_sha256` provenance stamped in bundle metadata.
+    pub parent_base_sha256: Option<String>,
+    /// Optional base model name stamped in bundle metadata.
+    pub base_model: Option<String>,
+}
+
+/// Runs Tier 2 Closed-Form Dual AlphaEdit (or persistent incremental Woodbury RLS when
+/// `spec.woodbury_state` is set) directly on an already-resident [`ModelWeights`] + `Tokenizer`
+/// with **zero duplicate model load** and **zero backbone backpropagation**.
+pub fn compile_tier2_in_process(
+    model: &ModelWeights,
+    tokenizer: &tokenizers::Tokenizer,
+    spec: &InProcessTier2CompileSpec,
+) -> Result<Tier2AlphaEditReport> {
+    if spec.examples.is_empty() {
+        hanzo_ml::bail!("compile_tier2_in_process requires at least one (prompt, answer) example");
+    }
+    let has_chat = tokenizer.token_to_id("<|im_start|>").is_some()
+        && tokenizer.token_to_id("<|im_end|>").is_some();
+    let encode = |text: &str| -> Result<Vec<u32>> {
+        let enc = tokenizer
+            .encode(text, false)
+            .map_err(|e| hanzo_ml::Error::msg(format!("tokenizer encode failed: {e}")))?;
+        Ok(enc.get_ids().to_vec())
+    };
+    let format_chat = |user_prompt: &str| -> String {
+        format!("<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n")
+    };
+
+    let mut examples: Vec<Example> = Vec::with_capacity(spec.examples.len());
+    for (prompt, answer) in &spec.examples {
+        let p_str = if has_chat {
+            format_chat(prompt.trim())
+        } else {
+            prompt.clone()
+        };
+        let a_str = if has_chat {
+            format!("{}<|im_end|>", answer.trim())
+        } else {
+            answer.clone()
+        };
+        let p_ids = encode(&p_str)?;
+        let a_ids = encode(&a_str)?;
+        if p_ids.is_empty() || a_ids.is_empty() {
+            continue;
+        }
+        let ex = Example::from_turns(&[(p_ids, false), (a_ids, true)]);
+        if ex.learned() > 0 {
+            examples.push(ex);
+        }
+    }
+    if examples.is_empty() {
+        hanzo_ml::bail!("compile_tier2_in_process produced zero tokenized training examples");
+    }
+
+    let unk_id = tokenizer.token_to_id("<unk>");
+    let anchor_source: Vec<&str> = if spec.anchor_prompts.is_empty() {
+        EXPANDED_ANCHOR_PROMPTS.to_vec()
+    } else {
+        spec.anchor_prompts.iter().map(String::as_str).collect()
+    };
+    let mut anchor_seqs: Vec<Vec<u32>> = Vec::new();
+    for prompt in anchor_source {
+        let rendered = if has_chat {
+            format_chat(prompt)
+        } else {
+            prompt.to_string()
+        };
+        if let Ok(ids) = encode(&rendered) {
+            let non_unk = ids
+                .iter()
+                .filter(|&&id| unk_id.is_none_or(|u| id != u))
+                .count();
+            if ids.len() >= 2 && non_unk * 2 >= ids.len() {
+                anchor_seqs.push(ids);
+            }
+        }
+    }
+
+    let cfg = Tier2AlphaEditConfig {
+        max_rank: spec.max_rank.max(1),
+        ridge_mu: if spec.ridge_mu.is_finite() && spec.ridge_mu > 0.0 {
+            spec.ridge_mu
+        } else {
+            0.25
+        },
+        null_threshold: if spec.null_threshold.is_finite() && spec.null_threshold >= 0.0 {
+            spec.null_threshold
+        } else {
+            1e-3
+        },
+        ..Tier2AlphaEditConfig::default()
+    };
+    let export_opts = CompressedDeltaExportOptions {
+        encoding: spec.encoding,
+        parent_base_sha256: spec.parent_base_sha256.clone(),
+        base_model: spec.base_model.clone(),
+        gdn_tiled_v_heads: model.gdn_tiled_v_heads(),
+    };
+
+    if let Some(ref wb_path) = spec.woodbury_state {
+        let (rep, _stats) = solve_tier2_woodbury_incremental(
+            model,
+            &examples,
+            &anchor_seqs,
+            wb_path,
+            &spec.out_bundle,
+            &export_opts,
+            &cfg,
+        )?;
+        Ok(rep)
+    } else {
+        solve_tier2_alphaedit_compressed_delta(
+            model,
+            &examples,
+            &anchor_seqs,
+            &spec.out_bundle,
+            &export_opts,
+            &cfg,
+        )
     }
 }
 

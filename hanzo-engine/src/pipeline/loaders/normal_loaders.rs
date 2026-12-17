@@ -134,6 +134,15 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn compressed_delta_resident_bytes(&self) -> usize {
         0
     }
+    /// Runs zero-double-load in-process Tier 2 Closed-Form Dual AlphaEdit (+ optional persistent
+    /// Woodbury RLS) directly on the resident model weights.
+    fn compile_tier2_alphaedit(
+        &self,
+        _tokenizer: &tokenizers::Tokenizer,
+        _spec: &crate::models::zen7_tier2::InProcessTier2CompileSpec,
+    ) -> anyhow::Result<crate::models::zen7_tier2::Tier2AlphaEditReport> {
+        anyhow::bail!("This model does not support in-process Tier 2 AlphaEdit compilation")
+    }
     #[allow(dead_code)]
     fn has_default_compressed_delta_bundle(&self) -> bool {
         false

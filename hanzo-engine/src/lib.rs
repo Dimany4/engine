@@ -2004,6 +2004,32 @@ impl Hanzo {
         Some(bytes as u64)
     }
 
+    /// Runs zero-double-load in-process Tier 2 Closed-Form Dual AlphaEdit (+ optional persistent
+    /// Woodbury RLS) directly on the already-resident Zen 7 model weights and tokenizer.
+    pub async fn compile_tier2_alphaedit(
+        &self,
+        model_id: Option<&str>,
+        spec: &models::zen7_tier2::InProcessTier2CompileSpec,
+    ) -> Result<models::zen7_tier2::Tier2AlphaEditReport, String> {
+        let resolved = self
+            .resolve_alias_or_default(model_id)
+            .map_err(|e| e.to_string())?;
+        let pipeline = {
+            let engines = self
+                .engines
+                .read()
+                .map_err(|_| "Failed to acquire read lock on engines")?;
+            let inst = engines
+                .get(&resolved)
+                .ok_or_else(|| format!("Model '{resolved}' not found"))?;
+            inst.reboot_state.pipeline.clone()
+        };
+        let guard = pipeline.lock().await;
+        guard
+            .compile_tier2_alphaedit(spec)
+            .map_err(|e| e.to_string())
+    }
+
     /// Query grounded `symbol_index` facts from mounted `.hmem` banks strictly filtered by
     /// `scope` (fail-closed across projects and organizations).
     pub fn query_authorized_memory_symbols(

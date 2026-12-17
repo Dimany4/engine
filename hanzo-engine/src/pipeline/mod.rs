@@ -1425,6 +1425,15 @@ pub trait Pipeline:
         0
     }
 
+    /// Runs zero-double-load in-process Tier 2 Closed-Form Dual AlphaEdit (+ optional persistent
+    /// Woodbury RLS) directly on this pipeline's resident model weights and tokenizer.
+    fn compile_tier2_alphaedit(
+        &self,
+        _spec: &crate::models::zen7_tier2::InProcessTier2CompileSpec,
+    ) -> anyhow::Result<crate::models::zen7_tier2::Tier2AlphaEditReport> {
+        anyhow::bail!("This pipeline does not support in-process Tier 2 AlphaEdit compilation")
+    }
+
     /// Returns the domain-separated cryptographic cache-salt tag (`delta_bundle:<sha256>`) for
     /// `sku` (falling back to the pipeline's default compressed delta bundle, if any).
     fn compressed_delta_cache_tag(&self, _sku: Option<&str>) -> Option<String> {

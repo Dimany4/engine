@@ -1846,6 +1846,13 @@ impl Pipeline for NormalPipeline {
         self.model.compressed_delta_resident_bytes()
     }
 
+    fn compile_tier2_alphaedit(
+        &self,
+        spec: &crate::models::zen7_tier2::InProcessTier2CompileSpec,
+    ) -> anyhow::Result<crate::models::zen7_tier2::Tier2AlphaEditReport> {
+        self.model.compile_tier2_alphaedit(&self.tokenizer, spec)
+    }
+
     fn compressed_delta_cache_tag(&self, sku: Option<&str>) -> Option<String> {
         self.model.compressed_delta_cache_tag(sku)
     }

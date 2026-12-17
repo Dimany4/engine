@@ -3182,6 +3182,21 @@ impl Pipeline for GGUFPipeline {
             _ => 0,
         }
     }
+    fn compile_tier2_alphaedit(
+        &self,
+        spec: &crate::models::zen7_tier2::InProcessTier2CompileSpec,
+    ) -> anyhow::Result<crate::models::zen7_tier2::Tier2AlphaEditReport> {
+        match self.model {
+            Model::Zen6(ref model) => {
+                crate::models::zen7_tier2::compile_tier2_in_process(model, &self.tokenizer, spec)
+                    .map_err(|e| anyhow::anyhow!("GGUF in-process Tier 2 AlphaEdit failed: {e}"))
+            }
+            _ => anyhow::bail!(
+                "GGUF model `{}` does not support in-process Tier 2 AlphaEdit compilation",
+                self.name()
+            ),
+        }
+    }
     fn compressed_delta_cache_tag(&self, sku: Option<&str>) -> Option<String> {
         match self.model {
             Model::Zen6(ref model) => model.compressed_delta_cache_tag(sku),
