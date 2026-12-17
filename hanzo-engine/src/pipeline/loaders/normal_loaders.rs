@@ -127,6 +127,9 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn has_compressed_delta_bundle(&self, _sku: &str) -> bool {
         false
     }
+    fn compressed_delta_resident_bytes(&self) -> usize {
+        0
+    }
     #[allow(dead_code)]
     fn has_default_compressed_delta_bundle(&self) -> bool {
         false

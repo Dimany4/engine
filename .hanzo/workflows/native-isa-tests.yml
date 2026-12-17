@@ -3,18 +3,18 @@ on:
   pull_request:
     paths:
       - 'scripts/native_isa_*.py'
-      - '.github/workflows/native-isa-tests.yml'
+      - '.hanzo/workflows/native-isa-tests.yml'
   push:
     branches: [main]
     paths:
       - 'scripts/native_isa_*.py'
-      - '.github/workflows/native-isa-tests.yml'
+      - '.hanzo/workflows/native-isa-tests.yml'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   python-regressions:
-    runs-on: ubuntu-latest
+    runs-on: linux-amd64
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4

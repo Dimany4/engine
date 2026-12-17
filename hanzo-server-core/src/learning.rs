@@ -327,6 +327,8 @@ pub struct DeactivateProjectResponse {
     pub unmounted_hmem: bool,
     pub unmounted_delta: bool,
     pub mvcc_rev: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3504,6 +3506,7 @@ where
             unmounted_hmem: false,
             unmounted_delta: false,
             mvcc_rev: 0,
+            resident_bytes: None,
         });
     };
 
@@ -3546,6 +3549,7 @@ where
                 unmounted_hmem: unmounted_bank,
                 unmounted_delta,
                 mvcc_rev,
+                resident_bytes: None,
             })
         }
         Err(err_msg) => {
@@ -3626,7 +3630,7 @@ pub async fn deactivate_project_revision(
 
     let state_for_bank = state.clone();
     let state_for_delta = state.clone();
-    let resp = deactivate_namespace_with_hooks(
+    let mut resp = deactivate_namespace_with_hooks(
         project_id,
         target_ns,
         is_eval_probe.is_some(),
@@ -3638,6 +3642,9 @@ pub async fn deactivate_project_revision(
         move |sku| async move { state_for_delta.unmount_compressed_delta_model(&sku).await },
     )
     .await?;
+    resp.resident_bytes = state
+        .compressed_delta_resident_bytes(req.model.as_deref())
+        .await;
     Ok(Json(resp))
 }
 
@@ -3741,6 +3748,44 @@ mod tests {
     use axum::http::HeaderValue;
     use std::sync::Mutex;
 
+    /// Regression: the exact field shape Gen emits (`outcome` only, aliased to `decision`) parses,
+    /// while a receipt carrying BOTH `decision` and its `outcome` alias is rejected outright.
+    #[test]
+    fn eval_receipt_accepts_exactly_one_decision_field() {
+        let base = serde_json::json!({
+            "rev": "rev-0001", "project_id": "p", "org_id": "o", "namespace": "org/o/project/p",
+            "model_id": "zen7", "base_model_sha256": "a".repeat(64),
+            "tokenizer_sha256": "b".repeat(64), "compiler_id": "zen7_semantic_compiler",
+            "hmem_sha256": "", "delta_sha256": "c".repeat(64),
+            "eval_population": "project_independent",
+            "eval_dataset_manifest_sha256": "d".repeat(64),
+            "example_lineage_sha256": "e".repeat(64), "example_overlap_count": 0,
+            "passed": true, "engine_evaluated": true, "host_contention_invalidated": false,
+            "receipt_sha256": "f".repeat(64), "evaluator_hmac_sha256": "0".repeat(64),
+        });
+        let with = |pairs: &[(&str, &str)]| {
+            let mut v = base.clone();
+            for (k, val) in pairs {
+                v[*k] = serde_json::json!(val);
+            }
+            serde_json::to_string(&v).unwrap()
+        };
+        let gen_shape: AuthenticatedEvalReceipt =
+            serde_json::from_str(&with(&[("outcome", "passed")])).expect("Gen outcome-only shape");
+        assert_eq!(gen_shape.decision, "passed");
+        let canonical: AuthenticatedEvalReceipt =
+            serde_json::from_str(&with(&[("decision", "passed")])).expect("decision-only shape");
+        assert_eq!(canonical.decision, "passed");
+        assert!(
+            serde_json::from_str::<AuthenticatedEvalReceipt>(&with(&[
+                ("decision", "passed"),
+                ("outcome", "passed"),
+            ]))
+            .is_err(),
+            "a receipt carrying both decision and outcome must be rejected"
+        );
+        assert!(serde_json::from_str::<AuthenticatedEvalReceipt>(&with(&[])).is_err());
+    }
     fn admin_headers(
         token: &str,
         gw_auth: Option<&str>,

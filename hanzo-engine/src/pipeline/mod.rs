@@ -1410,6 +1410,11 @@ pub trait Pipeline:
         false
     }
 
+    /// Total bytes of mounted `CompressedDeltaBundle` tensors currently resident on this pipeline.
+    fn compressed_delta_resident_bytes(&self) -> usize {
+        0
+    }
+
     /// Returns the domain-separated cryptographic cache-salt tag (`delta_bundle:<sha256>`) for
     /// `sku` (falling back to the pipeline's default compressed delta bundle, if any).
     fn compressed_delta_cache_tag(&self, _sku: Option<&str>) -> Option<String> {
