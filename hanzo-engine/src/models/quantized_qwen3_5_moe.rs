@@ -68,6 +68,8 @@ use crate::device_map::{DeviceMappedMask, DeviceMapper};
 use crate::gguf::Content;
 use crate::layers::{CausalMaskConfig, CausalMasker, QRmsNorm, Qwen3VLRotaryEmbedding, Sdpa};
 use crate::layers_masker::PastKvLenCache;
+#[cfg(feature = "cuda")]
+use crate::models::gdn::forward_pooled_direct;
 use crate::models::gdn::{
     forward_pooled, l2_norm, sigmoid, GdnLayerCache, PoolSlots, RmsNormGated,
 };
@@ -3338,24 +3340,122 @@ impl QGatedDeltaNet {
         self.forward_probed_with_deltas(x, cache, probe, 0, &[])
     }
 
-    fn forward_probed_with_deltas(
+    /// Whether this GDN layer can run direct pool-indexed CUDA decode (`seq_len == 1`, `K = V = 128`,
+    /// `F32` recurrent pool, `F16`/`BF16`/`F32` conv pool) without gather/scatter copies.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn supports_indexed_decode(
+        &self,
+        pool: &crate::kv_cache::RecurrentStatePool,
+    ) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.head_k_dim == 128
+                && self.head_v_dim == 128
+                && pool.is_materialized()
+                && pool.conv_state.device().is_cuda()
+                && pool.recurrent_state.device().is_cuda()
+                && pool.conv_state.is_contiguous()
+                && pool.recurrent_state.is_contiguous()
+                && pool.recurrent_state.dtype() == DType::F32
+                && matches!(
+                    pool.conv_state.dtype(),
+                    DType::F16 | DType::BF16 | DType::F32
+                )
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = pool;
+            false
+        }
+    }
+
+    /// Zero-gather / zero-scatter in-place pool-indexed CUDA decode forward (`seq_len == 1`).
+    ///
+    /// Mutates `conv_state_pool[slot_indices[b], ..]` and `recurrent_state_pool[slot_indices[b], ..]`
+    /// directly in place, eliminating all gather/scatter VRAM traffic and keeping batched (`B > 1`)
+    /// decode 100% CUDA-graph-capturable across arbitrary slot permutations.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_indexed_decode_with_deltas(
         &self,
         x: &Tensor,
-        cache: &mut GdnLayerCache,
-        mut probe: Option<&mut Vec<(&'static str, Tensor)>>,
+        conv_state_pool: &Tensor,
+        recurrent_state_pool: &mut Tensor,
+        slot_indices: &Tensor,
         layer_idx: usize,
         deltas: &[crate::models::zen7_adapters::RowDeltaStack],
     ) -> Result<Tensor> {
-        let is_probed = probe.is_some();
-        let mut note = |name: &'static str, t: &Tensor| {
-            if let Some(p) = probe.as_mut() {
-                p.push((name, t.clone()));
-            }
-        };
         let rd = x.dtype();
-        let fast_gpu = !is_probed
-            && !x.track_op()
-            && (x.device().is_cuda() || x.device().is_metal() || x.device().is_rocm());
+        let (batch_size, seq_len, _hidden) = x.dims3()?;
+        if seq_len != 1 {
+            hanzo_ml::bail!("forward_indexed_decode_with_deltas expects seq_len=1, got {seq_len}");
+        }
+        let (mixed_qkv, z, b, a, prof_gdn_t0) = self.project_inputs(x, true, rd)?;
+
+        let cs_dtype = conv_state_pool.dtype();
+        let x_cs = if mixed_qkv.dtype() == cs_dtype {
+            mixed_qkv
+        } else {
+            mixed_qkv.to_dtype(cs_dtype)?
+        };
+        let weight = if self.conv1d_weight.dtype() == cs_dtype {
+            self.conv1d_weight.contiguous()?
+        } else {
+            self.conv1d_weight.to_dtype(cs_dtype)?.contiguous()?
+        };
+        let mixed_qkv = crate::cuda::gdn::causal_conv1d_update_indexed_cuda(
+            &x_cs,
+            &weight,
+            conv_state_pool,
+            slot_indices,
+            self.conv_kernel_size,
+        )?;
+        let mixed_qkv = if mixed_qkv.dtype() == DType::F32 {
+            mixed_qkv
+        } else {
+            mixed_qkv.to_dtype(DType::F32)?
+        };
+
+        let dsl_out_dtype = if self.out_had.is_none() {
+            rd
+        } else {
+            DType::F32
+        };
+        let y = crate::cuda::gdn::gdn_decode_mixer_128_indexed_cuda(
+            &mixed_qkv,
+            &a,
+            &b,
+            &z,
+            &self.a,
+            &self.dt_bias,
+            &self.norm.weight,
+            recurrent_state_pool,
+            slot_indices,
+            self.num_k_heads,
+            self.num_v_heads,
+            self.norm.eps() as f32,
+            self.norm.gates_with_sigmoid(),
+            dsl_out_dtype,
+        )?;
+
+        self.finish_output(
+            y,
+            batch_size,
+            seq_len,
+            rd,
+            layer_idx,
+            deltas,
+            prof_gdn_t0,
+            x.device(),
+        )
+    }
+
+    fn project_inputs(
+        &self,
+        x: &Tensor,
+        fast_gpu: bool,
+        rd: DType,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor, Option<std::time::Instant>)> {
         let store = |t: Tensor| -> Result<Tensor> {
             if fast_gpu {
                 if t.dtype() == DType::F32 {
@@ -3367,17 +3467,7 @@ impl QGatedDeltaNet {
                 t.to_dtype(rd)?.to_dtype(DType::F32)
             }
         };
-        let x_f32_buf;
-        let x: &Tensor = if fast_gpu {
-            x
-        } else {
-            x_f32_buf = x.to_dtype(DType::F32)?;
-            &x_f32_buf
-        };
         let (batch_size, seq_len, _hidden) = x.dims3()?;
-        let v_per_group = self.num_v_heads / self.num_k_heads;
-
-        // 1-2. Projections: qkv is merged [q | k | v]; z is the gate; b and a are bf16 GEMMs.
         let conv_dim = 2 * self.key_dim + self.value_dim;
         let proj_out_dt = if fast_gpu { DType::F32 } else { rd };
         let (mixed_qkv, z, b, a) = if let (
@@ -3481,10 +3571,152 @@ impl QGatedDeltaNet {
         } else {
             None
         };
-
         let z = z.reshape((batch_size, seq_len, self.num_v_heads, self.head_v_dim))?;
         let b = b.reshape((batch_size, seq_len, self.num_v_heads))?;
         let a = a.reshape((batch_size, seq_len, self.num_v_heads))?;
+        Ok((mixed_qkv, z, b, a, prof_gdn_t0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_output(
+        &self,
+        y: Tensor,
+        batch_size: usize,
+        seq_len: usize,
+        rd: DType,
+        layer_idx: usize,
+        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+        prof_gdn_t0: Option<std::time::Instant>,
+        device: &Device,
+    ) -> Result<Tensor> {
+        let v_per_group = self.num_v_heads / self.num_k_heads;
+        // When `ssm_out.weight` was Hadamard-folded in HF grouped V-head order (`gdn_v_grouped`),
+        // transpose tiled `[batch, seq, v_per_group, num_k_heads, head_v_dim]` back to grouped
+        // `[batch, seq, num_k_heads, v_per_group, head_v_dim]` before `signs` + `H_B`.
+        let y = if self.out_v_grouped && v_per_group > 1 {
+            y.reshape((
+                batch_size,
+                seq_len,
+                v_per_group,
+                self.num_k_heads,
+                self.head_v_dim,
+            ))?
+            .transpose(2, 3)?
+            .contiguous()?
+            .reshape((batch_size, seq_len, self.value_dim))?
+        } else {
+            y
+        };
+        if let Some(t0) = prof_gdn_t0 {
+            device.synchronize()?;
+            prof::GDN_RECURR_NS.fetch_add(
+                t0.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        let base_out = if let Some(ref had) = self.out_had {
+            if self.out_proj.supports_shared_iq_q8()
+                && can_fuse_single_row_iq_q8(&y, had.block_size())
+            {
+                let q8 = had.forward_iq_q8(&y, false)?;
+                prof::timed(device, &prof::QPROJ_GDN_NS, || {
+                    self.out_proj.forward_iq_q8_dtype(&q8, rd)
+                })?
+            } else {
+                let y_rot = had.forward(&y)?;
+                prof::timed(device, &prof::QPROJ_GDN_NS, || {
+                    self.out_proj.forward(&y_rot)?.to_dtype(rd)
+                })?
+            }
+        } else {
+            let y_cast;
+            let y_in = if self.out_proj.quantized_act_type().is_none() && y.dtype() != rd {
+                y_cast = y.to_dtype(rd)?;
+                &y_cast
+            } else {
+                &y
+            };
+            prof::timed(device, &prof::QPROJ_GDN_NS, || {
+                self.out_proj.forward(y_in)?.to_dtype(rd)
+            })?
+        };
+
+        if !crate::models::zen7_adapters::any_compressed_delta_target(
+            deltas,
+            layer_idx,
+            hanzo_quant::CompressedDeltaTarget::LinearAttnOut,
+        ) {
+            return Ok(base_out);
+        }
+
+        // CompressedDeltaBundle `linear_attn.out_proj` columns follow HuggingFace grouped V-head
+        // order `[num_k_heads, v_per_group, head_v_dim]`. When `self.out_v_grouped` is false, `y`
+        // is still in tiled `[v_per_group, num_k_heads, head_v_dim]` order — transpose back so
+        // every column aligns identically across GGUF, Safetensors/NVFP4, and Hadamard checkpoints.
+        let y_delta_in = if !self.out_v_grouped && v_per_group > 1 {
+            y.reshape((
+                batch_size,
+                seq_len,
+                v_per_group,
+                self.num_k_heads,
+                self.head_v_dim,
+            ))?
+            .transpose(2, 3)?
+            .contiguous()?
+            .reshape((batch_size, seq_len, self.value_dim))?
+        } else {
+            y
+        };
+        crate::models::zen7_adapters::apply_batch_compressed_delta(
+            &y_delta_in,
+            base_out,
+            layer_idx,
+            hanzo_quant::CompressedDeltaTarget::LinearAttnOut,
+            deltas,
+        )
+    }
+
+    fn forward_probed_with_deltas(
+        &self,
+        x: &Tensor,
+        cache: &mut GdnLayerCache,
+        mut probe: Option<&mut Vec<(&'static str, Tensor)>>,
+        layer_idx: usize,
+        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    ) -> Result<Tensor> {
+        let is_probed = probe.is_some();
+        let mut note = |name: &'static str, t: &Tensor| {
+            if let Some(p) = probe.as_mut() {
+                p.push((name, t.clone()));
+            }
+        };
+        let rd = x.dtype();
+        let fast_gpu = !is_probed
+            && !x.track_op()
+            && (x.device().is_cuda() || x.device().is_metal() || x.device().is_rocm());
+        let store = |t: Tensor| -> Result<Tensor> {
+            if fast_gpu {
+                if t.dtype() == DType::F32 {
+                    Ok(t)
+                } else {
+                    t.to_dtype(DType::F32)
+                }
+            } else {
+                t.to_dtype(rd)?.to_dtype(DType::F32)
+            }
+        };
+        let x_f32_buf;
+        let x: &Tensor = if fast_gpu {
+            x
+        } else {
+            x_f32_buf = x.to_dtype(DType::F32)?;
+            &x_f32_buf
+        };
+        let (batch_size, seq_len, _hidden) = x.dims3()?;
+        let v_per_group = self.num_v_heads / self.num_k_heads;
+
+        // 1-2. Projections: qkv is merged [q | k | v]; z is the gate; b and a are bf16 GEMMs.
+        let (mixed_qkv, z, b, a, prof_gdn_t0) = self.project_inputs(x, fast_gpu, rd)?;
 
         cache.trail_conv(&mixed_qkv)?;
 
@@ -3798,89 +4030,15 @@ impl QGatedDeltaNet {
             y
         };
 
-        // When `ssm_out.weight` was Hadamard-folded in HF grouped V-head order (`gdn_v_grouped`),
-        // transpose tiled `[batch, seq, v_per_group, num_k_heads, head_v_dim]` back to grouped
-        // `[batch, seq, num_k_heads, v_per_group, head_v_dim]` before `signs` + `H_B`.
-        let y = if self.out_v_grouped && v_per_group > 1 {
-            y.reshape((
-                batch_size,
-                seq_len,
-                v_per_group,
-                self.num_k_heads,
-                self.head_v_dim,
-            ))?
-            .transpose(2, 3)?
-            .contiguous()?
-            .reshape((batch_size, seq_len, self.value_dim))?
-        } else {
-            y
-        };
-        if let Some(t0) = prof_gdn_t0 {
-            x.device().synchronize()?;
-            prof::GDN_RECURR_NS.fetch_add(
-                t0.elapsed().as_nanos() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
-        let base_out = if let Some(ref had) = self.out_had {
-            if self.out_proj.supports_shared_iq_q8()
-                && can_fuse_single_row_iq_q8(&y, had.block_size())
-            {
-                let q8 = had.forward_iq_q8(&y, false)?;
-                prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
-                    self.out_proj.forward_iq_q8_dtype(&q8, rd)
-                })?
-            } else {
-                let y_rot = had.forward(&y)?;
-                prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
-                    self.out_proj.forward(&y_rot)?.to_dtype(rd)
-                })?
-            }
-        } else {
-            let y_cast;
-            let y_in = if self.out_proj.quantized_act_type().is_none() && y.dtype() != rd {
-                y_cast = y.to_dtype(rd)?;
-                &y_cast
-            } else {
-                &y
-            };
-            prof::timed(x.device(), &prof::QPROJ_GDN_NS, || {
-                self.out_proj.forward(y_in)?.to_dtype(rd)
-            })?
-        };
-
-        if !crate::models::zen7_adapters::any_compressed_delta_target(
-            deltas,
+        self.finish_output(
+            y,
+            batch_size,
+            seq_len,
+            rd,
             layer_idx,
-            hanzo_quant::CompressedDeltaTarget::LinearAttnOut,
-        ) {
-            return Ok(base_out);
-        }
-
-        // CompressedDeltaBundle `linear_attn.out_proj` columns follow HuggingFace grouped V-head
-        // order `[num_k_heads, v_per_group, head_v_dim]`. When `self.out_v_grouped` is false, `y`
-        // is still in tiled `[v_per_group, num_k_heads, head_v_dim]` order — transpose back so
-        // every column aligns identically across GGUF, Safetensors/NVFP4, and Hadamard checkpoints.
-        let y_delta_in = if !self.out_v_grouped && v_per_group > 1 {
-            y.reshape((
-                batch_size,
-                seq_len,
-                v_per_group,
-                self.num_k_heads,
-                self.head_v_dim,
-            ))?
-            .transpose(2, 3)?
-            .contiguous()?
-            .reshape((batch_size, seq_len, self.value_dim))?
-        } else {
-            y
-        };
-        crate::models::zen7_adapters::apply_batch_compressed_delta(
-            &y_delta_in,
-            base_out,
-            layer_idx,
-            hanzo_quant::CompressedDeltaTarget::LinearAttnOut,
             deltas,
+            prof_gdn_t0,
+            x.device(),
         )
     }
 
@@ -4881,9 +5039,47 @@ impl ModelWeights {
                     } else {
                         let slots =
                             PoolSlots::many(state_indices.as_ref(), state_indices_host.as_deref())?;
-                        forward_pooled(pool, slots, layer_idx, trail, |cache| {
-                            gdn.forward(&normed, cache)
-                        })?
+                        #[cfg(feature = "cuda")]
+                        let use_direct = matches!(
+                            slots,
+                            PoolSlots::Many { host, .. }
+                                if !trail
+                                    && normed.dim(1)? == 1
+                                    && !normed.track_op()
+                                    && gdn.supports_indexed_decode(pool)
+                                    && host.iter().all(|&id| pool.get_seqlen_offset(id as usize) > 0)
+                        );
+                        #[cfg(not(feature = "cuda"))]
+                        let use_direct = false;
+                        #[cfg(feature = "cuda")]
+                        if use_direct {
+                            if let PoolSlots::Many { device, host } = slots {
+                                forward_pooled_direct(
+                                    pool,
+                                    device,
+                                    host,
+                                    layer_idx,
+                                    |conv_pool, rec_pool, slot_ids| {
+                                        gdn.forward_indexed_decode_with_deltas(
+                                            &normed, conv_pool, rec_pool, slot_ids, layer_idx, &[],
+                                        )
+                                    },
+                                )?
+                            } else {
+                                unreachable!()
+                            }
+                        } else {
+                            forward_pooled(pool, slots, layer_idx, trail, |cache| {
+                                gdn.forward(&normed, cache)
+                            })?
+                        }
+                        #[cfg(not(feature = "cuda"))]
+                        {
+                            let _ = use_direct;
+                            forward_pooled(pool, slots, layer_idx, trail, |cache| {
+                                gdn.forward(&normed, cache)
+                            })?
+                        }
                     }
                 }
             };

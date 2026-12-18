@@ -729,7 +729,9 @@ impl Engine {
                             Phase::Decode
                         });
 
-                        // Record prompt timing BEFORE step() so it's available if response is sent inside step()
+                        // Record prompt timing BEFORE step() on the first chunk so it's available
+                        // if a response is sent inside step(), and keep the original start instant
+                        // intact across subsequent yielded prefill chunks.
                         if is_prompt {
                             let now = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
@@ -737,9 +739,11 @@ impl Engine {
                                 .as_millis();
                             for seq in output.scheduled.iter() {
                                 let mut seq_guard = get_mut_arcmutex!(seq);
-                                seq_guard.prompt_timestamp = Some(now);
-                                // Start the timer using Instant for accurate duration measurement
-                                seq_guard.set_step_start_instant();
+                                if !seq_guard.prefill_started() {
+                                    seq_guard.prompt_timestamp = Some(now);
+                                    // Start the timer using Instant for accurate duration measurement
+                                    seq_guard.set_step_start_instant();
+                                }
                             }
                         }
 
@@ -752,6 +756,7 @@ impl Engine {
                         let mut guards_mut =
                             guards.iter_mut().map(|seq| &mut **seq).collect::<Vec<_>>();
 
+                        let pre_step_offsets: Vec<usize>;
                         let res = {
                             let mut pipeline = get_mut_arcmutex!(self.pipeline);
 
@@ -773,6 +778,11 @@ impl Engine {
                                 let kv_cache_manager = scheduler.kv_cache_manager().unwrap();
 
                                 for seq in guards_mut.iter_mut() {
+                                    // Continuing a yielded multi-chunk prefill: its recurrent slot
+                                    // already holds live state at `seq.prefill_chunk_offset()`.
+                                    if seq.prefill_started() {
+                                        continue;
+                                    }
                                     let cached_prefix_len = seq.prefix_cache_len();
                                     if cached_prefix_len == 0 {
                                         // A preempted hybrid sequence re-entering full prefill
@@ -790,6 +800,7 @@ impl Engine {
                                                 }
                                             }
                                         }
+                                        seq.set_prefill_chunk_offset(0);
                                         continue;
                                     }
 
@@ -939,11 +950,17 @@ impl Engine {
                                         }
                                         seq.set_prefix_cache_len(0);
                                     }
+                                    seq.set_prefill_chunk_offset(seq.prefix_cache_len());
                                 }
 
                                 // Drop sequences that were canceled due fallback allocation failures.
                                 guards_mut.retain(|seq| !seq.is_finished_paged_attn());
                             }
+
+                            pre_step_offsets = guards_mut
+                                .iter()
+                                .map(|seq| seq.prefill_chunk_offset())
+                                .collect();
 
                             if guards_mut.is_empty() {
                                 Ok(Duration::ZERO)
@@ -998,7 +1015,7 @@ impl Engine {
                             }
                         };
 
-                        handle_pipeline_forward_error!(
+                        let step_exec_time = handle_pipeline_forward_error!(
                             "step",
                             res,
                             &mut guards_mut,
@@ -1006,13 +1023,20 @@ impl Engine {
                             'lp,
                             self.prefix_cacher
                         );
+                        scheduler.record_step_duration(step_exec_time);
                         self.logger.beat(Phase::Loop);
 
                         let total_processed_tokens: usize = guards_mut
                             .iter()
-                            .map(|seq| {
-                                if seq.is_prompt() {
-                                    seq.get_toks().len()
+                            .zip(pre_step_offsets.iter())
+                            .map(|(seq, &before)| {
+                                if is_prompt {
+                                    let delta = seq.prefill_chunk_offset().saturating_sub(before);
+                                    if delta > 0 {
+                                        delta
+                                    } else {
+                                        seq.get_toks().len().saturating_sub(seq.prefix_cache_len())
+                                    }
                                 } else {
                                     1
                                 }
@@ -1111,6 +1135,13 @@ impl Engine {
                         if is_prompt {
                             #[allow(clippy::cast_precision_loss)]
                             for mut seq in guards {
+                                // Only finalize prompt timing and transition to decode once the
+                                // final prefill chunk completes; yielded mid-prefill sequences
+                                // stay in `RunningPrompt` with their original `step_start_instant`.
+                                if seq.is_prefill_in_progress() {
+                                    continue;
+                                }
+                                after_prompt_step(&seq);
                                 // Use Instant duration for accurate prompt timing
                                 if let Some(start) = seq.step_start_instant {
                                     let duration = start.elapsed();

@@ -4,6 +4,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{atomic::Ordering, Arc, Mutex},
+    time::Duration,
 };
 
 use tracing::{info, warn};
@@ -33,10 +34,58 @@ type BucketKey = (usize, bool, usize);
 /// Allow sequences to wait for 64 scheduling passes before warning of deprivation.
 const WAITING_TIMEOUT: usize = 64;
 
+/// Default share of contended execution time reserved for active decode streams
+/// (0.5 => equal wall-time share with chunked prefill; decode owes
+/// `decode_share / (1 - decode_share)` seconds per second of prefill under contention).
+const DEFAULT_DECODE_SHARE: f64 = 0.5;
+
+/// Synthetic step cost (1 ms) applied when a caller drives `schedule()` directly without
+/// calling `record_step_duration()` (e.g. scheduler unit tests). With `DEFAULT_DECODE_SHARE = 0.5`
+/// this yields exact 1:1 decode/prefill alternation under contention.
+const UNREPORTED_STEP_NS: f64 = 1_000_000.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScheduledPhase {
+    Prefill,
+    Decode,
+}
+
+fn resolve_default_decode_share() -> f64 {
+    for key in ["ENGINE_DECODE_SHARE", "HANZO_DECODE_SHARE"] {
+        if let Ok(raw) = std::env::var(key) {
+            if let Ok(parsed) = raw.trim().parse::<f64>() {
+                if parsed.is_finite() && parsed > 0.0 && parsed < 1.0 {
+                    return parsed;
+                }
+            }
+        }
+    }
+    DEFAULT_DECODE_SHARE
+}
+
 /// Positions whose KV a sequence that has run a forward holds: all but the last sampled token,
 /// which is only written by the next forward. A block is cached only once every slot is written.
 fn kv_written(len: usize) -> usize {
     len.saturating_sub(1)
+}
+
+/// Exact number of token positions with valid KV written for a sequence.
+///
+/// A sequence that yielded mid-prefill only wrote tokens `0..prefill_chunk_offset()`, NEVER
+/// the remaining unwritten prompt tokens; caching past `prefill_chunk_offset()` would poison
+/// the prefix cache with uninitialized KV blocks.
+fn kv_written_for_seq(seq: &Sequence, is_prefilling: bool, was_admitted: bool) -> usize {
+    if was_admitted {
+        0
+    } else if is_prefilling {
+        if seq.prefill_started() {
+            seq.prefill_chunk_offset()
+        } else {
+            0
+        }
+    } else {
+        kv_written(seq.get_toks().len())
+    }
 }
 
 /// What the scheduler needs to hash a sequence's blocks.
@@ -72,6 +121,9 @@ pub struct PagedAttentionSchedulerConfig {
 
 pub struct PagedAttentionScheduler {
     waiting: VecDeque<Arc<Mutex<Sequence>>>,
+    /// Admitted prompt sequences currently executing or yielded mid-prefill (holding KV blocks).
+    prefilling: VecDeque<Arc<Mutex<Sequence>>>,
+    /// Sequences that have finished prefill and are decoding.
     running: VecDeque<Arc<Mutex<Sequence>>>,
     config: PagedAttentionSchedulerConfig,
     pub kv_cache_manager: Arc<tokio::sync::Mutex<KVCacheManager>>,
@@ -84,12 +136,23 @@ pub struct PagedAttentionScheduler {
     waiting_counts: HashMap<usize, usize>,
     /// Sequences admitted by the current `schedule` call: their new blocks hold no KV yet.
     admitted: HashSet<usize>,
+    /// Contended execution share reserved for decode in `(0.0, 1.0)`.
+    decode_share: f64,
+    /// Decode time owed (nanoseconds) after contended prefill chunks.
+    decode_debt_ns: f64,
+    /// Whether the previous `schedule()` saw simultaneous decode and prefill demand.
+    contended: bool,
+    /// Phase and contention state of the most recently scheduled non-empty batch.
+    last_scheduled: Option<(ScheduledPhase, bool)>,
+    /// Whether `record_step_duration()` has already settled `last_scheduled`.
+    last_step_recorded: bool,
 }
 
 impl PagedAttentionScheduler {
     pub fn new(config: PagedAttentionSchedulerConfig, cache_config: CacheConfig) -> Self {
         Self {
             waiting: VecDeque::new(),
+            prefilling: VecDeque::new(),
             running: VecDeque::new(),
             kv_cache_manager: Arc::new(tokio::sync::Mutex::new(KVCacheManager::new(
                 cache_config.num_gpu_blocks,
@@ -103,7 +166,63 @@ impl PagedAttentionScheduler {
             seq_block_hashes: HashMap::new(),
             waiting_counts: HashMap::new(),
             admitted: HashSet::new(),
+            decode_share: resolve_default_decode_share(),
+            decode_debt_ns: 0.0,
+            contended: false,
+            last_scheduled: None,
+            last_step_recorded: false,
         }
+    }
+
+    /// Configure the contended decode time share in `(0.0, 1.0)`.
+    #[allow(dead_code)]
+    pub fn set_decode_share(&mut self, share: f64) {
+        if share.is_finite() && share > 0.0 && share < 1.0 {
+            self.decode_share = share;
+        }
+    }
+
+    fn apply_fairness_duration(&mut self, phase: ScheduledPhase, contended: bool, elapsed_ns: f64) {
+        if !contended {
+            return;
+        }
+        let decode_owed = self.decode_share / (1.0 - self.decode_share);
+        match phase {
+            ScheduledPhase::Decode => {
+                self.decode_debt_ns = (self.decode_debt_ns - elapsed_ns).max(0.0);
+            }
+            ScheduledPhase::Prefill => {
+                self.decode_debt_ns += elapsed_ns * decode_owed;
+            }
+        }
+    }
+
+    fn settle_unreported_step(&mut self) {
+        if let Some((phase, contended)) = self.last_scheduled.take() {
+            if !self.last_step_recorded && contended {
+                self.apply_fairness_duration(phase, true, UNREPORTED_STEP_NS);
+            }
+        }
+        self.last_step_recorded = false;
+    }
+
+    /// Record the elapsed execution duration of the most recently scheduled step so
+    /// decode-debt fairness reflects real prefill vs decode wall time under contention.
+    pub fn record_step_duration(&mut self, duration: Duration) {
+        if let Some((phase, contended)) = self.last_scheduled.take() {
+            self.last_step_recorded = true;
+            if contended {
+                #[allow(clippy::cast_precision_loss)]
+                let elapsed_ns = (duration.as_nanos() as f64).max(1.0);
+                self.apply_fairness_duration(phase, true, elapsed_ns);
+            }
+        }
+    }
+
+    /// Number of admitted prompt sequences currently parked mid-prefill.
+    #[allow(dead_code)]
+    pub fn prefilling_len(&self) -> usize {
+        self.prefilling.len()
     }
 
     /// Set whether prefix caching is enabled. This also updates the KV cache manager.
@@ -198,208 +317,352 @@ impl PagedAttentionScheduler {
         for (_, seqs) in buckets {
             for seq in seqs.into_iter().rev() {
                 ids_to_preempt.push(*get_mut_arcmutex!(seq).id());
-                self._preempt(seq);
+                self._preempt(seq, true);
             }
         }
 
-        // Remove preempted sequences from self.running
+        // Remove preempted sequences from self.prefilling and self.running
+        self.prefilling
+            .retain(|seq| !ids_to_preempt.contains(get_mut_arcmutex!(seq).id()));
         self.running
             .retain(|seq| !ids_to_preempt.contains(get_mut_arcmutex!(seq).id()));
 
         selected
     }
 
+    /// Promote sequences whose prefill completed from `self.prefilling` to `self.running`,
+    /// while keeping yielded multi-chunk prefills in `self.prefilling` and eagerly caching
+    /// their already-computed full blocks in the prefix cache.
+    fn reconcile_prefilling(&mut self) {
+        if self.prefilling.is_empty() {
+            return;
+        }
+        let mut still_prefilling = VecDeque::with_capacity(self.prefilling.len());
+        let mut cache_updates: Vec<(HashInputs, usize)> = Vec::new();
+        while let Some(seq) = self.prefilling.pop_front() {
+            let (in_progress, inputs, computed_offset) = {
+                let seq_guard = get_mut_arcmutex!(seq);
+                let in_progress = seq_guard.is_prefill_in_progress();
+                let computed = if in_progress && self.prefix_caching_enabled {
+                    Some((HashInputs::of(&seq_guard), seq_guard.prefill_chunk_offset()))
+                } else {
+                    None
+                };
+                match computed {
+                    Some((inp, off)) => (true, Some(inp), off),
+                    None => (in_progress, None, 0),
+                }
+            };
+            if in_progress {
+                if let Some(inp) = inputs {
+                    if computed_offset > 0 {
+                        cache_updates.push((inp, computed_offset));
+                    }
+                }
+                still_prefilling.push_back(seq);
+            } else {
+                self.running.push_back(seq);
+            }
+        }
+        self.prefilling = still_prefilling;
+
+        if self.prefix_caching_enabled {
+            for (inputs, computed_offset) in &cache_updates {
+                self.ensure_block_hashes(inputs);
+                if let Some(block_hashes) = self.seq_block_hashes.get(&inputs.id).cloned() {
+                    let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
+                    kv_mgr.cache_blocks(inputs.id, &block_hashes, *computed_offset);
+                }
+            }
+        }
+    }
+
+    /// Select the next batch of in-progress chunked prefills without preempting non-matching
+    /// sequences in `self.prefilling`.
+    fn select_in_progress_prefill(&self) -> Vec<Arc<Mutex<Sequence>>> {
+        let Some(head) = self.prefilling.front() else {
+            return Vec::new();
+        };
+        let head_key = {
+            let g = get_mut_arcmutex!(head);
+            (
+                g.prefill_remaining(),
+                g.has_images(),
+                g.token_offset(),
+                g.prefill_chunk_offset() == 0,
+            )
+        };
+        self.prefilling
+            .iter()
+            .filter(|seq| {
+                let g = get_mut_arcmutex!(seq);
+                (
+                    g.prefill_remaining(),
+                    g.has_images(),
+                    g.token_offset(),
+                    g.prefill_chunk_offset() == 0,
+                ) == head_key
+            })
+            .cloned()
+            .collect()
+    }
+
     pub fn schedule(&mut self, logger: &IntervalLogger) -> PagedAttentionSchedulerOutput {
-        // Reap any finished or errored sequences left in `self.running` (e.g. when a
-        // pipeline forward error sets `SequenceState::Error` and `continue`s `'lp` before
-        // the end-of-loop cleanup). Without this, the completion loop below would overwrite
+        self.settle_unreported_step();
+        // Reap any finished or errored sequences left in `self.running` or `self.prefilling`
+        // (e.g. when a pipeline forward error sets `SequenceState::Error` and `continue`s `'lp`
+        // before the end-of-loop cleanup). Without this, the completion loop below would overwrite
         // `SequenceState::Error` back to `RunningCompletion` and retry the failed request
         // indefinitely.
         self.free_finished_sequence_groups();
         // Everything scheduled by the previous call has run its forward since.
         self.admitted.clear();
-        let mut scheduled: VecDeque<Arc<Mutex<Sequence>>> = VecDeque::new();
-        let mut for_waiting_again: VecDeque<Arc<Mutex<Sequence>>> = VecDeque::new();
-        while !self.waiting.is_empty() {
-            if self.running.len() >= self.config.max_num_seqs {
-                break;
+        self.reconcile_prefilling();
+
+        // Cancel in-progress prefills immediately on global terminate when no decode batch
+        // will run to observe `TERMINATE_ALL_NEXT_STEP`.
+        if self.running.is_empty()
+            && !self.prefilling.is_empty()
+            && TERMINATE_ALL_NEXT_STEP.load(Ordering::SeqCst)
+        {
+            self.prefilling.iter().for_each(|seq| {
+                get_mut_arcmutex!(seq).set_state(SequenceState::Done(StopReason::Canceled));
+            });
+            TERMINATE_ALL_NEXT_STEP.store(false, Ordering::SeqCst);
+            self.free_finished_sequence_groups();
+        }
+
+        // === Decode-first contention fairness (Magnitude policy.rs pattern) ===
+        // Under simultaneous active-decode and prefill demand (either a yielded chunked
+        // prefill or an admissible waiting prompt), decode runs first and prefill accrues
+        // decode debt proportional to `decode_share / (1 - decode_share)`. Active decode
+        // streams repay that debt with elapsed time, bounding worst-case decode stall to a
+        // single prefill chunk while guaranteeing forward progress for prefill.
+        let has_active_decode = self
+            .running
+            .iter()
+            .any(|seq| get_mut_arcmutex!(seq).is_completion());
+        let active_total = self.running.len() + self.prefilling.len();
+        let has_prefill_work = !self.prefilling.is_empty()
+            || (!self.waiting.is_empty() && active_total < self.config.max_num_seqs);
+        let contended = has_active_decode && has_prefill_work;
+        let first_contended = contended && !self.contended;
+        if !contended || first_contended {
+            self.decode_debt_ns = 0.0;
+        }
+        self.contended = contended;
+
+        let prefer_decode = has_active_decode
+            && (!has_prefill_work || first_contended || self.decode_debt_ns > 0.0);
+
+        if !prefer_decode {
+            // 1. Continue yielded chunked prefill before admitting new waiting prompts.
+            if !self.prefilling.is_empty() {
+                let scheduled = self.select_in_progress_prefill();
+                if !scheduled.is_empty() {
+                    let num_cached_tokens: Vec<usize> = scheduled
+                        .iter()
+                        .map(|seq| get_mut_arcmutex!(seq).prefix_cache_len())
+                        .collect();
+                    self.last_scheduled = Some((ScheduledPhase::Prefill, contended));
+                    logger.set_num_running(self.running_len());
+                    logger.set_num_waiting(self.waiting.len());
+                    return PagedAttentionSchedulerOutput {
+                        scheduled,
+                        num_cached_tokens,
+                    };
+                }
             }
 
-            let mut did_ignore = false;
-            // Pop `seq` BEFORE any `_preempt()` call: `_preempt()` pushes the victim onto the
-            // front of `self.waiting`, so popping after preemption would pop the just-preempted
-            // (Waiting, blockless) victim instead of `seq`!
-            let seq = self.waiting.pop_front().unwrap();
-
-            let inputs = {
-                let seq_guard = get_mut_arcmutex!(seq);
-                HashInputs::of(&seq_guard)
-            };
-            let seq_id = inputs.id;
-            let num_tokens = inputs.tokens.len();
-
-            // Compute block hashes for prefix cache lookup
-            self.ensure_block_hashes(&inputs);
-            let block_hashes = self
-                .seq_block_hashes
-                .get(&seq_id)
-                .cloned()
-                .unwrap_or_default();
-
-            // Look up prefix cache hits
-            let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
-            let computed = if self.prefix_caching_enabled {
-                kv_mgr.get_computed_blocks(&block_hashes, num_tokens)
-            } else {
-                super::kv_cache_manager::ComputedBlocks {
-                    block_ids: Vec::new(),
-                    num_computed_tokens: 0,
+            // 2. Admit new prompts from `self.waiting`.
+            let mut scheduled: VecDeque<Arc<Mutex<Sequence>>> = VecDeque::new();
+            let mut for_waiting_again: VecDeque<Arc<Mutex<Sequence>>> = VecDeque::new();
+            while !self.waiting.is_empty() {
+                if self.running.len() + self.prefilling.len() >= self.config.max_num_seqs {
+                    break;
                 }
-            };
-            let mut num_computed = computed.num_computed_tokens;
-            let num_required_blocks = num_tokens.div_ceil(self.block_size);
-            let num_usable_blocks = kv_mgr.num_usable_blocks();
-            // Try to allocate blocks
-            let alloc_result = kv_mgr.allocate_slots(seq_id, num_tokens, &computed.block_ids);
-            drop(kv_mgr);
 
-            match alloc_result {
-                Some(_) => {
-                    // Allocation succeeded
-                    if self.prefix_caching_enabled {
-                        logger.add_prefix_lookup(num_computed);
+                let mut did_ignore = false;
+                // Pop `seq` BEFORE any `_preempt()` call: `_preempt()` pushes the victim onto the
+                // front of `self.waiting`, so popping after preemption would pop the just-preempted
+                // (Waiting, blockless) victim instead of `seq`!
+                let seq = self.waiting.pop_front().unwrap();
+
+                let inputs = {
+                    let seq_guard = get_mut_arcmutex!(seq);
+                    HashInputs::of(&seq_guard)
+                };
+                let seq_id = inputs.id;
+                let num_tokens = inputs.tokens.len();
+
+                // Compute block hashes for prefix cache lookup
+                self.ensure_block_hashes(&inputs);
+                let block_hashes = self
+                    .seq_block_hashes
+                    .get(&seq_id)
+                    .cloned()
+                    .unwrap_or_default();
+
+                // Look up prefix cache hits
+                let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
+                let computed = if self.prefix_caching_enabled {
+                    kv_mgr.get_computed_blocks(&block_hashes, num_tokens)
+                } else {
+                    super::kv_cache_manager::ComputedBlocks {
+                        block_ids: Vec::new(),
+                        num_computed_tokens: 0,
                     }
-                    // Reset waiting count on successful allocation
-                    self.waiting_counts.remove(&seq_id);
-                }
-                None => {
-                    // If we already admitted prompts in this pass, stop here instead of
-                    // preempting (which could evict a prompt already placed in `scheduled`).
-                    if !scheduled.is_empty() {
-                        self.waiting.push_front(seq);
-                        break;
+                };
+                let mut num_computed = computed.num_computed_tokens;
+                let num_required_blocks = num_tokens.div_ceil(self.block_size);
+                let num_usable_blocks = kv_mgr.num_usable_blocks();
+                // Try to allocate blocks
+                let alloc_result = kv_mgr.allocate_slots(seq_id, num_tokens, &computed.block_ids);
+                drop(kv_mgr);
+
+                match alloc_result {
+                    Some(_) => {
+                        // Allocation succeeded
+                        if self.prefix_caching_enabled {
+                            logger.add_prefix_lookup(num_computed);
+                        }
+                        // Reset waiting count on successful allocation
+                        self.waiting_counts.remove(&seq_id);
                     }
+                    None => {
+                        // If we already admitted prompts in this pass, stop here instead of
+                        // preempting (which could evict a prompt already placed in `scheduled`).
+                        if !scheduled.is_empty() {
+                            self.waiting.push_front(seq);
+                            break;
+                        }
 
-                    // Not enough blocks, check starvation
-                    let count = self.waiting_counts.entry(seq_id).or_insert(0);
-                    *count += 1;
+                        // Not enough blocks, check starvation
+                        let count = self.waiting_counts.entry(seq_id).or_insert(0);
+                        *count += 1;
 
-                    if *count > WAITING_TIMEOUT {
-                        if num_required_blocks > num_usable_blocks {
-                            warn!(
-                                "Sequence {seq_id} with length of {num_tokens} tokens ({num_required_blocks} blocks) \
-                                 exceeds total KV cache capacity ({num_usable_blocks} blocks). \
-                                 To fix, increase the maximum sequence length for the KV cache, for example with \
-                                 `--max-seq-len`/ `max_seq_len` in automatic device mapping parameters.",
-                            );
-                            get_mut_arcmutex!(seq).set_state(SequenceState::FinishedIgnored);
-                            did_ignore = true;
-                        } else {
-                            // Preempt lowest-priority running sequences until `seq` fits or
-                            // no running sequences remain.
-                            let mut allocated = false;
-                            while let Some(seq_to_preempt) = self.running.pop_back() {
-                                self._preempt(seq_to_preempt);
-
-                                let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
-                                let retry_computed = if self.prefix_caching_enabled {
-                                    kv_mgr.get_computed_blocks(&block_hashes, num_tokens)
-                                } else {
-                                    super::kv_cache_manager::ComputedBlocks {
-                                        block_ids: Vec::new(),
-                                        num_computed_tokens: 0,
-                                    }
-                                };
-                                let retry = kv_mgr.allocate_slots(
-                                    seq_id,
-                                    num_tokens,
-                                    &retry_computed.block_ids,
-                                );
-                                drop(kv_mgr);
-
-                                if retry.is_some() {
-                                    num_computed = retry_computed.num_computed_tokens;
-                                    if self.prefix_caching_enabled {
-                                        logger.add_prefix_lookup(num_computed);
-                                    }
-                                    self.waiting_counts.remove(&seq_id);
-                                    allocated = true;
-                                    break;
-                                }
-                            }
-
-                            if !allocated {
+                        if *count > WAITING_TIMEOUT {
+                            if num_required_blocks > num_usable_blocks {
                                 warn!(
-                                    "Sequence {seq_id} with length of {num_tokens} tokens still exceeds KV cache size \
-                                     even after evicting running sequences.",
+                                    "Sequence {seq_id} with length of {num_tokens} tokens ({num_required_blocks} blocks) \
+                                     exceeds total KV cache capacity ({num_usable_blocks} blocks). \
+                                     To fix, increase the maximum sequence length for the KV cache, for example with \
+                                     `--max-seq-len`/ `max_seq_len` in automatic device mapping parameters.",
                                 );
                                 get_mut_arcmutex!(seq).set_state(SequenceState::FinishedIgnored);
                                 did_ignore = true;
+                            } else {
+                                // Preempt lowest-priority running sequences until `seq` fits or
+                                // no running sequences remain.
+                                let mut allocated = false;
+                                while let Some(seq_to_preempt) = self.running.pop_back() {
+                                    self._preempt(seq_to_preempt, false);
+
+                                    let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
+                                    let retry_computed = if self.prefix_caching_enabled {
+                                        kv_mgr.get_computed_blocks(&block_hashes, num_tokens)
+                                    } else {
+                                        super::kv_cache_manager::ComputedBlocks {
+                                            block_ids: Vec::new(),
+                                            num_computed_tokens: 0,
+                                        }
+                                    };
+                                    let retry = kv_mgr.allocate_slots(
+                                        seq_id,
+                                        num_tokens,
+                                        &retry_computed.block_ids,
+                                    );
+                                    drop(kv_mgr);
+
+                                    if retry.is_some() {
+                                        num_computed = retry_computed.num_computed_tokens;
+                                        if self.prefix_caching_enabled {
+                                            logger.add_prefix_lookup(num_computed);
+                                        }
+                                        self.waiting_counts.remove(&seq_id);
+                                        allocated = true;
+                                        break;
+                                    }
+                                }
+
+                                if !allocated {
+                                    warn!(
+                                        "Sequence {seq_id} with length of {num_tokens} tokens still exceeds KV cache size \
+                                         even after evicting running sequences.",
+                                    );
+                                    get_mut_arcmutex!(seq)
+                                        .set_state(SequenceState::FinishedIgnored);
+                                    did_ignore = true;
+                                }
                             }
+                        } else {
+                            self.waiting.push_front(seq);
+                            break;
                         }
-                    } else {
-                        self.waiting.push_front(seq);
-                        break;
                     }
                 }
-            }
 
-            let new_seq_has_images = get_mut_arcmutex!(seq).has_images();
-            if !scheduled.is_empty()
-                && get_mut_arcmutex!(scheduled[0]).has_images() != new_seq_has_images
-            {
-                // Free allocated blocks before deferring this image-incompatible sequence
+                let new_seq_has_images = get_mut_arcmutex!(seq).has_images();
+                if !scheduled.is_empty()
+                    && get_mut_arcmutex!(scheduled[0]).has_images() != new_seq_has_images
+                {
+                    // Free allocated blocks before deferring this image-incompatible sequence
+                    if !did_ignore {
+                        let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
+                        kv_mgr.free(seq_id);
+                        drop(kv_mgr);
+                    }
+                    for_waiting_again.push_back(seq);
+                    continue;
+                }
+
                 if !did_ignore {
+                    let mut seq_guard = get_mut_arcmutex!(seq);
+                    seq_guard.set_state(SequenceState::RunningPrompt);
+                    // Set prefix cache len and initial chunk offset so the pipeline skips cached tokens
+                    seq_guard.set_prefix_cache_len(num_computed);
+                    seq_guard.set_prefill_chunk_offset(num_computed);
+                    seq_guard.set_prefill_started(false);
+                }
+
+                if did_ignore {
+                    // Sequence is terminal (FinishedIgnored), do NOT add to running queue.
+                    // Clean up associated state and free any allocated blocks.
+                    self.waiting_counts.remove(&seq_id);
+                    self.seq_block_hashes.remove(&seq_id);
                     let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
                     kv_mgr.free(seq_id);
                     drop(kv_mgr);
+                    continue;
                 }
-                for_waiting_again.push_back(seq);
-                continue;
+                self.admitted.insert(seq_id);
+                self.prefilling.push_back(seq.clone());
+                scheduled.push_back(seq);
             }
+            self.waiting.extend(for_waiting_again);
 
-            if !did_ignore {
-                get_mut_arcmutex!(seq).set_state(SequenceState::RunningPrompt);
-                // Set prefix cache len so the pipeline knows to skip cached tokens
-                get_mut_arcmutex!(seq).set_prefix_cache_len(num_computed);
+            if !scheduled.is_empty() {
+                // Bucket scheduled prompts by sequence length to ensure all sequences in a batch
+                // have the same length (required for correct flash attention varlen operation).
+                let scheduled = self.bucket_and_preempt_sequences(scheduled);
+
+                // Rebuild num_cached_tokens from the bucketed sequences.
+                // prefix_cache_len was set per-sequence above, so this stays aligned
+                // even after bucketing removes sequences from non-contiguous positions.
+                let num_cached_tokens: Vec<usize> = scheduled
+                    .iter()
+                    .map(|seq| get_mut_arcmutex!(seq).prefix_cache_len())
+                    .collect();
+
+                self.last_scheduled = Some((ScheduledPhase::Prefill, contended));
+                logger.set_num_running(self.running_len());
+                logger.set_num_waiting(self.waiting.len());
+
+                return PagedAttentionSchedulerOutput {
+                    scheduled: scheduled.into_iter().collect(),
+                    num_cached_tokens,
+                };
             }
-
-            if did_ignore {
-                // Sequence is terminal (FinishedIgnored), do NOT add to running queue.
-                // Clean up associated state and free any allocated blocks.
-                self.waiting_counts.remove(&seq_id);
-                self.seq_block_hashes.remove(&seq_id);
-                let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
-                kv_mgr.free(seq_id);
-                drop(kv_mgr);
-                continue;
-            }
-            self.admitted.insert(seq_id);
-            self.running.push_back(seq.clone());
-            scheduled.push_back(seq);
-        }
-        self.waiting.extend(for_waiting_again);
-
-        if !scheduled.is_empty() {
-            // Bucket scheduled prompts by sequence length to ensure all sequences in a batch
-            // have the same length (required for correct flash attention varlen operation).
-            let scheduled = self.bucket_and_preempt_sequences(scheduled);
-
-            // Rebuild num_cached_tokens from the bucketed sequences.
-            // prefix_cache_len was set per-sequence above, so this stays aligned
-            // even after bucketing removes sequences from non-contiguous positions.
-            let num_cached_tokens: Vec<usize> = scheduled
-                .iter()
-                .map(|seq| get_mut_arcmutex!(seq).prefix_cache_len())
-                .collect();
-
-            logger.set_num_running(self.running.len());
-            logger.set_num_waiting(self.waiting.len());
-
-            return PagedAttentionSchedulerOutput {
-                scheduled: scheduled.into_iter().collect(),
-                num_cached_tokens,
-            };
         }
 
         // === Completion scheduling (decode) ===
@@ -429,11 +692,14 @@ impl PagedAttentionScheduler {
                     break;
                 }
                 drop(kv_mgr);
-                if !self.running.is_empty() {
-                    let seq_to_preempt = self.running.pop_back().unwrap();
-                    self._preempt(seq_to_preempt);
+                if let Some(seq_to_preempt) = self.running.pop_back() {
+                    self._preempt(seq_to_preempt, false);
+                } else if let Some(prefill_to_preempt) = self.prefilling.pop_back() {
+                    // Evict a parked mid-prefill sequence (preserving its completed prefix
+                    // blocks in the prefix cache) before preempting an active decode stream.
+                    self._preempt(prefill_to_preempt, true);
                 } else {
-                    self._preempt(seq.clone());
+                    self._preempt(seq.clone(), false);
                     finished_with_break = true;
                     break;
                 }
@@ -467,6 +733,9 @@ impl PagedAttentionScheduler {
             self.running.iter().for_each(|seq| {
                 get_mut_arcmutex!(seq).set_state(SequenceState::Done(StopReason::Canceled))
             });
+            self.prefilling.iter().for_each(|seq| {
+                get_mut_arcmutex!(seq).set_state(SequenceState::Done(StopReason::Canceled))
+            });
             TERMINATE_ALL_NEXT_STEP.store(false, Ordering::SeqCst);
         }
 
@@ -492,7 +761,11 @@ impl PagedAttentionScheduler {
             }
         }
 
-        logger.set_num_running(self.running.len());
+        if !self.running.is_empty() {
+            self.last_scheduled = Some((ScheduledPhase::Decode, contended));
+        }
+
+        logger.set_num_running(self.running_len());
         logger.set_num_waiting(self.waiting.len());
 
         PagedAttentionSchedulerOutput {
@@ -502,26 +775,42 @@ impl PagedAttentionScheduler {
     }
 
     pub fn free_finished_sequence_groups(&mut self) {
-        // Collect finished sequence info before modifying self.running. Only a sequence that
-        // finished normally (`Done`) is known to have written its KV; an errored, aborted or
-        // ignored one may hold blocks no forward ever filled.
-        let mut finished: Vec<(HashInputs, bool)> = Vec::new();
+        // Collect finished sequence info before modifying `self.running` / `self.prefilling`.
+        // Only a sequence that finished normally (`Done`) is known to have written its KV; an
+        // errored, aborted or ignored one may hold blocks no forward ever filled. For a sequence
+        // canceled mid-prefill, only tokens up to `prefill_chunk_offset()` were written.
+        let mut finished: Vec<(HashInputs, bool, usize)> = Vec::new();
         for seq in self.running.iter() {
             let seq_guard = get_mut_arcmutex!(seq);
             if seq_guard.is_finished_paged_attn() {
                 let done = matches!(seq_guard.getstate(), SequenceState::Done(_));
-                finished.push((HashInputs::of(&seq_guard), done));
+                let written = kv_written_for_seq(&seq_guard, false, false);
+                finished.push((HashInputs::of(&seq_guard), done, written));
+            }
+        }
+        for seq in self.prefilling.iter() {
+            let seq_guard = get_mut_arcmutex!(seq);
+            if seq_guard.is_finished_paged_attn() {
+                let done = matches!(seq_guard.getstate(), SequenceState::Done(_));
+                // Do NOT gate on `self.admitted`: a single-token (`max_len = 1`) request
+                // finishes in the same step it was admitted, after `forward()` + `add_token()`
+                // have set `prefill_started = true` and `prefill_chunk_offset = prompt_len`.
+                // A request canceled before any forward has `prefill_started = false` => 0.
+                let written = kv_written_for_seq(&seq_guard, true, false);
+                finished.push((HashInputs::of(&seq_guard), done, written));
             }
         }
 
-        // Remove finished sequences from running
+        // Remove finished sequences from running and prefilling
         self.running
+            .retain(|seq| !get_mut_arcmutex!(seq).is_finished_paged_attn());
+        self.prefilling
             .retain(|seq| !get_mut_arcmutex!(seq).is_finished_paged_attn());
 
         // Cache and free blocks for finished sequences
         if self.prefix_caching_enabled {
-            for (inputs, done) in &finished {
-                if !done {
+            for (inputs, done, written) in &finished {
+                if !done || *written == 0 {
                     continue;
                 }
                 self.ensure_block_hashes(inputs);
@@ -531,13 +820,13 @@ impl PagedAttentionScheduler {
                     .cloned()
                     .unwrap_or_default();
                 let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
-                kv_mgr.cache_blocks(inputs.id, &block_hashes, kv_written(inputs.tokens.len()));
+                kv_mgr.cache_blocks(inputs.id, &block_hashes, *written);
                 drop(kv_mgr);
             }
         }
 
         let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
-        for (inputs, _) in finished {
+        for (inputs, _, _) in finished {
             kv_mgr.free(inputs.id);
             self.seq_block_hashes.remove(&inputs.id);
             self.waiting_counts.remove(&inputs.id);
@@ -547,18 +836,25 @@ impl PagedAttentionScheduler {
 }
 
 impl PagedAttentionScheduler {
-    fn _preempt(&mut self, seq: Arc<Mutex<Sequence>>) {
-        let mut seq_guard = get_mut_arcmutex!(seq);
-        // Don't resurrect sequences that are already in a terminal state
-        if seq_guard.is_finished_paged_attn() {
-            return;
-        }
-        seq_guard.set_state(SequenceState::Waiting);
-        seq_guard.set_prefix_cache_len(0);
-        seq_guard.clear_staged_speculative_tokens();
-        let inputs = HashInputs::of(&seq_guard);
+    fn _preempt(&mut self, seq: Arc<Mutex<Sequence>>, is_prefilling: bool) {
+        let (inputs, written) = {
+            let mut seq_guard = get_mut_arcmutex!(seq);
+            // Don't resurrect sequences that are already in a terminal state
+            if seq_guard.is_finished_paged_attn() {
+                return;
+            }
+            let seq_id = *seq_guard.id();
+            let was_admitted = self.admitted.remove(&seq_id);
+            // A sequence admitted this pass never ran its forward, and a mid-prefill sequence
+            // only wrote KV up to `prefill_chunk_offset()`. Cache only genuinely written blocks.
+            let written = kv_written_for_seq(&seq_guard, is_prefilling, was_admitted);
+            seq_guard.set_state(SequenceState::Waiting);
+            seq_guard.set_prefix_cache_len(0);
+            seq_guard.reset_prefill_progress();
+            seq_guard.clear_staged_speculative_tokens();
+            (HashInputs::of(&seq_guard), written)
+        };
         let seq_id = inputs.id;
-        drop(seq_guard);
 
         // Ensure block hashes are up-to-date before freeing
         self.ensure_block_hashes(&inputs);
@@ -568,15 +864,8 @@ impl PagedAttentionScheduler {
             .cloned()
             .unwrap_or_default();
 
-        // A sequence admitted this pass never ran its forward, so only its prefix hits (already
-        // cached) hold KV. Cache what is written and free; cached blocks stay for LRU reuse.
-        let written = if self.admitted.remove(&seq_id) {
-            0
-        } else {
-            kv_written(inputs.tokens.len())
-        };
         let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
-        if self.prefix_caching_enabled {
+        if self.prefix_caching_enabled && written > 0 {
             kv_mgr.cache_blocks(seq_id, &block_hashes, written);
         }
         kv_mgr.free(seq_id);
@@ -608,17 +897,19 @@ impl Scheduler for PagedAttentionScheduler {
         self.waiting.len()
     }
     fn running_len(&self) -> usize {
-        self.running.len()
+        self.running.len() + self.prefilling.len()
     }
     fn running_seq_ids(&self) -> Vec<usize> {
         self.running
             .iter()
+            .chain(self.prefilling.iter())
             .map(|seq| *get_mut_arcmutex!(seq).id())
             .collect()
     }
     fn oldest_running(&self) -> Option<u64> {
         self.running
             .iter()
+            .chain(self.prefilling.iter())
             .filter_map(|seq| {
                 let seq = get_mut_arcmutex!(seq);
                 seq.is_running()
@@ -636,6 +927,7 @@ impl Scheduler for PagedAttentionScheduler {
     fn get_finished_recurrent_indices(&self) -> Vec<usize> {
         self.running
             .iter()
+            .chain(self.prefilling.iter())
             .filter(|seq| get_mut_arcmutex!(seq).is_finished_paged_attn())
             .filter_map(|seq| get_mut_arcmutex!(seq).recurrent_state_idx())
             .collect()
@@ -645,6 +937,9 @@ impl Scheduler for PagedAttentionScheduler {
     }
     fn set_prefix_caching_enabled(&mut self, enabled: bool) {
         self.set_prefix_caching_enabled_sync(enabled);
+    }
+    fn record_step_duration(&mut self, duration: Duration) {
+        self.record_step_duration(duration);
     }
 }
 
@@ -914,7 +1209,12 @@ mod continuous_batching_tests {
 
         // Simulate `handle_pipeline_forward_error!` setting `SequenceState::Error` + `continue 'lp`.
         {
-            let seq = sched.running.front().unwrap().clone();
+            let seq = sched
+                .running
+                .front()
+                .or_else(|| sched.prefilling.front())
+                .unwrap()
+                .clone();
             get_mut_arcmutex!(seq).set_state(SequenceState::Error);
         }
 
@@ -1106,5 +1406,378 @@ mod continuous_batching_tests {
         );
         assert_eq!(sched.running_len(), 2, "1 survivor + 1 admitted waiter");
         assert_eq!(sched.waiting_len(), 2, "2 preempted victims waiting");
+    }
+
+    /// Interleaving under contention: when sequence A is actively decoding and sequence B
+    /// arrives with a 170k-token uncached prompt (42 × 4096 chunks), decode runs FIRST and A
+    /// continues receiving decode steps interleaved between EVERY single prefill chunk of B
+    /// (zero 80s decode stall, zero prefill starvation), after which A and B decode together.
+    #[test]
+    fn decode_interleaves_with_170k_chunked_prefill_without_starvation() {
+        const CHUNK_SIZE: usize = 4096;
+        const LONG_PROMPT_LEN: usize = 170_000;
+        const LARGE_BLOCK_SIZE: usize = 32;
+        let expected_chunks = LONG_PROMPT_LEN.div_ceil(CHUNK_SIZE); // 42 chunks
+
+        let mut sched = PagedAttentionScheduler::new(
+            PagedAttentionSchedulerConfig { max_num_seqs: 4 },
+            CacheConfig {
+                block_size: LARGE_BLOCK_SIZE,
+                num_gpu_blocks: 8192,
+                cache_type: PagedCacheType::default(),
+            },
+        );
+        sched.set_prefix_caching_enabled_sync(false);
+        sched.set_decode_share(0.5);
+
+        let (tx, _rx) = channel::<Response>(1);
+        let log = logger();
+
+        // Sequence A (64 tokens) prefills and enters active decode.
+        sched.add_seq(waiting_seq(1, 64, &tx));
+        let out = sched.schedule(&log);
+        assert_eq!(out.scheduled.len(), 1);
+        {
+            let mut g = get_mut_arcmutex!(out.scheduled[0]);
+            assert_eq!(*g.id(), 1);
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(64);
+            g.set_state(SequenceState::RunningCompletion);
+        }
+        sched.record_step_duration(Duration::from_millis(5));
+
+        // Run one uncontended decode step for A.
+        let out = sched.schedule(&log);
+        assert_eq!(scheduled_ids(&out), vec![1]);
+        assert!(get_mut_arcmutex!(out.scheduled[0]).is_completion());
+        sched.record_step_duration(Duration::from_millis(20));
+
+        // Sequence B arrives with a 170k-token uncached prompt.
+        sched.add_seq(waiting_seq(2, LONG_PROMPT_LEN, &tx));
+
+        let mut first_contended_was_decode = false;
+        let mut a_decode_steps_during_b_prefill = 0usize;
+        let mut b_prefill_chunks = 0usize;
+        let mut consecutive_prefill_chunks = 0usize;
+        let mut max_consecutive_prefill_chunks = 0usize;
+        let mut decode_steps_between_chunks: Vec<usize> = Vec::new();
+        let mut decode_since_last_chunk = 0usize;
+
+        for step in 0..5000 {
+            let out = sched.schedule(&log);
+            assert!(!out.scheduled.is_empty(), "step {step} must make progress");
+            let is_prompt = get_mut_arcmutex!(out.scheduled[0]).is_prompt();
+
+            if step == 0 {
+                first_contended_was_decode = !is_prompt;
+            }
+
+            if is_prompt {
+                assert_eq!(scheduled_ids(&out), vec![2]);
+                if b_prefill_chunks > 0 {
+                    decode_steps_between_chunks.push(decode_since_last_chunk);
+                }
+                decode_since_last_chunk = 0;
+                consecutive_prefill_chunks += 1;
+                max_consecutive_prefill_chunks =
+                    max_consecutive_prefill_chunks.max(consecutive_prefill_chunks);
+                b_prefill_chunks += 1;
+
+                // Simulate Pipeline::step() executing one 4096-token chunk (~1000ms).
+                let mut g = get_mut_arcmutex!(out.scheduled[0]);
+                let start = g.prefill_chunk_offset();
+                let end = (start + CHUNK_SIZE).min(LONG_PROMPT_LEN);
+                g.set_prefill_started(true);
+                g.set_prefill_chunk_offset(end);
+                if end == LONG_PROMPT_LEN {
+                    g.set_state(SequenceState::RunningCompletion);
+                }
+                drop(g);
+                sched.record_step_duration(Duration::from_millis(1000));
+            } else {
+                consecutive_prefill_chunks = 0;
+                let ids = scheduled_ids(&out);
+                if ids == vec![1, 2] {
+                    // Both A and B are now decoding together in continuous batching!
+                    break;
+                }
+                assert_eq!(ids, vec![1], "only A decodes while B is still prefilling");
+                a_decode_steps_during_b_prefill += 1;
+                decode_since_last_chunk += 1;
+                // Simulate a 20ms decode step (50 tok/s).
+                sched.record_step_duration(Duration::from_millis(20));
+            }
+        }
+
+        assert!(
+            first_contended_was_decode,
+            "decode must run FIRST when contention starts (0ms initial stall for A)"
+        );
+        assert_eq!(
+            b_prefill_chunks, expected_chunks,
+            "B must complete all {expected_chunks} chunks of its 170k prompt without starvation"
+        );
+        assert_eq!(
+            max_consecutive_prefill_chunks, 1,
+            "never run >1 consecutive prefill chunk while active decode A is waiting"
+        );
+        assert!(
+            decode_steps_between_chunks.iter().all(|&n| n >= 1),
+            "A must receive decode steps between every single chunk of B: {decode_steps_between_chunks:?}"
+        );
+        assert!(
+            a_decode_steps_during_b_prefill >= expected_chunks,
+            "A must receive sustained decode progress during B's prefill (got {a_decode_steps_during_b_prefill})"
+        );
+        assert_eq!(sched.prefilling_len(), 0);
+        assert_eq!(sched.running_len(), 2);
+
+        // Also verify step-count fallback (no `record_step_duration` calls) alternates 1:1.
+        let mut sched_fallback = scheduler(4, 256);
+        sched_fallback.add_seq(waiting_seq(10, 32, &tx));
+        let out = sched_fallback.schedule(&log);
+        {
+            let mut g = get_mut_arcmutex!(out.scheduled[0]);
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(32);
+            g.set_state(SequenceState::RunningCompletion);
+        }
+        sched_fallback.add_seq(waiting_seq(11, 128, &tx));
+        let mut phases = Vec::new();
+        for _ in 0..8 {
+            let out = sched_fallback.schedule(&log);
+            let is_prompt = get_mut_arcmutex!(out.scheduled[0]).is_prompt();
+            phases.push(is_prompt);
+            if is_prompt {
+                let mut g = get_mut_arcmutex!(out.scheduled[0]);
+                let end = (g.prefill_chunk_offset() + 32).min(128);
+                g.set_prefill_started(true);
+                g.set_prefill_chunk_offset(end);
+                if end == 128 {
+                    g.set_state(SequenceState::RunningCompletion);
+                }
+            }
+        }
+        // Contended 4-chunk prefill alternates D, P, D, P, D, P, D, P (1:1).
+        assert_eq!(
+            phases,
+            vec![false, true, false, true, false, true, false, true]
+        );
+    }
+
+    /// Aborting, erroring, or canceling a mid-chunk prefill sequence must free all KV blocks
+    /// and recurrent slots immediately and NEVER cache unwritten prompt blocks into the prefix cache.
+    #[test]
+    fn mid_chunk_prefill_abort_and_cancel_cleanup_never_poisons_prefix_cache() {
+        let mut sched = PagedAttentionScheduler::new(
+            PagedAttentionSchedulerConfig { max_num_seqs: 4 },
+            CacheConfig {
+                block_size: BLOCK_SIZE,
+                num_gpu_blocks: 32,
+                cache_type: PagedCacheType::default(),
+            },
+        );
+        sched.set_prefix_caching_enabled_sync(true);
+        let (tx, _rx) = channel::<Response>(1);
+        let log = logger();
+
+        // Subtest 1: Abort mid-chunk (64 of 160 tokens written, recurrent slot = Some(7)).
+        let mut seq = waiting_seq(1, 10 * BLOCK_SIZE, &tx);
+        seq.set_recurrent_state_idx(Some(7));
+        let prompt_toks = seq.get_toks().to_vec();
+        sched.add_seq(seq);
+
+        let out = sched.schedule(&log);
+        assert_eq!(sched.prefilling_len(), 1);
+        {
+            let mut g = get_mut_arcmutex!(out.scheduled[0]);
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(4 * BLOCK_SIZE); // 64 of 160 written
+            g.set_state(SequenceState::FinishedAborted);
+        }
+
+        assert_eq!(
+            sched.get_finished_recurrent_indices(),
+            vec![7],
+            "aborted mid-prefill sequence must surface its recurrent slot for freeing"
+        );
+        sched.free_finished_sequence_groups();
+        assert_eq!(sched.running_len(), 0);
+        assert_eq!(sched.prefilling_len(), 0);
+        {
+            let kv = get_mut_arcmutex!(sched.kv_cache_manager);
+            assert_eq!(
+                kv.num_free_blocks(),
+                kv.num_usable_blocks(),
+                "all KV blocks must be returned on mid-chunk abort"
+            );
+            assert!(!kv.has_request(1));
+        }
+
+        // Subtest 2: Cancel mid-chunk (`Done(StopReason::Canceled)` after 4 of 10 blocks written).
+        let mut seq2 = waiting_seq(2, 10 * BLOCK_SIZE, &tx);
+        // Use identical prompt tokens to verify prefix cache contains ONLY the 4 written blocks.
+        seq2.set_toks_and_reallocate(prompt_toks.clone(), None);
+        sched.add_seq(seq2);
+
+        let out = sched.schedule(&log);
+        assert_eq!(out.num_cached_tokens, vec![0]);
+        {
+            let mut g = get_mut_arcmutex!(out.scheduled[0]);
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(4 * BLOCK_SIZE); // only 64 tokens computed!
+            g.set_state(SequenceState::Done(StopReason::Canceled));
+        }
+        sched.free_finished_sequence_groups();
+        assert_eq!(sched.running_len(), 0);
+        assert_eq!(sched.prefilling_len(), 0);
+
+        // Next request with the exact same 160 tokens must hit ONLY the 64 written tokens,
+        // NEVER 144 (`kv_written(160)`), proving unwritten blocks 64..160 were never cached.
+        let mut seq3 = waiting_seq(3, 10 * BLOCK_SIZE, &tx);
+        seq3.set_toks_and_reallocate(prompt_toks, None);
+        sched.add_seq(seq3);
+        let out = sched.schedule(&log);
+        assert_eq!(
+            out.num_cached_tokens,
+            vec![4 * BLOCK_SIZE],
+            "canceled mid-prefill must cache ONLY the 64 written tokens, never unwritten tail blocks"
+        );
+        assert_eq!(
+            get_mut_arcmutex!(out.scheduled[0]).prefill_chunk_offset(),
+            4 * BLOCK_SIZE
+        );
+    }
+
+    /// When an active decode sequence runs out of KV blocks while a long prompt is parked
+    /// mid-prefill, the scheduler preempts the parked mid-prefill sequence (protecting active
+    /// decode), caches ONLY its already-computed full blocks, resets its prefill cursor, and
+    /// later resumes it from the cached prefix once KV blocks free up.
+    #[test]
+    fn mid_chunk_prefill_preemption_by_active_decode_preserves_written_prefix_and_recovers() {
+        // 11 blocks total (10 usable):
+        // - Seq A: 2 * BLOCK_SIZE tokens (2 full blocks); its next decode token needs block 3!
+        // - Seq B: 8 * BLOCK_SIZE tokens (8 blocks); fills the remaining 8 blocks (0 free!).
+        let mut sched = PagedAttentionScheduler::new(
+            PagedAttentionSchedulerConfig { max_num_seqs: 4 },
+            CacheConfig {
+                block_size: BLOCK_SIZE,
+                num_gpu_blocks: 11,
+                cache_type: PagedCacheType::default(),
+            },
+        );
+        sched.set_prefix_caching_enabled_sync(true);
+        let (tx, _rx) = channel::<Response>(1);
+        let log = logger();
+
+        // Admit A (2 blocks) and transition A to active decode (`RunningCompletion`).
+        sched.add_seq(waiting_seq(1, 2 * BLOCK_SIZE - 1, &tx));
+        let out = sched.schedule(&log);
+        {
+            let mut g = get_mut_arcmutex!(out.scheduled[0]);
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(2 * BLOCK_SIZE - 1);
+            g.set_state(SequenceState::RunningCompletion);
+        }
+        // Step A once so it reaches 2 * BLOCK_SIZE tokens (still fits in 2 blocks).
+        let out = sched.schedule(&log);
+        assert_eq!(scheduled_ids(&out), vec![1]);
+        {
+            let mut g = get_mut_arcmutex!(out.scheduled[0]);
+            g.add_token(
+                crate::sampler::Logprobs {
+                    token: 99,
+                    logprob: 0.0,
+                    bytes: None,
+                    top_logprobs: None,
+                },
+                vec![],
+                &None,
+            );
+        }
+
+        // Enqueue B (8 blocks = 128 tokens). Contention starts -> decode runs first; A now needs
+        // block 3, wait: before B is admitted, let's keep A at 2*BLOCK_SIZE - 1 on the first
+        // contended decode, then cross into block 3 AFTER B is admitted!
+        // Actually A is now at 2*BLOCK_SIZE (32 tokens), so the first contended decode would
+        // allocate block 3 leaving only 7 blocks for B. Instead use B = 7 blocks so B fits after
+        // A's first contended decode, filling all 10 usable blocks (3 for A + 7 for B = 10)!
+        let b_len = 7 * BLOCK_SIZE; // 112 tokens = 7 blocks
+        sched.add_seq(waiting_seq(2, b_len, &tx));
+
+        // First contended step: decode A (allocates A's 3rd block -> 7 free blocks left).
+        let out = sched.schedule(&log);
+        assert_eq!(scheduled_ids(&out), vec![1]);
+        assert!(get_mut_arcmutex!(out.scheduled[0]).is_completion());
+        // Advance A to 3 * BLOCK_SIZE tokens (fills block 3 completely; next decode needs block 4!).
+        {
+            let mut g = get_mut_arcmutex!(out.scheduled[0]);
+            for k in 0..BLOCK_SIZE {
+                g.add_token(
+                    crate::sampler::Logprobs {
+                        token: 100 + k as u32,
+                        logprob: 0.0,
+                        bytes: None,
+                        top_logprobs: None,
+                    },
+                    vec![],
+                    &None,
+                );
+            }
+        }
+
+        // Next step: Prefill turn! Admits B (7 blocks -> 0 free blocks left).
+        let out = sched.schedule(&log);
+        assert_eq!(scheduled_ids(&out), vec![2]);
+        assert!(get_mut_arcmutex!(out.scheduled[0]).is_prompt());
+        assert_eq!(sched.prefilling_len(), 1);
+        // Simulate B running chunk 1: 3 full blocks (48 tokens) written out of 112.
+        {
+            let mut g = get_mut_arcmutex!(out.scheduled[0]);
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(3 * BLOCK_SIZE);
+        }
+
+        // Next step: Decode turn! A needs block 4, 0 free blocks -> preempts parked prefill B!
+        let out = sched.schedule(&log);
+        assert_eq!(
+            scheduled_ids(&out),
+            vec![1],
+            "active decode A must survive by preempting parked mid-prefill B"
+        );
+        assert!(get_mut_arcmutex!(out.scheduled[0]).is_completion());
+        assert_eq!(sched.prefilling_len(), 0);
+        assert_eq!(sched.waiting_len(), 1);
+        {
+            let b = sched.waiting.front().unwrap();
+            let g = get_mut_arcmutex!(b);
+            assert_eq!(*g.id(), 2);
+            assert!(g.is_waiting());
+            assert_eq!(g.prefill_chunk_offset(), 0);
+            assert!(!g.prefill_started());
+            assert_eq!(g.prefix_cache_len(), 0);
+        }
+
+        // Finish and reap A so all blocks return to the pool (except cached prefix blocks).
+        {
+            get_mut_arcmutex!(out.scheduled[0]).set_state(SequenceState::Done(StopReason::Eos));
+        }
+        sched.free_finished_sequence_groups();
+        assert_eq!(sched.running_len(), 0);
+
+        // Re-admit B: must hit prefix cache for ONLY its 48 previously written tokens (3 blocks),
+        // never the 64 unwritten tail tokens!
+        let out = sched.schedule(&log);
+        assert_eq!(scheduled_ids(&out), vec![2]);
+        assert!(get_mut_arcmutex!(out.scheduled[0]).is_prompt());
+        assert_eq!(
+            out.num_cached_tokens,
+            vec![3 * BLOCK_SIZE],
+            "preempted mid-prefill B must reuse its 48 genuinely written tokens and zero unwritten blocks"
+        );
+        assert_eq!(
+            get_mut_arcmutex!(out.scheduled[0]).prefill_chunk_offset(),
+            3 * BLOCK_SIZE
+        );
     }
 }

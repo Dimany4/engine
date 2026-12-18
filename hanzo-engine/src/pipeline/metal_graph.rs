@@ -510,7 +510,11 @@ impl MetalDecodeGraphMetadataBuffers {
             cu_seqlens_kv: metadata.cu_seqlens_kv.clone(),
             block_tables_row0_cpu: metadata.block_tables_row0_cpu.clone(),
             full_block_tables_row0_cpu: metadata.full_block_tables_row0_cpu.clone(),
+            slot_real_lens_cpu: metadata.slot_real_lens_cpu.clone(),
+            block_tables_cpu: metadata.block_tables_cpu.clone(),
+            full_block_tables_cpu: metadata.full_block_tables_cpu.clone(),
             decode_tokens_cpu: metadata.decode_tokens_cpu.clone(),
+            recurrent_state_indices: None,
             qsa_decode_graph: None,
         }
     }

@@ -385,6 +385,60 @@ impl RecurrentStatePool {
         Ok(())
     }
 
+    /// Single-launch GPU-indexed conv-state scatter on CUDA (`dst[device_slots[b]] = values[b]`),
+    /// avoiding `B` per-slot host `slice_set` calls and keeping scatter CUDA-graph-capturable across
+    /// arbitrary slot permutations. Falls back to [`Self::scatter_conv_state`] on other backends.
+    pub fn scatter_conv_state_indexed(
+        &mut self,
+        device_slots: &Tensor,
+        host_slots: &[u32],
+        values: &Tensor,
+    ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if self.conv_state.device().is_cuda()
+            && matches!(
+                self.conv_state.dtype(),
+                DType::F16 | DType::BF16 | DType::F32
+            )
+            && self.conv_state.is_contiguous()
+        {
+            return crate::cuda::gdn::scatter_rows_indexed_cuda(
+                &mut self.conv_state,
+                device_slots,
+                values,
+            );
+        }
+        let _ = device_slots;
+        self.scatter_conv_state(host_slots, values)
+    }
+
+    /// Single-launch GPU-indexed recurrent-state scatter on CUDA (`dst[device_slots[b]] = values[b]`),
+    /// avoiding `B` per-slot host `slice_set` calls and keeping scatter CUDA-graph-capturable across
+    /// arbitrary slot permutations. Falls back to [`Self::scatter_recurrent_state`] on other backends.
+    pub fn scatter_recurrent_state_indexed(
+        &mut self,
+        device_slots: &Tensor,
+        host_slots: &[u32],
+        values: &Tensor,
+    ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if self.recurrent_state.device().is_cuda()
+            && matches!(
+                self.recurrent_state.dtype(),
+                DType::F16 | DType::BF16 | DType::F32
+            )
+            && self.recurrent_state.is_contiguous()
+        {
+            return crate::cuda::gdn::scatter_rows_indexed_cuda(
+                &mut self.recurrent_state,
+                device_slots,
+                values,
+            );
+        }
+        let _ = device_slots;
+        self.scatter_recurrent_state(host_slots, values)
+    }
+
     /// Replace the trail. Every forward through the pool calls this, with `None` when it kept no
     /// trail, so a trail never outlives the state it describes.
     pub fn set_trail(&mut self, trail: Option<RecurrentTrail>) {

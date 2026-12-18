@@ -40,15 +40,15 @@ fn cuda_version_from_build_system() -> (usize, usize) {
 const CUTLASS_COMMIT: &str = "b46b16d003484063bca4ed365e44095c4c6ed633";
 
 /// Resolve the CUTLASS SM12x family-specific arch (`120a` for RTX 5090 / RTX PRO 6000 Blackwell,
-/// `121a` for DGX Spark GB10) for block-scaled NVFP4 GEMM & fused MoE kernels.
+/// `121a` for DGX Spark GB10) for block-scaled NVFP4 and blockwise FP8 GEMM kernels.
 ///
 /// - `sm_120a` (compute capability 12.0) requires CUDA >= 12.8 on Linux.
 /// - `sm_121a` (compute capability 12.1, GB10) requires CUDA >= 13.0 on Linux.
 /// - `sm_100a` (compute capability 10.0, B200/GB200) uses UMMA / tcgen05 (`cutlass::arch::Sm100`),
 ///   which is distinct from `cutlass::arch::Sm120` warp-level MMA; it returns `None` here so it
-///   uses the CUDA WMMA/vecmat NVFP4 kernels cleanly with an explicit build & runtime warning.
+///   uses the CUDA WMMA/vecmat / SIMT kernels cleanly with an explicit build & runtime warning.
 #[cfg(feature = "cuda")]
-fn cutlass_nvfp4_sm12x_arch(
+fn cutlass_sm12x_arch(
     cuda_major: usize,
     cuda_minor: usize,
     compute_cap: usize,
@@ -64,13 +64,6 @@ fn cutlass_nvfp4_sm12x_arch(
     }
 }
 
-/// The CUTLASS sm_121a block-FP8 lib needs Blackwell tensor cores and the CUDA 13 toolkit
-/// that can target them. Measured on a GB10 with CUDA 13.0.
-#[cfg(feature = "cuda")]
-fn cutlass_sm121_supported(cuda_major: usize, compute_cap: usize, target: &str) -> bool {
-    cuda_major >= 13 && compute_cap == 121 && target.contains("linux")
-}
-
 fn main() -> Result<(), String> {
     // Declare expected cfg values for check-cfg lint
     println!("cargo::rustc-check-cfg=cfg(has_marlin_kernels)");
@@ -84,6 +77,7 @@ fn main() -> Result<(), String> {
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_cutlass_kernels)");
     println!("cargo::rustc-check-cfg=cfg(nvfp4_cutlass_sm, values(\"120\", \"121\"))");
     println!("cargo::rustc-check-cfg=cfg(has_blockwise_fp8_cutlass_kernels)");
+    println!("cargo::rustc-check-cfg=cfg(blockwise_fp8_cutlass_sm, values(\"120\", \"121\"))");
 
     #[cfg(feature = "cuda")]
     {
@@ -95,25 +89,39 @@ fn main() -> Result<(), String> {
         ensure_real_nvcc();
         let build_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
-        let mut builder = cudaforge::KernelBuilder::new()
-            .source_glob("kernels/*/*.cu")
-            .out_dir(build_dir.clone())
-            .arg("-std=c++17")
-            .arg("-O3")
-            .arg("-U__CUDA_NO_HALF_OPERATORS__")
-            .arg("-U__CUDA_NO_HALF_CONVERSIONS__")
-            .arg("-U__CUDA_NO_HALF2_OPERATORS__")
-            .arg("-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
-            .arg("--expt-relaxed-constexpr")
-            .arg("--expt-extended-lambda")
-            .arg("--use_fast_math")
-            .arg("--verbose")
-            .arg("--compiler-options")
-            .arg("-fPIC");
+        let cuda_archs = resolve_cuda_archs();
+        if cuda_archs.len() > 1 {
+            let list: Vec<String> = cuda_archs.iter().map(|a| a.to_nvcc_arch()).collect();
+            println!(
+                "cargo:warning=hanzo-quant: building multi-SM CUDA fat binary for {}",
+                list.join(", ")
+            );
+        }
 
-        let compute_cap = builder.get_compute_cap().unwrap_or(80);
+        let mut builder = apply_cuda_archs(
+            cudaforge::KernelBuilder::new()
+                .source_glob("kernels/*/*.cu")
+                .out_dir(build_dir.clone())
+                .arg("-std=c++17")
+                .arg("-O3")
+                .arg("-U__CUDA_NO_HALF_OPERATORS__")
+                .arg("-U__CUDA_NO_HALF_CONVERSIONS__")
+                .arg("-U__CUDA_NO_HALF2_OPERATORS__")
+                .arg("-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
+                .arg("--expt-relaxed-constexpr")
+                .arg("--expt-extended-lambda")
+                .arg("--use_fast_math")
+                .arg("--verbose")
+                .arg("--compiler-options")
+                .arg("-fPIC"),
+            &cuda_archs,
+        );
+
+        let min_compute_cap = cuda_archs.first().map(|a| a.base()).unwrap_or(80);
         // ======== Handle optional kernel compilation via rustc-cfg flags
-        let cc_over_80 = compute_cap >= 80;
+        // Require the lowest target SM in a fat binary to be >= 80 before compiling
+        // Ampere+ Marlin/FP8/WMMA kernels into the shared archive.
+        let cc_over_80 = min_compute_cap >= 80;
 
         if cc_over_80 {
             println!("cargo:rustc-cfg=has_marlin_kernels");
@@ -168,21 +176,24 @@ fn main() -> Result<(), String> {
         // Activation quantizers: bit-exact with the served kernels, so no --use_fast_math (every
         // division and reciprocal would become an approximation the server does not use) and no
         // contraction. The approximate instructions the server does use are inline PTX.
-        let mut quantize_builder = cudaforge::KernelBuilder::new()
-            .source_glob("kernels/quantize/*.cu")
-            .watch(["kernels/quantize"])
-            .out_dir(build_dir.clone())
-            .arg("-std=c++17")
-            .arg("-O3")
-            .arg("-U__CUDA_NO_HALF_OPERATORS__")
-            .arg("-U__CUDA_NO_HALF_CONVERSIONS__")
-            .arg("-U__CUDA_NO_HALF2_OPERATORS__")
-            .arg("-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
-            .arg("--expt-relaxed-constexpr")
-            .arg("--expt-extended-lambda")
-            .arg("--fmad=false")
-            .arg("--compiler-options")
-            .arg("-fPIC");
+        let mut quantize_builder = apply_cuda_archs(
+            cudaforge::KernelBuilder::new()
+                .source_glob("kernels/quantize/*.cu")
+                .watch(["kernels/quantize"])
+                .out_dir(build_dir.clone())
+                .arg("-std=c++17")
+                .arg("-O3")
+                .arg("-U__CUDA_NO_HALF_OPERATORS__")
+                .arg("-U__CUDA_NO_HALF_CONVERSIONS__")
+                .arg("-U__CUDA_NO_HALF2_OPERATORS__")
+                .arg("-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
+                .arg("--expt-relaxed-constexpr")
+                .arg("--expt-extended-lambda")
+                .arg("--fmad=false")
+                .arg("--compiler-options")
+                .arg("-fPIC"),
+            &cuda_archs,
+        );
         if let Some(cuda_nvcc_flags_env) = CUDA_NVCC_FLAGS {
             quantize_builder = quantize_builder
                 .arg("--compiler-options")
@@ -214,8 +225,11 @@ fn main() -> Result<(), String> {
 
         println!("cargo:rustc-cfg=feature=\"cuda-{cuda_major}0{cuda_minor}0\"");
 
-        let nvfp4_sm12x = cutlass_nvfp4_sm12x_arch(cuda_major, cuda_minor, compute_cap, &target);
-        if let Some((arch_flag, sm_cfg, sm_minor)) = nvfp4_sm12x {
+        let cutlass_sm12x = cuda_archs
+            .iter()
+            .rev()
+            .find_map(|a| cutlass_sm12x_arch(cuda_major, cuda_minor, a.base(), &target));
+        if let Some((arch_flag, sm_cfg, sm_minor)) = cutlass_sm12x {
             let sm_minor_define = match sm_minor {
                 0 => "-DHANZO_NVFP4_TARGET_SM_MINOR=0",
                 1 => "-DHANZO_NVFP4_TARGET_SM_MINOR=1",
@@ -255,15 +269,18 @@ fn main() -> Result<(), String> {
             println!("cargo:rustc-link-lib=hanzonvfp4");
             println!("cargo:rustc-cfg=has_nvfp4_cutlass_kernels");
             println!("cargo:rustc-cfg=nvfp4_cutlass_sm=\"{sm_cfg}\"");
-        } else if compute_cap == 100 {
+        } else if cuda_archs.iter().any(|a| a.base() == 100) {
             println!(
                 "cargo:warning=CUDA sm_100 (B200/GB200) detected: CUTLASS NVFP4 block-scaled kernels currently target cutlass::arch::Sm120 (sm_120a/sm_121a); NVFP4 will use CUDA WMMA/vecmat kernels on sm_100 until SM100 UMMA collectives are added."
             );
         }
 
-        let cutlass_sm121 = cutlass_sm121_supported(cuda_major, compute_cap, &target);
-
-        if cutlass_sm121 {
+        if let Some((arch_flag, sm_cfg, sm_minor)) = cutlass_sm12x {
+            let sm_minor_define = match sm_minor {
+                0 => "-DHANZO_BLOCKWISE_FP8_TARGET_SM_MINOR=0",
+                1 => "-DHANZO_BLOCKWISE_FP8_TARGET_SM_MINOR=1",
+                other => panic!("unexpected SM12x minor version: {other}"),
+            };
             // The three sm_12x blockwise FP8 tiles (swap-AB, pingpong, cooperative), one per
             // translation unit. Default contraction (--fmad=true, no fast-math): the mainloop's
             // per-128-K promotion is a single FFMA, and splitting it rounds twice.
@@ -276,9 +293,11 @@ fn main() -> Result<(), String> {
                 ])
                 .watch(["kernels/blockwise_fp8_cutlass"])
                 .out_dir(build_dir.clone())
-                .compute_cap_arch("121a")
+                // Blockwise sm120 MMA is a family-specific feature: plain sm_120/sm_121 will not do.
+                .compute_cap_arch(arch_flag)
                 .arg("-std=c++17")
                 .arg("-O3")
+                .arg(sm_minor_define)
                 .arg("-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
                 .arg("--expt-relaxed-constexpr")
                 .arg("--expt-extended-lambda")
@@ -300,6 +319,7 @@ fn main() -> Result<(), String> {
                 .expect("Build hanzo block-FP8 CUTLASS lib failed!");
             println!("cargo:rustc-link-lib=hanzoblockwisefp8");
             println!("cargo:rustc-cfg=has_blockwise_fp8_cutlass_kernels");
+            println!("cargo:rustc-cfg=blockwise_fp8_cutlass_sm=\"{sm_cfg}\"");
         }
 
         // cuTile needs CUDA >= 13.1: its JIT toolchain (`tileiras`) ships with 13.1+, not 13.0, so a
@@ -505,6 +525,81 @@ fn main() -> Result<(), String> {
 
     #[cfg(not(any(feature = "metal", feature = "cuda")))]
     Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn parse_cuda_arch_token(raw: &str) -> Option<cudaforge::GpuArch> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.contains('.') {
+        trimmed.replace('.', "")
+    } else {
+        trimmed.to_string()
+    };
+    cudaforge::GpuArch::parse(&normalized).ok()
+}
+
+#[cfg(feature = "cuda")]
+fn parse_cuda_arch_list(raw: &str) -> Vec<cudaforge::GpuArch> {
+    let mut archs: Vec<cudaforge::GpuArch> = raw
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter_map(parse_cuda_arch_token)
+        .collect();
+    archs.sort_by_key(|a| a.base());
+    archs.dedup_by_key(|a| a.base());
+    archs
+}
+
+#[cfg(feature = "cuda")]
+fn detect_all_nvidia_smi_archs() -> Vec<cudaforge::GpuArch> {
+    let output = match std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    parse_cuda_arch_list(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(feature = "cuda")]
+fn resolve_cuda_archs() -> Vec<cudaforge::GpuArch> {
+    println!("cargo:rerun-if-env-changed=HANZO_CUDA_ARCHS");
+    println!("cargo:rerun-if-env-changed=CUDA_COMPUTE_CAP");
+
+    if let Ok(raw) = std::env::var("HANZO_CUDA_ARCHS") {
+        let archs = parse_cuda_arch_list(&raw);
+        if !archs.is_empty() {
+            return archs;
+        }
+    }
+    if let Ok(raw) = std::env::var("CUDA_COMPUTE_CAP") {
+        let archs = parse_cuda_arch_list(&raw);
+        if !archs.is_empty() {
+            return archs;
+        }
+    }
+    let detected = detect_all_nvidia_smi_archs();
+    if !detected.is_empty() {
+        return detected;
+    }
+    vec![cudaforge::GpuArch::auto_suffix(80)]
+}
+
+#[cfg(feature = "cuda")]
+fn apply_cuda_archs(
+    mut builder: cudaforge::KernelBuilder,
+    archs: &[cudaforge::GpuArch],
+) -> cudaforge::KernelBuilder {
+    if let Some((primary, extras)) = archs.split_last() {
+        builder = builder.compute_cap_arch(&primary.to_string());
+        for arch in extras {
+            builder = builder.arg(&arch.to_gencode_arg());
+        }
+    }
+    builder
 }
 
 #[cfg(feature = "cuda")]

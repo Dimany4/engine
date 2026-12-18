@@ -563,6 +563,13 @@ pub struct Sequence {
     /// Number of tokens at the start of the prompt that are cached (KV already computed).
     /// These tokens should be skipped during prefill.
     prefix_cache_len: usize,
+    /// Number of prompt tokens whose KV/recurrent state has already been computed across
+    /// prefix cache hits and prior yielded prefill chunks (`prefix_cache_len..=prompt_len`).
+    prefill_chunk_offset: usize,
+    /// Whether at least one prefill chunk step has executed for the current admission.
+    /// Keeps one-time admission setup (hybrid recurrent-prefix restore, prompt timer start,
+    /// single-chunk auto-halt eligibility) on chunk 1 only.
+    prefill_started: bool,
     /// Prefix-cache partition of the request; `None` shares with every other unsalted request.
     cache_salt: Option<String>,
     /// Immutable request-pinned Zen7 memory overlay snapshot (captured at admission so concurrent
@@ -714,6 +721,8 @@ impl Sequence {
             recognizer,
             prefill_prompt_toks: None,
             prefix_cache_len: 0,
+            prefill_chunk_offset: 0,
+            prefill_started: false,
             cache_salt: None,
             memory_snapshot: None,
             memory_scope: crate::memory::RequestMemoryScope::none(),
@@ -790,6 +799,7 @@ impl Sequence {
         self.set_state(SequenceState::RunningPrefillPrompt);
         self.token_offset = offset;
         self.prefix_cache_len = offset;
+        self.prefill_chunk_offset = offset;
         self
     }
 
@@ -916,6 +926,47 @@ impl Sequence {
     /// Set the number of prefix tokens that are cached.
     pub fn set_prefix_cache_len(&mut self, len: usize) {
         self.prefix_cache_len = len;
+    }
+
+    /// Number of prompt tokens whose KV/recurrent state has already been computed
+    /// (prefix cache hits plus any prior yielded prefill chunks).
+    pub fn prefill_chunk_offset(&self) -> usize {
+        self.prefill_chunk_offset
+    }
+
+    /// Advance or initialize the prompt prefill cursor (`<= prompt_len`).
+    pub fn set_prefill_chunk_offset(&mut self, offset: usize) {
+        self.prefill_chunk_offset = offset.min(self.prompt_len);
+    }
+
+    /// Whether at least one prefill step has run for the current admission.
+    pub fn prefill_started(&self) -> bool {
+        self.prefill_started
+    }
+
+    /// Mark whether at least one prefill step has run for the current admission.
+    pub fn set_prefill_started(&mut self, started: bool) {
+        self.prefill_started = started;
+    }
+
+    /// True while a paged-attention prompt has yielded mid-prefill and still has
+    /// remaining prompt tokens to compute before sampling its first token.
+    pub fn is_prefill_in_progress(&self) -> bool {
+        self.is_prompt() && self.prefill_started && self.prefill_chunk_offset < self.prompt_len
+    }
+
+    /// Number of prompt tokens still remaining to be prefilled.
+    pub fn prefill_remaining(&self) -> usize {
+        self.prompt_len.saturating_sub(self.prefill_chunk_offset)
+    }
+
+    /// Clear resumable chunked-prefill progress (e.g. on preemption back to waiting).
+    pub fn reset_prefill_progress(&mut self) {
+        self.prefill_chunk_offset = 0;
+        self.prefill_started = false;
+        self.recurrent_snapshot_target = None;
+        self.prefill_prompt_toks = None;
+        self.step_start_instant = None;
     }
 
     /// Block-aligned prefix length requested for hybrid recurrent snapshot capture during prefill.
@@ -1048,6 +1099,8 @@ impl Sequence {
     ) {
         self.tokens.clone_from(&toks);
         self.prompt_len = self.tokens.len();
+        self.prefill_chunk_offset = 0;
+        self.prefill_started = false;
         self.clear_staged_speculative_tokens();
 
         if let Some(metadata) = paged_attn_metadata {
@@ -1126,6 +1179,11 @@ impl Sequence {
         self.prefill_prompt_toks = None
     }
 
+    /// Take any temporary prefill token slice so callers can restore it losslessly.
+    pub(crate) fn take_prefill_toks(&mut self) -> Option<Vec<u32>> {
+        self.prefill_prompt_toks.take()
+    }
+
     /// Appends a generated token and its text. Returns the stop reason when the text completes a
     /// stop string; the text from the stop string on is then dropped.
     pub fn add_token(
@@ -1182,6 +1240,8 @@ impl Sequence {
         self.cumulative_logprob += tok.logprob;
         self.tokens.push(tok.token);
         self.logprobs.push(tok);
+        self.prefill_chunk_offset = self.prompt_len;
+        self.prefill_started = true;
         self.reset_prefill_toks();
         self.force_close_when_spent();
         stop

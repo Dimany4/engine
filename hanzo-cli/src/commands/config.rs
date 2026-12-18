@@ -50,7 +50,7 @@ pub(crate) async fn start_serve_config(
 
     let global = global.to_global_options()?;
     let defaults = server.defaults.clone().validated()?;
-    if defaults.served_name.is_some() {
+    if defaults.has_served_names() {
         anyhow::bail!(
             "served_name names the one model `hanzo serve` loads; a config names each model with its model_id"
         );
@@ -98,6 +98,7 @@ pub(crate) async fn start_serve_config(
         .with_paged_attn_gpu_mem_usage_optional(paged_attn_gpu_mem_usage)
         .with_paged_ctxt_len_optional(paged_ctxt_len)
         .with_paged_attn_block_size_optional(paged_attn_block_size)
+        .with_prefill_chunk_size_optional(runtime.prefill_chunk_size)
         .with_mtp_config_optional(runtime.mtp_config())
         .with_prompt_lookup_optional(prompt_lookup_ngram, gamma)
         .with_sa_bypass_threshold_optional(runtime.sa_bypass_threshold)
@@ -272,6 +273,7 @@ async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {
         .with_paged_attn_gpu_mem_usage_optional(paged_attn_gpu_mem_usage)
         .with_paged_ctxt_len_optional(paged_ctxt_len)
         .with_paged_attn_block_size_optional(paged_attn_block_size)
+        .with_prefill_chunk_size_optional(runtime.prefill_chunk_size)
         .with_mtp_config_optional(runtime.mtp_config())
         .with_prompt_lookup_optional(prompt_lookup_ngram, gamma)
         .with_sa_bypass_threshold_optional(runtime.sa_bypass_threshold)

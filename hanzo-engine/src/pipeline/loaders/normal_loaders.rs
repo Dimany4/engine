@@ -191,9 +191,15 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn cuda_decode_graph_single_seq_only(&self) -> bool {
         false
     }
-    /// Active recurrent/hybrid state slot index folded into the CUDA decode graph key.
+    /// Active recurrent/hybrid state slot index folded into the CUDA decode graph key (`B == 1`).
     #[cfg(feature = "cuda")]
     fn active_recurrent_slot(&self) -> Option<usize> {
+        None
+    }
+    /// Active GPU recurrent/hybrid state slot indices `[B]` (`U32`) staged into a fixed-address
+    /// buffer for batched (`B > 1`) CUDA decode graphs.
+    #[cfg(feature = "cuda")]
+    fn active_recurrent_state_indices(&self) -> Option<Tensor> {
         None
     }
     /// Monotonic generation counter of the recurrent state pool backing storage.

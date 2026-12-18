@@ -760,9 +760,136 @@ pub fn fp8_blockwise_matmul(
     w8a8_matmul(&qa, &sa, weight, scales, weight_block_size, input.dtype())
 }
 
+/// Environment variable to force the scalar SIMT block-FP8 GEMM even when
+/// CUTLASS `sm_120a`/`sm_121a` Tensor Core kernels are compiled and supported.
+#[cfg(feature = "cuda")]
+pub const ENV_DISABLE_CUTLASS_FP8: &str = "HANZO_DISABLE_CUTLASS_FP8";
+
+/// Minimum batch/row count `M` to dispatch the CUTLASS `sm_12x` block-FP8 kernel.
+///
+/// Measured on DGX Spark GB10 (`sm_121a`): at `M = 1`, `w8a8_warp` streams weights once at
+/// memory-bandwidth ceiling (~228 GB/s, 7–8% faster than CUTLASS `SwapAb` on large projections);
+/// at `M >= 2`, `w8a8_warp` re-reads weights per row while CUTLASS reuses weight tiles across
+/// rows, delivering up to 2.0x at `M = 2`, 3.7x at `M = 4`, 8.0x at `M = 8`, 14.9x at `M = 16`,
+/// 33x at `M = 64`, 65x at `M = 256`, and >110x at `M >= 512`.
+#[cfg(has_blockwise_fp8_cutlass_kernels)]
+const CUTLASS_MIN_ROWS: usize = 2;
+
+#[cfg(has_blockwise_fp8_cutlass_kernels)]
+fn cutlass_fp8_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        matches!(
+            std::env::var(ENV_DISABLE_CUTLASS_FP8).as_deref(),
+            Ok("1" | "true" | "TRUE")
+        )
+    })
+}
+
+#[cfg(has_blockwise_fp8_cutlass_kernels)]
+fn log_cutlass_fp8_audit_once(dev: &hanzo_ml::CudaDevice) {
+    use crate::blockwise_fp8::cutlass;
+
+    static AUDITED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    AUDITED.get_or_init(|| {
+        let compiled = cutlass::compiled_arch_name();
+        if cutlass_fp8_disabled() {
+            tracing::info!(
+                "Block-FP8 CUTLASS ({compiled}) disabled via {ENV_DISABLE_CUTLASS_FP8}=1; using SIMT kernel"
+            );
+            return;
+        }
+        let Ok((major, minor)) = cutlass::compute_cap(dev) else {
+            return;
+        };
+        if cutlass::device_supported(dev) {
+            tracing::info!(
+                "Block-FP8 CUTLASS Tensor Core active: runtime sm_{major}{minor} matches compiled {compiled} (min_rows={CUTLASS_MIN_ROWS})"
+            );
+        } else if major == 12 && (minor == 0 || minor == 1) {
+            tracing::warn!(
+                "Block-FP8 CUTLASS SM mismatch: runtime sm_{major}{minor} does not match compiled {compiled} (family-specific cubins require exact SM match). Rebuild with `CUDA_COMPUTE_CAP={major}{minor}` for Tensor Core block-FP8; falling back to SIMT."
+            );
+        } else {
+            tracing::info!(
+                "Block-FP8 on sm_{major}{minor}: using SIMT block-FP8 kernel (compiled CUTLASS targets {compiled})"
+            );
+        }
+    });
+}
+
 /// The W8A8 GEMM over already-quantized activations `qa` [M, K] F8E4M3, `sa` [M, K/128] f32.
+///
+/// On Blackwell `sm_120a`/`sm_121a` (when compiled with CUTLASS block-FP8 kernels, `out_dtype ==
+/// BF16`, `N` and `K` multiples of 128, aligned operands, and `HANZO_DISABLE_CUTLASS_FP8` unset),
+/// dispatches to the CUTLASS Tensor Core block-FP8 GEMM; otherwise falls back to the scalar SIMT
+/// kernel (`w8a8_warp` / `w8a8_tiled`).
 #[cfg(feature = "cuda")]
 pub fn w8a8_matmul(
+    qa: &Tensor,
+    sa: &Tensor,
+    weight: &Tensor,
+    scales: &Tensor,
+    weight_block_size: &[usize],
+    out_dtype: DType,
+) -> Result<Tensor> {
+    use hanzo_ml::Device;
+
+    check_w8a8_blocks(weight_block_size)?;
+    let Device::Cuda(dev) = qa.device() else {
+        hanzo_ml::bail!("W8A8 matmul only supported on CUDA");
+    };
+    let (m, k) = qa.dims2()?;
+    let (n, wk) = weight.dims2()?;
+    if wk != k || weight.dtype() != DType::F8E4M3 || qa.dtype() != DType::F8E4M3 {
+        hanzo_ml::bail!(
+            "W8A8 matmul: activations {:?} {:?}, weight {:?} {:?}",
+            qa.dims(),
+            qa.dtype(),
+            weight.dims(),
+            weight.dtype()
+        );
+    }
+    if m == 0 {
+        return Tensor::zeros((0, n), out_dtype, qa.device());
+    }
+
+    let (qa, sa, weight, scales) = (
+        qa.contiguous()?,
+        sa.contiguous()?,
+        weight.contiguous()?,
+        scales.contiguous()?,
+    );
+
+    #[cfg(has_blockwise_fp8_cutlass_kernels)]
+    {
+        use crate::blockwise_fp8::cutlass;
+
+        log_cutlass_fp8_audit_once(dev);
+        if out_dtype == DType::BF16
+            && m >= CUTLASS_MIN_ROWS
+            && !cutlass_fp8_disabled()
+            && cutlass::device_supported(dev)
+            && cutlass::shape_supported(n, k)
+            && sa.dtype() == DType::F32
+            && scales.dtype() == DType::F32
+            && sa.dims2()? == (m, k / cutlass::BLOCK)
+            && scales.dims2()? == (n / cutlass::BLOCK, k / cutlass::BLOCK)
+            && sa.device().same_device(qa.device())
+            && weight.device().same_device(qa.device())
+            && scales.device().same_device(qa.device())
+            && cutlass::operands_aligned(&qa, &sa, &weight, &scales)?
+        {
+            return cutlass::matmul(&qa, &sa, &weight, &scales);
+        }
+    }
+
+    w8a8_matmul_simt(&qa, &sa, &weight, &scales, weight_block_size, out_dtype)
+}
+
+/// Scalar SIMT W8A8 block-FP8 GEMM (`w8a8_warp` for M <= 16, `w8a8_tiled` for M > 16).
+#[cfg(feature = "cuda")]
+pub(crate) fn w8a8_matmul_simt(
     qa: &Tensor,
     sa: &Tensor,
     weight: &Tensor,
@@ -778,20 +905,13 @@ pub fn w8a8_matmul(
     if !ffi::HAVE_BLOCKWISE_GEMM_KERNELS {
         hanzo_ml::bail!("Do not have blockwise FP8 GEMM kernels.");
     }
-    check_w8a8_blocks(weight_block_size)?;
     let Device::Cuda(dev) = qa.device() else {
         hanzo_ml::bail!("W8A8 matmul only supported on CUDA");
     };
     let (m, k) = qa.dims2()?;
-    let (n, wk) = weight.dims2()?;
-    if wk != k || weight.dtype() != DType::F8E4M3 || qa.dtype() != DType::F8E4M3 {
-        hanzo_ml::bail!(
-            "W8A8 matmul: activations {:?} {:?}, weight {:?} {:?}",
-            qa.dims(),
-            qa.dtype(),
-            weight.dims(),
-            weight.dtype()
-        );
+    let (n, _) = weight.dims2()?;
+    if m == 0 {
+        return Tensor::zeros((0, n), out_dtype, qa.device());
     }
     let (qa, sa, weight, scales) = (
         qa.contiguous()?,
@@ -820,7 +940,8 @@ pub fn w8a8_matmul(
 
     macro_rules! run {
         ($t:ty, $launch:ident) => {{
-            let output = dev.alloc_zeros::<$t>(m * n)?;
+            // Both `w8a8_warp` and `w8a8_tiled` write every output element unconditionally.
+            let output = unsafe { dev.alloc::<$t>(m * n)? };
             {
                 let (o_ptr, _og) = slice_ptr(&output, 0);
                 unsafe {
@@ -1497,6 +1618,234 @@ mod tests {
                     .to_dtype(DType::BF16)?;
                 assert_within_ulp(&format!("moe m={m} rows={rows}"), &got, &want)?;
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(has_blockwise_fp8_cutlass_kernels)]
+    #[test]
+    fn w8a8_matmul_cutlass_parity_with_simt() -> Result<()> {
+        use crate::blockwise_fp8::cutlass;
+        use crate::quantize::{fp8, Fp8Mode};
+
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let Device::Cuda(cuda) = &dev else {
+            unreachable!()
+        };
+        if !cutlass::device_supported(cuda) {
+            return Ok(());
+        }
+
+        // Zen 7 dense block-FP8 projection shapes (Q/K/V/O, GDN, shared experts).
+        let shapes = [
+            (16384usize, 2560usize),
+            (10240, 2560),
+            (6144, 2560),
+            (2560, 6144),
+            (1280, 2560),
+            (2560, 640),
+        ];
+        let rows_list = [1usize, 4, 8, 16, 64, 512, 4096];
+
+        for &(n, k) in &shapes {
+            let (wg, sg) = fp8_weight(&[n, k], &dev)?;
+            let x_max = Tensor::randn(0f32, 1f32, (4096, k), &Device::Cpu)?
+                .to_dtype(DType::BF16)?
+                .to_device(&dev)?;
+            let (qa_all, sa_all) = fp8(&x_max, Fp8Mode::Linear)?;
+
+            for &m in &rows_list {
+                let qa = qa_all.narrow(0, 0, m)?;
+                let sa = sa_all.narrow(0, 0, m)?;
+                let got = ops::w8a8_matmul(&qa, &sa, &wg, &sg, &[128, 128], DType::BF16)?;
+                let want = ops::w8a8_matmul_simt(&qa, &sa, &wg, &sg, &[128, 128], DType::BF16)?;
+
+                assert_eq!(got.dims2()?, (m, n));
+                assert_eq!(got.dtype(), DType::BF16);
+
+                let g = got
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let w = want
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+
+                let mut max_abs = 0f64;
+                let mut dot = 0f64;
+                let mut ng = 0f64;
+                let mut nw = 0f64;
+                for (&a, &b) in g.iter().zip(w.iter()) {
+                    let (a, b) = (a as f64, b as f64);
+                    max_abs = max_abs.max((a - b).abs());
+                    dot += a * b;
+                    ng += a * a;
+                    nw += b * b;
+                }
+                let rms = (nw / w.len() as f64).sqrt();
+                let rel_rms = if rms > 0.0 { max_abs / rms } else { 0.0 };
+                let cosine = dot / (ng.sqrt() * nw.sqrt());
+
+                println!(
+                    "parity ({n}x{k}) M={m:>4}: max_abs={max_abs:.6e}, max_abs/rms={rel_rms:.6e}, cosine={cosine:.8}"
+                );
+                assert!(
+                    cosine > 0.99999,
+                    "({n},{k}) M={m}: cosine similarity too low: {cosine}"
+                );
+                assert_within_ulp(&format!("cutlass_vs_simt ({n},{k}) M={m}"), &got, &want)?;
+            }
+        }
+
+        // Verify fallback paths do not error when CUTLASS constraints aren't met:
+        // 1) F16 and F32 output dtypes
+        let (wg, sg) = fp8_weight(&[256, 256], &dev)?;
+        let x = Tensor::randn(0f32, 1f32, (8, 256), &Device::Cpu)?
+            .to_dtype(DType::BF16)?
+            .to_device(&dev)?;
+        let (qa, sa) = fp8(&x, Fp8Mode::Linear)?;
+        for dtype in [DType::F16, DType::F32] {
+            let got = ops::w8a8_matmul(&qa, &sa, &wg, &sg, &[128, 128], dtype)?;
+            let want = ops::w8a8_matmul_simt(&qa, &sa, &wg, &sg, &[128, 128], dtype)?;
+            assert_eq!(got.dtype(), dtype);
+            assert_within_ulp(&format!("fallback_{dtype:?}"), &got, &want)?;
+        }
+        // 2) N not a multiple of 128
+        let (wg_odd, sg_odd) = fp8_weight(&[192, 256], &dev)?;
+        let got_odd = ops::w8a8_matmul(&qa, &sa, &wg_odd, &sg_odd, &[128, 128], DType::BF16)?;
+        let want_odd = ops::w8a8_matmul_simt(&qa, &sa, &wg_odd, &sg_odd, &[128, 128], DType::BF16)?;
+        assert_within_ulp("fallback_odd_n", &got_odd, &want_odd)?;
+        // 3) Misaligned 1-byte-shifted activation view falls back to SIMT
+        let flat = Tensor::zeros(8 * 256 + 1, DType::F8E4M3, &dev)?;
+        let shifted = flat.narrow(0, 1, 8 * 256)?.reshape((8, 256))?;
+        let got_misaligned = ops::w8a8_matmul(&shifted, &sa, &wg, &sg, &[128, 128], DType::BF16)?;
+        assert_eq!(got_misaligned.dims2()?, (8, 256));
+        // 4) M = 0 returns empty tensor
+        let empty = ops::w8a8_matmul(
+            &qa.narrow(0, 0, 0)?,
+            &sa.narrow(0, 0, 0)?,
+            &wg,
+            &sg,
+            &[128, 128],
+            DType::BF16,
+        )?;
+        assert_eq!(empty.dims2()?, (0, 256));
+        assert_eq!(empty.dtype(), DType::BF16);
+
+        Ok(())
+    }
+
+    #[cfg(has_blockwise_fp8_cutlass_kernels)]
+    #[test]
+    fn w8a8_matmul_capturable_in_cuda_graph() -> Result<()> {
+        use crate::blockwise_fp8::cutlass;
+        use crate::quantize::{fp8, Fp8Mode};
+        use hanzo_ml::cuda::cudarc::driver::sys;
+
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let Device::Cuda(cuda) = dev.clone() else {
+            unreachable!()
+        };
+        if !cutlass::device_supported(&cuda) {
+            return Ok(());
+        }
+
+        unsafe { cuda.disable_event_tracking() };
+        let stream = cuda.cuda_stream();
+
+        // Cover all 4 dispatch regimes: M=1 (SIMT warp), M=8 (SwapAb), M=128 (Pingpong), M=512 (Cooperative).
+        let cases = [
+            (1usize, 2560usize, 640usize),
+            (8, 2560, 6144),
+            (128, 6144, 2560),
+            (512, 1280, 2560),
+        ];
+        let mut inputs = Vec::new();
+        for &(m, n, k) in &cases {
+            let (wg, sg) = fp8_weight(&[n, k], &dev)?;
+            let x = Tensor::randn(0f32, 1f32, (m, k), &Device::Cpu)?
+                .to_dtype(DType::BF16)?
+                .to_device(&dev)?;
+            let (qa, sa) = fp8(&x, Fp8Mode::Linear)?;
+            inputs.push((qa, sa, wg, sg));
+        }
+
+        // Warm-up prepares CUTLASS tiles outside graph capture.
+        for (qa, sa, wg, sg) in &inputs {
+            ops::w8a8_matmul(qa, sa, wg, sg, &[128, 128], DType::BF16)?;
+        }
+        stream.synchronize().map_err(hanzo_ml::Error::wrap)?;
+
+        stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
+            .map_err(hanzo_ml::Error::wrap)?;
+        let captured: Result<Vec<Tensor>> = inputs
+            .iter()
+            .map(|(qa, sa, wg, sg)| ops::w8a8_matmul(qa, sa, wg, sg, &[128, 128], DType::BF16))
+            .collect();
+        let graph = stream
+            .end_capture(
+                sys::CUgraphInstantiate_flags_enum::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            )
+            .map_err(hanzo_ml::Error::wrap)?
+            .expect("capture produced a graph");
+        let outputs = captured?;
+
+        let (mut kernels, mut memsets) = (0usize, 0usize);
+        unsafe {
+            let mut count = 0usize;
+            sys::cuGraphGetNodes(graph.cu_graph(), std::ptr::null_mut(), &mut count)
+                .result()
+                .map_err(hanzo_ml::Error::wrap)?;
+            let mut nodes = vec![std::ptr::null_mut(); count];
+            sys::cuGraphGetNodes(graph.cu_graph(), nodes.as_mut_ptr(), &mut count)
+                .result()
+                .map_err(hanzo_ml::Error::wrap)?;
+            for node in nodes {
+                let mut kind = sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
+                sys::cuGraphNodeGetType(node, &mut kind)
+                    .result()
+                    .map_err(hanzo_ml::Error::wrap)?;
+                match kind {
+                    sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL => kernels += 1,
+                    sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_MEMSET => memsets += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(kernels, 4, "one kernel per w8a8_matmul call");
+        assert_eq!(memsets, 0, "zero memsets inside w8a8_matmul graph");
+
+        graph.launch().map_err(hanzo_ml::Error::wrap)?;
+        stream.synchronize().map_err(hanzo_ml::Error::wrap)?;
+
+        for (i, ((qa, sa, wg, sg), out)) in inputs.iter().zip(&outputs).enumerate() {
+            let eager = ops::w8a8_matmul(qa, sa, wg, sg, &[128, 128], DType::BF16)?;
+            let got_bits: Vec<u16> = out
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<bf16>()?
+                .into_iter()
+                .map(bf16::to_bits)
+                .collect();
+            let want_bits: Vec<u16> = eager
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<bf16>()?
+                .into_iter()
+                .map(bf16::to_bits)
+                .collect();
+            assert_eq!(
+                got_bits, want_bits,
+                "case {i}: graph replay differs from eager"
+            );
         }
         Ok(())
     }

@@ -1478,7 +1478,15 @@ impl NormalPipeline {
             zen7_telemetry::record_decode_graph_fallback(FallbackReason::BatchGtOne);
             return Ok(None);
         }
-        if seqlen_offsets.len() != batch
+        // A batched capture reuses one weight binding and one recurrence path.
+        // Only the base model is qualified for this mode.
+        if batch > 1 && adapter_skus.iter().any(Option::is_some) {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::AdapterOrDelta);
+            return Ok(None);
+        }
+        if (!adapter_skus.is_empty() && adapter_skus.len() != batch)
+            || passes.windows(2).any(|w| w[0] != w[1])
+            || seqlen_offsets.len() != batch
             || context_lens.len() != batch
             || position_ids.len() != batch
         {
@@ -1498,7 +1506,9 @@ impl NormalPipeline {
             None => self.model.memory_overlay_snapshot()?,
         };
         if let Some(ref snap) = overlay_snap {
-            if snap.is_active() && !crate::models::zen7_adapters::personalized_graphs_enabled() {
+            if snap.is_active()
+                && (batch > 1 || !crate::models::zen7_adapters::personalized_graphs_enabled())
+            {
                 zen7_telemetry::record_decode_graph_fallback(FallbackReason::AdapterOrDelta);
                 return Ok(None);
             }
@@ -1512,9 +1522,16 @@ impl NormalPipeline {
             }
         }
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
+        let active_state_indices = if batch > 1 {
+            self.model.active_recurrent_state_indices()
+        } else {
+            None
+        };
         let effective_passes = self.model.effective_decode_passes(passes);
         let qsa_cfg = self.model.qsa_decode_graph_config();
         let pool_gen = self.model.recurrent_pool_generation();
+        // The single-row pin API accepts an empty selection for the base model.
+        let adapter_skus = if batch > 1 { &[][..] } else { adapter_skus };
         let pers_pin = self.model.pin_decode_personalization(adapter_skus)?;
         let pers_gen = pers_pin.personalization_gen;
         let is_personalized = pers_pin.is_personalized;
@@ -1583,7 +1600,11 @@ impl NormalPipeline {
             if let (Some(var), Some(embed)) = (&entry.ngram_embed, &ngram_embed) {
                 var.set(embed)?;
             }
-            entry.metadata_buffers.copy_from(metadata, seqlen_offsets)?;
+            entry.metadata_buffers.copy_from_with_recurrent(
+                metadata,
+                seqlen_offsets,
+                active_state_indices.as_ref(),
+            )?;
             entry
                 .graph
                 .launch()
@@ -1601,12 +1622,14 @@ impl NormalPipeline {
             zen7_telemetry::record_decode_graph_fallback(FallbackReason::DisabledOrUnsupported);
             return Ok(None);
         };
-        let (metadata_buffers, rebound_metadata) = CudaDecodeGraphMetadataBuffers::new_with_qsa(
-            metadata,
-            seqlen_offsets,
-            cache_config.block_size,
-            qsa_cfg,
-        )?;
+        let (metadata_buffers, rebound_metadata) =
+            CudaDecodeGraphMetadataBuffers::new_with_qsa_and_recurrent(
+                metadata,
+                seqlen_offsets,
+                cache_config.block_size,
+                qsa_cfg,
+                active_state_indices.as_ref(),
+            )?;
         let _htod_cache_guard = cuda_device.enable_cuda_graph_htod_cache();
 
         let mut ctx = ModelForwardContext::new(
@@ -2013,7 +2036,11 @@ impl Pipeline for NormalPipeline {
                         .first()
                         .cloned()
                         .unwrap_or_else(crate::memory::RequestMemoryScope::public_only);
-                    let decode_pinned_snapshot = memory_snapshots.first().and_then(|s| s.as_ref());
+                    // A live unmount does not invalidate an already pinned row.
+                    let decode_pinned_snapshot = match memory_snapshots.as_slice() {
+                        [snapshot] => snapshot.as_ref(),
+                        rows => rows.iter().flatten().find(|snapshot| snapshot.is_active()),
+                    };
                     match self.try_cuda_decode_graph_forward(
                         &input_ids,
                         &prior,

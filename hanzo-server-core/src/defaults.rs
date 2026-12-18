@@ -2,7 +2,31 @@
 //! sends always wins. The fields are `hanzo serve` flags.
 
 use anyhow::Result;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+
+/// Deserialize `served_names` / `served_name` from either a single string (with optional comma
+/// separation) or a list of strings (or `null`), preserving backwards compatibility with configs
+/// that set `served_name = "zen"`.
+fn deserialize_served_names<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    let opt = Option::<OneOrMany>::deserialize(deserializer)?;
+    Ok(match opt {
+        None => Vec::new(),
+        Some(OneOrMany::One(s)) => s.split(',').map(str::to_string).collect(),
+        Some(OneOrMany::Many(v)) => v
+            .into_iter()
+            .flat_map(|s| s.split(',').map(str::to_string).collect::<Vec<_>>())
+            .collect(),
+    })
+}
 
 /// Largest whole-number default a flag may carry.
 const MOST: usize = 1 << 30;
@@ -11,9 +35,15 @@ const MOST: usize = 1 << 30;
 #[derive(Clone, Debug, clap::Args, Deserialize)]
 #[serde(default)]
 pub struct Defaults {
-    /// The model id `/v1/models` lists and every response carries; unset keeps the engine's id.
-    #[arg(long = "served-model-name")]
-    pub served_name: Option<String>,
+    /// Model id(s) `/v1/models` lists and responses carry; repeat or comma-separate to serve
+    /// aliases (the first name is the primary id). Unset keeps the engine's id.
+    #[arg(long = "served-model-name", value_delimiter = ',')]
+    #[serde(
+        default,
+        alias = "served_name",
+        deserialize_with = "deserialize_served_names"
+    )]
+    pub served_names: Vec<String>,
     /// Token budget (reasoning plus answer) for chat, Responses and Messages requests that send none.
     #[arg(long, default_value_t = 8192)]
     pub max_tokens: usize,
@@ -60,7 +90,7 @@ pub struct Defaults {
 impl Default for Defaults {
     fn default() -> Self {
         Self {
-            served_name: None,
+            served_names: Vec::new(),
             max_tokens: 8192,
             completion_max_tokens: 128,
             max_tokens_cap: 65536,
@@ -139,12 +169,51 @@ impl Defaults {
             };
             self.reasoning_effort = Some(mapped.to_string());
         }
-        if let Some(name) = &self.served_name {
-            if name.trim().is_empty() {
+        let mut normalized = Vec::with_capacity(self.served_names.len());
+        for name in &self.served_names {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
                 anyhow::bail!("--served-model-name must not be empty");
             }
+            if !normalized.iter().any(|existing| existing == trimmed) {
+                normalized.push(trimmed.to_string());
+            }
         }
+        self.served_names = normalized;
         Ok(self)
+    }
+
+    /// Primary served model id (first entry of `--served-model-name`), if configured.
+    pub fn primary_served_name(&self) -> Option<&str> {
+        self.served_names.first().map(String::as_str)
+    }
+
+    /// Additional served model aliases (second and subsequent `--served-model-name` values).
+    pub fn extra_served_names(&self) -> &[String] {
+        if self.served_names.len() > 1 {
+            &self.served_names[1..]
+        } else {
+            &[]
+        }
+    }
+
+    /// Whether any `--served-model-name` was configured.
+    pub fn has_served_names(&self) -> bool {
+        !self.served_names.is_empty()
+    }
+
+    /// Resolve the `model` field carried in a response: if `requested` matches one of the
+    /// configured `--served-model-name` entries, echo it; otherwise fall back to the primary
+    /// served name (or `None` when `--served-model-name` is unset).
+    pub fn served_name_for_request(&self, requested: &str) -> Option<String> {
+        if self.served_names.is_empty() {
+            return None;
+        }
+        if let Some(matched) = self.served_names.iter().find(|n| n.as_str() == requested) {
+            Some(matched.clone())
+        } else {
+            self.primary_served_name().map(str::to_string)
+        }
     }
 }
 
@@ -172,7 +241,7 @@ mod tests {
         assert_eq!(d.max_tokens, 8192);
         assert_eq!(d.completion_max_tokens, 128);
         assert_eq!(d.max_tokens_cap, 65536);
-        assert!(d.served_name.is_none() && d.temperature.is_none() && d.enable_thinking.is_none());
+        assert!(!d.has_served_names() && d.temperature.is_none() && d.enable_thinking.is_none());
         let empty = Defaults::default();
         assert_eq!(empty.max_tokens, d.max_tokens);
         assert_eq!(empty.completion_max_tokens, d.completion_max_tokens);
@@ -198,7 +267,8 @@ mod tests {
             "0",
         ])
         .unwrap();
-        assert_eq!(d.served_name.as_deref(), Some("zen"));
+        assert_eq!(d.primary_served_name(), Some("zen"));
+        assert_eq!(d.served_names, vec!["zen"]);
         assert_eq!(d.temperature, Some(0.6));
         assert_eq!(d.top_k, Some(20));
         assert_eq!(d.presence_penalty, Some(-1.5));
@@ -271,5 +341,54 @@ mod tests {
         }
         assert!(parse(&["--enable-thinking", "maybe"]).is_err());
         assert!(parse(&["--max-tokens", "128", "--max-tokens-cap", "128"]).is_ok());
+    }
+
+    #[test]
+    fn served_model_name_accepts_multiple_repeated_and_comma_separated() {
+        let comma = parse(&["--served-model-name", "zen7,zen7-coder,gpt-4o"]).unwrap();
+        assert_eq!(comma.served_names, vec!["zen7", "zen7-coder", "gpt-4o"]);
+        assert_eq!(comma.primary_served_name(), Some("zen7"));
+        assert_eq!(
+            comma.extra_served_names(),
+            &["zen7-coder".to_string(), "gpt-4o".to_string()]
+        );
+        assert_eq!(
+            comma.served_name_for_request("zen7-coder").as_deref(),
+            Some("zen7-coder")
+        );
+        assert_eq!(
+            comma.served_name_for_request("default").as_deref(),
+            Some("zen7")
+        );
+
+        let repeated = parse(&[
+            "--served-model-name",
+            "zen7",
+            "--served-model-name",
+            "zen7-coder,zen7-nvfp4",
+            "--served-model-name",
+            "zen7",
+        ])
+        .unwrap();
+        assert_eq!(
+            repeated.served_names,
+            vec!["zen7", "zen7-coder", "zen7-nvfp4"]
+        );
+
+        // Empty or trailing-comma values are refused.
+        assert!(parse(&["--served-model-name", ""]).is_err());
+        assert!(parse(&["--served-model-name", "zen7,"]).is_err());
+        assert!(parse(&["--served-model-name", " , "]).is_err());
+
+        // Serde backwards compatibility: single string or array.
+        let from_single: Defaults = serde_json::from_str(r#"{"served_name": "zen7"}"#).unwrap();
+        assert_eq!(from_single.validated().unwrap().served_names, vec!["zen7"]);
+
+        let from_list: Defaults =
+            serde_json::from_str(r#"{"served_names": ["zen7", "zen7-coder"]}"#).unwrap();
+        assert_eq!(
+            from_list.validated().unwrap().served_names,
+            vec!["zen7", "zen7-coder"]
+        );
     }
 }

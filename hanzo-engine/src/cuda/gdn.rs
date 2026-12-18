@@ -750,6 +750,466 @@ pub fn fused_gdn_gating_cuda(
     hanzo_ml::bail!("fused_gdn_gating_cuda requires the cuda feature")
 }
 
+/// In-place pool-indexed CUDA causal conv1d decode update (`seq_len == 1`).
+///
+/// Updates `conv_state_pool[slot_indices[b], :, :]` directly in place (zero gather/scatter)
+/// and returns `[B, 1, conv_dim]` in `conv_state_pool.dtype()`.
+#[cfg(feature = "cuda")]
+pub fn causal_conv1d_update_indexed_cuda(
+    x: &Tensor,
+    weight: &Tensor,
+    conv_state_pool: &Tensor,
+    slot_indices: &Tensor,
+    kernel_size: usize,
+) -> Result<Tensor> {
+    use core::ffi::c_void;
+    use hanzo_ml::cuda_backend::cudarc::driver::DevicePtr;
+
+    fn launch<
+        T: hanzo_ml::cuda_backend::CudaDType + hanzo_ml::cuda_backend::cudarc::driver::DeviceRepr,
+    >(
+        x: &Tensor,
+        weight: &Tensor,
+        conv_state_pool: &Tensor,
+        slot_indices: &Tensor,
+        kernel_size: usize,
+        dtype_code: i32,
+    ) -> Result<Tensor> {
+        let (batch_size, seq_len, conv_dim) = x.dims3()?;
+        if seq_len != 1 {
+            hanzo_ml::bail!(
+                "causal_conv1d_update_indexed_cuda expects seq_len=1, got {seq_len}"
+            );
+        }
+        let (pool_cap, pool_cd, pool_ks) = conv_state_pool.dims3()?;
+        if pool_cd != conv_dim || pool_ks != kernel_size {
+            hanzo_ml::bail!(
+                "causal_conv1d_update_indexed_cuda pool shape {:?} mismatches conv_dim={conv_dim} ks={kernel_size}",
+                conv_state_pool.dims()
+            );
+        }
+        let x = x.contiguous()?;
+        let weight = weight.contiguous()?;
+        let slot_indices = if slot_indices.dtype() == DType::U32 {
+            slot_indices.contiguous()?
+        } else {
+            slot_indices.to_dtype(DType::U32)?.contiguous()?
+        };
+        if !conv_state_pool.is_contiguous() {
+            hanzo_ml::bail!("causal_conv1d_update_indexed_cuda requires contiguous conv_state_pool");
+        }
+        let dev = x.device().as_cuda_device()?;
+        let (x_s, x_l) = x.storage_and_layout();
+        let x_s = match &*x_s {
+            hanzo_ml::Storage::Cuda(c) => c.as_cuda_slice::<T>()?,
+            _ => hanzo_ml::bail!("x must be a cuda tensor"),
+        };
+        let (w_s, w_l) = weight.storage_and_layout();
+        let w_s = match &*w_s {
+            hanzo_ml::Storage::Cuda(c) => c.as_cuda_slice::<T>()?,
+            _ => hanzo_ml::bail!("weight must be a cuda tensor"),
+        };
+        let (cs_s, cs_l) = conv_state_pool.storage_and_layout();
+        let cs_s = match &*cs_s {
+            hanzo_ml::Storage::Cuda(c) => c.as_cuda_slice::<T>()?,
+            _ => hanzo_ml::bail!("conv_state_pool must be a cuda tensor"),
+        };
+        let (sl_s, sl_l) = slot_indices.storage_and_layout();
+        let sl_s = match &*sl_s {
+            hanzo_ml::Storage::Cuda(c) => c.as_cuda_slice::<u32>()?,
+            _ => hanzo_ml::bail!("slot_indices must be a cuda tensor"),
+        };
+
+        let out_buf = unsafe { dev.alloc::<T>(batch_size * conv_dim) }?;
+        let stream = dev.cuda_stream().cu_stream() as i64;
+        unsafe {
+            crate::cuda::ffi::causal_conv1d_update_indexed(
+                x_s.slice(x_l.start_offset()..).device_ptr(x_s.stream()).0 as *const c_void,
+                w_s.slice(w_l.start_offset()..).device_ptr(w_s.stream()).0 as *const c_void,
+                cs_s.slice(cs_l.start_offset()..).device_ptr(cs_s.stream()).0 as *mut c_void,
+                sl_s.slice(sl_l.start_offset()..).device_ptr(sl_s.stream()).0 as *const u32,
+                out_buf.device_ptr(out_buf.stream()).0 as *mut c_void,
+                batch_size as i32,
+                pool_cap as i32,
+                conv_dim as i32,
+                kernel_size as i32,
+                dtype_code,
+                stream,
+            );
+        }
+        let out_storage = hanzo_ml::CudaStorage::wrap_cuda_slice(out_buf, dev.clone());
+        Ok(Tensor::from((
+            hanzo_ml::Storage::Cuda(out_storage),
+            (batch_size, 1usize, conv_dim),
+        )))
+    }
+
+    match conv_state_pool.dtype() {
+        DType::F16 => launch::<half::f16>(x, weight, conv_state_pool, slot_indices, kernel_size, 0),
+        DType::BF16 => {
+            launch::<half::bf16>(x, weight, conv_state_pool, slot_indices, kernel_size, 1)
+        }
+        DType::F32 => launch::<f32>(x, weight, conv_state_pool, slot_indices, kernel_size, 2),
+        other => hanzo_ml::bail!(
+            "causal_conv1d_update_indexed_cuda only supports f16/bf16/f32, got {other:?}"
+        ),
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+#[allow(unused)]
+pub fn causal_conv1d_update_indexed_cuda(
+    _x: &Tensor,
+    _weight: &Tensor,
+    _conv_state_pool: &Tensor,
+    _slot_indices: &Tensor,
+    _kernel_size: usize,
+) -> Result<Tensor> {
+    hanzo_ml::bail!("causal_conv1d_update_indexed_cuda requires the cuda feature")
+}
+
+/// In-place pool-indexed fused GDN decode mixer for `K = V = 128` (`seq_len == 1`).
+///
+/// Updates `state_pool[slot_indices[b], :, :, :]` directly in place (zero gather/scatter)
+/// and returns `[B, 1, num_v_heads * 128]` in `out_dtype`.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_decode_mixer_128_indexed_cuda(
+    mixed_qkv: &Tensor,
+    a_in: &Tensor,
+    b_in: &Tensor,
+    z_in: &Tensor,
+    neg_exp_a: &Tensor,
+    dt_bias: &Tensor,
+    norm_w: &Tensor,
+    state_pool: &mut Tensor,
+    slot_indices: &Tensor,
+    num_k_heads: usize,
+    num_v_heads: usize,
+    eps: f32,
+    use_sigmoid: bool,
+    out_dtype: DType,
+) -> Result<Tensor> {
+    use core::ffi::c_void;
+    use hanzo_ml::cuda_backend::cudarc::driver::DevicePtr;
+
+    let (batch_size, seq_len, _qkv_dim) = mixed_qkv.dims3()?;
+    if seq_len != 1 {
+        hanzo_ml::bail!("gdn_decode_mixer_128_indexed_cuda expects seq_len=1, got {seq_len}");
+    }
+    let (pool_cap, st_nh, st_k, st_v) = state_pool.dims4()?;
+    if st_nh != num_v_heads || st_k != 128 || st_v != 128 || state_pool.dtype() != DType::F32 {
+        hanzo_ml::bail!(
+            "gdn_decode_mixer_128_indexed_cuda unexpected state_pool {:?} {:?}",
+            state_pool.dims(),
+            state_pool.dtype()
+        );
+    }
+    if !state_pool.is_contiguous() {
+        hanzo_ml::bail!("gdn_decode_mixer_128_indexed_cuda requires contiguous state_pool");
+    }
+
+    let f32c = |t: &Tensor| -> Result<Tensor> {
+        if t.dtype() == DType::F32 {
+            t.contiguous()
+        } else {
+            t.to_dtype(DType::F32)?.contiguous()
+        }
+    };
+    let qkv = f32c(mixed_qkv)?;
+    let a = f32c(a_in)?;
+    let b = f32c(b_in)?;
+    let z = f32c(z_in)?;
+    let nea = f32c(neg_exp_a)?;
+    let dtb = f32c(dt_bias)?;
+    let nw = f32c(norm_w)?;
+    let slots = if slot_indices.dtype() == DType::U32 {
+        slot_indices.contiguous()?
+    } else {
+        slot_indices.to_dtype(DType::U32)?.contiguous()?
+    };
+
+    let dev = qkv.device().as_cuda_device()?;
+    let ptr_f32 = |t: &Tensor, name: &str| -> Result<*const f32> {
+        let (s, l) = t.storage_and_layout();
+        let slice = match &*s {
+            hanzo_ml::Storage::Cuda(c) => c.as_cuda_slice::<f32>()?,
+            _ => hanzo_ml::bail!("{name} must be a cuda f32 tensor"),
+        };
+        let ptr = slice.slice(l.start_offset()..).device_ptr(slice.stream()).0 as *const f32;
+        Ok(ptr)
+    };
+    let qkv_p = ptr_f32(&qkv, "mixed_qkv")?;
+    let a_p = ptr_f32(&a, "a_in")?;
+    let b_p = ptr_f32(&b, "b_in")?;
+    let z_p = ptr_f32(&z, "z_in")?;
+    let nea_p = ptr_f32(&nea, "neg_exp_a")?;
+    let dtb_p = ptr_f32(&dtb, "dt_bias")?;
+    let nw_p = ptr_f32(&nw, "norm_w")?;
+
+    let (st_s, st_l) = state_pool.storage_and_layout();
+    let st_slice = match &*st_s {
+        hanzo_ml::Storage::Cuda(c) => c.as_cuda_slice::<f32>()?,
+        _ => hanzo_ml::bail!("state_pool must be a cuda f32 tensor"),
+    };
+    let st_p = st_slice
+        .slice(st_l.start_offset()..)
+        .device_ptr(st_slice.stream())
+        .0 as *mut f32;
+
+    let (sl_s, sl_l) = slots.storage_and_layout();
+    let sl_slice = match &*sl_s {
+        hanzo_ml::Storage::Cuda(c) => c.as_cuda_slice::<u32>()?,
+        _ => hanzo_ml::bail!("slot_indices must be a cuda u32 tensor"),
+    };
+    let sl_p = sl_slice
+        .slice(sl_l.start_offset()..)
+        .device_ptr(sl_slice.stream())
+        .0 as *const u32;
+
+    let out_elems = batch_size * num_v_heads * 128;
+    let stream = dev.cuda_stream().cu_stream() as i64;
+    let use_sig = i32::from(use_sigmoid);
+
+    match out_dtype {
+        DType::F16 => {
+            let out_buf = unsafe { dev.alloc::<half::f16>(out_elems) }?;
+            unsafe {
+                crate::cuda::ffi::gdn_decode_mixer_128_indexed(
+                    qkv_p,
+                    a_p,
+                    b_p,
+                    z_p,
+                    nea_p,
+                    dtb_p,
+                    nw_p,
+                    st_p,
+                    sl_p,
+                    out_buf.device_ptr(out_buf.stream()).0 as *mut c_void,
+                    batch_size as i32,
+                    pool_cap as i32,
+                    num_k_heads as i32,
+                    num_v_heads as i32,
+                    eps,
+                    use_sig,
+                    0,
+                    stream,
+                );
+            }
+            let storage = hanzo_ml::CudaStorage::wrap_cuda_slice(out_buf, dev.clone());
+            Ok(Tensor::from((
+                hanzo_ml::Storage::Cuda(storage),
+                (batch_size, 1usize, num_v_heads * 128),
+            )))
+        }
+        DType::BF16 => {
+            let out_buf = unsafe { dev.alloc::<half::bf16>(out_elems) }?;
+            unsafe {
+                crate::cuda::ffi::gdn_decode_mixer_128_indexed(
+                    qkv_p,
+                    a_p,
+                    b_p,
+                    z_p,
+                    nea_p,
+                    dtb_p,
+                    nw_p,
+                    st_p,
+                    sl_p,
+                    out_buf.device_ptr(out_buf.stream()).0 as *mut c_void,
+                    batch_size as i32,
+                    pool_cap as i32,
+                    num_k_heads as i32,
+                    num_v_heads as i32,
+                    eps,
+                    use_sig,
+                    1,
+                    stream,
+                );
+            }
+            let storage = hanzo_ml::CudaStorage::wrap_cuda_slice(out_buf, dev.clone());
+            Ok(Tensor::from((
+                hanzo_ml::Storage::Cuda(storage),
+                (batch_size, 1usize, num_v_heads * 128),
+            )))
+        }
+        DType::F32 => {
+            let out_buf = unsafe { dev.alloc::<f32>(out_elems) }?;
+            unsafe {
+                crate::cuda::ffi::gdn_decode_mixer_128_indexed(
+                    qkv_p,
+                    a_p,
+                    b_p,
+                    z_p,
+                    nea_p,
+                    dtb_p,
+                    nw_p,
+                    st_p,
+                    sl_p,
+                    out_buf.device_ptr(out_buf.stream()).0 as *mut c_void,
+                    batch_size as i32,
+                    pool_cap as i32,
+                    num_k_heads as i32,
+                    num_v_heads as i32,
+                    eps,
+                    use_sig,
+                    2,
+                    stream,
+                );
+            }
+            let storage = hanzo_ml::CudaStorage::wrap_cuda_slice(out_buf, dev.clone());
+            Ok(Tensor::from((
+                hanzo_ml::Storage::Cuda(storage),
+                (batch_size, 1usize, num_v_heads * 128),
+            )))
+        }
+        other => hanzo_ml::bail!(
+            "gdn_decode_mixer_128_indexed_cuda only supports f16/bf16/f32 output, got {other:?}"
+        ),
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+#[allow(unused, clippy::too_many_arguments)]
+pub fn gdn_decode_mixer_128_indexed_cuda(
+    _mixed_qkv: &Tensor,
+    _a_in: &Tensor,
+    _b_in: &Tensor,
+    _z_in: &Tensor,
+    _neg_exp_a: &Tensor,
+    _dt_bias: &Tensor,
+    _norm_w: &Tensor,
+    _state_pool: &mut Tensor,
+    _slot_indices: &Tensor,
+    _num_k_heads: usize,
+    _num_v_heads: usize,
+    _eps: f32,
+    _use_sigmoid: bool,
+    _out_dtype: hanzo_ml::DType,
+) -> Result<Tensor> {
+    hanzo_ml::bail!("gdn_decode_mixer_128_indexed_cuda requires the cuda feature")
+}
+
+/// Single-launch GPU-indexed dim-0 scatter: `dst_pool[slot_indices[b], ..] = values[b, ..]`.
+///
+/// Replaces `B` separate host-indexed `slice_set` launches with 1 launch and keeps `PoolSlots::Many`
+/// scatter 100% CUDA-graph-safe across arbitrary slot permutations.
+#[cfg(feature = "cuda")]
+pub fn scatter_rows_indexed_cuda(
+    dst_pool: &mut Tensor,
+    slot_indices: &Tensor,
+    values: &Tensor,
+) -> Result<()> {
+    use core::ffi::c_void;
+    use hanzo_ml::cuda_backend::cudarc::driver::DevicePtr;
+
+    let dt = dst_pool.dtype();
+    if !dst_pool.is_contiguous() {
+        hanzo_ml::bail!("scatter_rows_indexed_cuda requires contiguous dst_pool");
+    }
+    let pool_cap = dst_pool.dim(0)?;
+    let batch_size = values.dim(0)?;
+    if batch_size == 0 || pool_cap == 0 {
+        return Ok(());
+    }
+    let row_elems = values.elem_count() / batch_size;
+    if dst_pool.elem_count() / pool_cap != row_elems {
+        hanzo_ml::bail!(
+            "scatter_rows_indexed_cuda row mismatch: dst {:?} vs values {:?}",
+            dst_pool.dims(),
+            values.dims()
+        );
+    }
+    let values = if values.dtype() == dt {
+        values.contiguous()?
+    } else {
+        values.to_dtype(dt)?.contiguous()?
+    };
+    let slots = if slot_indices.dtype() == DType::U32 {
+        slot_indices.contiguous()?
+    } else {
+        slot_indices.to_dtype(DType::U32)?.contiguous()?
+    };
+    let dev = dst_pool.device().as_cuda_device()?;
+    let stream = dev.cuda_stream().cu_stream() as i64;
+    let (sl_s, sl_l) = slots.storage_and_layout();
+    let sl_slice = match &*sl_s {
+        hanzo_ml::Storage::Cuda(c) => c.as_cuda_slice::<u32>()?,
+        _ => hanzo_ml::bail!("slot_indices must be a cuda u32 tensor"),
+    };
+    let sl_ptr = sl_slice
+        .slice(sl_l.start_offset()..)
+        .device_ptr(sl_slice.stream())
+        .0 as *const u32;
+
+    fn launch_typed<
+        T: hanzo_ml::cuda_backend::CudaDType + hanzo_ml::cuda_backend::cudarc::driver::DeviceRepr,
+    >(
+        values: &Tensor,
+        dst_pool: &Tensor,
+        sl_ptr: *const u32,
+        batch_size: usize,
+        pool_cap: usize,
+        row_elems: usize,
+        elem_bytes: i32,
+        stream: i64,
+    ) -> Result<()> {
+        let (v_s, v_l) = values.storage_and_layout();
+        let v_slice = match &*v_s {
+            hanzo_ml::Storage::Cuda(c) => c.as_cuda_slice::<T>()?,
+            _ => hanzo_ml::bail!("values must be a cuda tensor"),
+        };
+        let (d_s, d_l) = dst_pool.storage_and_layout();
+        let d_slice = match &*d_s {
+            hanzo_ml::Storage::Cuda(c) => c.as_cuda_slice::<T>()?,
+            _ => hanzo_ml::bail!("dst_pool must be a cuda tensor"),
+        };
+        unsafe {
+            crate::cuda::ffi::scatter_rows_indexed(
+                v_slice
+                    .slice(v_l.start_offset()..)
+                    .device_ptr(v_slice.stream())
+                    .0 as *const c_void,
+                d_slice
+                    .slice(d_l.start_offset()..)
+                    .device_ptr(d_slice.stream())
+                    .0 as *mut c_void,
+                sl_ptr,
+                batch_size as i32,
+                pool_cap as i32,
+                row_elems,
+                elem_bytes,
+                stream,
+            );
+        }
+        Ok(())
+    }
+
+    match dt {
+        DType::F16 => launch_typed::<half::f16>(
+            &values, dst_pool, sl_ptr, batch_size, pool_cap, row_elems, 2, stream,
+        ),
+        DType::BF16 => launch_typed::<half::bf16>(
+            &values, dst_pool, sl_ptr, batch_size, pool_cap, row_elems, 2, stream,
+        ),
+        DType::F32 => launch_typed::<f32>(
+            &values, dst_pool, sl_ptr, batch_size, pool_cap, row_elems, 4, stream,
+        ),
+        other => hanzo_ml::bail!(
+            "scatter_rows_indexed_cuda only supports f16/bf16/f32, got {other:?}"
+        ),
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+#[allow(unused)]
+pub fn scatter_rows_indexed_cuda(
+    _dst_pool: &mut Tensor,
+    _slot_indices: &Tensor,
+    _values: &Tensor,
+) -> Result<()> {
+    hanzo_ml::bail!("scatter_rows_indexed_cuda requires the cuda feature")
+}
+
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
     use super::{
@@ -965,5 +1425,244 @@ mod tests {
                 ms * layers as f64
             );
         }
+    }
+
+    #[test]
+    fn indexed_conv_and_mixer_128_match_gather_scatter_and_benchmark() {
+        use super::{
+            causal_conv1d_cuda, causal_conv1d_update_indexed_cuda,
+            gdn_decode_mixer_128_indexed_cuda, scatter_rows_indexed_cuda,
+        };
+        use hanzo_ml::DType;
+
+        let Ok(dev) = Device::new_cuda(0) else {
+            return;
+        };
+        let mut rng = Lcg(0x6d07_b008);
+        let batch = 8usize;
+        let pool_cap = 16usize;
+        let num_k_heads = 16usize;
+        let num_v_heads = 32usize;
+        let k_dim = 128usize;
+        let v_dim = 128usize;
+        let key_dim = num_k_heads * k_dim;
+        let val_dim = num_v_heads * v_dim;
+        let conv_dim = 2 * key_dim + val_dim;
+        let ks = 4usize;
+        let eps = 1e-6f32;
+
+        // Deliberately non-contiguous, permuted slots inside pool_cap=16.
+        let host_slots: Vec<u32> = vec![7, 2, 11, 0, 5, 14, 3, 9];
+        let slot_ids = Tensor::from_slice(&host_slots, batch, &dev).unwrap();
+
+        let rand_vec = |rng: &mut Lcg, n: usize, scale: f32| -> Vec<f32> {
+            (0..n).map(|_| (rng.unit() - 0.5) * 2.0 * scale).collect()
+        };
+
+        let x_vec = rand_vec(&mut rng, batch * conv_dim, 0.5);
+        let w_vec = rand_vec(&mut rng, conv_dim * ks, 0.3);
+        let conv_pool_init = rand_vec(&mut rng, pool_cap * conv_dim * ks, 0.4);
+        let rec_pool_init = rand_vec(&mut rng, pool_cap * num_v_heads * k_dim * v_dim, 0.15);
+        let a_vec = rand_vec(&mut rng, batch * num_v_heads, 0.8);
+        let b_vec = rand_vec(&mut rng, batch * num_v_heads, 0.8);
+        let z_vec = rand_vec(&mut rng, batch * num_v_heads * v_dim, 0.6);
+        let neg_exp_a_vec: Vec<f32> = (0..num_v_heads)
+            .map(|_| -(0.05 + 0.5 * rng.unit()))
+            .collect();
+        let dt_bias_vec = rand_vec(&mut rng, num_v_heads, 0.5);
+        let norm_w_vec: Vec<f32> = (0..v_dim).map(|_| 0.8 + 0.4 * rng.unit()).collect();
+
+        let x_bf16 = Tensor::from_vec(x_vec, (batch, 1, conv_dim), &dev)
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap();
+        let w_bf16 = Tensor::from_vec(w_vec, (conv_dim, ks), &dev)
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap();
+        let a_t = Tensor::from_vec(a_vec, (batch, 1, num_v_heads), &dev).unwrap();
+        let b_t = Tensor::from_vec(b_vec, (batch, 1, num_v_heads), &dev).unwrap();
+        let z_t = Tensor::from_vec(z_vec, (batch, 1, num_v_heads, v_dim), &dev).unwrap();
+        let neg_exp_a_t = Tensor::from_vec(neg_exp_a_vec, num_v_heads, &dev).unwrap();
+        let dt_bias_t = Tensor::from_vec(dt_bias_vec, num_v_heads, &dev).unwrap();
+        let norm_w_t = Tensor::from_vec(norm_w_vec, v_dim, &dev).unwrap();
+
+        let conv_ref = Tensor::from_vec(conv_pool_init.clone(), (pool_cap, conv_dim, ks), &dev)
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap();
+        let rec_ref = Tensor::from_vec(
+            rec_pool_init.clone(),
+            (pool_cap, num_v_heads, k_dim, v_dim),
+            &dev,
+        )
+        .unwrap();
+
+        let conv_idx = Tensor::from_vec(conv_pool_init, (pool_cap, conv_dim, ks), &dev)
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap();
+        let mut rec_idx =
+            Tensor::from_vec(rec_pool_init, (pool_cap, num_v_heads, k_dim, v_dim), &dev).unwrap();
+
+        // Reference path: gather -> causal_conv1d -> try_gdn_decode_mixer_128 -> B x slice_set.
+        let cs_g = conv_ref.index_select(&slot_ids, 0).unwrap();
+        let mut rs_g = rec_ref.index_select(&slot_ids, 0).unwrap();
+        let x_t = x_bf16.transpose(1, 2).unwrap().contiguous().unwrap();
+        let (conv_out_ref, new_cs) =
+            causal_conv1d_cuda(&x_t, &w_bf16, &cs_g, ks, true).unwrap();
+        let conv_out_ref = conv_out_ref
+            .transpose(1, 2)
+            .unwrap()
+            .to_dtype(DType::F32)
+            .unwrap();
+        let y_ref = hanzo_ml::zen6::try_gdn_decode_mixer_128(
+            &conv_out_ref,
+            &a_t,
+            &b_t,
+            &z_t,
+            &neg_exp_a_t,
+            &dt_bias_t,
+            &norm_w_t,
+            &mut rs_g,
+            num_k_heads,
+            num_v_heads,
+            eps,
+            false,
+            DType::BF16,
+        )
+        .unwrap()
+        .expect("DSL mixer available on CUDA");
+        for (bi, &sl) in host_slots.iter().enumerate() {
+            let row_c = new_cs.narrow(0, bi, 1).unwrap().contiguous().unwrap();
+            conv_ref.slice_set(&row_c, 0, sl as usize).unwrap();
+            let row_r = rs_g.narrow(0, bi, 1).unwrap().contiguous().unwrap();
+            rec_ref.slice_set(&row_r, 0, sl as usize).unwrap();
+        }
+
+        // New in-place pool-indexed path (ZERO gather, ZERO scatter!).
+        let conv_out_idx =
+            causal_conv1d_update_indexed_cuda(&x_bf16, &w_bf16, &conv_idx, &slot_ids, ks)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap();
+        let y_idx = gdn_decode_mixer_128_indexed_cuda(
+            &conv_out_idx,
+            &a_t,
+            &b_t,
+            &z_t,
+            &neg_exp_a_t,
+            &dt_bias_t,
+            &norm_w_t,
+            &mut rec_idx,
+            &slot_ids,
+            num_k_heads,
+            num_v_heads,
+            eps,
+            false,
+            DType::BF16,
+        )
+        .unwrap();
+        dev.synchronize().unwrap();
+
+        let max_diff = |a: &Tensor, b: &Tensor| -> f32 {
+            (a.to_dtype(DType::F32).unwrap() - b.to_dtype(DType::F32).unwrap())
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap()
+        };
+        let d_conv_out = max_diff(&conv_out_ref, &conv_out_idx);
+        let d_y = max_diff(&y_ref, &y_idx);
+        let d_conv_pool = max_diff(&conv_ref, &conv_idx);
+        let d_rec_pool = max_diff(&rec_ref, &rec_idx);
+        println!(
+            "GDN INDEXED PARITY (B={batch}, cap={pool_cap}, H={num_v_heads}): conv_out={d_conv_out:.2e} y={d_y:.2e} conv_pool={d_conv_pool:.2e} rec_pool={d_rec_pool:.2e}"
+        );
+        assert!(d_conv_out < 1e-4, "conv_out diff {d_conv_out}");
+        assert!(d_y < 1e-2, "y bf16 diff {d_y}");
+        assert!(d_conv_pool < 1e-4, "conv_pool diff {d_conv_pool}");
+        assert!(d_rec_pool < 1e-4, "rec_pool diff {d_rec_pool}");
+
+        // Also verify scatter_rows_indexed_cuda matches host slice_set on BF16 and F32.
+        let mut scatter_dst = Tensor::zeros((pool_cap, conv_dim, ks), DType::BF16, &dev).unwrap();
+        let scatter_ref = Tensor::zeros((pool_cap, conv_dim, ks), DType::BF16, &dev).unwrap();
+        scatter_rows_indexed_cuda(&mut scatter_dst, &slot_ids, &new_cs).unwrap();
+        for (bi, &sl) in host_slots.iter().enumerate() {
+            let row = new_cs.narrow(0, bi, 1).unwrap().contiguous().unwrap();
+            scatter_ref.slice_set(&row, 0, sl as usize).unwrap();
+        }
+        dev.synchronize().unwrap();
+        assert_eq!(max_diff(&scatter_dst, &scatter_ref), 0.0);
+
+        // Microbenchmark: 30 GDN layers at B=8 (old gather+scatter vs new in-place indexed).
+        let iters = 30usize;
+        dev.synchronize().unwrap();
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let cs_g = conv_ref.index_select(&slot_ids, 0).unwrap();
+            let mut rs_g = rec_ref.index_select(&slot_ids, 0).unwrap();
+            let x_t = x_bf16.transpose(1, 2).unwrap().contiguous().unwrap();
+            let (co, ncs) = causal_conv1d_cuda(&x_t, &w_bf16, &cs_g, ks, true).unwrap();
+            let co_f32 = co.transpose(1, 2).unwrap().to_dtype(DType::F32).unwrap();
+            let _ = hanzo_ml::zen6::try_gdn_decode_mixer_128(
+                &co_f32,
+                &a_t,
+                &b_t,
+                &z_t,
+                &neg_exp_a_t,
+                &dt_bias_t,
+                &norm_w_t,
+                &mut rs_g,
+                num_k_heads,
+                num_v_heads,
+                eps,
+                false,
+                DType::BF16,
+            )
+            .unwrap();
+            for (bi, &sl) in host_slots.iter().enumerate() {
+                let row_c = ncs.narrow(0, bi, 1).unwrap().contiguous().unwrap();
+                conv_ref.slice_set(&row_c, 0, sl as usize).unwrap();
+                let row_r = rs_g.narrow(0, bi, 1).unwrap().contiguous().unwrap();
+                rec_ref.slice_set(&row_r, 0, sl as usize).unwrap();
+            }
+        }
+        dev.synchronize().unwrap();
+        let old_30l_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let co = causal_conv1d_update_indexed_cuda(&x_bf16, &w_bf16, &conv_idx, &slot_ids, ks)
+                .unwrap()
+                .to_dtype(DType::F32)
+                .unwrap();
+            let _ = gdn_decode_mixer_128_indexed_cuda(
+                &co,
+                &a_t,
+                &b_t,
+                &z_t,
+                &neg_exp_a_t,
+                &dt_bias_t,
+                &norm_w_t,
+                &mut rec_idx,
+                &slot_ids,
+                num_k_heads,
+                num_v_heads,
+                eps,
+                false,
+                DType::BF16,
+            )
+            .unwrap();
+        }
+        dev.synchronize().unwrap();
+        let new_30l_ms = t1.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "GDN B={batch} 30-LAYER DECODE MICROBENCH: old_gather_scatter={old_30l_ms:.2} ms -> new_indexed_inplace={new_30l_ms:.2} ms ({:.2}x faster)",
+            old_30l_ms / new_30l_ms
+        );
     }
 }

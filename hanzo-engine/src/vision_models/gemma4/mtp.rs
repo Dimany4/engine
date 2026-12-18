@@ -1005,7 +1005,11 @@ fn make_mtp_decode_metadata(
         cu_seqlens_kv: None,
         block_tables_row0_cpu: None,
         full_block_tables_row0_cpu: None,
+        slot_real_lens_cpu: None,
+        block_tables_cpu: None,
+        full_block_tables_cpu: None,
         decode_tokens_cpu: None,
+        recurrent_state_indices: None,
         qsa_decode_graph: None,
     })
 }

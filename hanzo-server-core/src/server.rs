@@ -266,6 +266,10 @@ pub struct ServerBuilder {
     /// PagedAttention is supported on CUDA and Metal. It is automatically activated on CUDA but not on Metal.
     paged_attn_block_size: Option<usize>,
 
+    /// Maximum prompt tokens executed per yielded paged-attention prefill step
+    /// (default 4096; overrides `HANZO_PREFILL_CHUNK_SIZE` / `ENGINE_PREFILL_CHUNK_SIZE`).
+    prefill_chunk_size: Option<usize>,
+
     /// Enables or disables PagedAttention. By default, PagedAttention is enabled on CUDA and disabled on Metal (and not supported on CPU). Use this to override the default behavior.
     paged_attn: Option<bool>,
 
@@ -345,6 +349,7 @@ impl Default for ServerBuilder {
             paged_attn_gpu_mem_usage: defaults::PAGED_ATTN_GPU_MEM_USAGE,
             paged_ctxt_len: defaults::PAGED_CTXT_LEN,
             paged_attn_block_size: defaults::PAGED_ATTN_BLOCK_SIZE,
+            prefill_chunk_size: None,
             paged_attn: defaults::PAGED_ATTN,
             cpu: defaults::CPU,
             enable_search: defaults::ENABLE_SEARCH,
@@ -775,6 +780,20 @@ impl ServerBuilder {
         self
     }
 
+    /// Sets the maximum prompt tokens executed per yielded paged-attention prefill step.
+    pub fn with_prefill_chunk_size(mut self, prefill_chunk_size: usize) -> Self {
+        self.prefill_chunk_size = Some(prefill_chunk_size.max(1));
+        self
+    }
+
+    /// Optionally sets the maximum prompt tokens executed per yielded paged-attention prefill step.
+    pub fn with_prefill_chunk_size_optional(mut self, prefill_chunk_size: Option<usize>) -> Self {
+        if let Some(prefill_chunk_size) = prefill_chunk_size {
+            self = self.with_prefill_chunk_size(prefill_chunk_size);
+        }
+        self
+    }
+
     /// Sets whether to force CPU-only execution.
     pub fn with_cpu(mut self, cpu: bool) -> Self {
         self.cpu = cpu;
@@ -867,8 +886,12 @@ impl ServerBuilder {
             self.max_seqs = 1;
         }
         hanzo_engine::set_hybrid_initial_pool_capacity_hint(self.max_seqs);
+        if let Some(chunk_size) = self.prefill_chunk_size {
+            hanzo_engine::set_paged_prefill_chunk_size(Some(chunk_size));
+        }
 
         let device = if let Some(device) = self.device {
+            hanzo_engine::log_selected_cuda_device(&device);
             device
         } else {
             init_device(self.cpu, self.seed)?
@@ -1065,8 +1088,12 @@ impl ServerBuilder {
             self.max_seqs = 1;
         }
         hanzo_engine::set_hybrid_initial_pool_capacity_hint(self.max_seqs);
+        if let Some(chunk_size) = self.prefill_chunk_size {
+            hanzo_engine::set_paged_prefill_chunk_size(Some(chunk_size));
+        }
 
         let device = if let Some(device) = self.device {
+            hanzo_engine::log_selected_cuda_device(&device);
             device
         } else {
             init_device(self.cpu, self.seed)?
@@ -1715,6 +1742,10 @@ fn init_device(force_cpu: bool, seed: Option<u64>) -> Result<hanzo_ml::Device> {
     } else {
         Device::cuda_if_available(0)?
     };
+
+    // Log resolved CUDA device identity (ordinal, name, PCI bus ID, compute_cap) BEFORE
+    // set_seed() or model loading triggers any PTX / CUTLASS JIT.
+    hanzo_engine::log_selected_cuda_device(&device);
 
     if let Some(seed) = seed {
         device.set_seed(seed)?;
