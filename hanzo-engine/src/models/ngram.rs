@@ -530,16 +530,39 @@ impl Fp8Table {
     }
 
     /// The raw E4M3 bytes of `rows`, `width` each.
+    /// Parallelizes across CPU cores for prefill batches (`rows.len() >= 1024`, e.g. 65,536 rows
+    /// for a 4,096-token Zen 7 chunk) while keeping single-token decode zero-overhead.
     pub(crate) fn bytes(&self, rows: &[u32]) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(rows.len() * self.width);
+        let width = self.width;
+        if rows.len() >= 1024 && width > 0 {
+            use rayon::prelude::*;
+            let rows_per_shard = self.rows_per_shard;
+            let shards = &self.shards;
+            let num_shards = shards.len();
+            if let Some(&bad) = rows.iter().find(|&&r| (r as usize) / rows_per_shard >= num_shards)
+            {
+                bail!("n-gram row {bad} is past the table");
+            }
+            let mut out = vec![0u8; rows.len() * width];
+            out.par_chunks_exact_mut(width)
+                .zip(rows.par_iter())
+                .for_each(|(dst, &r)| {
+                    let r = r as usize;
+                    let (map, base) = &shards[r / rows_per_shard];
+                    let at = base + (r % rows_per_shard) * width;
+                    dst.copy_from_slice(&map[at..at + width]);
+                });
+            return Ok(out);
+        }
+        let mut out = Vec::with_capacity(rows.len() * width);
         for &r in rows {
             let r = r as usize;
             let shard = r / self.rows_per_shard;
             let Some((map, base)) = self.shards.get(shard) else {
                 bail!("n-gram row {r} is past the table");
             };
-            let at = base + (r % self.rows_per_shard) * self.width;
-            out.extend_from_slice(&map[at..at + self.width]);
+            let at = base + (r % self.rows_per_shard) * width;
+            out.extend_from_slice(&map[at..at + width]);
         }
         Ok(out)
     }
@@ -2549,6 +2572,47 @@ mod tests {
         advise_ple_mmap_resident(&map, 123, 24_576, "test.ple");
         assert_eq!(map[123], 0x3C);
         assert_eq!(map[24_575], 0x3C);
+        Ok(())
+    }
+
+    #[test]
+    fn fp8_table_bytes_parallel_matches_serial() -> Result<()> {
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
+        let width = 16usize;
+        let rows_per_shard = 512usize;
+        let num_shards = 3usize;
+        let mut shards = Vec::with_capacity(num_shards);
+        for s in 0..num_shards {
+            let path = dir.path().join(format!("shard_{s}.bin"));
+            let mut data = vec![0u8; 64 + rows_per_shard * width];
+            for r in 0..rows_per_shard {
+                for b in 0..width {
+                    data[64 + r * width + b] = ((s * 97 + r * 13 + b * 7) & 0xFF) as u8;
+                }
+            }
+            std::fs::write(&path, &data).map_err(hanzo_ml::Error::wrap)?;
+            let f = std::fs::File::open(&path).map_err(hanzo_ml::Error::wrap)?;
+            let map = Arc::new(unsafe { memmap2::Mmap::map(&f).map_err(hanzo_ml::Error::wrap)? });
+            shards.push((map, 64usize));
+        }
+        let table = Fp8Table {
+            shards,
+            rows_per_shard,
+            width,
+            scale: 1.0,
+        };
+        let total_rows = rows_per_shard * num_shards;
+        // 2048 >= 1024 exercises the Rayon parallel gather path.
+        let query: Vec<u32> = (0..2048usize)
+            .map(|i| ((i * 251 + 17) % total_rows) as u32)
+            .collect();
+        let parallel = table.bytes(&query)?;
+        assert_eq!(parallel.len(), query.len() * width);
+        for (idx, &r) in query.iter().enumerate() {
+            let single = table.bytes(&[r])?;
+            assert_eq!(&parallel[idx * width..(idx + 1) * width], single.as_slice());
+        }
+        assert!(table.bytes(&[total_rows as u32]).is_err());
         Ok(())
     }
 }

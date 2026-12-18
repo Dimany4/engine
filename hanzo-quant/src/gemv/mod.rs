@@ -12,6 +12,10 @@
 
 #[cfg(feature = "cuda")]
 mod ffi;
+#[cfg(feature = "cuda")]
+pub mod hyper;
+#[cfg(feature = "cuda")]
+pub use hyper::cuda_hc_fused_decode_unquant;
 
 #[cfg(feature = "cuda")]
 use hanzo_ml::{

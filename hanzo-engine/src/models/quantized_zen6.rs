@@ -3173,26 +3173,6 @@ impl ModelWeights {
             }
         };
 
-        let mask = CausalMasker.make_causal_mask(
-            input_ids,
-            match metadata.as_ref() {
-                Some(_) => &seqlen_offsets as &dyn PastKvLenCache,
-                None => &*hybrid_cache as &dyn PastKvLenCache,
-            },
-            self.dtype,
-            &CausalMaskConfig::gguf(),
-        )?;
-        let mask = crate::layers_masker::paged_chunk_mask(
-            mask,
-            metadata.as_ref().map(|(_, meta)| *meta),
-            input_ids,
-        )?;
-        let mask = if let Some(ref mapper) = self.mapper {
-            DeviceMappedMask::new(mask, &**mapper)?
-        } else {
-            DeviceMappedMask::from_single(mask)
-        };
-
         let rope_positions = metadata
             .as_ref()
             .and_then(|(_, meta)| meta.rope_positions.as_ref())
@@ -3276,6 +3256,37 @@ impl ModelWeights {
                 }
             })
             .transpose()?;
+
+        // When QSA handles attention in sparse mode (`batch.is_sparse()`), `qsa::forward_with_deltas`
+        // never reads `mask`, so skip materializing the O(seq * kv_len) `[4096, 16384]` causal mask.
+        let skip_causal_mask = batch.as_ref().is_some_and(qsa::Batch::is_sparse)
+            && self
+                .layers
+                .iter()
+                .all(|l| !matches!(l.mix, LayerImpl::FullAttention(_)) || l.index.is_some());
+        let mask = if skip_causal_mask {
+            crate::attention::AttentionMask::None
+        } else {
+            let mask = CausalMasker.make_causal_mask(
+                input_ids,
+                match metadata.as_ref() {
+                    Some(_) => &seqlen_offsets as &dyn PastKvLenCache,
+                    None => &*hybrid_cache as &dyn PastKvLenCache,
+                },
+                self.dtype,
+                &CausalMaskConfig::gguf(),
+            )?;
+            crate::layers_masker::paged_chunk_mask(
+                mask,
+                metadata.as_ref().map(|(_, meta)| *meta),
+                input_ids,
+            )?
+        };
+        let mask = if let Some(ref mapper) = self.mapper {
+            DeviceMappedMask::new(mask, &**mapper)?
+        } else {
+            DeviceMappedMask::from_single(mask)
+        };
         // The eager index caches follow the n-gram pool; the paged index entries follow the
         // attention layers' K/V.
         let side = self.cache_layers;

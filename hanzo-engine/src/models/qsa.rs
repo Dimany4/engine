@@ -706,42 +706,62 @@ fn rope(x: &Tensor, (cos, sin): &(Tensor, Tensor)) -> Result<Tensor> {
 /// `Σ_h ReLU(q_h·kc_j)/√dim` of queries `q` `[rows, heads, dim]` against compressed keys `kc`
 /// `[G, dim]`, as `[rows, G]` f32 on their device. Products of bf16 values are exact in f32, so
 /// this is the served kernel's arithmetic up to the order of its sums.
+///
+/// For decode and small batches (`rows <= 16 || rows * G < 65_536`), dispatches the fused
+/// single-launch DSL kernel `try_qsa_index_score` (`grid = (G, rows, 1)`). For prefill chunks
+/// (`rows > 16 && rows * G >= 65_536`), where `try_qsa_index_score` would launch up to 16.8M
+/// scalar 64-thread CTAs per layer (398.5M CTAs across 16K prefill), routes directly to dense
+/// F32 GEMM (`q_2d @ kc^T -> relu -> sum(heads) / sqrt(dim)`) with zero transpose copies.
 fn scores(q: &Tensor, kc: &Tensor) -> Result<Tensor> {
-    if q.dtype() == kc.dtype() {
-        if let Some(s) = hanzo_ml::dflash2_qsa::try_qsa_index_score(q, kc)? {
-            return Ok(s);
-        }
-    } else if matches!(q.dtype(), DType::F32 | DType::F16 | DType::BF16)
-        && matches!(kc.dtype(), DType::F32 | DType::F16 | DType::BF16)
-    {
-        let q32 = if q.dtype() == DType::F32 {
-            q.clone()
-        } else {
-            q.to_dtype(DType::F32)?
-        };
-        let kc32 = if kc.dtype() == DType::F32 {
-            kc.clone()
-        } else {
-            kc.to_dtype(DType::F32)?
-        };
-        if let Some(s) = hanzo_ml::dflash2_qsa::try_qsa_index_score(&q32, &kc32)? {
-            return Ok(s);
-        }
-    }
     let (rows, heads, dim) = q.dims3()?;
     let g = kc.dim(0)?;
-    let q = q
+    let use_fused_scalar_dsl = rows <= 16 || rows.saturating_mul(g) < 65_536;
+    if use_fused_scalar_dsl {
+        if q.dtype() == kc.dtype() {
+            if let Some(s) = hanzo_ml::dflash2_qsa::try_qsa_index_score(q, kc)? {
+                return Ok(s);
+            }
+        } else if matches!(q.dtype(), DType::F32 | DType::F16 | DType::BF16)
+            && matches!(kc.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            let q32 = if q.dtype() == DType::F32 {
+                q.clone()
+            } else {
+                q.to_dtype(DType::F32)?
+            };
+            let kc32 = if kc.dtype() == DType::F32 {
+                kc.clone()
+            } else {
+                kc.to_dtype(DType::F32)?
+            };
+            if let Some(s) = hanzo_ml::dflash2_qsa::try_qsa_index_score(&q32, &kc32)? {
+                return Ok(s);
+            }
+        }
+    }
+    scores_gemm_f32(q, kc, rows, heads, dim, g)
+}
+
+/// Dense F32 GEMM QSA index scorer: `[rows * heads, dim] @ [dim, G] -> relu -> sum(heads) / √dim`.
+fn scores_gemm_f32(
+    q: &Tensor,
+    kc: &Tensor,
+    rows: usize,
+    heads: usize,
+    dim: usize,
+    g: usize,
+) -> Result<Tensor> {
+    let q_f32 = q
         .to_dtype(DType::F32)?
         .reshape((rows * heads, dim))?
-        .t()?
         .contiguous()?;
-    let s = kc
-        .to_dtype(DType::F32)?
-        .matmul(&q)?
+    let kc_f32 = kc.to_dtype(DType::F32)?.contiguous()?;
+    let s = q_f32
+        .matmul(&kc_f32.t()?)?
         .relu()?
-        .reshape((g, rows, heads))?
-        .sum(2)?;
-    s.t()?.contiguous()? / (dim as f64).sqrt()
+        .reshape((rows, heads, g))?
+        .sum(1)?;
+    s / (dim as f64).sqrt()
 }
 
 /// GPU-only top-`cfg.blocks` group IDs `[sparse_n, cfg.blocks]` (u32, ascending, padded with
@@ -2130,6 +2150,11 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
+    /// Returns `true` when QSA handles attention directly via its sparse/dense-prefix path and
+    /// therefore never reads the caller's `[seq, past + seq]` causal attention mask.
+    pub(crate) fn is_sparse(&self) -> bool {
+        self.ends.is_some()
+    }
     /// `offsets[b]` is sequence `b`'s first position; `seq` the row length. With `paged` the real
     /// tokens are the slots its mapping does not pad and the tables are its block tables, else
     /// every row is real.
@@ -6585,6 +6610,77 @@ mod tests {
         assert_eq!(ends[0], 3);
         assert_eq!(ends[512], 2051);
         assert_eq!(ends[575], 2303);
+        Ok(())
+    }
+
+    #[test]
+    fn scores_prefill_gemm_matches_reference() -> Result<()> {
+        // Exercises the prefill GEMM path (`rows > 16 && rows * G >= 65_536`) against the f64
+        // reference in both F32 and BF16 across CPU and active GPU backends.
+        let rows = 64usize;
+        let heads = 4usize;
+        let dim = 128usize;
+        let groups = 1024usize;
+        let mut rng = StdRng::seed_from_u64(0x95a_beef);
+        let q_data: Vec<f32> = (0..rows * heads * dim)
+            .map(|_| rng.random_range(-0.5f32..0.5f32))
+            .collect();
+        let kc_data: Vec<f32> = (0..groups * dim)
+            .map(|_| rng.random_range(-0.5f32..0.5f32))
+            .collect();
+
+        let devices = {
+            let mut devs = vec![Device::Cpu];
+            #[cfg(feature = "metal")]
+            if let Ok(d) = Device::new_metal(0) {
+                devs.push(d);
+            }
+            #[cfg(feature = "cuda")]
+            if let Ok(d) = Device::new_cuda(0) {
+                devs.push(d);
+            }
+            devs
+        };
+
+        let inv_sqrt = 1.0f64 / (dim as f64).sqrt();
+        for dev in devices {
+            for dtype in [DType::F32, DType::BF16] {
+                let q = Tensor::from_vec(q_data.clone(), (rows, heads, dim), &dev)?
+                    .to_dtype(dtype)?;
+                let kc = Tensor::from_vec(kc_data.clone(), (groups, dim), &dev)?
+                    .to_dtype(dtype)?;
+                let q_exact = q.to_dtype(DType::F32)?.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                let kc_exact = kc.to_dtype(DType::F32)?.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+
+                let got = scores(&q, &kc)?.to_device(&Device::Cpu)?.to_vec2::<f32>()?;
+                assert_eq!(got.len(), rows);
+                assert_eq!(got[0].len(), groups);
+
+                let mut max_diff = 0.0f64;
+                for r in [0usize, 1, 31, rows - 1] {
+                    for g in [0usize, 7, 511, groups - 1] {
+                        let mut acc = 0.0f64;
+                        for h in 0..heads {
+                            let qb = (r * heads + h) * dim;
+                            let kb = g * dim;
+                            let mut dot = 0.0f64;
+                            for d in 0..dim {
+                                dot += f64::from(q_exact[qb + d]) * f64::from(kc_exact[kb + d]);
+                            }
+                            if dot > 0.0 {
+                                acc += dot;
+                            }
+                        }
+                        let want = acc * inv_sqrt;
+                        max_diff = max_diff.max((f64::from(got[r][g]) - want).abs());
+                    }
+                }
+                assert!(
+                    max_diff < 1e-4,
+                    "scores prefill GEMM {dtype:?} on {dev:?} max_diff={max_diff:.3e}"
+                );
+            }
+        }
         Ok(())
     }
 }

@@ -229,7 +229,7 @@ impl Experts {
             Some(ratios) => Some(Tensor::from_vec(ratios, e, device)?),
             None => None,
         };
-        Ok(Self {
+        let experts_obj = Self {
             w13: w13.contiguous()?,
             w13_sf,
             alpha1: Tensor::from_vec(alpha1, e, device)?,
@@ -245,7 +245,16 @@ impl Experts {
             sm_count: ffi::sm_count(&dev)?,
             tile: None,
             target,
-        })
+        };
+        // Pre-warm the per-(device, stream) persistent fixed-address decode workspace outside
+        // capture so even the very first CUDA decode graph capture across all 40 layers emits
+        // zero `cuMemAllocAsync`/`cuMemFreeAsync` nodes.
+        let warm_k = 8.min(e).max(1);
+        let warm_m = 32usize;
+        if let Ok(layout) = experts_obj.layout(warm_m, warm_k) {
+            let _ = prewarm_decode_workspace(&dev, layout.total.min(DECODE_WORKSPACE_MAX_BYTES));
+        }
+        Ok(experts_obj)
     }
 
     /// Family-specific SM architecture selected for these experts (`"sm_120a"` or `"sm_121a"`).
@@ -314,14 +323,23 @@ impl Experts {
             Ok(status) if status != CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
         );
         if capturing {
-            // During CUDA graph capture, use a stream-ordered workspace whose alloc/free lifecycle
-            // lives strictly inside the captured graph.
-            let ws = ffi::empty::<u8>(&dev, need)?;
-            let b = self.bind(x, ids, weights, addend, &ws, &out)?;
-            self.exec(&b, Stage::Route, Stage::Combine)?;
+            // Reuse the persistent fixed-address per-(device, stream) decode workspace whenever
+            // it covers `need`, eliminating all 40× `cuMemAllocAsync`/`cuMemFreeAsync` nodes
+            // inside CUDA decode graph capture. Fall back to a capture-local allocation only if
+            // capture requests more bytes than the pre-warmed workspace holds.
+            let used_persistent = try_with_persistent_graph_workspace(&dev, need, |ws| {
+                let b = self.bind(x, ids, weights, addend, ws, &out)?;
+                self.exec(&b, Stage::Route, Stage::Combine)
+            })?;
+            if !used_persistent {
+                let ws = ffi::empty::<u8>(&dev, need)?;
+                let b = self.bind(x, ids, weights, addend, &ws, &out)?;
+                self.exec(&b, Stage::Route, Stage::Combine)?;
+            }
         } else {
-            // Outside capture, reuse a per-device monotonically grown transient workspace across
-            // all MoE layers (eliminates 40 cuMemAlloc/cuMemFree pairs per decode token on Zen7).
+            // Outside capture, reuse a per-(device, stream) transient workspace across all MoE
+            // layers (decode sizes share the persistent decode buffer; large prefill sizes use a
+            // separate buffer so prefill growth never invalidates graph-captured decode pointers).
             with_reusable_workspace(&dev, need, |ws| {
                 let b = self.bind(x, ids, weights, addend, ws, &out)?;
                 self.exec(&b, Stage::Route, Stage::Combine)
@@ -412,25 +430,128 @@ impl Experts {
 /// A forward bound to its buffers' device addresses (see [`Experts::bind`]).
 pub struct Bound(Launch);
 
+/// Maximum decode workspace byte budget eligible for the persistent fixed-address graph pool
+/// (32 MiB covers up to B=64+ on 256-expert Zen 7 without holding 220+ MiB prefill scratch).
+const DECODE_WORKSPACE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct StreamWorkspaces {
+    /// Persistent fixed-address workspace shared by decode forwards and CUDA decode graphs.
+    decode: Option<Tensor>,
+    /// Set once `decode` has been bound inside a CUDA graph capture so its address is never freed.
+    decode_pinned: bool,
+    /// Previously graph-pinned decode workspaces retained alive if `decode` ever grows for a larger
+    /// batch outside capture, preventing dangling pointers on replay of earlier captured graphs.
+    retired_pinned: Vec<Tensor>,
+    /// Separate reusable workspace for large prefill chunks (`need > decode_capacity`).
+    prefill: Option<Tensor>,
+}
+
+fn workspace_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(usize, usize), StreamWorkspaces>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(usize, usize), StreamWorkspaces>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn workspace_key(dev: &hanzo_ml::CudaDevice) -> (usize, usize) {
+    let ordinal = dev.cuda_stream().context().ordinal();
+    let stream = dev.cuda_stream().cu_stream() as usize;
+    (ordinal, stream)
+}
+
+static GRAPH_WS_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Number of CUDA graph captures that reused the persistent fixed-address NVFP4 MoE workspace
+/// with zero `cuMemAllocAsync`/`cuMemFreeAsync` nodes.
+pub fn persistent_graph_workspace_hits() -> u64 {
+    GRAPH_WS_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Pre-allocates the persistent fixed-address decode workspace for `(dev, stream)` outside graph
+/// capture so subsequent CUDA decode graph captures emit zero allocation/free nodes.
+pub fn prewarm_decode_workspace(dev: &hanzo_ml::CudaDevice, need: usize) -> Result<()> {
+    use hanzo_ml::cuda::cudarc::driver::sys::CUstreamCaptureStatus;
+    if need == 0 {
+        return Ok(());
+    }
+    let capturing = matches!(
+        dev.cuda_stream().capture_status(),
+        Ok(status) if status != CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE
+    );
+    if capturing {
+        return Ok(());
+    }
+    let key = workspace_key(dev);
+    let mut cache = workspace_cache()
+        .lock()
+        .expect("nvfp4 moe workspace cache poisoned");
+    let entry = cache.entry(key).or_default();
+    if entry.decode.as_ref().is_none_or(|t| t.elem_count() < need) {
+        let ws = ffi::empty::<u8>(dev, need)?;
+        if let Some(old) = entry.decode.replace(ws) {
+            if entry.decode_pinned {
+                entry.retired_pinned.push(old);
+            }
+        }
+        entry.decode_pinned = false;
+    }
+    Ok(())
+}
+
+fn try_with_persistent_graph_workspace(
+    dev: &hanzo_ml::CudaDevice,
+    need: usize,
+    f: impl FnOnce(&Tensor) -> Result<()>,
+) -> Result<bool> {
+    let key = workspace_key(dev);
+    let mut cache = workspace_cache()
+        .lock()
+        .expect("nvfp4 moe workspace cache poisoned");
+    let Some(entry) = cache.get_mut(&key) else {
+        return Ok(false);
+    };
+    if entry.decode.as_ref().is_some_and(|t| t.elem_count() >= need) {
+        entry.decode_pinned = true;
+        GRAPH_WS_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ws = entry.decode.as_ref().expect("decode workspace checked");
+        f(ws)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn with_reusable_workspace<R>(
     dev: &hanzo_ml::CudaDevice,
     need: usize,
     f: impl FnOnce(&Tensor) -> Result<R>,
 ) -> Result<R> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<usize, Tensor>>> = OnceLock::new();
-    let ordinal = dev.cuda_stream().context().ordinal();
-    let mut cache = CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
+    let key = workspace_key(dev);
+    let mut cache = workspace_cache()
         .lock()
         .expect("nvfp4 moe workspace cache poisoned");
-    let realloc = cache.get(&ordinal).is_none_or(|t| t.elem_count() < need);
-    if realloc {
-        let ws = ffi::empty::<u8>(dev, need)?;
-        cache.insert(ordinal, ws);
+    let entry = cache.entry(key).or_default();
+    if need <= DECODE_WORKSPACE_MAX_BYTES {
+        if entry.decode.as_ref().is_none_or(|t| t.elem_count() < need) {
+            let ws = ffi::empty::<u8>(dev, need)?;
+            if let Some(old) = entry.decode.replace(ws) {
+                if entry.decode_pinned {
+                    entry.retired_pinned.push(old);
+                }
+            }
+            entry.decode_pinned = false;
+        }
+        let ws = entry.decode.as_ref().expect("decode workspace just inserted");
+        return f(ws);
     }
-    let ws = cache.get(&ordinal).expect("workspace just inserted");
+    if entry.prefill.as_ref().is_none_or(|t| t.elem_count() < need) {
+        let ws = ffi::empty::<u8>(dev, need)?;
+        entry.prefill = Some(ws);
+    }
+    let ws = entry
+        .prefill
+        .as_ref()
+        .expect("prefill workspace just inserted");
     f(ws)
 }
 

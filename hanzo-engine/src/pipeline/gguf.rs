@@ -1814,7 +1814,7 @@ impl GGUFPipeline {
             _ => None,
         };
         if let Some(cfg) = qsa_cfg {
-            let is_packed_u32_kv = cache_config.cache_type.is_packed_u32()
+            let is_packed_u32_kv = cache_config.cache_type.is_packed_quant()
                 || kv_cache
                     .iter()
                     .any(|(k, _)| k.dtype() == hanzo_ml::DType::U32);
@@ -2371,7 +2371,7 @@ impl GGUFPipeline {
             _ => None,
         };
         if let Some(cfg) = qsa_cfg {
-            let is_packed_u32_kv = cache_config.cache_type.is_packed_u32()
+            let is_packed_u32_kv = cache_config.cache_type.is_packed_quant()
                 || kv_cache
                     .iter()
                     .any(|(k, _)| k.dtype() == hanzo_ml::DType::U32);
