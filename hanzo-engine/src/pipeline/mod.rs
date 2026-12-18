@@ -1688,7 +1688,8 @@ pub trait Pipeline:
                 }
 
                 let start = Instant::now();
-                let logits_on_cpu = logits.len() > 1;
+                let logits_on_cpu = logits.len() > 1
+                    && !crate::pipeline::sampling::can_batch_sample_on_cuda(input_seqs, &logits);
                 let logits = logits
                     .into_iter()
                     .map(|l| {
@@ -2206,7 +2207,8 @@ pub trait Pipeline:
                 }
 
                 let start = Instant::now();
-                let logits_on_cpu = logits.len() > 1;
+                let logits_on_cpu = logits.len() > 1
+                    && !crate::pipeline::sampling::can_batch_sample_on_cuda(input_seqs, &logits);
                 let logits = logits
                     .into_iter()
                     .map(|l| {

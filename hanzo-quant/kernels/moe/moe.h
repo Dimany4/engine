@@ -138,6 +138,7 @@ typedef struct {
   const uint8_t *w13;     /* [e, 2i, h/2] gate rows then up rows */
   const uint8_t *w13_sf;  /* [e, 2i, h/16] swizzled per expert */
   const float *alpha1;    /* [e] */
+  const float *up_ratio;  /* [e] or null: uw[e] / gw[e] applied to up half in act */
   float gs1;              /* 1 / max(w13 input_scale) */
   const uint8_t *w2;      /* [e, h, i/2] */
   const uint8_t *w2_sf;   /* [e, h, i/16] swizzled per expert */

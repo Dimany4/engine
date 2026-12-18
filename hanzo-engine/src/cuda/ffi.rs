@@ -613,6 +613,84 @@ extern "C" {
         nblocks: i32,
         stream: i64,
     );
+    pub(crate) fn top1_batched_f32_packed(
+        input: *const f32,
+        block_values: *mut f32,
+        block_indices: *mut u32,
+        packed_out: *mut u32,
+        nrows: i32,
+        ncols: i32,
+        chunk_size: i32,
+        nblocks: i32,
+        stream: i64,
+    );
+    pub(crate) fn top1_batched_bf16_packed(
+        input: *const c_void,
+        block_values: *mut f32,
+        block_indices: *mut u32,
+        packed_out: *mut u32,
+        nrows: i32,
+        ncols: i32,
+        chunk_size: i32,
+        nblocks: i32,
+        stream: i64,
+    );
+    pub(crate) fn top1_batched_f16_packed(
+        input: *const c_void,
+        block_values: *mut f32,
+        block_indices: *mut u32,
+        packed_out: *mut u32,
+        nrows: i32,
+        ncols: i32,
+        chunk_size: i32,
+        nblocks: i32,
+        stream: i64,
+    );
+    pub(crate) fn topk_batched_f32_packed(
+        input: *const f32,
+        inv_temperatures: *const f32,
+        block_values: *mut f32,
+        block_indices: *mut u32,
+        block_maxes: *mut f32,
+        block_sums: *mut f32,
+        packed_out: *mut u32,
+        nrows: i32,
+        ncols: i32,
+        k: i32,
+        chunk_size: i32,
+        nblocks: i32,
+        stream: i64,
+    );
+    pub(crate) fn topk_batched_bf16_packed(
+        input: *const c_void,
+        inv_temperatures: *const f32,
+        block_values: *mut f32,
+        block_indices: *mut u32,
+        block_maxes: *mut f32,
+        block_sums: *mut f32,
+        packed_out: *mut u32,
+        nrows: i32,
+        ncols: i32,
+        k: i32,
+        chunk_size: i32,
+        nblocks: i32,
+        stream: i64,
+    );
+    pub(crate) fn topk_batched_f16_packed(
+        input: *const c_void,
+        inv_temperatures: *const f32,
+        block_values: *mut f32,
+        block_indices: *mut u32,
+        block_maxes: *mut f32,
+        block_sums: *mut f32,
+        packed_out: *mut u32,
+        nrows: i32,
+        ncols: i32,
+        k: i32,
+        chunk_size: i32,
+        nblocks: i32,
+        stream: i64,
+    );
 
     // Mamba SSM selective scan kernel
     pub(crate) fn selective_scan_cuda(

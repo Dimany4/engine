@@ -4,6 +4,7 @@ use hanzo_ml::{DType, Result, Tensor};
 use rand_isaac::Isaac64Rng;
 
 use crate::{
+    pipeline::ForwardInputsResult,
     prefix_cacher::PrefixCacheManagerV2,
     sampler::Logprobs,
     sequence::{Sequence, SequenceRecognizer, SequenceState, StopReason},
@@ -645,6 +646,154 @@ pub(crate) async fn finish_or_add_toks_to_seq(
     Ok(())
 }
 
+/// Extract vocabulary size if `logits` represents a single token row (`[V]`, `[1, V]`, or `[1, 1, V]`).
+#[cfg(feature = "cuda")]
+fn single_row_vocab(logits: &Tensor) -> Option<usize> {
+    match logits.dims() {
+        [v] | [1, v] | [1, 1, v] if *v > 0 => Some(*v),
+        _ => None,
+    }
+}
+
+/// Returns `true` when the entire batch can be sampled directly on CUDA without
+/// moving `B x vocab` logits to host memory.
+#[cfg(feature = "cuda")]
+pub(crate) fn can_batch_sample_on_cuda(
+    seqs: &[&mut Sequence],
+    results: &[Option<ForwardInputsResult>],
+) -> bool {
+    if seqs.is_empty() || seqs.len() != results.len() {
+        return false;
+    }
+    let mut expected_device: Option<hanzo_ml::Device> = None;
+    let mut expected_dtype: Option<DType> = None;
+    let mut expected_vocab: Option<usize> = None;
+    let mut max_topk = 1usize;
+
+    for (seq, res) in seqs.iter().zip(results.iter()) {
+        let Some(ForwardInputsResult::CausalGeneration { logits }) = res else {
+            return false;
+        };
+        if !logits.device().is_cuda() {
+            return false;
+        }
+        let dtype = logits.dtype();
+        if !matches!(dtype, DType::F32 | DType::BF16 | DType::F16) {
+            return false;
+        }
+        let Some(vocab) = single_row_vocab(logits) else {
+            return false;
+        };
+        if let Some(ref dev) = expected_device {
+            if !logits.device().same_device(dev) {
+                return false;
+            }
+        } else {
+            expected_device = Some(logits.device().clone());
+        }
+        if let Some(dt) = expected_dtype {
+            if dt != dtype {
+                return false;
+            }
+        } else {
+            expected_dtype = Some(dtype);
+        }
+        if let Some(v) = expected_vocab {
+            if v != vocab {
+                return false;
+            }
+        } else {
+            expected_vocab = Some(vocab);
+        }
+        if seq.forced_token().is_some() {
+            return false;
+        }
+        if matches!(seq.recognizer, SequenceRecognizer::Llguidance(_)) && seq.grammar_binds() {
+            return false;
+        }
+        let sampler = seq.sampler();
+        if !sampler.can_batch_sample_on_device(seq.return_logprobs()) {
+            return false;
+        }
+        if !sampler.is_argmax() {
+            max_topk = max_topk.max(sampler.top_k() as usize);
+        }
+    }
+
+    if max_topk > 1 {
+        let vocab = expected_vocab.unwrap_or(0);
+        let nblocks = vocab.div_ceil(crate::ops::CUDA_BATCHED_TOPK_CHUNK_SIZE);
+        if nblocks * max_topk.min(vocab) > crate::ops::CUDA_BATCHED_TOPK_MAX_STAGE2_CANDIDATES {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(feature = "cuda"))]
+pub(crate) fn can_batch_sample_on_cuda(
+    _seqs: &[&mut Sequence],
+    _results: &[Option<ForwardInputsResult>],
+) -> bool {
+    false
+}
+
+/// Attempt to sample an entire CUDA batch in one GPU kernel launch + one tiny D2H read.
+#[cfg(feature = "cuda")]
+fn try_sample_batch_on_cuda(
+    seqs: &[&mut Sequence],
+    logits_seq: &[Tensor],
+    rng: &Arc<std::sync::Mutex<Isaac64Rng>>,
+) -> Result<Option<Vec<Result<Logprobs>>>> {
+    if seqs.is_empty() || seqs.len() != logits_seq.len() {
+        return Ok(None);
+    }
+    let first_dev = logits_seq[0].device();
+    let first_dtype = logits_seq[0].dtype();
+    if !first_dev.is_cuda() || !matches!(first_dtype, DType::F32 | DType::BF16 | DType::F16) {
+        return Ok(None);
+    }
+    let Some(vocab) = single_row_vocab(&logits_seq[0]) else {
+        return Ok(None);
+    };
+    for (seq, logits) in seqs.iter().zip(logits_seq.iter()) {
+        if !logits.device().same_device(first_dev)
+            || logits.dtype() != first_dtype
+            || single_row_vocab(logits) != Some(vocab)
+            || seq.forced_token().is_some()
+            || (matches!(seq.recognizer, SequenceRecognizer::Llguidance(_)) && seq.grammar_binds())
+            || !seq
+                .sampler()
+                .can_batch_sample_on_device(seq.return_logprobs())
+        {
+            return Ok(None);
+        }
+    }
+
+    let logits_2d = if logits_seq.len() == 1 {
+        logits_seq[0].reshape((1, vocab))?
+    } else {
+        let rows: Vec<Tensor> = logits_seq
+            .iter()
+            .map(|t| t.reshape((1, vocab)))
+            .collect::<Result<Vec<_>>>()?;
+        Tensor::cat(&rows, 0)?
+    };
+
+    let sampler_arcs: Vec<Arc<crate::sampler::Sampler>> =
+        seqs.iter().map(|s| s.sampler()).collect();
+    let sampler_refs: Vec<&crate::sampler::Sampler> =
+        sampler_arcs.iter().map(|s| s.as_ref()).collect();
+    let rngs: Vec<Arc<std::sync::Mutex<Isaac64Rng>>> = seqs.iter().map(|s| s.rng(rng)).collect();
+
+    let Some(sampled) =
+        crate::sampler::Sampler::sample_batched_on_cuda(&sampler_refs, &logits_2d, &rngs)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(sampled.into_iter().map(Ok).collect()))
+}
+
 pub async fn sample_and_add_toks(
     this: &dyn Pipeline,
     seqs: &mut [&mut Sequence],
@@ -658,21 +807,40 @@ pub async fn sample_and_add_toks(
 
     let use_async_pool = seqs_len > 1;
 
-    let sampling_futures: Vec<_> = std::iter::zip(logits_seq, seqs.iter_mut())
-        .map(|(logits_per_seq, seq)| {
-            let return_logprobs = seq.return_logprobs();
-            sample_sequence(
-                logits_per_seq,
-                seq,
-                return_logprobs,
-                rng.clone(),
-                use_async_pool,
-                false,
-                use_async_pool,
-            )
-        })
-        .collect();
-    let mut sampled_vec = futures::future::join_all(sampling_futures).await;
+    #[cfg(feature = "cuda")]
+    let batched_cuda = try_sample_batch_on_cuda(seqs, &logits_seq, &rng)?;
+    #[cfg(not(feature = "cuda"))]
+    let batched_cuda: Option<Vec<Result<Logprobs>>> = None;
+
+    let mut sampled_vec = if let Some(sampled) = batched_cuda {
+        sampled
+    } else {
+        // If we stayed on CUDA for batched eligibility and fell back (e.g. non-finite logits),
+        // move multi-sequence logits to CPU before dispatching to the rayon pool.
+        let logits_seq = if seqs_len > 1 && logits_seq.iter().any(|l| l.device().is_cuda()) {
+            logits_seq
+                .into_iter()
+                .map(|l| l.to_device(&hanzo_ml::Device::Cpu))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            logits_seq
+        };
+        let sampling_futures: Vec<_> = std::iter::zip(logits_seq, seqs.iter_mut())
+            .map(|(logits_per_seq, seq)| {
+                let return_logprobs = seq.return_logprobs();
+                sample_sequence(
+                    logits_per_seq,
+                    seq,
+                    return_logprobs,
+                    rng.clone(),
+                    use_async_pool,
+                    false,
+                    use_async_pool,
+                )
+            })
+            .collect();
+        futures::future::join_all(sampling_futures).await
+    };
 
     // Ring tensor-parallel: replace every rank's independently-sampled token with the head's, so a
     // near-tie argmax can't silently desync the lockstep KV caches. No-op unless ring TP is active.

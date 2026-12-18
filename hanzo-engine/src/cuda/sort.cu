@@ -1638,3 +1638,454 @@ extern "C" void top1_large_f32_packed(const float *input, float *block_values,
   top1_large_stage2_f32_packed<<<1, block_size, 0, custream>>>(
       block_values, block_indices, packed_out, nblocks);
 }
+
+// ============================================================================
+// Batched large-vocabulary top-1 and top-k for multi-sequence CUDA decoding.
+// Eliminates B x vocab D2H transfers and CPU argmax/sort across B >= 1.
+// Ties break strictly to the lowest token index (matching CPU `argmax_f32`
+// and `partial_sort_top_k`). NaN entries are skipped.
+// ============================================================================
+
+template <typename T>
+__global__ void top1_batched_stage1(const T *__restrict__ input,
+                                    float *__restrict__ block_values,
+                                    uint32_t *__restrict__ block_indices,
+                                    const int nrows, const int ncols,
+                                    const int chunk_size, const int nblocks) {
+  const int chunk = blockIdx.x;
+  const int row = blockIdx.y;
+  if (chunk >= nblocks || row >= nrows)
+    return;
+
+  const int start = chunk * chunk_size;
+  const int end = min(start + chunk_size, ncols);
+  const int tid = threadIdx.x;
+  const int block_size = blockDim.x;
+  const T *row_in = input + (size_t)row * ncols;
+
+  float local_max = -INFINITY;
+  int local_idx = -1;
+  for (int idx = start + tid; idx < end; idx += block_size) {
+    const float candidate = (float)row_in[idx];
+    if (candidate == candidate && (local_idx < 0 || candidate > local_max)) {
+      local_max = candidate;
+      local_idx = idx;
+    }
+  }
+
+  warp_max_with_idx(local_max, local_idx);
+
+  __shared__ float warp_maxes[32];
+  __shared__ int warp_indices[32];
+
+  const int warp_id = tid >> 5;
+  const int lane_id = tid & 31;
+  const int num_warps = (block_size + 31) >> 5;
+
+  if (lane_id == 0) {
+    warp_maxes[warp_id] = local_max;
+    warp_indices[warp_id] = local_idx;
+  }
+  __syncthreads();
+
+  if (tid < 32) {
+    float val = (tid < num_warps) ? warp_maxes[tid] : -INFINITY;
+    int idx = (tid < num_warps) ? warp_indices[tid] : -1;
+    warp_max_with_idx(val, idx);
+    if (tid == 0) {
+      const size_t out_pos = (size_t)row * nblocks + chunk;
+      block_values[out_pos] = val;
+      block_indices[out_pos] =
+          idx >= 0 ? static_cast<uint32_t>(idx) : 0xFFFFFFFFu;
+    }
+  }
+}
+
+__global__ void top1_batched_stage2_packed(
+    const float *__restrict__ block_values,
+    const uint32_t *__restrict__ block_indices,
+    uint32_t *__restrict__ packed_out, const int nrows, const int nblocks) {
+  const int row = blockIdx.x;
+  if (row >= nrows)
+    return;
+
+  const int tid = threadIdx.x;
+  const int block_size = blockDim.x;
+  const size_t base = (size_t)row * nblocks;
+
+  float local_max = -INFINITY;
+  int local_idx = -1;
+  for (int pos = tid; pos < nblocks; pos += block_size) {
+    const uint32_t raw_idx = block_indices[base + pos];
+    if (raw_idx == 0xFFFFFFFFu)
+      continue;
+    const float candidate = block_values[base + pos];
+    const int cand_idx = static_cast<int>(raw_idx);
+    if (candidate == candidate &&
+        (local_idx < 0 || candidate > local_max ||
+         (candidate == local_max && cand_idx < local_idx))) {
+      local_max = candidate;
+      local_idx = cand_idx;
+    }
+  }
+
+  warp_max_with_idx(local_max, local_idx);
+
+  __shared__ float warp_maxes[32];
+  __shared__ int warp_indices[32];
+
+  const int warp_id = tid >> 5;
+  const int lane_id = tid & 31;
+  const int num_warps = (block_size + 31) >> 5;
+
+  if (lane_id == 0) {
+    warp_maxes[warp_id] = local_max;
+    warp_indices[warp_id] = local_idx;
+  }
+  __syncthreads();
+
+  if (tid < 32) {
+    float val = (tid < num_warps) ? warp_maxes[tid] : -INFINITY;
+    int idx = (tid < num_warps) ? warp_indices[tid] : -1;
+    warp_max_with_idx(val, idx);
+    if (tid == 0) {
+      packed_out[row] = idx >= 0 ? static_cast<uint32_t>(idx) : 0u;
+      packed_out[nrows + row] =
+          idx >= 0 ? __float_as_uint(val) : __float_as_uint(-INFINITY);
+    }
+  }
+}
+
+template <typename T>
+static void launch_top1_batched_packed(const T *input, float *block_values,
+                                       uint32_t *block_indices,
+                                       uint32_t *packed_out, int nrows,
+                                       int ncols, int chunk_size, int nblocks,
+                                       int64_t stream) {
+  if (nrows <= 0 || ncols <= 0 || nblocks <= 0)
+    return;
+  const cudaStream_t custream = (cudaStream_t)stream;
+  constexpr int block_size = 256;
+  const dim3 grid1(nblocks, nrows, 1);
+
+  top1_batched_stage1<T><<<grid1, block_size, 0, custream>>>(
+      input, block_values, block_indices, nrows, ncols, chunk_size, nblocks);
+  top1_batched_stage2_packed<<<nrows, block_size, 0, custream>>>(
+      block_values, block_indices, packed_out, nrows, nblocks);
+}
+
+extern "C" void top1_batched_f32_packed(const float *input, float *block_values,
+                                        uint32_t *block_indices,
+                                        uint32_t *packed_out, int nrows,
+                                        int ncols, int chunk_size, int nblocks,
+                                        int64_t stream) {
+  launch_top1_batched_packed<float>(input, block_values, block_indices,
+                                    packed_out, nrows, ncols, chunk_size,
+                                    nblocks, stream);
+}
+
+extern "C" void top1_batched_bf16_packed(const __nv_bfloat16 *input,
+                                         float *block_values,
+                                         uint32_t *block_indices,
+                                         uint32_t *packed_out, int nrows,
+                                         int ncols, int chunk_size, int nblocks,
+                                         int64_t stream) {
+  launch_top1_batched_packed<__nv_bfloat16>(input, block_values, block_indices,
+                                            packed_out, nrows, ncols,
+                                            chunk_size, nblocks, stream);
+}
+
+extern "C" void top1_batched_f16_packed(const __half *input,
+                                        float *block_values,
+                                        uint32_t *block_indices,
+                                        uint32_t *packed_out, int nrows,
+                                        int ncols, int chunk_size, int nblocks,
+                                        int64_t stream) {
+  launch_top1_batched_packed<__half>(input, block_values, block_indices,
+                                     packed_out, nrows, ncols, chunk_size,
+                                     nblocks, stream);
+}
+
+template <typename T>
+__global__ void topk_batched_stage1(const T *__restrict__ input,
+                                    const float *__restrict__ inv_temperatures,
+                                    float *__restrict__ block_values,
+                                    uint32_t *__restrict__ block_indices,
+                                    float *__restrict__ block_maxes,
+                                    float *__restrict__ block_sums,
+                                    const int nrows, const int ncols,
+                                    const int k, const int chunk_size,
+                                    const int nblocks) {
+  const int chunk = blockIdx.x;
+  const int row = blockIdx.y;
+  if (chunk >= nblocks || row >= nrows)
+    return;
+
+  const int start = chunk * chunk_size;
+  const int end = min(start + chunk_size, ncols);
+  const int width = max(0, end - start);
+  const int tid = threadIdx.x;
+  const int block_size = blockDim.x;
+  const T *row_in = input + (size_t)row * ncols;
+  const float inv_temp = inv_temperatures[row];
+  const size_t blk_base = ((size_t)row * nblocks + chunk) * k;
+
+  extern __shared__ char smem[];
+  bool *s_used = reinterpret_cast<bool *>(smem);
+
+  for (int i = tid; i < chunk_size; i += block_size) {
+    s_used[i] = false;
+  }
+  __syncthreads();
+
+  __shared__ float warp_maxes[32];
+  __shared__ int warp_indices[32];
+
+  const int warp_id = tid >> 5;
+  const int lane_id = tid & 31;
+  const int num_warps = (block_size + 31) >> 5;
+
+  for (int ki = 0; ki < k; ++ki) {
+    float local_max = -INFINITY;
+    int local_idx = -1;
+
+    for (int local = tid; local < width; local += block_size) {
+      if (s_used[local])
+        continue;
+      const float candidate = (float)row_in[start + local];
+      if (candidate == candidate && (local_idx < 0 || candidate > local_max)) {
+        local_max = candidate;
+        local_idx = start + local;
+      }
+    }
+
+    warp_max_with_idx(local_max, local_idx);
+    if (lane_id == 0) {
+      warp_maxes[warp_id] = local_max;
+      warp_indices[warp_id] = local_idx;
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+      float val = (tid < num_warps) ? warp_maxes[tid] : -INFINITY;
+      int idx = (tid < num_warps) ? warp_indices[tid] : -1;
+      warp_max_with_idx(val, idx);
+      if (tid == 0) {
+        block_values[blk_base + ki] = val;
+        block_indices[blk_base + ki] =
+            idx >= 0 ? static_cast<uint32_t>(idx) : 0xFFFFFFFFu;
+        if (idx >= start && idx < end) {
+          s_used[idx - start] = true;
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  const bool has_valid =
+      width > 0 && block_indices[blk_base] != 0xFFFFFFFFu;
+  const float block_max =
+      has_valid ? block_values[blk_base] * inv_temp : -INFINITY;
+  float local_sum = 0.0f;
+  if (has_valid && isfinite(block_max)) {
+    for (int local = tid; local < width; local += block_size) {
+      const float candidate = (float)row_in[start + local];
+      if (candidate == candidate) {
+        local_sum += expf(candidate * inv_temp - block_max);
+      }
+    }
+  }
+
+  const float block_sum = block_reduce_sum_f32(local_sum);
+  if (tid == 0) {
+    const size_t stat_pos = (size_t)row * nblocks + chunk;
+    block_maxes[stat_pos] = block_max;
+    block_sums[stat_pos] = block_sum;
+  }
+}
+
+__global__ void topk_batched_stage2_packed(
+    const float *__restrict__ block_values,
+    const uint32_t *__restrict__ block_indices,
+    const float *__restrict__ block_maxes,
+    const float *__restrict__ block_sums, uint32_t *__restrict__ packed_out,
+    const int nrows, const int nblocks, const int k) {
+  const int row = blockIdx.x;
+  if (row >= nrows)
+    return;
+
+  const int tid = threadIdx.x;
+  const int block_size = blockDim.x;
+  const int n_candidates = nblocks * k;
+  const size_t stat_base = (size_t)row * nblocks;
+  const size_t cand_base = (size_t)row * n_candidates;
+  const size_t out_base = (size_t)row * (2 * k + 2);
+
+  extern __shared__ char smem[];
+  bool *s_used = reinterpret_cast<bool *>(smem);
+
+  for (int i = tid; i < n_candidates; i += block_size) {
+    s_used[i] = false;
+  }
+  __syncthreads();
+
+  float local_global_max = -INFINITY;
+  int local_global_idx = -1;
+  for (int block = tid; block < nblocks; block += block_size) {
+    const float m = block_maxes[stat_base + block];
+    if (m == m && (local_global_idx < 0 || m > local_global_max)) {
+      local_global_max = m;
+      local_global_idx = block;
+    }
+  }
+
+  warp_max_with_idx(local_global_max, local_global_idx);
+
+  __shared__ float warp_maxes[32];
+  __shared__ int warp_indices[32];
+  const int warp_id = tid >> 5;
+  const int lane_id = tid & 31;
+  const int num_warps = (block_size + 31) >> 5;
+
+  if (lane_id == 0) {
+    warp_maxes[warp_id] = local_global_max;
+    warp_indices[warp_id] = local_global_idx;
+  }
+  __syncthreads();
+
+  __shared__ float s_global_max;
+  if (tid < 32) {
+    float val = (tid < num_warps) ? warp_maxes[tid] : -INFINITY;
+    int idx = (tid < num_warps) ? warp_indices[tid] : -1;
+    warp_max_with_idx(val, idx);
+    if (tid == 0) {
+      s_global_max = idx >= 0 ? val : -INFINITY;
+    }
+  }
+  __syncthreads();
+
+  float local_denom = 0.0f;
+  if (isfinite(s_global_max)) {
+    for (int block = tid; block < nblocks; block += block_size) {
+      const float bm = block_maxes[stat_base + block];
+      if (isfinite(bm)) {
+        local_denom += block_sums[stat_base + block] * expf(bm - s_global_max);
+      }
+    }
+  }
+  const float denom = block_reduce_sum_f32(local_denom);
+  if (tid == 0) {
+    packed_out[out_base + 2 * k] = __float_as_uint(denom);
+    packed_out[out_base + 2 * k + 1] = __float_as_uint(s_global_max);
+  }
+  __syncthreads();
+
+  for (int ki = 0; ki < k; ++ki) {
+    float local_max = -INFINITY;
+    int local_pos = -1;
+
+    for (int pos = tid; pos < n_candidates; pos += block_size) {
+      if (s_used[pos])
+        continue;
+      const uint32_t raw_idx = block_indices[cand_base + pos];
+      if (raw_idx == 0xFFFFFFFFu)
+        continue;
+      const float candidate = block_values[cand_base + pos];
+      if (candidate == candidate &&
+          (local_pos < 0 || candidate > local_max)) {
+        local_max = candidate;
+        local_pos = pos;
+      }
+    }
+
+    warp_max_with_idx(local_max, local_pos);
+    if (lane_id == 0) {
+      warp_maxes[warp_id] = local_max;
+      warp_indices[warp_id] = local_pos;
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+      float val = (tid < num_warps) ? warp_maxes[tid] : -INFINITY;
+      int pos = (tid < num_warps) ? warp_indices[tid] : -1;
+      warp_max_with_idx(val, pos);
+      if (tid == 0) {
+        packed_out[out_base + ki] =
+            pos >= 0 ? __float_as_uint(val) : __float_as_uint(-INFINITY);
+        packed_out[out_base + k + ki] =
+            pos >= 0 ? block_indices[cand_base + pos] : 0u;
+        if (pos >= 0) {
+          s_used[pos] = true;
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+template <typename T>
+static void launch_topk_batched_packed(const T *input,
+                                       const float *inv_temperatures,
+                                       float *block_values,
+                                       uint32_t *block_indices,
+                                       float *block_maxes, float *block_sums,
+                                       uint32_t *packed_out, int nrows,
+                                       int ncols, int k, int chunk_size,
+                                       int nblocks, int64_t stream) {
+  if (nrows <= 0 || ncols <= 0 || k <= 0 || nblocks <= 0)
+    return;
+  const cudaStream_t custream = (cudaStream_t)stream;
+  constexpr int block_size = 256;
+  const dim3 grid1(nblocks, nrows, 1);
+  const size_t stage1_smem = static_cast<size_t>(chunk_size) * sizeof(bool);
+  const size_t stage2_smem =
+      static_cast<size_t>(nblocks) * static_cast<size_t>(k) * sizeof(bool);
+
+  topk_batched_stage1<T><<<grid1, block_size, stage1_smem, custream>>>(
+      input, inv_temperatures, block_values, block_indices, block_maxes,
+      block_sums, nrows, ncols, k, chunk_size, nblocks);
+  topk_batched_stage2_packed<<<nrows, block_size, stage2_smem, custream>>>(
+      block_values, block_indices, block_maxes, block_sums, packed_out, nrows,
+      nblocks, k);
+}
+
+extern "C" void topk_batched_f32_packed(const float *input,
+                                        const float *inv_temperatures,
+                                        float *block_values,
+                                        uint32_t *block_indices,
+                                        float *block_maxes, float *block_sums,
+                                        uint32_t *packed_out, int nrows,
+                                        int ncols, int k, int chunk_size,
+                                        int nblocks, int64_t stream) {
+  launch_topk_batched_packed<float>(input, inv_temperatures, block_values,
+                                    block_indices, block_maxes, block_sums,
+                                    packed_out, nrows, ncols, k, chunk_size,
+                                    nblocks, stream);
+}
+
+extern "C" void topk_batched_bf16_packed(const __nv_bfloat16 *input,
+                                         const float *inv_temperatures,
+                                         float *block_values,
+                                         uint32_t *block_indices,
+                                         float *block_maxes, float *block_sums,
+                                         uint32_t *packed_out, int nrows,
+                                         int ncols, int k, int chunk_size,
+                                         int nblocks, int64_t stream) {
+  launch_topk_batched_packed<__nv_bfloat16>(
+      input, inv_temperatures, block_values, block_indices, block_maxes,
+      block_sums, packed_out, nrows, ncols, k, chunk_size, nblocks, stream);
+}
+
+extern "C" void topk_batched_f16_packed(const __half *input,
+                                        const float *inv_temperatures,
+                                        float *block_values,
+                                        uint32_t *block_indices,
+                                        float *block_maxes, float *block_sums,
+                                        uint32_t *packed_out, int nrows,
+                                        int ncols, int k, int chunk_size,
+                                        int nblocks, int64_t stream) {
+  launch_topk_batched_packed<__half>(input, inv_temperatures, block_values,
+                                     block_indices, block_maxes, block_sums,
+                                     packed_out, nrows, ncols, k, chunk_size,
+                                     nblocks, stream);
+}

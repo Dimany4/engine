@@ -934,10 +934,11 @@ fn nvfp4_forward() -> Result<()> {
         );
     }
 
-    // new() refuses a gate/up weight_scale_2 mismatch and a hidden size off the 128 grid.
+    // new() accepts mismatched gate/up weight_scale_2 via up_ratio[e] = uw[e] / gw[e],
+    // while still refusing zero/non-finite scales and hidden sizes off the 128 grid.
     let g = |n: &str| c.fx[&format!("s.{n}")].clone();
     let e = g("w13").dim(0)?;
-    let bad = Tensor::from_vec(
+    let mismatched = Tensor::from_vec(
         (0..2 * e)
             .map(|v| if v == 1 { 0.5f32 } else { 0.01 })
             .collect::<Vec<_>>(),
@@ -947,14 +948,36 @@ fn nvfp4_forward() -> Result<()> {
     let r = crate::experts::nvfp4::Experts::new(
         &g("w13"),
         &g("w13_scale"),
-        &bad,
+        &mismatched,
         &g("w13_input"),
         &g("w2"),
         &g("w2_scale"),
         &g("w2_global"),
         &g("w2_input"),
     );
-    assert!(r.is_err(), "gate/up weight_scale_2 mismatch accepted");
+    assert!(
+        r.is_ok(),
+        "gate/up weight_scale_2 mismatch should be supported via up_ratio: {:?}",
+        r.err()
+    );
+    let zero_gate = Tensor::from_vec(
+        (0..2 * e)
+            .map(|v| if v == 0 { 0.0f32 } else { 0.01 })
+            .collect::<Vec<_>>(),
+        (e, 2),
+        &dev,
+    )?;
+    let r = crate::experts::nvfp4::Experts::new(
+        &g("w13"),
+        &g("w13_scale"),
+        &zero_gate,
+        &g("w13_input"),
+        &g("w2"),
+        &g("w2_scale"),
+        &g("w2_global"),
+        &g("w2_input"),
+    );
+    assert!(r.is_err(), "zero gate weight_scale_2 accepted");
     let w13 = g("w13").narrow(2, 0, 32)?.contiguous()?; // H = 64
     let r = crate::experts::nvfp4::Experts::new(
         &w13,
