@@ -59,3 +59,18 @@ for each precision, supported pass count (1, 3, 6, 9) and sampling mode. Freeze 
 Default is greedy. `--samples 8` requests eight concurrent trajectories at temperature 0.7 with consecutive
 seeds per question. Unique plurality among parsed votes wins. Ties and no votes score zero.
 Capped counts are per trajectory. Do not treat eight-way consensus as pass@1 or tune on Diamond.
+
+### Compare graph replay with eager decoding
+
+Run `python3 scripts/zen7_pair/decode.py graph.jsonl --port 18987` against
+an isolated local Zen 7 server with at least eight slots and three passes available.
+Restart with the same settings and `ENGINE_CUDA_GRAPHS=0 ENGINE_ZEN6_CUDA_GRAPHS=0`,
+then repeat with a fresh output name. Check the graph counters in the server log.
+Reverse the order on the next pair. Record GPU, binary and model hashes separately.
+
+Trial zero warms each batch shape. Retain all rows. Compare the median aggregate
+tokens per second for each shape separately across complete measured trials.
+Review cached tokens, visible output, early stops and host pressure before drawing
+conclusions. Linux pswpin/out are host-wide page counts. Stall times are host-wide
+microseconds with some task blocked. Missing counters mean unavailable telemetry.
+A complete run has three rows per trial plus three warmup rows and exits zero.

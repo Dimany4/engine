@@ -6,7 +6,8 @@ import random
 import threading
 from pathlib import Path
 
-from measure import Tokenizer, stream
+from tokenizers import Tokenizer
+from measure import stream
 
 
 def main():

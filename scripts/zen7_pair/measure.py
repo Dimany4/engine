@@ -8,7 +8,6 @@ import threading
 import time
 from pathlib import Path
 
-from tokenizers import Tokenizer
 
 
 def stream(args, prompt, limit, salt, event=None):
@@ -61,6 +60,7 @@ def stream(args, prompt, limit, salt, event=None):
 
 
 def run(args):
+    from tokenizers import Tokenizer
     tokenizer = Tokenizer.from_file(args.tokenizer)
     stream(args, "Count from one to fifty.", 48, "warmup")
     trials = []
