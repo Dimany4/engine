@@ -907,12 +907,16 @@ impl Engine {
                                                     .filter(|(matched_blocks, snapshots)| {
                                                         let expected_len =
                                                             matched_blocks * block_size;
-                                                        snapshots.first().is_some_and(|s| {
-                                                            s.seqlen_offset == expected_len
-                                                        }) && snapshots.iter().all(|snapshot| {
-                                                            snapshot.seqlen_offset == expected_len
-                                                                || snapshot.seqlen_offset == 0
-                                                        })
+                                                        let required_pools = pipeline
+                                                            .recurrence_required_recurrent_pools(
+                                                                seq.passes(),
+                                                            );
+                                                        hybrid_cache
+                                                            .recurrent_prefix_snapshots_valid(
+                                                                snapshots,
+                                                                expected_len,
+                                                                required_pools,
+                                                            )
                                                     })
                                             {
                                                 if let Err(e) = hybrid_cache
@@ -1117,6 +1121,9 @@ impl Engine {
                                 let mut prefix_cacher = get_mut_arcmutex!(self.prefix_cacher);
 
                                 for seq in guards_mut.iter() {
+                                    if seq.narrowed_from_budget() {
+                                        continue;
+                                    }
                                     let Some(slot_idx) = seq.recurrent_state_idx() else {
                                         continue;
                                     };

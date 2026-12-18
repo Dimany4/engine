@@ -1023,6 +1023,21 @@ impl Sequence {
         self.loop_mode
     }
 
+    /// Whether this auto/adaptive sequence halted early and narrowed its active pass depth below
+    /// its originally salted pass budget (meaning higher-pass KV/recurrent banks are empty and
+    /// must not be published into prefix cache under the higher-budget salt).
+    pub fn narrowed_from_budget(&self) -> bool {
+        if !self.auto_passes {
+            return false;
+        }
+        let group = self.get_mut_group();
+        group.execution_trace.passes_requested > self.passes
+            || group
+                .loop_telemetry
+                .as_ref()
+                .is_some_and(|t| t.passes_requested > self.passes)
+    }
+
     pub fn record_loop_step(&self, step: &crate::recurrence::StepLapTrace, selected: usize) {
         let mut group = self.get_mut_group();
         let backend = group.execution_trace.backend.clone();

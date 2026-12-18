@@ -1373,6 +1373,7 @@ fn finish_forward_step<P: Pipeline + ?Sized>(
     let telemetry = pipeline.take_forward_step_telemetry();
     let loop_trace = crate::recurrence::take_step_trace();
     let lsa_cfg = crate::attention::LsaConfig::global();
+    let mut narrowed_slots: Vec<(usize, usize)> = Vec::new();
     for &idx in seq_indices {
         let seq = &mut input_seqs[idx];
         let lsa_active = lsa_cfg
@@ -1380,7 +1381,32 @@ fn finish_forward_step<P: Pipeline + ?Sized>(
             .is_some_and(|cfg| cfg.active_for_seq_len(seq.get_toks().len()));
         seq.record_forward_step_telemetry(telemetry, lsa_active);
         if let Some(ref trace) = loop_trace {
-            apply_loop_trace(seq, trace);
+            if let Some(selected) = apply_loop_trace(seq, trace) {
+                if let Some(abandon_from) = pipeline.recurrence_abandon_layer(selected) {
+                    if let Some(slot_idx) = seq.recurrent_state_idx() {
+                        narrowed_slots.push((slot_idx, abandon_from));
+                    }
+                    let num_layers = if pipeline.has_hybrid_cache() {
+                        pipeline.cache().hybrid().num_layers()
+                    } else {
+                        seq.normal_cache().len()
+                    };
+                    let clear_end = num_layers.min(seq.normal_cache().len());
+                    for entry in &mut seq.normal_cache()[abandon_from.min(clear_end)..clear_end] {
+                        *entry = None;
+                    }
+                }
+            }
+        }
+    }
+    if !narrowed_slots.is_empty() && pipeline.has_hybrid_cache() {
+        let mut hybrid = pipeline.cache().hybrid();
+        for (slot_idx, abandon_from) in narrowed_slots {
+            if let Err(e) = hybrid.reset_seq_higher_passes(slot_idx, abandon_from) {
+                tracing::warn!(
+                    "Failed resetting abandoned higher-pass recurrent slots for slot {slot_idx} from layer {abandon_from}: {e}"
+                );
+            }
         }
     }
 }
@@ -1388,17 +1414,25 @@ fn finish_forward_step<P: Pipeline + ?Sized>(
 /// Folds one forward step's lap trace into a sequence. The telemetry reads the request's budget
 /// before an Auto halt narrows the depth the sequence runs at, so budget, selected depth and
 /// executed laps stay separate.
-fn apply_loop_trace(seq: &mut Sequence, trace: &crate::recurrence::StepLapTrace) {
+///
+/// Returns `Some(selected)` when an early halt monotonically narrowed `seq.passes()` so callers
+/// can immediately clear the abandoned higher-pass cache banks (`selected..prev_passes`).
+fn apply_loop_trace(seq: &mut Sequence, trace: &crate::recurrence::StepLapTrace) -> Option<usize> {
+    let prev = seq.passes();
     let halted = trace.halted_early && seq.auto_passes();
     let selected = if halted {
         trace.passes_executed
     } else {
-        seq.passes()
+        prev
     };
     seq.record_loop_step(trace, selected);
     if halted {
         seq.set_passes(selected);
+        if selected < prev {
+            return Some(selected);
+        }
     }
+    None
 }
 
 #[async_trait::async_trait]
@@ -1477,6 +1511,16 @@ pub trait Pipeline:
 
     /// Number of decoder layers inside the looped core span (`core_end - core_start`); `None` when unlooped.
     fn recurrence_span_layers(&self) -> Option<usize> {
+        None
+    }
+
+    /// First cache layer index belonging to passes `>= keep_passes` (abandoned on early halt).
+    fn recurrence_abandon_layer(&self, _keep_passes: usize) -> Option<usize> {
+        None
+    }
+
+    /// Number of leading layer recurrent pools required for a sequence running `passes` passes.
+    fn recurrence_required_recurrent_pools(&self, _passes: usize) -> Option<usize> {
         None
     }
 
@@ -2094,6 +2138,9 @@ pub trait Pipeline:
                             let hybrid_cache = self.cache().hybrid();
                             for &seq_idx in &seq_indices {
                                 let seq = &input_seqs[seq_idx];
+                                if seq.narrowed_from_budget() {
+                                    continue;
+                                }
                                 let Some(slot_idx) = seq.recurrent_state_idx() else {
                                     continue;
                                 };

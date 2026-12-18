@@ -300,12 +300,40 @@ impl<'a> PoolSlots<'a> {
 pub fn forward_pooled(
     pool: &mut RecurrentStatePool,
     slots: PoolSlots<'_>,
-    _layer_idx: usize,
+    layer_idx: usize,
     trail: bool,
     forward: impl FnOnce(&mut GdnLayerCache) -> Result<Tensor>,
 ) -> Result<Tensor> {
+    forward_pooled_masked(pool, slots, layer_idx, trail, None, forward)
+}
+
+/// Like [`forward_pooled`], with an optional per-batch-row `active_rows` mask for mixed-pass
+/// looped forwards (e.g. a batch combining a `passes = 1` row with a `passes = 3` row on pass
+/// `p >= 1`).
+///
+/// Inactive rows (`active_rows[b] == false`) never mutate their backing pool slots, never advance
+/// their `seqlen_offsets`, and never pollute the active rows' phase (`effective_offset`). For
+/// single-sequence continuing steps (`PoolSlots::One { offset > 0 }`), verifies that the pool's
+/// tracked `seqlen_offset` matches `offset` so a stale higher-pass bank can never silently run
+/// out of sync.
+pub fn forward_pooled_masked(
+    pool: &mut RecurrentStatePool,
+    slots: PoolSlots<'_>,
+    layer_idx: usize,
+    trail: bool,
+    active_rows: Option<&[bool]>,
+    forward: impl FnOnce(&mut GdnLayerCache) -> Result<Tensor>,
+) -> Result<Tensor> {
     let (slot_ids, start_offsets) = match &slots {
-        PoolSlots::One { slot, offset } => (vec![*slot as u32], vec![*offset]),
+        PoolSlots::One { slot, offset } => {
+            let pool_offset = pool.get_seqlen_offset(*slot);
+            if *offset > 0 && pool_offset != *offset {
+                hanzo_ml::bail!(
+                    "Hybrid layer {layer_idx}: recurrent state desync on slot {slot} (pool_offset={pool_offset}, seqlen_offset={offset})"
+                );
+            }
+            (vec![*slot as u32], vec![*offset])
+        }
         PoolSlots::Many { host, .. } => {
             let offsets: Vec<usize> = host
                 .iter()
@@ -314,40 +342,72 @@ pub fn forward_pooled(
             (host.to_vec(), offsets)
         }
     };
-    let Some(&first_offset) = start_offsets.first() else {
+    if slot_ids.is_empty() {
         hanzo_ml::bail!("Hybrid recurrent state indices are empty.");
-    };
+    }
+    if let Some(mask) = active_rows {
+        if mask.len() != slot_ids.len() {
+            hanzo_ml::bail!(
+                "Hybrid layer {layer_idx}: active_rows len {} does not match batch len {}",
+                mask.len(),
+                slot_ids.len()
+            );
+        }
+    }
+    let is_active = |row: usize| active_rows.is_none_or(|mask| mask[row]);
+    let has_inactive = active_rows.is_some_and(|mask| mask.iter().any(|&a| !a));
     pool.ensure_materialized()?;
     // A layer forward reads `cache.conv_state` as carried history whenever `cache.seqlen_offset > 0`,
     // and zero-pads its left edge when `cache.seqlen_offset == 0`. When a new sequence (`offset == 0`)
-    // shares a forward with a continuing one (`offset > 0`), reset every `offset == 0` slot to exact
-    // zeros and run the batch with `effective_offset > 0`: fresh rows carry all-zero history and
+    // shares a forward with a continuing one (`offset > 0`), reset every active `offset == 0` slot to
+    // exact zeros and run the batch with `effective_offset > 0`: fresh rows carry all-zero history and
     // zero recurrent state (mathematically identical to zero-padding), while continuing rows keep
     // their live state and each slot advances independently from its own starting offset.
-    let has_zero = start_offsets.iter().any(|&o| o == 0);
-    let has_nonzero = start_offsets.iter().any(|&o| o > 0);
+    let has_zero = start_offsets
+        .iter()
+        .enumerate()
+        .any(|(row, &o)| is_active(row) && o == 0);
+    let has_nonzero = start_offsets
+        .iter()
+        .enumerate()
+        .any(|(row, &o)| is_active(row) && o > 0);
     if has_zero && has_nonzero {
-        for (&id, &offset) in slot_ids.iter().zip(&start_offsets) {
-            if offset == 0 {
+        for (row, (&id, &offset)) in slot_ids.iter().zip(&start_offsets).enumerate() {
+            if is_active(row) && offset == 0 {
                 pool.reset_slot(id as usize)?;
             }
         }
     }
     let effective_offset = if has_nonzero {
-        start_offsets.iter().copied().max().unwrap_or(0)
+        start_offsets
+            .iter()
+            .enumerate()
+            .filter_map(|(row, &o)| is_active(row).then_some(o))
+            .max()
+            .unwrap_or(0)
     } else {
-        first_offset
+        start_offsets
+            .iter()
+            .enumerate()
+            .find_map(|(row, &o)| is_active(row).then_some(o))
+            .unwrap_or(0)
     };
+    // Never use a zero-copy in-place narrow view when any row is inactive: an in-place GDN kernel
+    // would overwrite the inactive row's backing pool slot directly.
     let contiguous_range = match &slots {
-        PoolSlots::Many { host, .. } if !pool.conv_state.device().is_cuda() => {
+        PoolSlots::Many { host, .. } if !has_inactive && !pool.conv_state.device().is_cuda() => {
             contiguous_slot_range(host)
         }
         _ => None,
     };
     let (conv_state, recurrent_state) = match (&slots, contiguous_range) {
-        (PoolSlots::One { slot, .. }, _) => (
+        (PoolSlots::One { slot, .. }, _) if !has_inactive => (
             pool.conv_state.narrow(0, *slot, 1)?,
             pool.recurrent_state.narrow(0, *slot, 1)?,
+        ),
+        (PoolSlots::One { slot, .. }, _) => (
+            pool.conv_state.narrow(0, *slot, 1)?.copy()?,
+            pool.recurrent_state.narrow(0, *slot, 1)?.copy()?,
         ),
         (PoolSlots::Many { .. }, Some((start, len))) => (
             pool.conv_state.narrow(0, start, len)?,
@@ -362,7 +422,7 @@ pub fn forward_pooled(
         conv_state,
         recurrent_state,
         seqlen_offset: effective_offset,
-        trail: trail.then(GdnTrail::default),
+        trail: (trail && !has_inactive).then(GdnTrail::default),
     };
     let out = forward(&mut cache)?;
 
@@ -372,45 +432,74 @@ pub fn forward_pooled(
     // a tensor onto its own storage.
     let conv = !shares_storage(&cache.conv_state, &pool.conv_state);
     let recurrent = !shares_storage(&cache.recurrent_state, &pool.recurrent_state);
-    match (&slots, contiguous_range) {
-        (PoolSlots::One { slot, .. }, _) => {
+    if has_inactive {
+        let conv_dt = pool.conv_state.dtype();
+        let rec_dt = pool.recurrent_state.dtype();
+        for (row, &slot_idx) in slot_ids.iter().enumerate() {
+            if !is_active(row) {
+                continue;
+            }
             if conv {
-                let conv = cache.conv_state.to_dtype(pool.conv_state.dtype())?;
-                pool.conv_state.slice_set(&conv.contiguous()?, 0, *slot)?;
+                let row_conv = cache
+                    .conv_state
+                    .narrow(0, row, 1)?
+                    .contiguous()?
+                    .to_dtype(conv_dt)?;
+                pool.conv_state.slice_set(&row_conv, 0, slot_idx as usize)?;
             }
             if recurrent {
-                let state = cache
+                let row_rec = cache
                     .recurrent_state
-                    .to_dtype(pool.recurrent_state.dtype())?;
+                    .narrow(0, row, 1)?
+                    .contiguous()?
+                    .to_dtype(rec_dt)?;
                 pool.recurrent_state
-                    .slice_set(&state.contiguous()?, 0, *slot)?;
+                    .slice_set(&row_rec, 0, slot_idx as usize)?;
             }
         }
-        (PoolSlots::Many { .. }, Some((start, _))) => {
-            if conv {
-                let conv = cache.conv_state.to_dtype(pool.conv_state.dtype())?;
-                pool.conv_state.slice_set(&conv.contiguous()?, 0, start)?;
+    } else {
+        match (&slots, contiguous_range) {
+            (PoolSlots::One { slot, .. }, _) => {
+                if conv {
+                    let conv = cache.conv_state.to_dtype(pool.conv_state.dtype())?;
+                    pool.conv_state.slice_set(&conv.contiguous()?, 0, *slot)?;
+                }
+                if recurrent {
+                    let state = cache
+                        .recurrent_state
+                        .to_dtype(pool.recurrent_state.dtype())?;
+                    pool.recurrent_state
+                        .slice_set(&state.contiguous()?, 0, *slot)?;
+                }
             }
-            if recurrent {
-                let state = cache
-                    .recurrent_state
-                    .to_dtype(pool.recurrent_state.dtype())?;
-                pool.recurrent_state
-                    .slice_set(&state.contiguous()?, 0, start)?;
+            (PoolSlots::Many { .. }, Some((start, _))) => {
+                if conv {
+                    let conv = cache.conv_state.to_dtype(pool.conv_state.dtype())?;
+                    pool.conv_state.slice_set(&conv.contiguous()?, 0, start)?;
+                }
+                if recurrent {
+                    let state = cache
+                        .recurrent_state
+                        .to_dtype(pool.recurrent_state.dtype())?;
+                    pool.recurrent_state
+                        .slice_set(&state.contiguous()?, 0, start)?;
+                }
             }
-        }
-        (PoolSlots::Many { device, host }, None) => {
-            if conv {
-                pool.scatter_conv_state_indexed(device, host, &cache.conv_state)?;
-            }
-            if recurrent {
-                pool.scatter_recurrent_state_indexed(device, host, &cache.recurrent_state)?;
+            (PoolSlots::Many { device, host }, None) => {
+                if conv {
+                    pool.scatter_conv_state_indexed(device, host, &cache.conv_state)?;
+                }
+                if recurrent {
+                    pool.scatter_recurrent_state_indexed(device, host, &cache.recurrent_state)?;
+                }
             }
         }
     }
     let advanced = cache.seqlen_offset.saturating_sub(effective_offset);
-    for (&id, &offset) in slot_ids.iter().zip(&start_offsets) {
-        pool.set_seqlen_offset(id as usize, offset + advanced);
+    for (row, (&id, &offset)) in slot_ids.iter().zip(&start_offsets).enumerate() {
+        if is_active(row) {
+            pool.set_seqlen_offset(id as usize, offset + advanced);
+        }
     }
     pool.set_trail(cache.trail.map(|t| RecurrentTrail {
         slots: slot_ids,
@@ -1732,6 +1821,106 @@ mod tests {
             pool_contig.conv_state.i(0)?.flatten_all()?.to_vec1::<f32>()?,
             vec![0.0; 6]
         );
+        Ok(())
+    }
+
+    /// `forward_pooled_masked` must leave inactive rows' backing pool slots & offsets 100%
+    /// bit-identical (preventing mixed-pass continuous batches from polluting lower-pass GDN
+    /// banks), and `PoolSlots::One` must reject any continuing step whose pool offset lags behind
+    /// `seqlen_offset`.
+    #[test]
+    fn forward_pooled_masked_isolates_inactive_rows_and_rejects_single_slot_desync() -> Result<()> {
+        let dev = Device::Cpu;
+        let Tiny {
+            gdn,
+            hidden,
+            conv_dim,
+            conv_kernel_size,
+            state_dims,
+        } = tiny_gdn(&dev)?;
+        let cfg = RecurrentLayerConfig {
+            conv_dim,
+            conv_width: conv_kernel_size,
+            state_dims: state_dims.to_vec(),
+            conv_dtype: DType::F32,
+            state_dtype: DType::F32,
+        };
+        let mut pool = RecurrentStatePool::new_with_capacity(cfg.clone(), &dev, 2)?;
+        assert_eq!((pool.allocate(), pool.allocate()), (Some(0), Some(1)));
+
+        // Single-slot desync guard: slot 0 is at offset 0, calling with offset 5 must fail fast.
+        let x1 = Tensor::randn(0.0f32, 0.25, (1, 1, hidden), &dev)?;
+        let err = forward_pooled_masked(
+            &mut pool,
+            PoolSlots::One { slot: 0, offset: 5 },
+            12,
+            false,
+            None,
+            |cache| gdn.forward(&x1, cache),
+        )
+        .err()
+        .expect("continuing single-slot step with lagging pool offset must fail")
+        .to_string();
+        assert!(err.contains("recurrent state desync"), "{err}");
+
+        // Masked batch `[inactive slot 0, active slot 1]`: slot 0 stays exact zeros at offset 0,
+        // while slot 1 matches a standalone single-row forward bit-for-bit.
+        let mut ref_pool = RecurrentStatePool::new_with_capacity(cfg, &dev, 1)?;
+        assert_eq!(ref_pool.allocate(), Some(0));
+
+        let x_a = Tensor::randn(0.0f32, 0.25, (1, 3, hidden), &dev)?;
+        let x_b = Tensor::randn(0.0f32, 0.25, (1, 3, hidden), &dev)?;
+        let x_batch = Tensor::cat(&[&x_a, &x_b], 0)?;
+        let slots_dev = Tensor::new(&[0u32, 1u32], &dev)?;
+        let out_batch = forward_pooled_masked(
+            &mut pool,
+            PoolSlots::Many {
+                device: &slots_dev,
+                host: &[0, 1],
+            },
+            40,
+            false,
+            Some(&[false, true]),
+            |cache| gdn.forward(&x_batch, cache),
+        )?;
+        let out_ref = forward_pooled_masked(
+            &mut ref_pool,
+            PoolSlots::One { slot: 0, offset: 0 },
+            40,
+            false,
+            None,
+            |cache| gdn.forward(&x_b, cache),
+        )?;
+
+        assert_eq!(pool.get_seqlen_offset(0), 0);
+        assert_eq!(pool.get_seqlen_offset(1), 3);
+        assert!(pool
+            .conv_state
+            .i(0)?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .iter()
+            .all(|&v| v == 0.0));
+        assert!(pool
+            .recurrent_state
+            .i(0)?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+            .iter()
+            .all(|&v| v == 0.0));
+
+        let diff_out = (&out_batch.i(1)? - &out_ref.i(0)?)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()?;
+        let diff_state = (&pool.recurrent_state.i(1)? - &ref_pool.recurrent_state.i(0)?)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()?;
+        assert!(diff_out <= 1e-5, "active row output diverged: {diff_out}");
+        assert!(diff_state <= 1e-5, "active row state diverged: {diff_state}");
         Ok(())
     }
 

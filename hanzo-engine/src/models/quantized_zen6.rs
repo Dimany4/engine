@@ -27,7 +27,7 @@ use crate::layers::{CausalMaskConfig, CausalMasker, Qwen3VLRotaryEmbedding, Yarn
 use crate::layers_masker::PastKvLenCache;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::models::gdn::forward_pooled_direct;
-use crate::models::gdn::{forward_pooled, PoolSlots};
+use crate::models::gdn::{forward_pooled, forward_pooled_masked, PoolSlots};
 use crate::models::hyper::{expand, Branch, Mixer};
 use crate::models::ngram::{Hash, Ngram};
 use crate::models::qsa;
@@ -151,6 +151,10 @@ struct Step<'a> {
     adapters: &'a [Option<Arc<crate::models::zen7_adapters::LoadedSwitchLinearAdapter>>],
     /// Per-batch-row pinned CompressedDeltaBundle dense residuals (empty when inactive).
     deltas: &'a [Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    /// Optional per-batch-row active mask for higher recurrence passes (`pass > 0`) when a
+    /// continuous batch mixes different pass depths (e.g. `rows = [1, 3]`). Inactive rows
+    /// (`false`) must never mutate or advance their higher-pass recurrent pool slots.
+    active_rows: Option<Vec<bool>>,
 }
 
 /// A QSA forward: its sequences, the eager index caches from `eager` on in the hybrid cache, and
@@ -397,6 +401,7 @@ impl Layer {
                 };
                 let slots = (step.slots)()?;
                 let trail = step.trail;
+                let active_rows = step.active_rows.as_deref();
                 let t_hc = zen7_prof::begin(prof, x.device())?;
                 let capture_slot = step.capture_attn_in.as_mut();
                 let mut tap_block = step.tap_block.as_mut();
@@ -409,7 +414,8 @@ impl Layer {
                     #[cfg(any(feature = "cuda", feature = "rocm"))]
                     let r = match slots {
                         PoolSlots::Many { device, host }
-                            if !trail
+                            if active_rows.is_none()
+                                && !trail
                                 && u.dim(1)? == 1
                                 && !u.track_op()
                                 && host.iter().all(|&id| pool.get_seqlen_offset(id as usize) > 0) =>
@@ -428,16 +434,17 @@ impl Layer {
                                     },
                                 )?
                             } else {
-                                forward_pooled(
+                                forward_pooled_masked(
                                     pool,
                                     PoolSlots::Many { device, host },
                                     i,
                                     trail,
+                                    active_rows,
                                     |cache| gdn.forward_with_deltas(u, cache, phys, deltas),
                                 )?
                             }
                         }
-                        other => forward_pooled(pool, other, i, trail, |cache| {
+                        other => forward_pooled_masked(pool, other, i, trail, active_rows, |cache| {
                             if u.track_op() {
                                 // The pool takes the final state in place after this forward; a view
                                 // of it saved for the backward pass would be read overwritten.
@@ -448,7 +455,7 @@ impl Layer {
                         })?,
                     };
                     #[cfg(not(any(feature = "cuda", feature = "rocm")))]
-                    let r = forward_pooled(pool, slots, i, trail, |cache| {
+                    let r = forward_pooled_masked(pool, slots, i, trail, active_rows, |cache| {
                         if u.track_op() {
                             // The pool takes the final state in place after this forward; a view
                             // of it saved for the backward pass would be read overwritten.
@@ -1535,6 +1542,38 @@ impl ModelWeights {
         self.looped.as_ref().map(|l| l.mixer.span_layers())
     }
 
+    /// First cache layer index belonging to passes `>= keep_passes` (abandoned when adaptive/auto
+    /// halting monotonically narrows a sequence's active depth), or `None` when unlooped or
+    /// keeping all passes.
+    pub(crate) fn recurrence_abandon_layer(&self, keep_passes: usize) -> Option<usize> {
+        let u = self.looped.as_ref()?.unroll;
+        (keep_passes > 0 && keep_passes < u.passes).then(|| u.cache(u.start, keep_passes))
+    }
+
+    /// Number of leading layer recurrent pools (excluding trailing side pools such as n-gram) that
+    /// MUST hold populated state (`seqlen_offset == expected_len`) for a sequence running `passes`
+    /// passes.
+    pub(crate) fn recurrence_required_recurrent_pools(&self, passes: usize) -> Option<usize> {
+        let u = self.looped.as_ref()?.unroll;
+        let active_end = if passes > 0 && passes < u.passes {
+            u.cache(u.start, passes)
+        } else {
+            u.total()
+        };
+        let physical = |c: usize| {
+            if c >= u.layers {
+                u.start + (c - u.layers) % u.width()
+            } else {
+                c
+            }
+        };
+        Some(
+            (0..active_end)
+                .filter(|&c| matches!(self.layers[physical(c)].mix, LayerImpl::LinearAttention(_)))
+                .count(),
+        )
+    }
+
     /// Expanded paged-attention metadata when a loop sidecar is attached (or safetensors load).
     pub(crate) fn paged_meta(
         &self,
@@ -1870,11 +1909,18 @@ impl ModelWeights {
 
     /// Advances host-tracked recurrent `seqlen_offset` metadata after a captured decode graph
     /// replay (`B == 1` or `B > 1`) so subsequent eager or batched steps see up-to-date offsets.
+    ///
+    /// Restricts advancement strictly to pools executed by `passes` (stock layers `0..base`,
+    /// active span passes `1..passes`, and trailing side pools such as n-gram at `>= cache_layers`)
+    /// so unrun higher-pass pools can never falsely advance.
     #[allow(dead_code)]
-    pub(crate) fn advance_hybrid_seqlen_offset(&self, seqlen_offsets: &[usize]) {
+    pub(crate) fn advance_hybrid_seqlen_offset(&self, seqlen_offsets: &[usize], passes: usize) {
         if seqlen_offsets.is_empty() {
             return;
         }
+        let active_end = self
+            .recurrence_abandon_layer(passes.max(1))
+            .unwrap_or(self.cache_layers);
         let mut hybrid = self.cache.hybrid();
         let Some(slots) = hybrid.state_indices_host().map(|s| s.to_vec()) else {
             return;
@@ -1882,7 +1928,10 @@ impl ModelWeights {
         if slots.len() != seqlen_offsets.len() {
             return;
         }
-        for layer in &mut hybrid.caches {
+        for (layer_idx, layer) in hybrid.caches.iter_mut().enumerate() {
+            if layer_idx >= active_end && layer_idx < self.cache_layers {
+                continue;
+            }
             if let HybridLayerCache::Recurrent(pool) = layer {
                 for (&slot, &offset) in slots.iter().zip(seqlen_offsets.iter()) {
                     // Only advance pools that participated in this sequence's prefill/passes:
@@ -2185,6 +2234,7 @@ impl ModelWeights {
             router_bias: None,
             adapters: &[],
             deltas: &[],
+            active_rows: None,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
@@ -2635,6 +2685,7 @@ impl ModelWeights {
             router_bias: None,
             adapters: &[],
             deltas: &[],
+            active_rows: None,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
@@ -2982,9 +3033,18 @@ impl ModelWeights {
                 }
                 let h = {
                     let layer = &self.layers[call.layer];
-                    step.router_bias = call.bias.cloned();
+                    step.router_bias = call
+                        .bias
+                        .map(|b| b.to_device(h.device()))
+                        .transpose()?;
+                    step.active_rows = if call.pass > 0 && rows.iter().any(|&p| p <= call.pass) {
+                        Some(rows.iter().map(|&p| p > call.pass).collect())
+                    } else {
+                        None
+                    };
                     let out = layer.forward(call.cache, h, None, step);
                     step.router_bias = None;
+                    step.active_rows = None;
                     let (h_out, pend) = out?;
                     crate::models::hyper::flush_pending(h_out, pend)?
                 };
@@ -3313,6 +3373,7 @@ impl ModelWeights {
             router_bias: None,
             adapters: &row_adapters,
             deltas: &row_deltas,
+            active_rows: None,
         };
         // Hidden-state capture for DFlash/DSpark drafts is single-pass only; looped forwards
         // (`passes > 1`) bypass speculative drafting (`add_request` marks the sequence serial)
@@ -3665,6 +3726,12 @@ impl crate::pipeline::NormalModel for ModelWeights {
     fn recurrence_span_layers(&self) -> Option<usize> {
         self.looped.as_ref().map(|l| l.mixer.span_layers())
     }
+    fn recurrence_abandon_layer(&self, keep_passes: usize) -> Option<usize> {
+        self.recurrence_abandon_layer(keep_passes)
+    }
+    fn recurrence_required_recurrent_pools(&self, passes: usize) -> Option<usize> {
+        self.recurrence_required_recurrent_pools(passes)
+    }
     fn forward(
         &self,
         input_ids: &Tensor,
@@ -3884,8 +3951,8 @@ impl crate::pipeline::NormalModel for ModelWeights {
         }
     }
     #[cfg(feature = "cuda")]
-    fn advance_hybrid_seqlen_offset(&self, seqlen_offsets: &[usize]) {
-        self.advance_hybrid_seqlen_offset(seqlen_offsets);
+    fn advance_hybrid_seqlen_offset(&self, seqlen_offsets: &[usize], passes: usize) {
+        self.advance_hybrid_seqlen_offset(seqlen_offsets, passes);
     }
     fn model_config(&self) -> Arc<dyn crate::paged_attention::ModelConfigLike + Send + Sync> {
         Arc::new(self.meta.clone().expect("a safetensors zen6"))
@@ -5605,6 +5672,223 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// End-to-end state-integrity proof across mixed early-halt (`T=1`) and full-`T=3` forwards:
+    /// 1. Raising `passes` from 1 -> 3 mid-sequence (`offset > 0`) MUST fail fast on the stale
+    ///    higher-pass GDN pool instead of silently running out-of-sync state.
+    /// 2. Mixed-pass continuous batching (`rows = [1, 3]`) leaves the `passes=1` slot's higher-pass
+    ///    GDN pools strictly untouched (`offset == 0`, exact zeros) while advancing the `passes=3`
+    ///    slot bit-identically to a standalone `T=3` run.
+    /// 3. Adaptive narrowing (`3 -> 1`) via `reset_seq_higher_passes` plus pass-aware
+    ///    `advance_hybrid_seqlen_offset(..., 1)` keeps `recurrent_offset` consistent and never
+    ///    advances abandoned higher-pass pools.
+    #[test]
+    fn loop_mixed_early_halt_and_full_t3_preserves_gdn_and_kv_state_integrity() -> Result<()> {
+        let dev = Device::Cpu;
+
+        // 1. Mid-sequence escalation from T=1 (offset 4) -> T=3 MUST reject stale higher-pass GDN.
+        {
+            let (m, _d) = looped_model(DType::F32, Limits { default: 1, max: 3 }, false)?;
+            let ids0 = Tensor::new(&LOOP_TOKS[..4], &dev)?.unsqueeze(0)?;
+            m.forward_with_batch_memory(
+                &ids0,
+                &[vec![]],
+                &[0],
+                vec![(3, 1)],
+                None,
+                &[crate::memory::RequestMemoryScope::all()],
+                &[],
+                &[1],
+            )?;
+            let ids1 = Tensor::new(&LOOP_TOKS[4..5], &dev)?.unsqueeze(0)?;
+            let err = m
+                .forward_with_batch_memory(
+                    &ids1,
+                    &[LOOP_TOKS[2..4].to_vec()],
+                    &[4],
+                    vec![(0, 1)],
+                    None,
+                    &[crate::memory::RequestMemoryScope::all()],
+                    &[],
+                    &[3],
+                )
+                .err()
+                .expect("escalating 1->3 mid-sequence with empty pass 1/2 GDN must fail")
+                .to_string();
+            assert!(
+                err.contains("recurrent state desync"),
+                "expected recurrent state desync diagnostic, got: {err}"
+            );
+        }
+
+        // 2. Mixed-pass batching (`rows = [1, 3]`) keeps slot 0's pass-1/2 GDN pools untouched
+        //    at offset 0 (all zeros) while matching homogeneous `[1, 1]` (for row 0) and `[3, 3]`
+        //    (for row 1) bit-for-bit, and matching standalone `batch=1` within quantized GEMM tol.
+        {
+            let run_batched = |row_passes: &[usize]| -> Result<(ModelWeights, tempfile::TempDir, Vec<f32>, Vec<f32>)> {
+                let (m, d) = looped_model(DType::F32, Limits { default: 1, max: 3 }, false)?;
+                let slot1 = {
+                    let mut cache = m.cache.hybrid();
+                    cache.allocate_seq().expect("second recurrent slot") as u32
+                };
+                assert_eq!(slot1, 1);
+                {
+                    let mut cache = m.cache.hybrid();
+                    cache.set_state_indices(Some(Tensor::new(&[0u32, slot1], &dev)?));
+                    cache.set_state_indices_host(Some(vec![0u32, slot1]));
+                }
+                let prefill_row = Tensor::new(&LOOP_TOKS[..4], &dev)?.unsqueeze(0)?;
+                let prefill_ids = Tensor::cat(&[&prefill_row, &prefill_row], 0)?;
+                let scopes = [
+                    crate::memory::RequestMemoryScope::all(),
+                    crate::memory::RequestMemoryScope::all(),
+                ];
+                let _ = m.forward_with_batch_memory(
+                    &prefill_ids,
+                    &[vec![], vec![]],
+                    &[0, 0],
+                    vec![(3, 1), (3, 1)],
+                    None,
+                    &scopes,
+                    &[],
+                    row_passes,
+                )?;
+                let mut last_logits = None;
+                for pos in 4..7 {
+                    let tok = Tensor::new(&[LOOP_TOKS[pos]], &dev)?.unsqueeze(0)?;
+                    let ids = Tensor::cat(&[&tok, &tok], 0)?;
+                    let prior = LOOP_TOKS[pos - 2..pos].to_vec();
+                    last_logits = Some(m.forward_with_batch_memory(
+                        &ids,
+                        &[prior.clone(), prior],
+                        &[pos, pos],
+                        vec![(0, 1), (0, 1)],
+                        None,
+                        &scopes,
+                        &[],
+                        row_passes,
+                    )?);
+                }
+                let logits = last_logits.unwrap().to_dtype(DType::F32)?;
+                let r0 = logits.get(0)?.flatten_all()?.to_vec1::<f32>()?;
+                let r1 = logits.get(1)?.flatten_all()?.to_vec1::<f32>()?;
+                Ok((m, d, r0, r1))
+            };
+
+            let (m_ref1, _d1) = looped_model(DType::F32, Limits { default: 1, max: 3 }, false)?;
+            let ref1 = passes_logits(&m_ref1, &LOOP_TOKS, &[4, 1, 1, 1], &[1])?;
+            let (m_ref3, _d3) = looped_model(DType::F32, Limits { default: 1, max: 3 }, false)?;
+            let ref3 = passes_logits(&m_ref3, &LOOP_TOKS, &[4, 1, 1, 1], &[3])?;
+
+            let (_m11, _d11, ref1_b2, _) = run_batched(&[1, 1])?;
+            let (_m33, _d33, _, ref3_b2) = run_batched(&[3, 3])?;
+            let (m, _d, got1, got3) = run_batched(&[1, 3])?;
+
+            assert!(
+                worst(&got1, &ref1_b2) <= 1e-5,
+                "mixed-pass row 0 (T=1) diverged from homogeneous [1,1] row 0: {}",
+                worst(&got1, &ref1_b2)
+            );
+            assert!(
+                worst(&got3, &ref3_b2) <= 1e-5,
+                "mixed-pass row 1 (T=3) diverged from homogeneous [3,3] row 1: {}",
+                worst(&got3, &ref3_b2)
+            );
+            assert!(
+                worst(&got1, &ref1) <= 3e-3,
+                "mixed-pass row 0 (T=1) diverged from standalone T=1: {}",
+                worst(&got1, &ref1)
+            );
+            assert!(
+                worst(&got3, &ref3) <= 1e-2,
+                "mixed-pass row 1 (T=3) diverged from standalone T=3: {}",
+                worst(&got3, &ref3)
+            );
+
+            // Inspect per-pass GDN pool offsets and storage: slot 0 MUST remain 0 on passes >= 1!
+            let abandon_from = m
+                .recurrence_abandon_layer(1)
+                .expect("looped model has abandon layer for keep_passes=1");
+            let cache = m.cache.hybrid();
+            assert_eq!(cache.recurrent_offset(0), Some(7));
+            assert_eq!(cache.recurrent_offset(1), Some(7));
+            for (layer_idx, layer) in cache.caches.iter().enumerate() {
+                if let crate::kv_cache::HybridLayerCache::Recurrent(pool) = layer {
+                    if layer_idx >= abandon_from && layer_idx < cache.num_layers() {
+                        assert_eq!(
+                            pool.get_seqlen_offset(0),
+                            0,
+                            "slot 0 (passes=1) higher-pass pool at layer {layer_idx} was polluted"
+                        );
+                        if pool.is_materialized() {
+                            let rec0 = pool.recurrent_state.get(0)?.flatten_all()?.to_vec1::<f32>()?;
+                            assert!(
+                                rec0.iter().all(|&v| v == 0.0),
+                                "slot 0 (passes=1) higher-pass recurrent state at layer {layer_idx} is non-zero"
+                            );
+                        }
+                        assert_eq!(
+                            pool.get_seqlen_offset(1),
+                            7,
+                            "slot 1 (passes=3) higher-pass pool at layer {layer_idx} should be at 7"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Adaptive narrowing (`3 -> 1`) resets abandoned higher-pass banks AND pass-aware
+        //    `advance_hybrid_seqlen_offset(&[4], 1)` never advances unrun pass-1/2 pools.
+        {
+            let (m, _d) = looped_model(DType::F32, Limits { default: 1, max: 3 }, false)?;
+            let ids0 = Tensor::new(&LOOP_TOKS[..4], &dev)?.unsqueeze(0)?;
+            m.forward_with_batch_memory(
+                &ids0,
+                &[vec![]],
+                &[0],
+                vec![(3, 1)],
+                None,
+                &[crate::memory::RequestMemoryScope::all()],
+                &[],
+                &[3],
+            )?;
+
+            // Even BEFORE reset, pass-aware advance for `passes=1` must NOT bump pass-1/2 pools!
+            let abandon_from = m.recurrence_abandon_layer(1).unwrap();
+            m.advance_hybrid_seqlen_offset(&[4], 1);
+            {
+                let cache = m.cache.hybrid();
+                for (layer_idx, layer) in cache.caches.iter().enumerate() {
+                    if let crate::kv_cache::HybridLayerCache::Recurrent(pool) = layer {
+                        if layer_idx >= abandon_from && layer_idx < cache.num_layers() {
+                            assert_eq!(
+                                pool.get_seqlen_offset(0),
+                                4,
+                                "pass-1/2 pool {layer_idx} must not advance during passes=1 replay"
+                            );
+                        } else {
+                            assert_eq!(pool.get_seqlen_offset(0), 5);
+                        }
+                    }
+                }
+            }
+
+            // Resetting abandoned higher passes restores full offset coherence (`Some(5)`).
+            {
+                let mut cache = m.cache.hybrid();
+                cache.reset_seq_higher_passes(0, abandon_from)?;
+                assert_eq!(cache.recurrent_offset(0), Some(5));
+                for (layer_idx, layer) in cache.caches.iter().enumerate() {
+                    if let crate::kv_cache::HybridLayerCache::Recurrent(pool) = layer {
+                        if layer_idx >= abandon_from && layer_idx < cache.num_layers() {
+                            assert_eq!(pool.get_seqlen_offset(0), 0);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Safetensors checkpoint carrying `zen7_loop` + `zen7_loop_weights.safetensors` auto-loads
     /// with default=1 and max=MAX_LOOP_PASSES (9) without requiring env vars, keeps T=1 bit-exact
     /// with stock, executes T=2/3/5/9 with finite outputs, and rejects T=10.
@@ -6762,6 +7046,7 @@ pub(crate) mod tests {
                     router_bias: None,
                     adapters: &[],
                     deltas: &[],
+                    active_rows: None,
                 };
                 let (xi_out, pend) = layer.forward(i, xi, None, &mut step)?;
                 outs.push(crate::models::hyper::flush_pending(xi_out, pend)?);

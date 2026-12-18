@@ -1104,6 +1104,37 @@ impl HybridCache {
         Ok(())
     }
 
+    /// Reset a specific sequence's recurrent state in abandoned higher-pass layer pools
+    /// (`keep_from_layer..self.num_layers()`), leaving stock pass-0 layers, retained passes, and
+    /// side pools (e.g. n-gram at `>= self.num_layers()`) untouched.
+    ///
+    /// Called when adaptive / auto recurrence halts early and monotonically narrows a sequence's
+    /// active pass depth, ensuring abandoned higher-pass banks drop back to `seqlen_offset == 0`
+    /// instead of remaining stale at an older token offset.
+    pub fn reset_seq_higher_passes(
+        &mut self,
+        slot_idx: usize,
+        keep_from_layer: usize,
+    ) -> Result<()> {
+        let end = self.config.layer_types.len();
+        if keep_from_layer >= end {
+            return Ok(());
+        }
+        let single_seq = self.state_indices_host.as_ref().is_some_and(|s| s.len() == 1);
+        for cache in &mut self.caches[keep_from_layer..end] {
+            match cache {
+                HybridLayerCache::Recurrent(pool) => {
+                    pool.reset_slot(slot_idx)?;
+                }
+                HybridLayerCache::Attention(kv) if single_seq => {
+                    kv.reset();
+                }
+                HybridLayerCache::Attention(_) => {}
+            }
+        }
+        Ok(())
+    }
+
     pub fn reset(&mut self) {
         for cache in &mut self.caches {
             cache.reset();
@@ -1184,11 +1215,14 @@ impl PastKvLenCache for HybridCache {
 impl HybridCache {
     /// Truncate all attention layer KV caches to the given sequence length.
     /// Recurrent layers are unchanged: `rewind_recurrent` undoes a verify, snapshot/restore
-    /// anything older.
+    /// anything older. Untouched higher-pass attention caches (`current_seq_len <= len`) are
+    /// left untouched so `set_len` never inflates an empty pass bank.
     pub fn truncate_attention_to(&mut self, len: usize) -> Result<()> {
         for cache in &mut self.caches {
             if let HybridLayerCache::Attention(kv) = cache {
-                kv.set_len(len)?;
+                if kv.current_seq_len() > len {
+                    kv.set_len(len)?;
+                }
             }
         }
         Ok(())
@@ -1297,6 +1331,43 @@ impl RecurrentStateSnapshot {
 }
 
 impl HybridCache {
+    /// Check whether a cached prefix `snapshots` vector has every recurrent pool required for a
+    /// sequence running up to `required_layer_pools` layer pools populated at `expected_len`
+    /// (including all trailing side pools such as n-gram at `>= total_layer_pools`), while
+    /// allowing unused higher-pass pools (`required_layer_pools..total_layer_pools`) to be either
+    /// `expected_len` or `0`.
+    pub fn recurrent_prefix_snapshots_valid(
+        &self,
+        snapshots: &[RecurrentStateSnapshot],
+        expected_len: usize,
+        required_layer_pools: Option<usize>,
+    ) -> bool {
+        let total_layer_pools = self
+            .config
+            .layer_types
+            .iter()
+            .filter(|&&t| t == HybridLayerType::Recurrent)
+            .count();
+        let expected_pools = self
+            .caches
+            .iter()
+            .filter(|c| matches!(c, HybridLayerCache::Recurrent(_)))
+            .count();
+        if snapshots.len() != expected_pools || snapshots.is_empty() {
+            return false;
+        }
+        let req = required_layer_pools
+            .unwrap_or(total_layer_pools)
+            .min(total_layer_pools);
+        snapshots.iter().enumerate().all(|(idx, snap)| {
+            if idx < req || idx >= total_layer_pools {
+                snap.seqlen_offset == expected_len
+            } else {
+                snap.seqlen_offset == expected_len || snap.seqlen_offset == 0
+            }
+        })
+    }
+
     /// Snapshot the recurrent state for a sequence at the given slot index.
     /// Returns one snapshot per recurrent pool, in cache order. Untouched / unmaterialized
     /// pools (e.g. unused higher recurrence passes) emit a zero-byte empty snapshot.
@@ -2155,6 +2226,87 @@ mod tests {
             compute_safe_recurrent_pool_cap(1536 * 1024 * 1024, zen7_slot, 4, 8, Some(16)),
             8
         );
+        Ok(())
+    }
+
+    #[test]
+    fn higher_pass_reset_and_prefix_snapshot_validation_rejects_partial_pass_snapshots()
+    -> Result<()> {
+        let dev = Device::Cpu;
+        let gdn_cfg = config(&STATE, DType::F32, DType::F32);
+        let side_cfg = config(&[0], DType::F32, DType::F32);
+        // Layout: pass 0 = [Rec(0), Attn(1), Rec(2)], pass 1 = [Rec(3), Attn(4)],
+        // pass 2 = [Rec(5), Attn(6)], plus 1 side pool at cache index 7.
+        let mut cache = HybridCache::new(
+            HybridCacheConfig {
+                layer_types: vec![
+                    HybridLayerType::Recurrent,
+                    HybridLayerType::Attention,
+                    HybridLayerType::Recurrent,
+                    HybridLayerType::Recurrent,
+                    HybridLayerType::Attention,
+                    HybridLayerType::Recurrent,
+                    HybridLayerType::Attention,
+                ],
+                max_seq_len: 64,
+                pools: vec![
+                    gdn_cfg.clone(),
+                    gdn_cfg.clone(),
+                    gdn_cfg.clone(),
+                    gdn_cfg,
+                    side_cfg,
+                ],
+                side_kv: 0,
+                lazy_recurrent_from: Some(2),
+            },
+            &dev,
+        )?;
+        let slot = cache.allocate_seq().expect("slot 0");
+
+        // Populate ONLY pass 0 (layers 0, 2) + side pool (layer 7) at offset 32 (as if adaptive
+        // halted early at 1 pass).
+        for idx in [0usize, 2, 7] {
+            if let HybridLayerCache::Recurrent(pool) = &mut cache.caches[idx] {
+                pool.ensure_materialized()?;
+                pool.set_seqlen_offset(slot, 32);
+            }
+        }
+        let partial_snaps = cache.snapshot_recurrent_state(slot)?;
+        assert_eq!(partial_snaps.len(), 5);
+        // Valid for a 1-pass request (requires 2 leading layer pools + side pool),
+        // REJECTED for a 2-pass (3 layer pools) or 3-pass (4 layer pools) request!
+        assert!(cache.recurrent_prefix_snapshots_valid(&partial_snaps, 32, Some(2)));
+        assert!(!cache.recurrent_prefix_snapshots_valid(&partial_snaps, 32, Some(3)));
+        assert!(!cache.recurrent_prefix_snapshots_valid(&partial_snaps, 32, Some(4)));
+
+        // Populate pass 1 and pass 2 as well, then narrow 3 -> 1 via reset_seq_higher_passes.
+        for idx in [3usize, 5] {
+            if let HybridLayerCache::Recurrent(pool) = &mut cache.caches[idx] {
+                pool.ensure_materialized()?;
+                pool.set_seqlen_offset(slot, 32);
+                let ones = Tensor::ones(pool.recurrent_state.narrow(0, slot, 1)?.shape(), DType::F32, &dev)?;
+                pool.recurrent_state.slice_set(&ones, 0, slot)?;
+            }
+        }
+        let full_snaps = cache.snapshot_recurrent_state(slot)?;
+        assert!(cache.recurrent_prefix_snapshots_valid(&full_snaps, 32, Some(4)));
+
+        // Narrow to pass 0 (abandon layer 3..7): pass 0 + side pool stay at 32; pass 1/2 reset to 0.
+        cache.reset_seq_higher_passes(slot, 3)?;
+        assert_eq!(cache.recurrent_offset(slot), Some(32));
+        assert_eq!(cache.caches[0].as_recurrent_pool().unwrap().get_seqlen_offset(slot), 32);
+        assert_eq!(cache.caches[2].as_recurrent_pool().unwrap().get_seqlen_offset(slot), 32);
+        assert_eq!(cache.caches[3].as_recurrent_pool().unwrap().get_seqlen_offset(slot), 0);
+        assert_eq!(cache.caches[5].as_recurrent_pool().unwrap().get_seqlen_offset(slot), 0);
+        assert_eq!(cache.caches[7].as_recurrent_pool().unwrap().get_seqlen_offset(slot), 32);
+
+        // Truncating attention to 10 must never inflate untouched pass-1/2 attention caches (len 0).
+        cache.truncate_attention_to(10)?;
+        for idx in [1usize, 4, 6] {
+            if let HybridLayerCache::Attention(kv) = &cache.caches[idx] {
+                assert_eq!(kv.current_seq_len(), 0);
+            }
+        }
         Ok(())
     }
 }

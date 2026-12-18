@@ -204,9 +204,9 @@ impl Model {
     }
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
-    fn advance_hybrid_seqlen_offset(&self, seqlen_offsets: &[usize]) {
+    fn advance_hybrid_seqlen_offset(&self, seqlen_offsets: &[usize], passes: usize) {
         match self {
-            Model::Zen6(model) => model.advance_hybrid_seqlen_offset(seqlen_offsets),
+            Model::Zen6(model) => model.advance_hybrid_seqlen_offset(seqlen_offsets, passes),
             Model::Qwen35(model) => {
                 let [offset] = *seqlen_offsets else {
                     return;
@@ -1885,7 +1885,8 @@ impl GGUFPipeline {
                 active_state_indices.as_ref(),
             )?;
             entry.graph.launch()?;
-            self.model.advance_hybrid_seqlen_offset(seqlen_offsets);
+            self.model
+                .advance_hybrid_seqlen_offset(seqlen_offsets, effective_passes);
             self.forward_telemetry.record_decode_replay();
             state.replays += 1;
             let logits = entry.logits.clone();
@@ -2427,7 +2428,8 @@ impl GGUFPipeline {
                 active_state_indices.as_ref(),
             )?;
             entry.graph.launch()?;
-            self.model.advance_hybrid_seqlen_offset(seqlen_offsets);
+            self.model
+                .advance_hybrid_seqlen_offset(seqlen_offsets, effective_passes);
             self.forward_telemetry.record_decode_replay();
             state.replays += 1;
             let logits = entry.logits.clone();
@@ -3047,7 +3049,11 @@ impl Pipeline for GGUFPipeline {
             &fail_closed_scope
         };
         let metadata = self.get_metadata();
-        let max_passes = passes.iter().copied().max().unwrap_or(1);
+        let max_passes = passes
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or_else(|| self.recurrence().map_or(1, |l| l.default));
         let paged_attn_meta = match (&metadata.cache_engine, &paged_attn_meta) {
             (Some(engine), Some(meta)) => {
                 engine.ensure_passes(max_passes)?;
@@ -3413,6 +3419,20 @@ impl Pipeline for GGUFPipeline {
     fn recurrence_span_layers(&self) -> Option<usize> {
         match self.model {
             Model::Zen6(ref model) => model.recurrence_span_layers(),
+            _ => None,
+        }
+    }
+
+    fn recurrence_abandon_layer(&self, keep_passes: usize) -> Option<usize> {
+        match self.model {
+            Model::Zen6(ref model) => model.recurrence_abandon_layer(keep_passes),
+            _ => None,
+        }
+    }
+
+    fn recurrence_required_recurrent_pools(&self, passes: usize) -> Option<usize> {
+        match self.model {
+            Model::Zen6(ref model) => model.recurrence_required_recurrent_pools(passes),
             _ => None,
         }
     }

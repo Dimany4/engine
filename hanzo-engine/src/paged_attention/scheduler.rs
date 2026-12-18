@@ -29,10 +29,11 @@ use super::CacheConfig;
 /// Bucket key: (sequence length, has_images && is_prompt, token_offset)
 /// We bucket sequences by these criteria to ensure all sequences in a batch have the same
 /// length, avoiding padding issues with flash attention varlen.
-// Bucket key: (effective_len, has_images && is_prompt, token_offset, is_fresh_prefill)
-// Separates fresh (`prefill_chunk_offset == 0`) from continuing (`> 0`) prompts, matching
-// `select_in_progress_prefill` so hybrid recurrent layers receive homogeneous phase batches.
-type BucketKey = (usize, bool, usize, bool);
+// Bucket key: (effective_len, has_images && is_prompt, token_offset, is_fresh_prefill, passes)
+// Separates fresh (`prefill_chunk_offset == 0`) from continuing (`> 0`) prompts and distinct
+// recurrence pass depths, matching `select_in_progress_prefill` so hybrid recurrent layers
+// receive homogeneous phase and pass-depth batches.
+type BucketKey = (usize, bool, usize, bool, usize);
 
 /// Allow sequences to wait for 64 scheduling passes before warning of deprivation.
 const WAITING_TIMEOUT: usize = 64;
@@ -340,6 +341,7 @@ impl PagedAttentionScheduler {
                 seq_guard.images().is_some() && seq_guard.is_prompt(),
                 seq_guard.token_offset(),
                 seq_guard.prefill_chunk_offset() == 0,
+                seq_guard.passes(),
             );
             drop(seq_guard);
 
@@ -353,7 +355,9 @@ impl PagedAttentionScheduler {
         // Find the bucket with the shortest sequence length (deterministic tie-break).
         let min_key = *buckets
             .keys()
-            .min_by_key(|(len, has_img, tok_off, is_new)| (*len, *has_img, *tok_off, *is_new))
+            .min_by_key(|(len, has_img, tok_off, is_new, passes)| {
+                (*len, *has_img, *tok_off, *is_new, *passes)
+            })
             .expect("No sequence buckets");
 
         let selected = buckets.remove(&min_key).unwrap();
@@ -438,6 +442,7 @@ impl PagedAttentionScheduler {
                 g.has_images(),
                 g.token_offset(),
                 g.prefill_chunk_offset() == 0,
+                g.passes(),
             )
         };
         self.prefilling
@@ -449,6 +454,7 @@ impl PagedAttentionScheduler {
                     g.has_images(),
                     g.token_offset(),
                     g.prefill_chunk_offset() == 0,
+                    g.passes(),
                 ) == head_key
             })
             .cloned()
@@ -2050,5 +2056,63 @@ mod continuous_batching_tests {
         assert!(saw_prefill_2, "Seq 2 must have prefilled with prefix hit");
         assert!(saw_prefill_3, "Seq 3 must have prefilled fresh at offset 0");
         assert!(converged, "Seq 1, 2, and 3 must converge into batched decode");
+    }
+
+    #[test]
+    fn prefill_bucketing_separates_distinct_loop_pass_depths() {
+        let mut sched = PagedAttentionScheduler::new(
+            PagedAttentionSchedulerConfig { max_num_seqs: 4 },
+            CacheConfig {
+                block_size: BLOCK_SIZE,
+                num_gpu_blocks: 64,
+                cache_type: PagedCacheType::default(),
+            },
+        );
+        let (tx, _rx) = channel::<Response>(1);
+        let log = logger();
+
+        let mut s1 = waiting_seq(1, 2 * BLOCK_SIZE, &tx);
+        s1.set_passes(1);
+        let mut s3 = waiting_seq(2, 2 * BLOCK_SIZE, &tx);
+        s3.set_passes(3);
+        sched.add_seq(s1);
+        sched.add_seq(s3);
+
+        let mut seen_batches: Vec<Vec<(usize, usize)>> = Vec::new();
+        for _ in 0..8 {
+            let out = sched.schedule(&log);
+            if out.scheduled.is_empty() {
+                break;
+            }
+            let batch: Vec<(usize, usize)> = out
+                .scheduled
+                .iter()
+                .map(|s| {
+                    let g = get_mut_arcmutex!(s);
+                    (*g.id(), g.passes())
+                })
+                .collect();
+            let first_passes = batch[0].1;
+            if out
+                .scheduled
+                .iter()
+                .all(|s| get_mut_arcmutex!(s).is_prompt())
+            {
+                assert!(
+                    batch.iter().all(|&(_, p)| p == first_passes),
+                    "prefill batch mixed incompatible pass depths: {batch:?}"
+                );
+                seen_batches.push(batch);
+                for s in &out.scheduled {
+                    let mut g = get_mut_arcmutex!(s);
+                    let len = g.prompt_tokens();
+                    g.set_prefill_started(true);
+                    g.set_prefill_chunk_offset(len);
+                    g.set_state(SequenceState::Done(StopReason::Eos));
+                }
+            }
+            sched.free_finished_sequence_groups();
+        }
+        assert_eq!(seen_batches.len(), 2, "expected 2 separate prefill batches");
     }
 }

@@ -1581,7 +1581,8 @@ impl NormalPipeline {
                 .graph
                 .launch()
                 .map_err(|err| hanzo_ml::Error::msg(err.to_string()))?;
-            self.model.advance_hybrid_seqlen_offset(seqlen_offsets);
+            self.model
+                .advance_hybrid_seqlen_offset(seqlen_offsets, effective_passes);
             self.forward_telemetry.record_decode_replay();
             state.replays += 1;
             let logits = entry.logits.clone();
@@ -1870,6 +1871,14 @@ impl Pipeline for NormalPipeline {
         self.model.recurrence_span_layers()
     }
 
+    fn recurrence_abandon_layer(&self, keep_passes: usize) -> Option<usize> {
+        self.model.recurrence_abandon_layer(keep_passes)
+    }
+
+    fn recurrence_required_recurrent_pools(&self, passes: usize) -> Option<usize> {
+        self.model.recurrence_required_recurrent_pools(passes)
+    }
+
     fn memory_overlay_snapshot(
         &self,
     ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
@@ -1993,7 +2002,11 @@ impl Pipeline for NormalPipeline {
         };
         let logits = match self.model.is_xlora() {
             false => {
-                let max_passes = passes.iter().copied().max().unwrap_or(1);
+                let max_passes = passes
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or_else(|| self.recurrence().map_or(1, |l| l.default));
                 if let Some((engine, _)) = paged_attn_meta.as_ref() {
                     engine.ensure_passes(max_passes)?;
                 }

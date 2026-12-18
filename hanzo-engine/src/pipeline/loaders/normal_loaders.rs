@@ -101,6 +101,14 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn recurrence_span_layers(&self) -> Option<usize> {
         None
     }
+    /// First cache layer index belonging to passes `>= keep_passes` (abandoned on early halt).
+    fn recurrence_abandon_layer(&self, _keep_passes: usize) -> Option<usize> {
+        None
+    }
+    /// Number of leading layer recurrent pools required for a sequence running `passes` passes.
+    fn recurrence_required_recurrent_pools(&self, _passes: usize) -> Option<usize> {
+        None
+    }
     /// Registers a per-expert SwitchLinear MoE LoRA adapter on this model.
     fn register_switch_linear_adapter(
         &mut self,
@@ -224,7 +232,7 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     }
     /// Advances host-tracked recurrent metadata after a captured CUDA decode graph replays.
     #[cfg(feature = "cuda")]
-    fn advance_hybrid_seqlen_offset(&self, _seqlen_offsets: &[usize]) {}
+    fn advance_hybrid_seqlen_offset(&self, _seqlen_offsets: &[usize], _passes: usize) {}
     fn model_config(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
         Arc::new(self.config().clone())
     }
