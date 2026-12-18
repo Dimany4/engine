@@ -131,9 +131,28 @@ normalize_cc_base() {
     printf '%s' "$tok"
 }
 
-# Locate CUDA_HOME containing bin/nvcc.
+# Maximum CUDA toolkit version supported by pinned cudarc (0.19.10 -> CUDA 13.4).
+CUDA_MAX_SUPPORTED_MAJOR=13
+CUDA_MAX_SUPPORTED_MINOR=4
+
+cuda_home_supported() {
+    local dir="$1"
+    [ -x "${dir}/bin/nvcc" ] || return 1
+    local rel major minor
+    rel="$("${dir}/bin/nvcc" --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1.\2/p' | head -n 1)"
+    [ -n "$rel" ] || return 0
+    major="${rel%%.*}"
+    minor="${rel#*.}"
+    if [ "$major" -gt "$CUDA_MAX_SUPPORTED_MAJOR" ] 2>/dev/null || \
+       { [ "$major" -eq "$CUDA_MAX_SUPPORTED_MAJOR" ] && [ "$minor" -gt "$CUDA_MAX_SUPPORTED_MINOR" ]; } 2>/dev/null; then
+        return 1
+    fi
+    return 0
+}
+
+# Locate CUDA_HOME containing bin/nvcc (prefers <= 13.4 when newer toolkits exist alongside it).
 detect_cuda_home() {
-    local candidate nvcc_path dir
+    local candidate nvcc_path dir fallback=""
     for candidate in "${CUDA_HOME:-}" "${CUDA_PATH:-}" "${CUDA_ROOT:-}"; do
         if [ -n "$candidate" ] && [ -x "${candidate}/bin/nvcc" ]; then
             printf '%s' "$candidate"
@@ -141,29 +160,34 @@ detect_cuda_home() {
         fi
     done
 
+    local candidates=()
     if nvcc_path="$(command -v nvcc 2>/dev/null)"; then
         if command -v readlink >/dev/null 2>&1; then
             nvcc_path="$(readlink -f "$nvcc_path" 2>/dev/null || printf '%s' "$nvcc_path")"
         fi
         dir="$(cd "$(dirname "$nvcc_path")/.." && pwd)"
-        if [ -x "${dir}/bin/nvcc" ]; then
-            printf '%s' "$dir"
-            return 0
-        fi
+        [ -x "${dir}/bin/nvcc" ] && candidates+=("$dir")
     fi
 
-    if [ -x "/usr/local/cuda/bin/nvcc" ]; then
-        printf '%s' "/usr/local/cuda"
-        return 0
-    fi
+    [ -x "/usr/local/cuda/bin/nvcc" ] && candidates+=("/usr/local/cuda")
 
-    # Pick the newest versioned /usr/local/cuda-* toolkit with nvcc.
+    # Versioned /usr/local/cuda-* toolkits newest-first (picks 13.4 when 13.5 is default).
     for candidate in $(ls -d /usr/local/cuda-* 2>/dev/null | sort -V -r); do
-        if [ -x "${candidate}/bin/nvcc" ]; then
+        [ -x "${candidate}/bin/nvcc" ] && candidates+=("$candidate")
+    done
+
+    for candidate in "${candidates[@]}"; do
+        [ -z "$fallback" ] && fallback="$candidate"
+        if cuda_home_supported "$candidate"; then
             printf '%s' "$candidate"
             return 0
         fi
     done
+
+    if [ -n "$fallback" ]; then
+        printf '%s' "$fallback"
+        return 0
+    fi
 
     return 1
 }
@@ -292,7 +316,7 @@ configure_nvidia_env() {
         export CUDA_PATH="$detected_cuda_home"
         export CUDA_ROOT="$detected_cuda_home"
         case ":${PATH}:" in
-            *":${CUDA_HOME}/bin:"*) ;;
+            ":${CUDA_HOME}/bin:"*) ;;
             *) export PATH="${CUDA_HOME}/bin:${PATH}" ;;
         esac
         EXPORTED_ENV+=("CUDA_HOME=${CUDA_HOME}")
