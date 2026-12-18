@@ -1039,6 +1039,8 @@ fn try_sparse_prefill_rocm(
             Pair::Paged {
                 k,
                 v,
+                k_scale,
+                v_scale,
                 layout,
                 table,
                 table_gpu,
@@ -1063,7 +1065,8 @@ fn try_sparse_prefill_rocm(
                     }
                 };
                 crate::rocm::qsa::try_qsa_sparse_prefill_paged_rocm(
-                    q_part, k, v, bt_gpu, *size, is_hnd, top_groups, cfg.ratio, p_start,
+                    q_part, k, v, *k_scale, *v_scale, bt_gpu, *size, is_hnd, top_groups,
+                    cfg.ratio, p_start,
                 )
             }
         }
@@ -1314,11 +1317,15 @@ pub(crate) enum Layout {
     Value,
     /// `[blocks, heads, size, dim]`, FlashInfer's key and value cache.
     Hnd,
+    /// `[blocks, heads, size, dim / 4 + 1, 1]` `U32`, Vulkan symmetric per-token int8 key cache.
+    Int8Key,
+    /// `[blocks, heads, size, dim / 4 + 1]` `U32`, Vulkan symmetric per-token int8 value cache.
+    Int8Value,
 }
 
 impl Layout {
-    /// The layouts of a paged `(K, V)` pair. Standard caches support BF16/F16/F32 and scaled
-    /// F8E4M3; FlashInfer HND supports unquantized BF16/F16/F32.
+    /// The layouts of a paged `(K, V)` pair. Standard caches support BF16/F16/F32, scaled
+    /// F8E4M3, and Vulkan per-token Int8 (`U32`); FlashInfer HND supports unquantized BF16/F16/F32.
     fn of(k: &Tensor, v: &Tensor) -> Result<(Self, Self)> {
         if k.dtype() != v.dtype() {
             hanzo_ml::bail!(
@@ -1335,6 +1342,9 @@ impl Layout {
                         k.rank(),
                         v.rank()
                     );
+                }
+                if k.dtype() == DType::U32 {
+                    return Ok((Self::Int8Key, Self::Int8Value));
                 }
                 if !matches!(
                     k.dtype(),
@@ -1364,7 +1374,7 @@ impl Layout {
     /// Single-launch GPU gather `[heads, n, dim]` from a paged cache indexed directly by GPU
     /// `table_gpu` (`[num_logical_blocks]` u32) and `tokens_gpu` (`[n]` u32), with optional fused
     /// `F8E4M3` dequantization + scale. Returns `Ok(None)` when the DSL kernel is unavailable
-    /// (e.g. CPU tensors or unsupported dtype/backend).
+    /// (e.g. CPU tensors, Int8 `U32` Vulkan cache, or unsupported dtype/backend).
     #[allow(clippy::too_many_arguments)]
     fn gather_tokens(
         self,
@@ -1387,6 +1397,7 @@ impl Layout {
                 let (_, heads, size, dim) = cache.dims4()?;
                 (2u32, heads, dim, size, 1usize)
             }
+            Self::Int8Key | Self::Int8Value => return Ok(None),
         };
         hanzo_ml::dflash2_qsa::try_qsa_gather_paged_kv(
             cache,
@@ -1422,6 +1433,16 @@ impl Layout {
                 let starts = (0..heads).map(|h| (h * size) as u32).collect();
                 (heads, dim, dim, heads * size, starts)
             }
+            Self::Int8Key => {
+                let (_, heads, size, wpt, _) = cache.dims5()?;
+                let starts = (0..heads).map(|h| (h * size) as u32).collect();
+                (heads, wpt, wpt, heads * size, starts)
+            }
+            Self::Int8Value => {
+                let (_, heads, size, wpt) = cache.dims4()?;
+                let starts = (0..heads).map(|h| (h * size) as u32).collect();
+                (heads, wpt, wpt, heads * size, starts)
+            }
         })
     }
 
@@ -1430,7 +1451,8 @@ impl Layout {
     /// Falls back to 64-bit safe block-first indexing when total flat rows exceed `u32::MAX`
     /// (e.g. >8.38M tokens in a 10M-context paged Value cache) so long-horizon generation never
     /// fails with u32 overflow. For an `F8E4M3` cache, dequantizes via `f32` with `scale` and
-    /// rounds to `target_dtype`.
+    /// rounds to `target_dtype`. For a Vulkan symmetric per-token Int8 (`U32`) cache, unpacks
+    /// 4 signed int8 codes per `u32` plus the trailing `f32` scale word into `target_dtype`.
     fn rows(
         self,
         cache: &Tensor,
@@ -1439,6 +1461,52 @@ impl Layout {
         scale: Option<&Tensor>,
         target_dtype: Option<DType>,
     ) -> Result<Tensor> {
+        if matches!(self, Self::Int8Key | Self::Int8Value) {
+            let (heads, wpt, run, per_block, starts) = self.runs(cache)?;
+            let head_dim = (wpt.saturating_sub(1)) * 4;
+            let runs = cache.elem_count() / run;
+            let (n, dev) = (block.dim(0)?, cache.device());
+            let m = starts.len();
+            let base = block
+                .broadcast_mul(&Tensor::new(&[per_block as u32], dev)?)?
+                .add(offset)?;
+            let idx = base
+                .unsqueeze(1)?
+                .broadcast_add(&Tensor::from_vec(starts, (1, m), dev)?)?
+                .flatten_all()?;
+            let packed_host = cache
+                .reshape((runs, run))?
+                .index_select(&idx, 0)?
+                .to_device(&Device::Cpu)?;
+            // Vulkan's `index_select` copies raw 32-bit words into an F32-tagged buffer; recover
+            // exact packed `u32` words via `f32::to_bits()`.
+            let packed: Vec<Vec<u32>> = match packed_host.dtype() {
+                DType::U32 => packed_host.to_vec2::<u32>()?,
+                DType::F32 => packed_host
+                    .to_vec2::<f32>()?
+                    .into_iter()
+                    .map(|r| r.into_iter().map(f32::to_bits).collect())
+                    .collect(),
+                dt => hanzo_ml::bail!("qsa int8 cache unexpected gathered dtype {dt:?}"),
+            };
+            let mut out_f32 = vec![0.0f32; heads * n * head_dim];
+            for tok in 0..n {
+                for h in 0..heads {
+                    let row = &packed[tok * heads + h];
+                    let dst = (h * n + tok) * head_dim;
+                    hanzo_paged_attn::quant::dequantize_token(
+                        row,
+                        head_dim,
+                        &mut out_f32[dst..dst + head_dim],
+                    );
+                }
+            }
+            let out = Tensor::from_vec(out_f32, (heads, n, head_dim), dev)?;
+            return match target_dtype {
+                Some(dt) if dt != DType::F32 => out.to_dtype(dt),
+                _ => Ok(out),
+            };
+        }
         let (heads, dim, run, per_block, starts) = self.runs(cache)?;
         let runs = cache.elem_count() / run;
         let mut out = if runs > u32::MAX as usize {
@@ -1481,6 +1549,7 @@ impl Layout {
                         per_token.push(tok);
                     }
                 }
+                Self::Int8Key | Self::Int8Value => unreachable!(),
             }
             Tensor::cat(&per_token, 0)?.transpose(0, 1)?.contiguous()?
         } else {
@@ -2421,6 +2490,35 @@ pub(crate) fn forward_with_deltas(
                     hanzo_ml::Error::msg("QSA batched graph decode: missing prior_tokens")
                 })?;
                 let is_hnd = matches!(Layout::of(&index.0, &index.1)?, (Layout::Hnd, Layout::Hnd));
+                #[cfg(feature = "rocm")]
+                let prior = if index.1.device().is_rocm() {
+                    crate::rocm::qsa::qsa_gather_batched_index_values_rocm(
+                        &index.1,
+                        indexer.kv_scales().1,
+                        &gs.table_gpu,
+                        prior_tokens,
+                        close_mask,
+                        cfg.dim,
+                        gs.block_size,
+                        gs.table_stride,
+                        is_hnd,
+                        raw.dtype(),
+                    )?
+                } else {
+                    crate::cuda::qsa::qsa_gather_batched_index_values_cuda(
+                        &index.1,
+                        indexer.kv_scales().1,
+                        &gs.table_gpu,
+                        prior_tokens,
+                        close_mask,
+                        cfg.dim,
+                        gs.block_size,
+                        gs.table_stride,
+                        is_hnd,
+                        raw.dtype(),
+                    )?
+                };
+                #[cfg(not(feature = "rocm"))]
                 let prior = crate::cuda::qsa::qsa_gather_batched_index_values_cuda(
                     &index.1,
                     indexer.kv_scales().1,
@@ -2458,7 +2556,7 @@ pub(crate) fn forward_with_deltas(
                 .to_dtype(compressed.dtype())?;
             let closed = compressed.broadcast_mul(&mask_col)?;
             let write_dtype = match index.0.dtype() {
-                DType::F8E4M3 => raw.dtype(),
+                DType::F8E4M3 | DType::U32 => raw.dtype(),
                 other => other,
             };
             let idx_rows = |t: &Tensor| t.reshape((b_sz, 1, cfg.dim))?.to_dtype(write_dtype);
@@ -2514,7 +2612,7 @@ pub(crate) fn forward_with_deltas(
             Tensor::zeros((1, 1, cfg.dim), raw.dtype(), raw.device())?
         };
         let write_dtype = match index.0.dtype() {
-            DType::F8E4M3 => raw.dtype(),
+            DType::F8E4M3 | DType::U32 => raw.dtype(),
             other => other,
         };
         let idx_rows = |t: &Tensor| t.reshape((1, 1, cfg.dim))?.to_dtype(write_dtype);
@@ -2605,7 +2703,7 @@ pub(crate) fn forward_with_deltas(
             // `reshape_and_cache` accepts f16/bf16/f32 inputs and quantizes to F8E4M3 inside the
             // kernel using the indexer's own scales; only cast when the cache is unquantized.
             let write_dtype = match index.0.dtype() {
-                DType::F8E4M3 => raw.dtype(),
+                DType::F8E4M3 | DType::U32 => raw.dtype(),
                 other => other,
             };
             let rows = |t: &Tensor| t.reshape((b_sz * seq, 1, cfg.dim))?.to_dtype(write_dtype);
@@ -3947,6 +4045,85 @@ mod tests {
         // FlashInfer HND layout must still reject F8E4M3.
         let hnd = Tensor::zeros((blocks, heads, size, dim), DType::F8E4M3, &dev)?;
         assert!(Layout::of(&hnd, &hnd).is_err());
+        Ok(())
+    }
+
+    /// Vulkan symmetric per-token Int8 (`U32`) paged KV caches (`[blocks, heads, size, wpt, 1]`
+    /// and `[blocks, heads, size, wpt]`) resolve to `Layout::Int8Key`/`Int8Value` and dequantize
+    /// selected tokens back to `F32` within the exact `1/254` symmetric int8 bound.
+    #[test]
+    fn paged_int8_qsa_cache_reads_and_dequantizes() -> Result<()> {
+        let dev = Device::Cpu;
+        let (blocks, heads, size, dim) = (2usize, 2usize, 4usize, 16usize);
+        let wpt = hanzo_paged_attn::quant::words_per_token(dim);
+        let mut k_buf = vec![0u32; blocks * heads * size * wpt];
+        let mut v_buf = vec![0u32; blocks * heads * size * wpt];
+        let mut ref_k = vec![0.0f32; blocks * heads * size * dim];
+        let mut ref_v = vec![0.0f32; blocks * heads * size * dim];
+        for b in 0..blocks {
+            for h in 0..heads {
+                for s in 0..size {
+                    let k_row: Vec<f32> = (0..dim)
+                        .map(|d| ((b * 31 + h * 17 + s * 7 + d) as f32 - 20.0) * 0.25)
+                        .collect();
+                    let v_row: Vec<f32> = (0..dim)
+                        .map(|d| ((b * 13 + h * 11 + s * 5 + d) as f32 - 15.0) * 0.5)
+                        .collect();
+                    let flat_row = (b * heads + h) * size + s;
+                    hanzo_paged_attn::quant::quantize_token(
+                        &k_row,
+                        &mut k_buf[flat_row * wpt..(flat_row + 1) * wpt],
+                    );
+                    hanzo_paged_attn::quant::quantize_token(
+                        &v_row,
+                        &mut v_buf[flat_row * wpt..(flat_row + 1) * wpt],
+                    );
+                    ref_k[flat_row * dim..(flat_row + 1) * dim].copy_from_slice(&k_row);
+                    ref_v[flat_row * dim..(flat_row + 1) * dim].copy_from_slice(&v_row);
+                }
+            }
+        }
+        let k_cache = Tensor::from_vec(k_buf, (blocks, heads, size, wpt, 1), &dev)?;
+        let v_cache = Tensor::from_vec(v_buf, (blocks, heads, size, wpt), &dev)?;
+        assert_eq!(
+            Layout::of(&k_cache, &v_cache)?,
+            (Layout::Int8Key, Layout::Int8Value)
+        );
+        let table = [1u32, 0u32]; // logical block 0 -> phys 1, logical block 1 -> phys 0
+        let kv_pair = (k_cache, v_cache);
+        let pair = Pair::paged_with_scales(
+            &kv_pair,
+            (None, None),
+            Some(DType::F32),
+            &table,
+            None,
+            size,
+        )?;
+        let tokens = [0u32, 3u32, 5u32, 7u32];
+        let at = pair.at(&tokens)?;
+        let k_got = pair.keys(&at)?.to_vec3::<f32>()?;
+        let v_got = pair.values(&at)?.to_vec3::<f32>()?;
+        for (ti, &tok) in tokens.iter().enumerate() {
+            let phys_b = table[tok as usize / size] as usize;
+            let off = tok as usize % size;
+            for h in 0..heads {
+                let flat_row = (phys_b * heads + h) * size + off;
+                let rk = &ref_k[flat_row * dim..(flat_row + 1) * dim];
+                let rv = &ref_v[flat_row * dim..(flat_row + 1) * dim];
+                let amax_k = rk.iter().fold(0.0f32, |m, &x| m.max(x.abs())).max(1e-6);
+                let amax_v = rv.iter().fold(0.0f32, |m, &x| m.max(x.abs())).max(1e-6);
+                for d in 0..dim {
+                    assert!(
+                        (k_got[h][ti][d] - rk[d]).abs() / amax_k <= 1.0 / 254.0 + 1e-5,
+                        "K mismatch at tok={tok} h={h} d={d}"
+                    );
+                    assert!(
+                        (v_got[h][ti][d] - rv[d]).abs() / amax_v <= 1.0 / 254.0 + 1e-5,
+                        "V mismatch at tok={tok} h={h} d={d}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

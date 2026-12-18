@@ -158,12 +158,12 @@ impl Model {
         {
             matches!(
                 self,
-                Model::Qwen35(_) | Model::Zen6(_) | Model::Qwen3MoE(_) | Model::Deepseek2(_)
+                Model::Qwen35(_) | Model::Qwen3MoE(_) | Model::Deepseek2(_)
             )
         }
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     fn active_recurrent_state_indices(&self) -> Option<Tensor> {
         match self {
             Model::Zen6(model) => model.active_recurrent_state_indices(),
@@ -2332,10 +2332,18 @@ impl GGUFPipeline {
             _ => None,
         };
         if let Some(ref snap) = overlay_snap {
-            if snap.has_contextual_gate || snap.has_value_proj_delta {
+            if snap.has_contextual_gate
+                || snap.has_value_proj_delta
+                || (batch > 1 && snap.is_active())
+            {
                 return Ok(None);
             }
         }
+        let active_state_indices = if batch > 1 {
+            self.model.active_recurrent_state_indices()
+        } else {
+            None
+        };
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
         let effective_passes = match self.model {
             Model::Zen6(ref model) => model.effective_decode_passes(passes),
@@ -2420,12 +2428,14 @@ impl GGUFPipeline {
 
         // Cache miss: allocate stable rebound metadata buffers (including QSA control buffers)
         // before warmup so warmup and capture run the exact same kernels.
-        let (metadata_buffers, rebound_metadata) = RocmDecodeGraphMetadataBuffers::new_with_qsa(
-            metadata,
-            seqlen_offsets,
-            block_size,
-            qsa_cfg,
-        )?;
+        let (metadata_buffers, rebound_metadata) =
+            RocmDecodeGraphMetadataBuffers::new_with_qsa_and_recurrent(
+                metadata,
+                seqlen_offsets,
+                block_size,
+                qsa_cfg,
+                active_state_indices.as_ref(),
+            )?;
         let warmup_logits = self.run_decode_forward(
             input_ids,
             ngram_embed.as_ref(),

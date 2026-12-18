@@ -439,7 +439,7 @@ pub fn forward_pooled(
 /// Hands the full `pool.conv_state` / `pool.recurrent_state` tensors plus GPU `slot_indices`
 /// directly to `forward`, eliminating all gather/scatter VRAM traffic (~1–2 GB/tok at `B=8` across
 /// 30 GDN layers) and keeping the step 100% CUDA-graph-capturable across arbitrary slot permutations.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
 pub fn forward_pooled_direct(
     pool: &mut RecurrentStatePool,
     device_slots: &Tensor,

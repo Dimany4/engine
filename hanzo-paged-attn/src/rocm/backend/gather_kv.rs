@@ -55,13 +55,7 @@ pub fn gather_kv_cache(
             value_cache.dtype()
         );
     }
-    // FP8 KV cache (hence any non-identity k/v scale) is rejected on ROCm, matching
-    // the cache_dtype gate in paged_attention.rs; f16/bf16/f32 reach here with
-    // identity scales so the gather is a pure copy.
-    if matches!(cache_dtype, DType::F8E4M3) {
-        hanzo_ml::bail!("FP8 KV cache is not supported on the rocm backend");
-    }
-    let _ = (k_scale, v_scale);
+    let is_fp8 = matches!(cache_dtype, DType::F8E4M3);
 
     if cache_dtype == DType::U32 {
         let device = key_cache.device();
@@ -214,6 +208,81 @@ pub fn gather_kv_cache(
     if num_tokens == 0 {
         let k_out = Tensor::zeros((0, num_kv_heads, head_size), out_dtype, device)?;
         let v_out = Tensor::zeros((0, num_kv_heads, head_size), out_dtype, device)?;
+        return Ok((k_out, v_out));
+    }
+
+    if is_fp8 {
+        // ROCm `index_select` does not implement `F8E4M3` and ROCm has no `cast_i32_u32` kernel;
+        // normalize `block_table` to U32 and dispatch the fused GPU DSL
+        // `qsa_gather_paged_kv_fp8_dsl` per sequence (zero CPU KV copies, fused E4M3 dequant+scale).
+        let bt_u32 = if block_table.dtype() == DType::U32 {
+            block_table.clone()
+        } else {
+            let rows = read_index_rows(block_table)?;
+            let cols = rows.first().map_or(0, Vec::len);
+            let flat: Vec<u32> = rows
+                .into_iter()
+                .flat_map(|r| r.into_iter().map(|v| v as u32))
+                .collect();
+            Tensor::from_vec(flat, (num_seqs, cols), device)?
+        };
+        let mut ks = Vec::with_capacity(num_seqs);
+        let mut vs = Vec::with_capacity(num_seqs);
+        for batch_id in 0..num_seqs {
+            let seq_len = (cu[batch_id + 1] - cu[batch_id]) as usize;
+            if seq_len == 0 {
+                continue;
+            }
+            let bt_row = bt_u32.narrow(0, batch_id, 1)?.squeeze(0)?;
+            let toks = Tensor::arange(0u32, seq_len as u32, device)?;
+            let k_seq = hanzo_ml::dflash2_qsa::try_qsa_gather_paged_kv(
+                key_cache,
+                &bt_row,
+                &toks,
+                0,
+                num_kv_heads,
+                head_size,
+                block_size,
+                x,
+                k_scale,
+                Some(out_dtype),
+            )?;
+            let v_seq = hanzo_ml::dflash2_qsa::try_qsa_gather_paged_kv(
+                value_cache,
+                &bt_row,
+                &toks,
+                1,
+                num_kv_heads,
+                head_size,
+                block_size,
+                1,
+                v_scale,
+                Some(out_dtype),
+            )?;
+            match (k_seq, v_seq) {
+                (Some(k), Some(v)) => {
+                    ks.push(k.transpose(0, 1)?.contiguous()?);
+                    vs.push(v.transpose(0, 1)?.contiguous()?);
+                }
+                _ => {
+                    hanzo_ml::bail!(
+                        "ROCm FP8 gather_kv_cache requires qsa_gather_paged_kv_fp8_dsl (check HANZO_ZEN6_DSL)"
+                    );
+                }
+            }
+        }
+        let k_out = if ks.len() == 1 {
+            ks.pop().unwrap()
+        } else {
+            Tensor::cat(&ks, 0)?
+        }
+        .to_dtype(out_dtype)?;
+        let v_out = if vs.len() == 1 {
+            vs.pop().unwrap()
+        } else {
+            Tensor::cat(&vs, 0)?
+        }
+        .to_dtype(out_dtype)?;
         return Ok((k_out, v_out));
     }
 

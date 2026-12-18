@@ -128,8 +128,18 @@ fn main() {
                 .unwrap_or_else(|| "hipcc".to_string())
         };
         let gfx = std::env::var("ROCM_GFX_ARCH").unwrap_or_else(|_| "gfx1151".to_string());
+        let gfx_arches: Vec<&str> = gfx
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let gfx_arches = if gfx_arches.is_empty() {
+            vec!["gfx1151"]
+        } else {
+            gfx_arches
+        };
 
-        // Compile the HIP sort/topk kernels into a relocatable object.
+        // Compile the HIP sort/topk/qsa/gdn kernels into relocatable objects.
         // `-fPIC` is rejected by the windows-msvc clang target ("unsupported
         // option '-fPIC'"); code there is position-independent by default.
         let is_windows = std::env::var("CARGO_CFG_TARGET_OS")
@@ -148,8 +158,10 @@ fn main() {
             if !is_windows {
                 cmd.arg("-fPIC");
             }
+            for arch in &gfx_arches {
+                cmd.arg(format!("--offload-arch={arch}"));
+            }
             let status = cmd
-                .arg(format!("--offload-arch={gfx}"))
                 .arg(src)
                 .arg("-o")
                 .arg(&obj)

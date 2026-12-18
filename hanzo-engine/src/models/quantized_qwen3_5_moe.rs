@@ -68,7 +68,7 @@ use crate::device_map::{DeviceMappedMask, DeviceMapper};
 use crate::gguf::Content;
 use crate::layers::{CausalMaskConfig, CausalMasker, QRmsNorm, Qwen3VLRotaryEmbedding, Sdpa};
 use crate::layers_masker::PastKvLenCache;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::models::gdn::forward_pooled_direct;
 use crate::models::gdn::{
     forward_pooled, l2_norm, sigmoid, GdnLayerCache, PoolSlots, RmsNormGated,
@@ -3326,13 +3326,25 @@ impl QGatedDeltaNet {
         &self,
         pool: &crate::kv_cache::RecurrentStatePool,
     ) -> bool {
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         {
+            let supported_dev = {
+                #[cfg(feature = "cuda")]
+                let cuda_ok =
+                    pool.conv_state.device().is_cuda() && pool.recurrent_state.device().is_cuda();
+                #[cfg(not(feature = "cuda"))]
+                let cuda_ok = false;
+                #[cfg(feature = "rocm")]
+                let rocm_ok =
+                    pool.conv_state.device().is_rocm() && pool.recurrent_state.device().is_rocm();
+                #[cfg(not(feature = "rocm"))]
+                let rocm_ok = false;
+                cuda_ok || rocm_ok
+            };
             self.head_k_dim == 128
                 && self.head_v_dim == 128
                 && pool.is_materialized()
-                && pool.conv_state.device().is_cuda()
-                && pool.recurrent_state.device().is_cuda()
+                && supported_dev
                 && pool.conv_state.is_contiguous()
                 && pool.recurrent_state.is_contiguous()
                 && pool.recurrent_state.dtype() == DType::F32
@@ -3341,19 +3353,19 @@ impl QGatedDeltaNet {
                     DType::F16 | DType::BF16 | DType::F32
                 )
         }
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
         {
             let _ = pool;
             false
         }
     }
 
-    /// Zero-gather / zero-scatter in-place pool-indexed CUDA decode forward (`seq_len == 1`).
+    /// Zero-gather / zero-scatter in-place pool-indexed CUDA/ROCm decode forward (`seq_len == 1`).
     ///
     /// Mutates `conv_state_pool[slot_indices[b], ..]` and `recurrent_state_pool[slot_indices[b], ..]`
-    /// directly in place, eliminating all gather/scatter VRAM traffic and keeping batched (`B > 1`)
-    /// decode 100% CUDA-graph-capturable across arbitrary slot permutations.
-    #[cfg(feature = "cuda")]
+    /// directly in place, eliminating all gather/scatter memory traffic and keeping batched (`B > 1`)
+    /// decode 100% graph-capturable across arbitrary slot permutations.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_indexed_decode_with_deltas(
         &self,
@@ -3382,13 +3394,43 @@ impl QGatedDeltaNet {
         } else {
             self.conv1d_weight.to_dtype(cs_dtype)?.contiguous()?
         };
-        let mixed_qkv = crate::cuda::gdn::causal_conv1d_update_indexed_cuda(
-            &x_cs,
-            &weight,
-            conv_state_pool,
-            slot_indices,
-            self.conv_kernel_size,
-        )?;
+        let mixed_qkv = {
+            #[cfg(feature = "cuda")]
+            if conv_state_pool.device().is_cuda() {
+                crate::cuda::gdn::causal_conv1d_update_indexed_cuda(
+                    &x_cs,
+                    &weight,
+                    conv_state_pool,
+                    slot_indices,
+                    self.conv_kernel_size,
+                )?
+            } else {
+                #[cfg(feature = "rocm")]
+                {
+                    crate::rocm::gdn::causal_conv1d_update_indexed_rocm(
+                        &x_cs,
+                        &weight,
+                        conv_state_pool,
+                        slot_indices,
+                        self.conv_kernel_size,
+                    )?
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    hanzo_ml::bail!("indexed conv1d decode requires CUDA or ROCm device")
+                }
+            }
+            #[cfg(all(not(feature = "cuda"), feature = "rocm"))]
+            {
+                crate::rocm::gdn::causal_conv1d_update_indexed_rocm(
+                    &x_cs,
+                    &weight,
+                    conv_state_pool,
+                    slot_indices,
+                    self.conv_kernel_size,
+                )?
+            }
+        };
         let mixed_qkv = if mixed_qkv.dtype() == DType::F32 {
             mixed_qkv
         } else {
@@ -3400,22 +3442,70 @@ impl QGatedDeltaNet {
         } else {
             DType::F32
         };
-        let y = crate::cuda::gdn::gdn_decode_mixer_128_indexed_cuda(
-            &mixed_qkv,
-            &a,
-            &b,
-            &z,
-            &self.a,
-            &self.dt_bias,
-            &self.norm.weight,
-            recurrent_state_pool,
-            slot_indices,
-            self.num_k_heads,
-            self.num_v_heads,
-            self.norm.eps() as f32,
-            self.norm.gates_with_sigmoid(),
-            dsl_out_dtype,
-        )?;
+        let y = {
+            #[cfg(feature = "cuda")]
+            if recurrent_state_pool.device().is_cuda() {
+                crate::cuda::gdn::gdn_decode_mixer_128_indexed_cuda(
+                    &mixed_qkv,
+                    &a,
+                    &b,
+                    &z,
+                    &self.a,
+                    &self.dt_bias,
+                    &self.norm.weight,
+                    recurrent_state_pool,
+                    slot_indices,
+                    self.num_k_heads,
+                    self.num_v_heads,
+                    self.norm.eps() as f32,
+                    self.norm.gates_with_sigmoid(),
+                    dsl_out_dtype,
+                )?
+            } else {
+                #[cfg(feature = "rocm")]
+                {
+                    crate::rocm::gdn::gdn_decode_mixer_128_indexed_rocm(
+                        &mixed_qkv,
+                        &a,
+                        &b,
+                        &z,
+                        &self.a,
+                        &self.dt_bias,
+                        &self.norm.weight,
+                        recurrent_state_pool,
+                        slot_indices,
+                        self.num_k_heads,
+                        self.num_v_heads,
+                        self.norm.eps() as f32,
+                        self.norm.gates_with_sigmoid(),
+                        dsl_out_dtype,
+                    )?
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    hanzo_ml::bail!("indexed GDN mixer decode requires CUDA or ROCm device")
+                }
+            }
+            #[cfg(all(not(feature = "cuda"), feature = "rocm"))]
+            {
+                crate::rocm::gdn::gdn_decode_mixer_128_indexed_rocm(
+                    &mixed_qkv,
+                    &a,
+                    &b,
+                    &z,
+                    &self.a,
+                    &self.dt_bias,
+                    &self.norm.weight,
+                    recurrent_state_pool,
+                    slot_indices,
+                    self.num_k_heads,
+                    self.num_v_heads,
+                    self.norm.eps() as f32,
+                    self.norm.gates_with_sigmoid(),
+                    dsl_out_dtype,
+                )?
+            }
+        };
 
         self.finish_output(
             y,
@@ -5018,7 +5108,7 @@ impl ModelWeights {
                     } else {
                         let slots =
                             PoolSlots::many(state_indices.as_ref(), state_indices_host.as_deref())?;
-                        #[cfg(feature = "cuda")]
+                        #[cfg(any(feature = "cuda", feature = "rocm"))]
                         let use_direct = matches!(
                             slots,
                             PoolSlots::Many { host, .. }
@@ -5028,9 +5118,9 @@ impl ModelWeights {
                                     && gdn.supports_indexed_decode(pool)
                                     && host.iter().all(|&id| pool.get_seqlen_offset(id as usize) > 0)
                         );
-                        #[cfg(not(feature = "cuda"))]
+                        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
                         let use_direct = false;
-                        #[cfg(feature = "cuda")]
+                        #[cfg(any(feature = "cuda", feature = "rocm"))]
                         if use_direct {
                             if let PoolSlots::Many { device, host } = slots {
                                 forward_pooled_direct(
@@ -5052,7 +5142,7 @@ impl ModelWeights {
                                 gdn.forward(&normed, cache)
                             })?
                         }
-                        #[cfg(not(feature = "cuda"))]
+                        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
                         {
                             let _ = use_direct;
                             forward_pooled(pool, slots, layer_idx, trail, |cache| {

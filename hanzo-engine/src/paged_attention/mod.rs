@@ -237,8 +237,6 @@ pub fn calculate_cache_config(
     #[allow(unused_mut, unused_variables)]
     let mut mem_gpu = min_mem_gpu;
     let unified_memory = crate::utils::normal::is_integrated_gpu(device);
-    #[cfg(feature = "rocm")]
-    let unified_memory = unified_memory || device.is_rocm();
     #[cfg(feature = "vulkan")]
     let unified_memory = unified_memory || device.is_vulkan();
     if unified_memory {
