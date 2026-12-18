@@ -93,6 +93,7 @@ pub async fn run_interactive(
         .with_paged_attn_gpu_mem_usage_optional(paged_attn_gpu_mem_usage)
         .with_paged_ctxt_len_optional(paged_ctxt_len)
         .with_paged_attn_block_size_optional(paged_attn_block_size)
+        .with_prefill_chunk_size_optional(runtime.prefill_chunk_size)
         .with_mtp_config_optional(runtime.mtp_config())
         .with_draft_model_optional(
             runtime.draft_model_selected(draft_max_seq_len, draft_max_batch_size),

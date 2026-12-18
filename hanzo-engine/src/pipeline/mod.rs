@@ -179,52 +179,68 @@ pub(crate) struct PrefillChunk {
 /// One sequence's prompt as the prefill sees it: cached prefix, total tokens, snapshot target.
 pub(crate) type PrefillSpan = (usize, usize, Option<usize>);
 
+/// The next single prefill round for `spans`: at most one chunk per unfinished sequence
+/// (`max_chunk` None: the rest of it). A hybrid model's recurrent layers read no padding and take
+/// a forward as all-new or all-continuing, so there a round becomes one forward per
+/// `(starts at token 0, chunk length)`.
+pub(crate) fn next_prefill_round(
+    spans: &[PrefillSpan],
+    max_chunk: Option<usize>,
+    block_size: usize,
+    has_hybrid: bool,
+) -> Vec<Vec<PrefillChunk>> {
+    let round: Vec<PrefillChunk> = spans
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(start, total, _))| start < total)
+        .map(|(seq, &(start, total, target))| {
+            let end = max_chunk.map_or(total, |chunk| {
+                next_hybrid_prefill_chunk_end(start, total, chunk, block_size, has_hybrid, target)
+            });
+            PrefillChunk { seq, start, end }
+        })
+        .collect();
+    if round.is_empty() {
+        return Vec::new();
+    }
+    if !has_hybrid {
+        return vec![round];
+    }
+    let key = |c: &PrefillChunk| (c.start == 0, c.end - c.start);
+    let mut groups: Vec<Vec<PrefillChunk>> = Vec::new();
+    for chunk in round {
+        match groups.iter_mut().find(|g| key(&g[0]) == key(&chunk)) {
+            Some(group) => group.push(chunk),
+            None => groups.push(vec![chunk]),
+        }
+    }
+    groups
+}
+
 /// The forwards that prefill `spans`, in run order. Each round advances every unfinished
 /// sequence by one chunk (`max_chunk` None: the rest of it). A hybrid model's recurrent layers
 /// read no padding and take a forward as all-new or all-continuing, so there a round becomes one
 /// forward per (starts at token 0, chunk length).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn prefill_forwards(
     spans: &[PrefillSpan],
     max_chunk: Option<usize>,
     block_size: usize,
     has_hybrid: bool,
 ) -> Vec<Vec<PrefillChunk>> {
-    let mut starts: Vec<usize> = spans.iter().map(|&(prefix, _, _)| prefix).collect();
+    let mut current: Vec<PrefillSpan> = spans.to_vec();
     let mut forwards = Vec::new();
     loop {
-        let round: Vec<PrefillChunk> = spans
-            .iter()
-            .enumerate()
-            .filter(|&(seq, &(_, total, _))| starts[seq] < total)
-            .map(|(seq, &(_, total, target))| {
-                let start = starts[seq];
-                let end = max_chunk.map_or(total, |chunk| {
-                    next_hybrid_prefill_chunk_end(
-                        start, total, chunk, block_size, has_hybrid, target,
-                    )
-                });
-                PrefillChunk { seq, start, end }
-            })
-            .collect();
+        let round = next_prefill_round(&current, max_chunk, block_size, has_hybrid);
         if round.is_empty() {
             return forwards;
         }
-        for chunk in &round {
-            starts[chunk.seq] = chunk.end;
-        }
-        if !has_hybrid {
-            forwards.push(round);
-            continue;
-        }
-        let key = |c: &PrefillChunk| (c.start == 0, c.end - c.start);
-        let mut groups: Vec<Vec<PrefillChunk>> = Vec::new();
-        for chunk in round {
-            match groups.iter_mut().find(|g| key(&g[0]) == key(&chunk)) {
-                Some(group) => group.push(chunk),
-                None => groups.push(vec![chunk]),
+        for forward in &round {
+            for chunk in forward {
+                current[chunk.seq].0 = chunk.end;
             }
         }
-        forwards.extend(groups);
+        forwards.extend(round);
     }
 }
 
@@ -305,7 +321,42 @@ pub(crate) fn recurrent_prefix_scope(
     recurrent_prefix_scope_from_parts(&pipeline.name(), &meta, seq.cache_salt())
 }
 
-const DEFAULT_PAGED_PREFILL_CHUNK_SIZE: usize = 4096;
+/// Default maximum prompt tokens processed per yielded paged-attention prefill step.
+pub const DEFAULT_PAGED_PREFILL_CHUNK_SIZE: usize = 4096;
+
+/// Process-wide override set via CLI `--prefill-chunk-size` (`0` means unset).
+static PAGED_PREFILL_CHUNK_SIZE_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+
+/// Configure the paged-attention prefill chunk size (`None` clears the explicit override
+/// so env vars / default apply; `Some(n)` clamps to `>= 1`).
+pub fn set_paged_prefill_chunk_size(size: Option<usize>) {
+    PAGED_PREFILL_CHUNK_SIZE_OVERRIDE.store(
+        size.map_or(0, |n| n.max(1)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Resolve the active paged-attention prefill chunk size in precedence order:
+/// 1. Explicit override set via [`set_paged_prefill_chunk_size`] (`--prefill-chunk-size`)
+/// 2. `ENGINE_PREFILL_CHUNK_SIZE`
+/// 3. `HANZO_PREFILL_CHUNK_SIZE`
+/// 4. [`DEFAULT_PAGED_PREFILL_CHUNK_SIZE`] (`4096`)
+pub fn resolve_paged_prefill_chunk_size() -> usize {
+    let explicit = PAGED_PREFILL_CHUNK_SIZE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if explicit > 0 {
+        return explicit;
+    }
+    for key in ["ENGINE_PREFILL_CHUNK_SIZE", "HANZO_PREFILL_CHUNK_SIZE"] {
+        if let Ok(raw) = std::env::var(key) {
+            if let Ok(parsed) = raw.trim().parse::<usize>() {
+                if parsed > 0 {
+                    return parsed;
+                }
+            }
+        }
+    }
+    DEFAULT_PAGED_PREFILL_CHUNK_SIZE
+}
 pub use crate::kv_cache::{
     Cache, CacheManager, EitherCache, HybridLayerCache, KvCache, LayerCaches, NormalCache,
     NormalCacheType,
@@ -1319,6 +1370,11 @@ pub trait Pipeline:
         crate::sequence::ForwardStepTelemetry::default()
     }
 
+    /// Maximum prompt tokens executed per yielded paged-attention prefill step.
+    fn paged_prefill_chunk_size(&self) -> usize {
+        resolve_paged_prefill_chunk_size()
+    }
+
     fn attach_speculative(
         &mut self,
         _config: crate::speculative::SpeculativeConfig,
@@ -1774,14 +1830,17 @@ pub trait Pipeline:
                 let speculative_metadata = metadata.clone();
                 let has_hybrid = self.has_hybrid_cache();
                 let pa_block_size = metadata.block_size.max(1);
+                let has_multimodal = input_seqs
+                    .iter()
+                    .any(|seq| seq.has_images() || seq.has_audios() || seq.has_videos());
                 let max_chunk_size =
                     if is_prompt && !return_raw_logits && !self.get_metadata().is_xlora {
-                        if self.device().is_cuda() || self.device().is_rocm() {
-                            Some(DEFAULT_PAGED_PREFILL_CHUNK_SIZE)
+                        if !has_multimodal {
+                            Some(self.paged_prefill_chunk_size().max(1))
                         } else if has_hybrid {
-                            // On non-CUDA/ROCm backends (Metal/Vulkan/CPU), still allow hybrid
-                            // models to split at block-aligned recurrent snapshot boundaries without
-                            // forcing arbitrary chunk splits on non-hybrid models.
+                            // Keep multimodal prompts intact across image placeholders while
+                            // still allowing hybrid models to split at block-aligned snapshot
+                            // boundaries when needed.
                             Some(usize::MAX)
                         } else {
                             None
@@ -1789,38 +1848,80 @@ pub trait Pipeline:
                     } else {
                         None
                     };
+                struct PromptOrig {
+                    tokens: Vec<u32>,
+                    prefix_cache_len: usize,
+                    start_offset: usize,
+                    total_len: usize,
+                    snapshot_target: Option<usize>,
+                    prefill_started_before: bool,
+                }
                 let originals = if is_prompt {
                     input_seqs
                         .iter()
                         .map(|seq| {
-                            (
-                                seq.get_toks().to_vec(),
-                                seq.prefix_cache_len(),
-                                seq.recurrent_snapshot_target(),
-                            )
+                            let tokens = seq.get_toks().to_vec();
+                            let total_len = tokens.len();
+                            let prefix_cache_len = seq.prefix_cache_len();
+                            let start_offset = seq
+                                .prefill_chunk_offset()
+                                .max(prefix_cache_len)
+                                .min(total_len);
+                            PromptOrig {
+                                tokens,
+                                prefix_cache_len,
+                                start_offset,
+                                total_len,
+                                snapshot_target: seq.recurrent_snapshot_target(),
+                                prefill_started_before: seq.prefill_started(),
+                            }
                         })
                         .collect::<Vec<_>>()
                 } else {
                     Vec::new()
                 };
-                let forwards = if is_prompt {
+                // Execute AT MOST ONE prefill round (one chunk per sequence) per `step()`,
+                // then yield back to the scheduler so active decode streams can interleave
+                // between chunks instead of stalling for an entire long prompt.
+                let round_forwards = if is_prompt {
                     let spans = originals
                         .iter()
-                        .map(|(tokens, prefix, target)| (*prefix, tokens.len(), *target))
+                        .map(|o| (o.start_offset, o.total_len, o.snapshot_target))
                         .collect::<Vec<_>>();
-                    prefill_forwards(&spans, max_chunk_size, pa_block_size, has_hybrid)
+                    next_prefill_round(&spans, max_chunk_size, pa_block_size, has_hybrid)
                 } else {
                     Vec::new()
                 };
-                let (logits, raw_out_logits, embedding_logits, mut exec_duration) = {
-                    let inputs_iter = if forwards.len() > 1 {
-                        let mut inputs = Vec::with_capacity(forwards.len());
-                        for forward in &forwards {
+                let is_single_full_chunk = !is_prompt
+                    || (round_forwards.len() == 1
+                        && round_forwards[0].len() == input_seqs.len()
+                        && round_forwards[0].iter().all(|c| {
+                            let orig = &originals[c.seq];
+                            !orig.prefill_started_before
+                                && c.start == orig.prefix_cache_len
+                                && c.end == orig.total_len
+                        }));
+                let needs_chunk_slice = is_prompt
+                    && (round_forwards.len() > 1
+                        || round_forwards.iter().flatten().any(|c| {
+                            let orig = &originals[c.seq];
+                            c.start != orig.prefix_cache_len || c.end != orig.total_len
+                        }));
+                let (mut logits, mut raw_out_logits, mut embedding_logits, mut exec_duration) = {
+                    let inputs_iter = if needs_chunk_slice {
+                        let saved_prefill_toks: Vec<Option<Vec<u32>>> = input_seqs
+                            .iter_mut()
+                            .map(|seq| seq.take_prefill_toks())
+                            .collect();
+                        let mut inputs = Vec::with_capacity(round_forwards.len());
+                        for forward in &round_forwards {
                             let rows = forward.iter().map(|c| c.seq).collect::<Vec<_>>();
                             for chunk in forward {
                                 let seq = &mut input_seqs[chunk.seq];
                                 seq.set_prefix_cache_len(chunk.start);
-                                seq.set_prefill_toks(originals[chunk.seq].0[..chunk.end].to_vec());
+                                seq.set_prefill_toks(
+                                    originals[chunk.seq].tokens[..chunk.end].to_vec(),
+                                );
                             }
                             let mut forward_seqs = input_seqs
                                 .iter_mut()
@@ -1850,18 +1951,20 @@ pub trait Pipeline:
                             }
                             inputs.push(processed);
                         }
-                        for (seq, (tokens, prefix_len, _)) in
-                            input_seqs.iter_mut().zip(originals.iter())
+                        for ((seq, orig), saved_toks) in input_seqs
+                            .iter_mut()
+                            .zip(originals.iter())
+                            .zip(saved_prefill_toks.into_iter())
                         {
-                            seq.set_prefix_cache_len(*prefix_len);
-                            seq.set_prefill_toks(tokens.clone());
-                            seq.set_recurrent_snapshot_target(None);
+                            seq.set_prefix_cache_len(orig.prefix_cache_len);
+                            if let Some(toks) = saved_toks {
+                                seq.set_prefill_toks(toks);
+                            } else {
+                                seq.reset_prefill_toks();
+                            }
                         }
                         inputs
                     } else {
-                        for seq in input_seqs.iter_mut() {
-                            seq.set_recurrent_snapshot_target(None);
-                        }
                         vec![self.get_processor().inputs_processor().process_inputs(
                             self.tokenizer(),
                             input_seqs,
@@ -1890,12 +1993,36 @@ pub trait Pipeline:
                         } = inputs.map_err(hanzo_ml::Error::msg)?;
 
                         bind_recurrent_slots(self, input_seqs, &seq_indices);
-                        announce_forward(self, input_seqs, &seq_indices, len_inputs == 1);
+                        announce_forward(self, input_seqs, &seq_indices, is_single_full_chunk);
                         let start = Instant::now();
                         let raw_logits = self.forward_inputs(inputs, return_raw_logits)?;
                         let end = Instant::now();
                         exec_duration += end.duration_since(start);
                         finish_forward_step(self, input_seqs, &seq_indices);
+
+                        if is_prompt {
+                            if let Some(forward_chunks) = round_forwards.get(i) {
+                                for chunk in forward_chunks {
+                                    let seq = &mut input_seqs[chunk.seq];
+                                    seq.set_prefill_started(true);
+                                    seq.set_prefill_chunk_offset(chunk.end);
+                                    if seq
+                                        .recurrent_snapshot_target()
+                                        .is_some_and(|target| chunk.end >= target)
+                                        || chunk.end >= originals[chunk.seq].total_len
+                                    {
+                                        seq.set_recurrent_snapshot_target(None);
+                                    }
+                                }
+                            } else {
+                                for &seq_idx in &seq_indices {
+                                    let seq = &mut input_seqs[seq_idx];
+                                    seq.set_prefill_started(true);
+                                    seq.set_prefill_chunk_offset(originals[seq_idx].total_len);
+                                    seq.set_recurrent_snapshot_target(None);
+                                }
+                            }
+                        }
 
                         if is_prompt && has_hybrid {
                             let hybrid_cache = self.cache().hybrid();
@@ -1907,12 +2034,12 @@ pub trait Pipeline:
                                 let Some(seq_len) = hybrid_cache.recurrent_offset(slot_idx) else {
                                     continue;
                                 };
-                                let Some((orig_toks, _, _)) = originals.get(seq_idx) else {
+                                let Some(orig) = originals.get(seq_idx) else {
                                     continue;
                                 };
                                 if seq_len == 0
                                     || seq_len % pa_block_size != 0
-                                    || seq_len > orig_toks.len()
+                                    || seq_len > orig.tokens.len()
                                 {
                                     continue;
                                 }
@@ -1923,7 +2050,7 @@ pub trait Pipeline:
                                         let num_blocks = seq_len / pa_block_size;
                                         let block_hashes =
                                             crate::paged_attention::block_hash::compute_block_hashes(
-                                                orig_toks,
+                                                &orig.tokens,
                                                 pa_block_size,
                                                 seq.mm_features(),
                                                 &seq.prefix_hash_keys(),
@@ -1957,6 +2084,50 @@ pub trait Pipeline:
                     }
                     (logits, raw_out_logits, embedding_logits, exec_duration)
                 };
+
+                // Only sample / emit first tokens for sequences that completed their final
+                // prefill chunk on this step. Unfinished chunked prefills return immediately
+                // so the scheduler can interleave active decode streams between chunks.
+                let finished_indices: Option<Vec<usize>> = if is_prompt {
+                    let done: Vec<usize> = originals
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, orig)| {
+                            (input_seqs[idx].prefill_chunk_offset() >= orig.total_len)
+                                .then_some(idx)
+                        })
+                        .collect();
+                    if done.is_empty() {
+                        return Ok(exec_duration);
+                    }
+                    (done.len() < input_seqs.len()).then_some(done)
+                } else {
+                    None
+                };
+                let (mut active_seqs_buf, logits, raw_out_logits, embedding_logits) =
+                    if let Some(finished_indices) = finished_indices {
+                        let mut active_logits = Vec::with_capacity(finished_indices.len());
+                        let mut active_raw = Vec::with_capacity(finished_indices.len());
+                        let mut active_emb = Vec::with_capacity(finished_indices.len());
+                        for &idx in &finished_indices {
+                            active_logits.push(logits[idx].take());
+                            active_raw.push(std::mem::take(&mut raw_out_logits[idx]));
+                            active_emb.push(embedding_logits[idx].take());
+                        }
+                        let active_seqs: Vec<&mut Sequence> = input_seqs
+                            .iter_mut()
+                            .enumerate()
+                            .filter_map(|(idx, seq)| {
+                                finished_indices.contains(&idx).then_some(&mut **seq)
+                            })
+                            .collect();
+                        (active_seqs, active_logits, active_raw, active_emb)
+                    } else {
+                        let active_seqs: Vec<&mut Sequence> =
+                            input_seqs.iter_mut().map(|seq| &mut **seq).collect();
+                        (active_seqs, logits, raw_out_logits, embedding_logits)
+                    };
+                let input_seqs = active_seqs_buf.as_mut_slice();
 
                 if raw_out_logits[0][0].is_some() {
                     let start = Instant::now();
@@ -2776,5 +2947,620 @@ mod loop_trace_tests {
         seq.set_passes(9);
         apply_loop_trace(&mut seq, &halted(2, 9));
         assert_eq!(seq.passes(), 9);
+    }
+}
+
+#[cfg(test)]
+mod resumable_chunked_prefill_tests {
+    use super::*;
+    use crate::device_map::DummyDeviceMapper;
+    use crate::kv_cache::{
+        EitherCache, HybridCache, HybridCacheConfig, HybridLayerType, NormalCache,
+        RecurrentLayerConfig,
+    };
+    use crate::paged_attention::{AttentionBackendKind, KVCacheManager};
+    use crate::pipeline::inputs_processor::text_models_inputs_processor::{
+        ModelInputs, PagedAttentionMeta,
+    };
+    use crate::prefix_cacher::PrefixCacheManagerV2;
+    use crate::sampler::{Logprobs, Sampler};
+    use crate::sequence::{SeqStepType, SequenceGroup, SequenceRecognizer, SequenceState};
+    use hanzo_ml::{DType, Device, Tensor};
+    use rand::SeedableRng;
+    use std::sync::{Arc, Mutex};
+
+    fn make_seq(id: usize, tokens: Vec<u32>, block_size: usize) -> Sequence {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let sampler =
+            Sampler::new(None, 0, None, None, None, None, None, 32, 1.0, 0.0, vec![]).unwrap();
+        let group = Arc::new(tokio::sync::Mutex::new(SequenceGroup::new(
+            1, false, true, None,
+        )));
+        Sequence::new_waiting(
+            tokens,
+            "prompt".to_string(),
+            id,
+            id as u128,
+            1,
+            tx,
+            sampler,
+            vec![],
+            vec![],
+            None,
+            false,
+            false,
+            group,
+            0,
+            0,
+            SequenceRecognizer::None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(block_size),
+            None,
+            None,
+            SeqStepType::PromptAndDecode,
+            None,
+            None,
+            None,
+            false,
+            vec![],
+        )
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedForward {
+        input_len: usize,
+        seqlen_offsets: Vec<usize>,
+        slot_mapping: Vec<i64>,
+        is_first_prompt_chunk: bool,
+        num_cached_tokens: Option<Vec<usize>>,
+    }
+
+    struct MockChunkedPipeline {
+        chunk_size: usize,
+        hybrid: bool,
+        cache: EitherCache,
+        metadata: Arc<GeneralMetadata>,
+        mapper: DummyDeviceMapper,
+        recorded: Arc<Mutex<Vec<RecordedForward>>>,
+        sampled_tokens: Arc<Mutex<Vec<(usize, u32)>>>,
+    }
+
+    impl MockChunkedPipeline {
+        fn new(chunk_size: usize, hybrid: bool) -> Self {
+            let cache = if hybrid {
+                let hc = HybridCache::new(
+                    HybridCacheConfig::uniform(
+                        vec![HybridLayerType::Recurrent, HybridLayerType::Attention],
+                        512,
+                        RecurrentLayerConfig {
+                            conv_dim: 4,
+                            conv_width: 2,
+                            state_dims: vec![1, 2, 2],
+                            conv_dtype: DType::F32,
+                            state_dtype: DType::F32,
+                        },
+                    ),
+                    &Device::Cpu,
+                )
+                .expect("build mock hybrid cache");
+                EitherCache::Hybrid(Arc::new(std::sync::Mutex::new(hc)))
+            } else {
+                EitherCache::Normal(NormalCache::new_sliding(1, 32, None))
+            };
+            Self {
+                chunk_size,
+                hybrid,
+                cache,
+                metadata: Arc::new(GeneralMetadata {
+                    max_seq_len: 32768,
+                    llg_factory: None,
+                    no_kv_cache: false,
+                    no_prefix_cache: false,
+                    num_hidden_layers: 1,
+                    eos_tok: vec![2],
+                    kind: ModelKind::Normal,
+                    is_xlora: false,
+                    activation_dtype: DType::F32,
+                    sliding_window: None,
+                    cache_config: None,
+                    cache_engine: None,
+                    model_metadata: None,
+                    modalities: Modalities {
+                        input: vec![SupportedModality::Text],
+                        output: vec![SupportedModality::Text],
+                    },
+                }),
+                mapper: DummyDeviceMapper {
+                    nm_device: Device::Cpu,
+                },
+                recorded: Arc::new(Mutex::new(Vec::new())),
+                sampled_tokens: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl PreProcessingMixin for MockChunkedPipeline {
+        fn get_chat_template(&self) -> Option<Arc<ChatTemplate>> {
+            None
+        }
+        fn get_input_processor_config(&self) -> Option<Arc<dyn Any>> {
+            None
+        }
+    }
+
+    impl IsqPipelineMixin for MockChunkedPipeline {
+        fn re_isq_model(&mut self, _dtype: IsqType) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CacheManagerMixin for MockChunkedPipeline {
+        fn clone_in_cache(&self, _seqs: &mut [&mut Sequence]) {}
+        fn clone_out_cache(&self, _seqs: &mut [&mut Sequence]) {}
+        fn set_none_cache(
+            &self,
+            _seqs: &mut [&mut Sequence],
+            _reset_non_granular: bool,
+            _modify_draft_cache: bool,
+            _load_preallocated_cache: bool,
+        ) {
+        }
+        fn cache(&self) -> &EitherCache {
+            &self.cache
+        }
+        fn has_hybrid_cache(&self) -> bool {
+            self.hybrid
+        }
+    }
+
+    impl MetadataMixin for MockChunkedPipeline {
+        fn device(&self) -> Device {
+            Device::Cpu
+        }
+        fn tokenizer(&self) -> Option<Arc<Tokenizer>> {
+            None
+        }
+        fn name(&self) -> String {
+            "mock-chunked".to_string()
+        }
+        fn reset_non_granular_state(&self) {}
+        fn get_metadata(&self) -> Arc<GeneralMetadata> {
+            self.metadata.clone()
+        }
+        fn device_mapper(&self) -> Option<&dyn DeviceMapper> {
+            Some(&self.mapper)
+        }
+    }
+
+    impl AnyMoePipelineMixin for MockChunkedPipeline {}
+
+    #[async_trait::async_trait]
+    impl Pipeline for MockChunkedPipeline {
+        fn forward_inputs(
+            &mut self,
+            inputs: Box<dyn Any>,
+            _return_raw_logits: bool,
+        ) -> Result<ForwardInputsResult, hanzo_ml::Error> {
+            let model_inputs = *inputs
+                .downcast::<ModelInputs>()
+                .expect("expected TextInputsProcessor ModelInputs");
+            let (batch, seq_len) = model_inputs.input_ids.dims2()?;
+            let pa = model_inputs
+                .paged_attn_meta
+                .as_ref()
+                .expect("expected paged_attn_meta");
+            let slot_tensor = pa
+                .slot_mappings
+                .get(&Device::Cpu.location())
+                .expect("missing cpu slot_mapping");
+            let slot_mapping = slot_tensor.flatten_all()?.to_vec1::<i64>()?;
+            if self.hybrid {
+                // Mirror GDN/Mamba advancing each bound slot's recurrent seqlen_offset.
+                let mut hc = self.cache.hybrid();
+                if let Some(slots) = hc.state_indices_host().map(|s| s.to_vec()) {
+                    for (row, &slot) in slots.iter().enumerate() {
+                        let start = model_inputs.seqlen_offsets[row];
+                        for layer in hc.caches.iter_mut() {
+                            if let HybridLayerCache::Recurrent(pool) = layer {
+                                pool.set_seqlen_offset(slot as usize, start + seq_len);
+                            }
+                        }
+                    }
+                }
+            }
+            self.recorded.lock().unwrap().push(RecordedForward {
+                input_len: seq_len,
+                seqlen_offsets: model_inputs.seqlen_offsets.clone(),
+                slot_mapping,
+                is_first_prompt_chunk: pa.is_first_prompt_chunk,
+                num_cached_tokens: pa.num_cached_tokens.clone(),
+            });
+            let logits = Tensor::zeros((batch, 1, 8), DType::F32, &Device::Cpu)?;
+            Ok(ForwardInputsResult::CausalGeneration { logits })
+        }
+
+        fn paged_prefill_chunk_size(&self) -> usize {
+            self.chunk_size
+        }
+
+        async fn sample_causal_gen(
+            &self,
+            seqs: &mut [&mut Sequence],
+            _logits: Vec<Tensor>,
+            _prefix_cacher: &mut PrefixCacheManagerV2,
+            _disable_eos_stop: bool,
+            _rng: Arc<std::sync::Mutex<Isaac64Rng>>,
+        ) -> Result<(), hanzo_ml::Error> {
+            for seq in seqs.iter_mut() {
+                let tok = 42u32;
+                seq.add_token(
+                    Logprobs {
+                        token: tok,
+                        logprob: 0.0,
+                        bytes: None,
+                        top_logprobs: None,
+                    },
+                    b"ok".to_vec(),
+                    &None,
+                );
+                self.sampled_tokens.lock().unwrap().push((*seq.id(), tok));
+            }
+            Ok(())
+        }
+
+        fn category(&self) -> ModelCategory {
+            ModelCategory::Text
+        }
+    }
+
+    #[tokio::test]
+    async fn paged_step_resumable_multi_chunk_prefill_yields_and_emits_on_final_chunk() {
+        const PROMPT_LEN: usize = 10_000;
+        const CHUNK_SIZE: usize = 4096;
+        const BLOCK_SIZE: usize = 32;
+
+        let mut pipeline = MockChunkedPipeline::new(CHUNK_SIZE, false);
+        let kv_mgr = Arc::new(tokio::sync::Mutex::new(KVCacheManager::new(
+            512,
+            BLOCK_SIZE,
+            true,
+            vec![0],
+        )));
+        let tokens: Vec<u32> = (100..100 + PROMPT_LEN as u32).collect();
+        let mut seq = make_seq(1, tokens, BLOCK_SIZE);
+        seq.set_state(SequenceState::RunningPrompt);
+        let seq_id = *seq.id();
+        {
+            let mut mgr = kv_mgr.lock().await;
+            mgr.allocate_slots(seq_id, PROMPT_LEN, &[])
+                .expect("allocate full prompt blocks");
+        }
+        let expected_full_slots = kv_mgr
+            .lock()
+            .await
+            .get_slot_mapping(seq_id, 0, PROMPT_LEN)
+            .expect("full slot mapping");
+
+        let mut prefix_cacher = PrefixCacheManagerV2::new(16, false, true);
+        let rng = Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(0)));
+        let make_meta = || CacheBackendMetadata::PagedAttention {
+            metadata: PagedAttentionMeta {
+                sliding_window: None,
+                block_size: BLOCK_SIZE,
+                attention_backend: AttentionBackendKind::Standard,
+                kv_cache_manager: kv_mgr.clone(),
+            },
+        };
+
+        // Step 1: chunk 0..4096, yields without sampling.
+        pipeline
+            .step(
+                &mut [&mut seq],
+                true,
+                false,
+                &mut prefix_cacher,
+                false,
+                rng.clone(),
+                make_meta(),
+            )
+            .await
+            .expect("chunk 1 succeeds");
+        assert_eq!(pipeline.recorded.lock().unwrap().len(), 1);
+        assert_eq!(seq.prefill_chunk_offset(), 4096);
+        assert!(seq.prefill_started());
+        assert!(seq.is_prefill_in_progress());
+        assert_eq!(seq.prefix_cache_len(), 0);
+        assert_eq!(seq.get_toks().len(), PROMPT_LEN);
+        assert!(pipeline.sampled_tokens.lock().unwrap().is_empty());
+
+        // Step 2: chunk 4096..8192, yields without sampling.
+        pipeline
+            .step(
+                &mut [&mut seq],
+                true,
+                false,
+                &mut prefix_cacher,
+                false,
+                rng.clone(),
+                make_meta(),
+            )
+            .await
+            .expect("chunk 2 succeeds");
+        assert_eq!(pipeline.recorded.lock().unwrap().len(), 2);
+        assert_eq!(seq.prefill_chunk_offset(), 8192);
+        assert!(seq.is_prefill_in_progress());
+        assert_eq!(seq.prefix_cache_len(), 0);
+        assert_eq!(seq.get_toks().len(), PROMPT_LEN);
+        assert!(pipeline.sampled_tokens.lock().unwrap().is_empty());
+
+        // Step 3: final chunk 8192..10000, emits first generated token.
+        pipeline
+            .step(
+                &mut [&mut seq],
+                true,
+                false,
+                &mut prefix_cacher,
+                false,
+                rng.clone(),
+                make_meta(),
+            )
+            .await
+            .expect("chunk 3 succeeds");
+        let recorded = pipeline.recorded.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(seq.prefill_chunk_offset(), PROMPT_LEN);
+        assert!(!seq.is_prefill_in_progress());
+        assert_eq!(seq.prefix_cache_len(), 0);
+        assert_eq!(seq.get_toks().len(), PROMPT_LEN + 1);
+        assert_eq!(*pipeline.sampled_tokens.lock().unwrap(), vec![(seq_id, 42)]);
+
+        // Verify per-chunk offsets, first-chunk flag, cached-token counts, and exact KV slots.
+        assert_eq!(recorded[0].input_len, 4096);
+        assert_eq!(recorded[0].seqlen_offsets, vec![0]);
+        assert!(recorded[0].is_first_prompt_chunk);
+        assert_eq!(recorded[0].num_cached_tokens, None);
+
+        assert_eq!(recorded[1].input_len, 4096);
+        assert_eq!(recorded[1].seqlen_offsets, vec![4096]);
+        assert!(!recorded[1].is_first_prompt_chunk);
+        assert_eq!(recorded[1].num_cached_tokens, Some(vec![4096]));
+
+        assert_eq!(recorded[2].input_len, 1808);
+        assert_eq!(recorded[2].seqlen_offsets, vec![8192]);
+        assert!(!recorded[2].is_first_prompt_chunk);
+        assert_eq!(recorded[2].num_cached_tokens, Some(vec![8192]));
+
+        let all_slots: Vec<i64> = recorded
+            .iter()
+            .flat_map(|r| r.slot_mapping.iter().copied())
+            .collect();
+        assert_eq!(
+            all_slots, expected_full_slots,
+            "yielded chunked prefill must write the exact same physical KV slots as single-pass prefill"
+        );
+    }
+
+    #[tokio::test]
+    async fn paged_step_multi_chunk_preserves_prefix_hit_and_hybrid_snapshot_target() {
+        const PROMPT_LEN: usize = 200;
+        const PREFIX_HIT: usize = 64;
+        const SNAPSHOT_TARGET: usize = 128;
+        const BLOCK_SIZE: usize = 32;
+
+        // Hybrid model splits at snapshot_target (128) and aligned boundary (192) across yielded steps.
+        let mut pipeline = MockChunkedPipeline::new(4096, true);
+        let slot_b = pipeline
+            .cache
+            .hybrid()
+            .allocate_seq()
+            .expect("allocate hybrid recurrent slot for B");
+        let slot_a = pipeline
+            .cache
+            .hybrid()
+            .allocate_seq()
+            .expect("allocate hybrid recurrent slot for A");
+        // Seed slot_b at PREFIX_HIT (as restore_recurrent_state does before chunk 1).
+        for layer in pipeline.cache.hybrid().caches.iter_mut() {
+            if let HybridLayerCache::Recurrent(pool) = layer {
+                pool.set_seqlen_offset(slot_b, PREFIX_HIT);
+                pool.set_seqlen_offset(slot_a, 10);
+            }
+        }
+        let kv_mgr = Arc::new(tokio::sync::Mutex::new(KVCacheManager::new(
+            64,
+            BLOCK_SIZE,
+            true,
+            vec![0],
+        )));
+        let tokens: Vec<u32> = (1..=PROMPT_LEN as u32).collect();
+        let mut seq = make_seq(1, tokens.clone(), BLOCK_SIZE);
+        seq.set_state(SequenceState::RunningPrompt);
+        seq.set_recurrent_state_idx(Some(slot_b));
+        seq.set_prefix_cache_len(PREFIX_HIT);
+        seq.set_prefill_chunk_offset(PREFIX_HIT);
+        seq.set_recurrent_snapshot_target(Some(SNAPSHOT_TARGET));
+        let seq_id = *seq.id();
+        {
+            let mut mgr = kv_mgr.lock().await;
+            mgr.allocate_slots(seq_id, PROMPT_LEN, &[])
+                .expect("allocate prompt blocks");
+        }
+
+        // Prepare an active decode sequence A on its own recurrent slot_a to interleave between B's chunks.
+        let mut seq_a = make_seq(2, (1000..1011u32).collect(), BLOCK_SIZE);
+        seq_a.set_state(SequenceState::RunningCompletion);
+        seq_a.set_recurrent_state_idx(Some(slot_a));
+        let seq_a_id = *seq_a.id();
+        {
+            let mut mgr = kv_mgr.lock().await;
+            mgr.allocate_slots(seq_a_id, 16, &[])
+                .expect("allocate decode blocks for A");
+        }
+
+        let mut prefix_cacher = PrefixCacheManagerV2::new(16, false, true);
+        let rng = Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(0)));
+        let make_meta = || CacheBackendMetadata::PagedAttention {
+            metadata: PagedAttentionMeta {
+                sliding_window: None,
+                block_size: BLOCK_SIZE,
+                attention_backend: AttentionBackendKind::Standard,
+                kv_cache_manager: kv_mgr.clone(),
+            },
+        };
+
+        // Step 1: 64..128 (hits snapshot_target=128 and clears it; preserves prefix_cache_len=64).
+        pipeline
+            .step(
+                &mut [&mut seq],
+                true,
+                false,
+                &mut prefix_cacher,
+                false,
+                rng.clone(),
+                make_meta(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(seq.prefill_chunk_offset(), 128);
+        assert_eq!(seq.recurrent_snapshot_target(), None);
+        assert_eq!(seq.prefix_cache_len(), PREFIX_HIT);
+        assert!(seq.is_prefill_in_progress());
+        assert!(pipeline.sampled_tokens.lock().unwrap().is_empty());
+        assert_eq!(pipeline.cache.hybrid().recurrent_offset(slot_b), Some(128));
+
+        // Interleave a decode step for sequence A on slot_a: must NOT disturb slot_b (128)!
+        pipeline
+            .step(
+                &mut [&mut seq_a],
+                false,
+                false,
+                &mut prefix_cacher,
+                false,
+                rng.clone(),
+                make_meta(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pipeline.cache.hybrid().recurrent_offset(slot_a), Some(11));
+        assert_eq!(
+            pipeline.cache.hybrid().recurrent_offset(slot_b),
+            Some(128),
+            "interleaved decode on slot_a must preserve slot_b recurrent state bit-identically"
+        );
+
+        // Step 2: 128..192 (hits aligned block boundary 192).
+        pipeline
+            .step(
+                &mut [&mut seq],
+                true,
+                false,
+                &mut prefix_cacher,
+                false,
+                rng.clone(),
+                make_meta(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(seq.prefill_chunk_offset(), 192);
+        assert_eq!(seq.prefix_cache_len(), PREFIX_HIT);
+        assert!(seq.is_prefill_in_progress());
+        // Only seq_a's interleaved decode emitted a token; B has still emitted none on chunk 2.
+        assert_eq!(
+            *pipeline.sampled_tokens.lock().unwrap(),
+            vec![(seq_a_id, 42)]
+        );
+
+        // Step 3: 192..200 (final chunk -> emits token, prefix_cache_len still 64 for Usage).
+        pipeline
+            .step(
+                &mut [&mut seq],
+                true,
+                false,
+                &mut prefix_cacher,
+                false,
+                rng.clone(),
+                make_meta(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(seq.prefill_chunk_offset(), PROMPT_LEN);
+        assert!(!seq.is_prefill_in_progress());
+        assert_eq!(seq.prefix_cache_len(), PREFIX_HIT);
+        assert_eq!(pipeline.sampled_tokens.lock().unwrap().len(), 2); // 1 for seq_a decode + 1 for seq final chunk
+        assert_eq!(
+            pipeline.cache.hybrid().recurrent_offset(slot_b),
+            Some(PROMPT_LEN)
+        );
+        // Verify recurrent snapshots were captured at both 128 (4 blocks) and 192 (6 blocks).
+        let hashes = crate::paged_attention::block_hash::compute_block_hashes(
+            &tokens,
+            BLOCK_SIZE,
+            seq.mm_features(),
+            &seq.prefix_hash_keys(),
+        );
+        let scope = recurrent_prefix_scope(&pipeline, &seq);
+        assert_eq!(
+            prefix_cacher
+                .get_longest_paged_recurrent_prefix(&scope, &hashes[..6])
+                .map(|(n, _)| n),
+            Some(6),
+            "recurrent snapshot at aligned boundary 192 (6 blocks) must be captured"
+        );
+        assert_eq!(
+            prefix_cacher
+                .get_longest_paged_recurrent_prefix(&scope, &hashes[..4])
+                .map(|(n, _)| n),
+            Some(4),
+            "recurrent snapshot at demand target 128 (4 blocks) must be captured"
+        );
+
+        let recorded = pipeline.recorded.lock().unwrap();
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|r| (r.seqlen_offsets[0], r.input_len, r.is_first_prompt_chunk))
+                .collect::<Vec<_>>(),
+            vec![
+                (64, 64, false),  // B chunk 1 (64..128)
+                (10, 1, false),   // A interleaved decode
+                (128, 64, false), // B chunk 2 (128..192)
+                (192, 8, false),  // B chunk 3 (192..200)
+            ]
+        );
+    }
+
+    #[test]
+    fn prefill_chunk_size_env_and_override_precedence() {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        set_paged_prefill_chunk_size(None);
+        std::env::remove_var("ENGINE_PREFILL_CHUNK_SIZE");
+        std::env::remove_var("HANZO_PREFILL_CHUNK_SIZE");
+        assert_eq!(
+            resolve_paged_prefill_chunk_size(),
+            DEFAULT_PAGED_PREFILL_CHUNK_SIZE
+        );
+
+        std::env::set_var("HANZO_PREFILL_CHUNK_SIZE", "2048");
+        assert_eq!(resolve_paged_prefill_chunk_size(), 2048);
+
+        std::env::set_var("ENGINE_PREFILL_CHUNK_SIZE", "1024");
+        assert_eq!(resolve_paged_prefill_chunk_size(), 1024);
+
+        set_paged_prefill_chunk_size(Some(512));
+        assert_eq!(resolve_paged_prefill_chunk_size(), 512);
+
+        set_paged_prefill_chunk_size(None);
+        std::env::remove_var("ENGINE_PREFILL_CHUNK_SIZE");
+        std::env::remove_var("HANZO_PREFILL_CHUNK_SIZE");
+        assert_eq!(
+            resolve_paged_prefill_chunk_size(),
+            DEFAULT_PAGED_PREFILL_CHUNK_SIZE
+        );
     }
 }

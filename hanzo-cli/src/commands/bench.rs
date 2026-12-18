@@ -96,6 +96,7 @@ pub async fn run_bench(
         .with_paged_attn_gpu_mem_usage_optional(paged_attn_gpu_mem_usage)
         .with_paged_ctxt_len_optional(paged_ctxt_len)
         .with_paged_attn_block_size_optional(paged_attn_block_size)
+        .with_prefill_chunk_size_optional(runtime.prefill_chunk_size)
         .with_paged_attn_cache_type(paged_cache_type)
         .build()
         .await?;

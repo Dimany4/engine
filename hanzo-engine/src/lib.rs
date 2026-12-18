@@ -12,6 +12,10 @@ use hf_hub::Cache;
 pub use lora::Ordering;
 pub use pipeline::ModelCategory;
 pub use pipeline::Pipeline;
+pub use pipeline::{
+    resolve_paged_prefill_chunk_size, set_paged_prefill_chunk_size,
+    DEFAULT_PAGED_PREFILL_CHUNK_SIZE,
+};
 #[cfg(feature = "pyo3_macros")]
 use pyo3::exceptions::PyValueError;
 use std::collections::{HashMap, HashSet};
