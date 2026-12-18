@@ -123,11 +123,7 @@ pub(crate) fn empty<T: hanzo_ml::cuda::CudaDType + hanzo_ml::WithDType + DeviceR
     )))
 }
 
-/// Streaming multiprocessors on this device (the persistent GEMMs launch one CTA each).
+/// Streaming multiprocessors on this device (cached per ordinal in [`crate::dispatch`]).
 pub(crate) fn sm_count(dev: &CudaDevice) -> Result<i32> {
-    use hanzo_ml::cuda::cudarc::driver::sys::CUdevice_attribute as Attr;
-    dev.cuda_stream()
-        .context()
-        .attribute(Attr::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
-        .map_err(hanzo_ml::Error::wrap)
+    crate::dispatch::sm_count(dev)
 }

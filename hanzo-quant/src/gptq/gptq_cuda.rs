@@ -22,6 +22,7 @@ use hanzo_ml::{
 };
 
 use crate::{
+    dispatch::{gpu_caps_for_device, select_plan, DispatchOverrides, GemmShape, KernelPlan, QuantOp},
     gptq::marlin_backend::{marlin_matmul, marlin_weight_repack},
     has_missing_required_tensors, make_dummy_or_error,
     utils::get_cuda_device,
@@ -29,11 +30,8 @@ use crate::{
     ShardedVarBuilder,
 };
 
-use super::{
-    ffi::{
-        gemm_half_q_half_alt, gemm_half_q_half_cuda_part, reconstruct_gptq, reconstruct_shuffled,
-    },
-    marlin_ffi::HAVE_MARLIN_KERNELS,
+use super::ffi::{
+    gemm_half_q_half_alt, gemm_half_q_half_cuda_part, reconstruct_gptq, reconstruct_shuffled,
 };
 
 const MAX_Q_GEMM_ROWS_8BIT: i32 = 24;
@@ -459,11 +457,19 @@ pub fn gptq_linear(
         return make_dummy_or_error("gptq_awq_linear", &vb, &required);
     }
 
-    let marlin_compatible = *bits == 4 || *bits == 8;
+    let marlin_plan_ok = gpu_caps_for_device(vb.device()).is_some_and(|caps| {
+        select_plan(
+            caps,
+            QuantOp::Marlin,
+            GemmShape::new(1, out_dim, in_dim),
+            DispatchOverrides::from_env(),
+        ) == KernelPlan::Marlin
+    });
+    let marlin_compatible = (*bits == 4 || *bits == 8) && marlin_plan_ok;
     let marlin_format = checkpoint_format
         .as_ref()
         .is_some_and(|fmt| fmt == "marlin")
-        && HAVE_MARLIN_KERNELS;
+        && marlin_plan_ok;
 
     let qw_shape = if !is_awq {
         //quantized gptq (k/pack_factor, n) format

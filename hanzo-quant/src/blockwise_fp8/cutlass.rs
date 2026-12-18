@@ -7,7 +7,6 @@
 //! scales `[M, K/128]`, row-major. Output is bf16 `[M, N]`.
 
 use std::ffi::{c_void, CStr};
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use float8::F8E4M3;
@@ -15,61 +14,27 @@ use half::bf16;
 use hanzo_ml::cuda::cudarc::driver::DeviceRepr;
 use hanzo_ml::{CudaDevice, CudaStorage, DType, Device, Result, Shape, Storage, Tensor};
 
+pub use crate::dispatch::BlockFp8CutlassTile as Tile;
+use crate::dispatch::CompiledKernelSet;
 use crate::utils::slice_ptr;
 
 /// Scale block edge: weights carry one scale per 128x128, activations per 1x128.
 pub const BLOCK: usize = 128;
 const OPERAND_ALIGN: u64 = 16;
 const SCALE_ALIGN: u64 = 4;
-/// The Blackwell consumer/workstation/Spark part that carries the sm120 blockwise MMA
-/// (`sm_120a` for RTX 5090 / RTX PRO 6000 Blackwell; `sm_121a` for DGX Spark GB10).
-const SM_MAJOR: i32 = 12;
-#[cfg(blockwise_fp8_cutlass_sm = "120")]
-const SM_MINOR: i32 = 0;
-#[cfg(not(blockwise_fp8_cutlass_sm = "120"))]
-const SM_MINOR: i32 = 1;
 
 /// The family-specific SM architecture this CUTLASS library was compiled for (`sm_120a` or `sm_121a`).
 pub fn compiled_arch_name() -> &'static str {
-    if SM_MINOR == 0 {
-        "sm_120a"
-    } else {
-        "sm_121a"
-    }
+    CompiledKernelSet::current()
+        .compiled_blockwise_fp8_cutlass_label()
+        .unwrap_or("none")
 }
 
-/// The three sm_12x tiles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tile {
-    /// 128x32x128 cooperative with A and B swapped: weights fill the MMA's M.
-    SwapAb,
-    /// 64x128x128 pingpong.
-    Pingpong,
-    /// 128x128x128 cooperative.
-    Cooperative,
-}
-
-impl Tile {
-    pub const ALL: [Tile; 3] = [Tile::SwapAb, Tile::Pingpong, Tile::Cooperative];
-
-    /// M alone decides: <= 64 swap-AB, <= 256 pingpong, else cooperative, with
-    /// no alignment clause and no split-K.
-    pub fn for_rows(m: usize) -> Tile {
-        if m <= 64 {
-            Tile::SwapAb
-        } else if m <= 256 {
-            Tile::Pingpong
-        } else {
-            Tile::Cooperative
-        }
-    }
-
-    fn code(self) -> i32 {
-        match self {
-            Tile::SwapAb => 0,
-            Tile::Pingpong => 1,
-            Tile::Cooperative => 2,
-        }
+fn tile_code(tile: Tile) -> i32 {
+    match tile {
+        Tile::SwapAb => 0,
+        Tile::Pingpong => 1,
+        Tile::Cooperative => 2,
     }
 }
 
@@ -138,40 +103,12 @@ fn check(status: i32, what: &str) -> Result<()> {
     )
 }
 
-pub(crate) fn compute_cap(dev: &CudaDevice) -> Result<(i32, i32)> {
-    use hanzo_ml::cuda::cudarc::driver::sys::CUdevice_attribute as Attr;
-    let stream = dev.cuda_stream();
-    let ctx = stream.context();
-    let major = ctx
-        .attribute(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
-        .map_err(hanzo_ml::Error::wrap)?;
-    let minor = ctx
-        .attribute(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
-        .map_err(hanzo_ml::Error::wrap)?;
-    Ok((major, minor))
-}
-
-const MAX_CACHED_DEVICES: usize = 64;
-// 0 = unknown, 1 = unsupported, 2 = supported.
-static DEVICE_SUPPORTED_CACHE: [AtomicU8; MAX_CACHED_DEVICES] =
-    [const { AtomicU8::new(0) }; MAX_CACHED_DEVICES];
-
 /// Whether this device runs the compiled CUTLASS block-FP8 library (`sm_120a` or `sm_121a`).
-/// Cached per device ordinal after the first query (zero CUDA driver calls on the hot path).
+/// Cached per device ordinal in [`crate::dispatch`] (zero CUDA driver calls on the hot path).
 pub fn device_supported(dev: &CudaDevice) -> bool {
-    let ordinal = dev.cuda_stream().context().ordinal();
-    if ordinal < MAX_CACHED_DEVICES {
-        match DEVICE_SUPPORTED_CACHE[ordinal].load(Ordering::Acquire) {
-            1 => return false,
-            2 => return true,
-            _ => {}
-        }
-        let supported = matches!(compute_cap(dev), Ok((SM_MAJOR, SM_MINOR)));
-        DEVICE_SUPPORTED_CACHE[ordinal].store(if supported { 2 } else { 1 }, Ordering::Release);
-        supported
-    } else {
-        matches!(compute_cap(dev), Ok((SM_MAJOR, SM_MINOR)))
-    }
+    crate::dispatch::gpu_caps(dev)
+        .matching_blockwise_fp8_cutlass()
+        .is_some()
 }
 
 /// Whether CUTLASS can run an `[N, K]` weight: full scale blocks in N and K.
@@ -224,7 +161,7 @@ pub(crate) fn prepare(dev: &CudaDevice, tile: Tile) -> Result<Resources> {
         }
         let mut resources = Resources::default();
         check(
-            unsafe { hanzo_blockwise_fp8_prepare(device, t.code(), &mut resources) },
+            unsafe { hanzo_blockwise_fp8_prepare(device, tile_code(t), &mut resources) },
             "prepare",
         )?;
         guard.push((device, t, resources));

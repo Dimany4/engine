@@ -4,16 +4,13 @@ use float8::F8E4M3;
 use half::{bf16, f16};
 use hanzo_ml::cuda::cudarc::cublaslt::result::set_matrix_layout_attribute;
 use hanzo_ml::cuda::cudarc::cublaslt::{result, result::CublasError, sys};
-use hanzo_ml::cuda::cudarc::driver::sys::{CUdevice_attribute, CUdeviceptr, CUstream};
+use hanzo_ml::cuda::cudarc::driver::sys::{CUdeviceptr, CUstream};
 use hanzo_ml::cuda::cudarc::driver::{
     CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr, DriverError,
 };
 use hanzo_ml::cuda::CudaDType;
 use hanzo_ml::DType;
 use std::sync::Arc;
-
-const CUBLASLT_SMALL_WORKSPACE_BYTES: usize = 4_194_304;
-const CUBLASLT_LARGE_WORKSPACE_BYTES: usize = 33_554_432;
 
 /// Wrapper around [sys::cublasLtHandle_t]
 ///
@@ -73,14 +70,8 @@ impl Workspace {
     pub fn new(stream: Arc<CudaStream>) -> Result<Self, DriverError> {
         stream.context().bind_to_thread()?;
 
-        let major = stream
-            .context()
-            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
-        let workspace_size = if major >= 9 {
-            CUBLASLT_LARGE_WORKSPACE_BYTES
-        } else {
-            CUBLASLT_SMALL_WORKSPACE_BYTES
-        };
+        let workspace_size =
+            crate::dispatch::gpu_caps_for_context(stream.context()).cublaslt_workspace_bytes();
 
         let buffer = unsafe { stream.alloc::<u8>(workspace_size)? };
         Ok(Self {

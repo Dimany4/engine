@@ -1,8 +1,9 @@
+use crate::dispatch::CompiledKernelSet;
 use crate::utils::slice_ptr;
 
 use super::marlin_ffi::{
     awq_marlin_repack, gptq_marlin_repack, marlin_awq_4bit_bf16, marlin_awq_4bit_f16,
-    marlin_gptq_4bit_bf16, marlin_gptq_4bit_f16, HAVE_MARLIN_KERNELS,
+    marlin_gptq_4bit_bf16, marlin_gptq_4bit_f16,
 };
 use half::{bf16, f16};
 use hanzo_ml::backend::BackendStorage;
@@ -89,7 +90,7 @@ impl MarlinMatMul {
         } else {
             (size_k / scale_shape[0]) as i32
         };
-        if !HAVE_MARLIN_KERNELS {
+        if !CompiledKernelSet::current().marlin {
             hanzo_ml::bail!(
                 "Marlin INT4xF16 matmul kernels were not compiled, please raise an issue."
             )
@@ -270,7 +271,7 @@ impl MarlinRepack {
             std::ptr::null()
         };
 
-        if HAVE_MARLIN_KERNELS {
+        if CompiledKernelSet::current().marlin {
             unsafe {
                 if self.is_awq {
                     awq_marlin_repack(

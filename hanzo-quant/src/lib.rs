@@ -24,6 +24,7 @@ pub mod projection;
 pub mod cublaslt;
 #[cfg(all(feature = "cuda", feature = "cutile"))]
 pub mod cutile;
+pub mod dispatch;
 pub mod distributed;
 mod dummy;
 #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
@@ -75,6 +76,10 @@ pub use bitsandbytes::{BnbLinear, BnbQuantParams, BnbQuantType};
 pub use blockwise_fp8::{
     blockwise_fp8_act, blockwise_fp8_moe, fp8_blockwise_dequantize, fp8_blockwise_quantize,
     BlockwiseFP8Linear,
+};
+pub use dispatch::{
+    BlockFp8CutlassTile, CompiledKernelSet, CutlassSm12x, DispatchOverrides, GemmShape, GpuCaps,
+    KernelPlan, Nvfp4CutlassTile, QuantOp, SmArch,
 };
 pub use distributed::{
     layers::{

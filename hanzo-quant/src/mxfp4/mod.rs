@@ -89,7 +89,9 @@ impl QuantMethod for MXFP4Layer {
     #[allow(unused_variables)]
     fn forward_raw(&self, x: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
-        if matches!(x.device(), Device::Cuda(_)) && ffi::HAVE_MXFP4_GEMM_KERNELS {
+        if matches!(x.device(), Device::Cuda(_))
+            && crate::dispatch::CompiledKernelSet::current().mxfp4_lut
+        {
             let orig_dims = x.dims().to_vec();
             let x_2d = if orig_dims.len() > 2 {
                 let features = orig_dims[orig_dims.len() - 1];
@@ -148,7 +150,9 @@ impl QuantMethod for MXFP4Layer {
     #[allow(unused_variables)]
     fn gather_forward_raw(&self, x: &Tensor, indices: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
-        if matches!(x.device(), Device::Cuda(_)) && ffi::HAVE_MXFP4_GEMM_KERNELS {
+        if matches!(x.device(), Device::Cuda(_))
+            && crate::dispatch::CompiledKernelSet::current().mxfp4_lut
+        {
             return ops::mxfp4_indexed_moe_gemm(
                 x,
                 &self.blocks,
@@ -203,7 +207,7 @@ impl MXFP4Layer {
     fn device_supported(_device: &Device) -> bool {
         #[cfg(feature = "cuda")]
         if matches!(_device, Device::Cuda(_)) {
-            return ffi::HAVE_MXFP4_GEMM_KERNELS;
+            return crate::dispatch::CompiledKernelSet::current().mxfp4_lut;
         }
         #[cfg(feature = "metal")]
         if _device.is_metal() {
