@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <type_traits>
 
 // ============================================================================
 // Kernel 1: gated_delta_rule_recurrence (optimized)
@@ -1289,5 +1290,286 @@ extern "C" void fused_gdn_gating(const void *b, const void *a,
     fused_gdn_gating_kernel<float><<<grid, block, 0, custream>>>(
         (const float *)b, (const float *)a, neg_exp_a, dt_bias,
         (float *)beta_out, (float *)g_out, total_elements, num_heads);
+  }
+}
+
+// ============================================================================
+// Kernel 4: causal_conv1d_update_indexed (in-place pool-indexed decode update)
+//
+// Reads slot = slot_indices[b] and shifts/updates conv_state_pool[slot, ch, :]
+// directly in place, eliminating B-row gather/scatter copies and making B > 1
+// decode 100% CUDA-graph-capturable across arbitrary slot permutations.
+// ============================================================================
+
+template <typename T>
+__global__ void causal_conv1d_update_indexed_kernel(
+    const T *__restrict__ x,               // [B, conv_dim]
+    const T *__restrict__ weight,          // [conv_dim, kernel_size]
+    T *__restrict__ conv_state_pool,       // [pool_cap, conv_dim, kernel_size]
+    const uint32_t *__restrict__ slot_ids, // [B]
+    T *__restrict__ output,                // [B, conv_dim]
+    int batch_size, int pool_cap, int conv_dim, int kernel_size) {
+  const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+  const int b = blockIdx.y;
+  if (ch >= conv_dim || b >= batch_size)
+    return;
+
+  const uint32_t slot = slot_ids[b];
+  if (slot >= (uint32_t)pool_cap)
+    return;
+
+  T *cs = conv_state_pool +
+          ((size_t)slot * (size_t)conv_dim + (size_t)ch) * (size_t)kernel_size;
+  const T *w = weight + (size_t)ch * (size_t)kernel_size;
+
+  for (int i = 0; i < kernel_size - 1; i++) {
+    cs[i] = cs[i + 1];
+  }
+  cs[kernel_size - 1] = x[(size_t)b * (size_t)conv_dim + (size_t)ch];
+
+  float acc = 0.0f;
+  for (int i = 0; i < kernel_size; i++) {
+    acc += (float)cs[i] * (float)w[i];
+  }
+  float sig = 1.0f / (1.0f + expf(-acc));
+  output[(size_t)b * (size_t)conv_dim + (size_t)ch] = (T)(acc * sig);
+}
+
+extern "C" void causal_conv1d_update_indexed(
+    const void *x, const void *weight, void *conv_state_pool,
+    const uint32_t *slot_ids, void *output, int batch_size, int pool_cap,
+    int conv_dim, int kernel_size, int dtype, int64_t stream) {
+  const cudaStream_t custream = (cudaStream_t)stream;
+  dim3 block(256);
+  dim3 grid((conv_dim + 255) / 256, batch_size);
+
+  if (dtype == 0) {
+    causal_conv1d_update_indexed_kernel<__half><<<grid, block, 0, custream>>>(
+        (const __half *)x, (const __half *)weight, (__half *)conv_state_pool,
+        slot_ids, (__half *)output, batch_size, pool_cap, conv_dim,
+        kernel_size);
+  } else if (dtype == 1) {
+    causal_conv1d_update_indexed_kernel<__nv_bfloat16>
+        <<<grid, block, 0, custream>>>(
+            (const __nv_bfloat16 *)x, (const __nv_bfloat16 *)weight,
+            (__nv_bfloat16 *)conv_state_pool, slot_ids,
+            (__nv_bfloat16 *)output, batch_size, pool_cap, conv_dim,
+            kernel_size);
+  } else {
+    causal_conv1d_update_indexed_kernel<float><<<grid, block, 0, custream>>>(
+        (const float *)x, (const float *)weight, (float *)conv_state_pool,
+        slot_ids, (float *)output, batch_size, pool_cap, conv_dim,
+        kernel_size);
+  }
+}
+
+// ============================================================================
+// Kernel 5: gdn_decode_mixer_128_indexed (in-place pool-indexed GDN mixer)
+//
+// Fused single-token GDN decode mixer for K = V = 128 matching
+// `hanzo_ml::zen6::try_gdn_decode_mixer_128`:
+//   - L2 norm q (scaled by 1/sqrt(128)) and k (eps = 1e-6), kh = vh % num_k_heads
+//   - beta = sigmoid(b), g = neg_exp_a[vh] * softplus(a + dt_bias[vh]), decay = exp(g)
+//   - Single-read / single-write in-place update of state_pool[slot_ids[b], vh, :, :]
+//   - RMSNormGated with silu or sigmoid gate on z -> output in F16 / BF16 / F32
+// ============================================================================
+
+__device__ __forceinline__ float gdn_warp_reduce_sum(float v) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    v += __shfl_xor_sync(0xffffffffu, v, offset);
+  }
+  return v;
+}
+
+template <typename OutT>
+__global__ void gdn_decode_mixer_128_indexed_kernel(
+    const float *__restrict__ mixed_qkv,   // [B, 2*num_k_heads*128 + num_v_heads*128]
+    const float *__restrict__ a_in,        // [B * num_v_heads]
+    const float *__restrict__ b_in,        // [B * num_v_heads]
+    const float *__restrict__ z_in,        // [B * num_v_heads * 128]
+    const float *__restrict__ neg_exp_a,   // [num_v_heads]
+    const float *__restrict__ dt_bias,     // [num_v_heads]
+    const float *__restrict__ norm_w,      // [128]
+    float *__restrict__ state_pool,        // [pool_cap, num_v_heads, 128, 128]
+    const uint32_t *__restrict__ slot_ids, // [B]
+    OutT *__restrict__ out,                // [B * num_v_heads * 128]
+    int pool_cap, int num_k_heads, int num_v_heads, float eps,
+    int use_sigmoid) {
+  const int gvh = blockIdx.x;
+  const int b_idx = gvh / num_v_heads;
+  const int vh = gvh % num_v_heads;
+  const int tid = threadIdx.x; // 0..127
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const uint32_t slot = slot_ids[b_idx];
+  if (slot >= (uint32_t)pool_cap)
+    return;
+
+  const int kh = vh % num_k_heads;
+  const int key_dim = num_k_heads * 128;
+  const int val_dim = num_v_heads * 128;
+  const size_t qkv_base = (size_t)b_idx * (size_t)(2 * key_dim + val_dim);
+
+  const float q_raw = mixed_qkv[qkv_base + (size_t)kh * 128 + tid];
+  const float k_raw = mixed_qkv[qkv_base + (size_t)key_dim + (size_t)kh * 128 + tid];
+  const float v_val = mixed_qkv[qkv_base + (size_t)(2 * key_dim) + (size_t)vh * 128 + tid];
+  const float zv = z_in[(size_t)gvh * 128 + tid];
+
+  __shared__ float q_buf[128];
+  __shared__ float k_buf[128];
+  __shared__ float sg_q[4];
+  __shared__ float sg_k[4];
+
+  const float q_w = gdn_warp_reduce_sum(q_raw * q_raw);
+  const float k_w = gdn_warp_reduce_sum(k_raw * k_raw);
+  if (lane == 0) {
+    sg_q[warp] = q_w;
+    sg_k[warp] = k_w;
+  }
+  __syncthreads();
+
+  const float q_tot = sg_q[0] + sg_q[1] + sg_q[2] + sg_q[3];
+  const float k_tot = sg_k[0] + sg_k[1] + sg_k[2] + sg_k[3];
+  // q_scale = 1 / sqrt(128) = 0.08838834764831845f
+  q_buf[tid] = q_raw * rsqrtf(q_tot + 1e-6f) * 0.08838835f;
+  k_buf[tid] = k_raw * rsqrtf(k_tot + 1e-6f);
+  __syncthreads();
+
+  const float beta = 1.0f / (1.0f + expf(-b_in[gvh]));
+  const float xa = a_in[gvh] + dt_bias[vh];
+  float sp;
+  if (xa > 20.0f) {
+    sp = xa;
+  } else if (xa > 0.0f) {
+    sp = xa + log1pf(expf(-xa));
+  } else {
+    sp = log1pf(expf(xa));
+  }
+  const float decay = expf(neg_exp_a[vh] * sp);
+
+  float *st_ptr =
+      state_pool + ((size_t)slot * (size_t)num_v_heads + (size_t)vh) * 16384ULL + tid;
+
+  // Load state column once into registers, fuse decay + kv_mem, then update + y_val,
+  // and write back once (halving global memory reads vs. 2-pass unbuffered scans).
+  float s[128];
+  float kv_mem = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 128; j++) {
+    float sj = st_ptr[(size_t)j * 128] * decay;
+    s[j] = sj;
+    kv_mem = __fmaf_rn(sj, k_buf[j], kv_mem);
+  }
+  const float delta = (v_val - kv_mem) * beta;
+
+  float y_val = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 128; j++) {
+    float sj = __fmaf_rn(k_buf[j], delta, s[j]);
+    st_ptr[(size_t)j * 128] = sj;
+    y_val = __fmaf_rn(sj, q_buf[j], y_val);
+  }
+
+  const float y_w = gdn_warp_reduce_sum(y_val * y_val);
+  if (lane == 0) {
+    sg_q[warp] = y_w;
+  }
+  __syncthreads();
+
+  const float y_tot = sg_q[0] + sg_q[1] + sg_q[2] + sg_q[3];
+  const float inv_rms = rsqrtf(y_tot * (1.0f / 128.0f) + eps);
+  const float z_sig = 1.0f / (1.0f + expf(-zv));
+  const float gate = use_sigmoid ? z_sig : (zv * z_sig);
+  const float out_f32 = y_val * inv_rms * norm_w[tid] * gate;
+
+  if constexpr (std::is_same_v<OutT, __half>) {
+    out[(size_t)gvh * 128 + tid] = __float2half_rn(out_f32);
+  } else if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+    out[(size_t)gvh * 128 + tid] = __float2bfloat16_rn(out_f32);
+  } else {
+    out[(size_t)gvh * 128 + tid] = out_f32;
+  }
+}
+
+extern "C" void gdn_decode_mixer_128_indexed(
+    const float *mixed_qkv, const float *a_in, const float *b_in,
+    const float *z_in, const float *neg_exp_a, const float *dt_bias,
+    const float *norm_w, float *state_pool, const uint32_t *slot_ids, void *out,
+    int batch_size, int pool_cap, int num_k_heads, int num_v_heads, float eps,
+    int use_sigmoid, int out_dtype, int64_t stream) {
+  const cudaStream_t custream = (cudaStream_t)stream;
+  const int total_heads = batch_size * num_v_heads;
+  dim3 grid(total_heads);
+  dim3 block(128);
+
+  if (out_dtype == 0) {
+    gdn_decode_mixer_128_indexed_kernel<__half><<<grid, block, 0, custream>>>(
+        mixed_qkv, a_in, b_in, z_in, neg_exp_a, dt_bias, norm_w, state_pool,
+        slot_ids, (__half *)out, pool_cap, num_k_heads, num_v_heads, eps,
+        use_sigmoid);
+  } else if (out_dtype == 1) {
+    gdn_decode_mixer_128_indexed_kernel<__nv_bfloat16>
+        <<<grid, block, 0, custream>>>(
+            mixed_qkv, a_in, b_in, z_in, neg_exp_a, dt_bias, norm_w, state_pool,
+            slot_ids, (__nv_bfloat16 *)out, pool_cap, num_k_heads, num_v_heads,
+            eps, use_sigmoid);
+  } else {
+    gdn_decode_mixer_128_indexed_kernel<float><<<grid, block, 0, custream>>>(
+        mixed_qkv, a_in, b_in, z_in, neg_exp_a, dt_bias, norm_w, state_pool,
+        slot_ids, (float *)out, pool_cap, num_k_heads, num_v_heads, eps,
+        use_sigmoid);
+  }
+}
+
+// ============================================================================
+// Kernel 6: scatter_rows_indexed (single-launch dim-0 scatter into state pool)
+//
+// Copies src[b, 0..row_elems] -> dst_pool[slot_ids[b], 0..row_elems] in one
+// launch, reading slot_ids from GPU memory so PLE n-gram and fallback pooled
+// scatter stay 100% CUDA-graph-capturable across arbitrary slot permutations.
+// ============================================================================
+
+template <typename T>
+__global__ void scatter_rows_indexed_kernel(
+    const T *__restrict__ src,             // [B, row_elems]
+    T *__restrict__ dst_pool,              // [pool_cap, row_elems]
+    const uint32_t *__restrict__ slot_ids, // [B]
+    int batch_size, int pool_cap, size_t row_elems) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const int b = blockIdx.y;
+  if (idx >= row_elems || b >= batch_size)
+    return;
+  const uint32_t slot = slot_ids[b];
+  if (slot >= (uint32_t)pool_cap)
+    return;
+  dst_pool[(size_t)slot * row_elems + idx] = src[(size_t)b * row_elems + idx];
+}
+
+extern "C" void scatter_rows_indexed(
+    const void *src, void *dst_pool, const uint32_t *slot_ids, int batch_size,
+    int pool_cap, size_t row_elems, int elem_bytes, int64_t stream) {
+  if (batch_size <= 0 || row_elems == 0)
+    return;
+  const cudaStream_t custream = (cudaStream_t)stream;
+  dim3 block(256);
+  dim3 grid((unsigned int)((row_elems + 255) / 256), (unsigned int)batch_size);
+
+  if (elem_bytes == 2) {
+    scatter_rows_indexed_kernel<uint16_t><<<grid, block, 0, custream>>>(
+        (const uint16_t *)src, (uint16_t *)dst_pool, slot_ids, batch_size,
+        pool_cap, row_elems);
+  } else if (elem_bytes == 4) {
+    scatter_rows_indexed_kernel<uint32_t><<<grid, block, 0, custream>>>(
+        (const uint32_t *)src, (uint32_t *)dst_pool, slot_ids, batch_size,
+        pool_cap, row_elems);
+  } else {
+    const size_t total_bytes = row_elems * (size_t)elem_bytes;
+    dim3 byte_grid((unsigned int)((total_bytes + 255) / 256),
+                   (unsigned int)batch_size);
+    scatter_rows_indexed_kernel<uint8_t><<<byte_grid, block, 0, custream>>>(
+        (const uint8_t *)src, (uint8_t *)dst_pool, slot_ids, batch_size,
+        pool_cap, total_bytes);
   }
 }

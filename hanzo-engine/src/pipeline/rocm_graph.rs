@@ -463,9 +463,17 @@ impl RocmDecodeGraphMetadataBuffers {
                 Some(QsaDecodeGraphMetadata {
                     closes_group: qsa.mode.closes_group(),
                     sparse_out_width: qsa.mode.sparse_out_width(qsa.cfg),
+                    batch_size: 1,
+                    block_table_stride: block_table
+                        .values()
+                        .next()
+                        .map_or(0, |t| t.elem_count()),
                     block_table,
                     step_words: tensor_map_from_var_map(&qsa.step_words),
                     ends: qsa.ends.clone(),
+                    batch_prior_tokens: None,
+                    batch_group_start_pos: None,
+                    batch_close_mask: None,
                 })
             }
             None => None,
@@ -516,7 +524,11 @@ impl RocmDecodeGraphMetadataBuffers {
             cu_seqlens_kv: metadata.cu_seqlens_kv.clone(),
             block_tables_row0_cpu: metadata.block_tables_row0_cpu.clone(),
             full_block_tables_row0_cpu: metadata.full_block_tables_row0_cpu.clone(),
+            slot_real_lens_cpu: metadata.slot_real_lens_cpu.clone(),
+            block_tables_cpu: metadata.block_tables_cpu.clone(),
+            full_block_tables_cpu: metadata.full_block_tables_cpu.clone(),
             decode_tokens_cpu: metadata.decode_tokens_cpu.clone(),
+            recurrent_state_indices: None,
             qsa_decode_graph,
         })
     }

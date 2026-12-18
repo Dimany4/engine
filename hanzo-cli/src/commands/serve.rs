@@ -36,6 +36,7 @@ pub async fn run_server(
     sandbox: SandboxOptions,
     global: GlobalOptions,
 ) -> Result<()> {
+    crate::ensure_cuda_device_order();
     enforce_license_or_abort();
     start_server(model_type, server, runtime, agent_options, sandbox, global)
         .await?
@@ -54,6 +55,7 @@ pub(crate) async fn start_server(
     sandbox: SandboxOptions,
     global: GlobalOptions,
 ) -> Result<EmbeddedServerHandle> {
+    crate::ensure_cuda_device_order();
     initialize_logging();
 
     let defaults = server.defaults.clone().validated()?;
@@ -134,11 +136,17 @@ pub(crate) async fn start_server(
         )
         .with_num_device_layers_optional(device_layers)
         .with_in_situ_quant_optional(isq)
-        .with_model_id_override_optional(defaults.served_name.clone().or(api_id_override))
+        .with_model_id_override_optional(
+            defaults
+                .primary_served_name()
+                .map(str::to_string)
+                .or(api_id_override),
+        )
         .with_paged_attn_gpu_mem_optional(paged_attn_gpu_mem)
         .with_paged_attn_gpu_mem_usage_optional(paged_attn_gpu_mem_usage)
         .with_paged_ctxt_len_optional(paged_ctxt_len)
         .with_paged_attn_block_size_optional(paged_attn_block_size)
+        .with_prefill_chunk_size_optional(runtime.prefill_chunk_size)
         .with_mtp_config_optional(runtime.mtp_config())
         .with_draft_model_optional(
             runtime.draft_model_selected(draft_max_seq_len, draft_max_batch_size),
@@ -174,18 +182,23 @@ pub(crate) async fn start_server(
     let _ = sandbox_policy;
 
     let hanzo = builder.build().await?;
-    if let Some(served) = &defaults.served_name {
+    if let Some(served) = defaults.primary_served_name() {
         // Requests that still name the model they were loaded from reach it.
         hanzo
             .register_model_alias(original_model_id, served)
             .map_err(anyhow::Error::msg)?;
+        for extra in defaults.extra_served_names() {
+            hanzo
+                .register_model_alias(extra.clone(), served)
+                .map_err(anyhow::Error::msg)?;
+        }
     }
     let hanzo_for_ui = hanzo.clone();
     let hanzo_for_mdns = hanzo.clone();
 
     let default_zen7_model = defaults
-        .served_name
-        .clone()
+        .primary_served_name()
+        .map(str::to_string)
         .or_else(|| hanzo.get_default_model_id().ok().flatten());
     let kai_cfg = server
         .to_kai_config()
@@ -343,8 +356,7 @@ pub(crate) async fn shutdown_signal() {
 }
 
 /// License gate. With `license-enforce`, verify a valid Hanzo license for this build's app or
-/// hard-exit before doing any work. Without it (dev/CLI/perf), this is a no-op (a one-line note).
-/// Called before `initialize_logging()`, so it uses stderr rather than `tracing`.
+/// hard-exit before doing any work. Without it (OSS/source builds), log at `debug!` only.
 #[cfg(feature = "license-enforce")]
 fn enforce_license_or_abort() {
     match hanzo_engine::load_and_verify_license() {
@@ -370,7 +382,7 @@ fn enforce_license_or_abort() {
 
 #[cfg(not(feature = "license-enforce"))]
 fn enforce_license_or_abort() {
-    eprintln!("license enforcement disabled (dev build)");
+    debug!("license enforcement disabled (dev build)");
 }
 
 pub(crate) fn log_api_surfaces(host: &str, port: u16) {

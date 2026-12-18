@@ -58,9 +58,9 @@ pub async fn models(
 ) -> Json<ModelObjects> {
     let mut model_objects = Vec::new();
 
-    // Add "default" as a special model option. With `--served-model-name` the served id is the
-    // one model listed, so a client that takes the first id gets it.
-    if defaults.served_name.is_none() {
+    // Add "default" as a special model option. With `--served-model-name` the served id(s) are
+    // listed first, so a client that takes the first id gets the primary served name.
+    if !defaults.has_served_names() {
         model_objects.push(ModelObject {
             id: "default".to_string(),
             object: "model",
@@ -106,6 +106,40 @@ pub async fn models(
             description: None,
             backbone: None,
         });
+    }
+
+    // Also expose any extra `--served-model-name` aliases alongside the primary model so clients
+    // discovering models via `/v1/models` see every configured served name.
+    if !defaults.extra_served_names().is_empty() {
+        let primary_template = defaults
+            .primary_served_name()
+            .and_then(|p| model_objects.iter().find(|m| m.id == p))
+            .or_else(|| model_objects.first())
+            .cloned();
+        for alias in defaults.extra_served_names() {
+            if model_objects.iter().any(|existing| existing.id == *alias) {
+                continue;
+            }
+            let obj = match &primary_template {
+                Some(tmpl) => ModelObject {
+                    id: alias.clone(),
+                    ..tmpl.clone()
+                },
+                None => ModelObject {
+                    id: alias.clone(),
+                    object: "model",
+                    created: state.get_creation_time(),
+                    owned_by: "local",
+                    status: Some("loaded".to_string()),
+                    tools_available: None,
+                    mcp_tools_count: None,
+                    mcp_servers_connected: None,
+                    description: None,
+                    backbone: None,
+                },
+            };
+            model_objects.push(obj);
+        }
     }
 
     // Include in-process Kai decision models (`kai`, `kai-1`, `kai-2`, `zkai-2`, ...) when loaded.
@@ -191,8 +225,8 @@ pub async fn health(
     Extension(defaults): Extension<Defaults>,
 ) -> (StatusCode, Json<Value>) {
     let model = defaults
-        .served_name
-        .clone()
+        .primary_served_name()
+        .map(str::to_string)
         .or_else(|| state.get_default_model_id().ok().flatten())
         .unwrap_or_else(|| "default".to_string());
     match snapshot(&state, model.clone()) {

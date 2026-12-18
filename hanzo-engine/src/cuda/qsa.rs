@@ -1,7 +1,9 @@
 #![allow(clippy::cast_possible_truncation)]
 #![allow(clippy::too_many_arguments)]
 
-use hanzo_ml::{DType, Result, Tensor};
+#[cfg(feature = "cuda")]
+use hanzo_ml::DType;
+use hanzo_ml::{Result, Tensor};
 
 /// Paged KV cache layout discriminator passed to `qsa_sparse_prefill_*`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -536,5 +538,301 @@ fn launch_qsa_cuda(
             )))
         }
         _ => Ok(None),
+    }
+}
+
+/// Single-launch batched gather of prior raw index keys `[B, num_prior, dim]` from a 1-head
+/// paged index V cache (`is_hnd = false`: Standard Value `[blocks, 1, dim, block_size]`,
+/// `is_hnd = true`: FlashInfer HND `[blocks, 1, block_size, dim]`), zeroing rows where
+/// `close_mask[b] == 0.0`.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_gather_batched_index_values_cuda(
+    v_cache: &Tensor,
+    v_scale: Option<&Tensor>,
+    block_tables: &Tensor,
+    prior_tokens: &Tensor,
+    close_mask: &Tensor,
+    dim: usize,
+    block_size: usize,
+    table_stride: usize,
+    is_hnd: bool,
+    out_dtype: DType,
+) -> Result<Tensor> {
+    use core::ffi::c_void;
+    use hanzo_ml::cuda_backend::cudarc::driver::DevicePtr;
+
+    let (batch_size, num_prior) = prior_tokens.dims2()?;
+    let cache_dtype = match v_cache.dtype() {
+        DType::F16 => 0i32,
+        DType::BF16 => 1i32,
+        DType::F32 => 2i32,
+        DType::F8E4M3 => 3i32,
+        other => hanzo_ml::bail!("qsa_gather_batched_index_values: unsupported cache dtype {other:?}"),
+    };
+    let out_dtype_code = match out_dtype {
+        DType::F16 => 0i32,
+        DType::BF16 => 1i32,
+        DType::F32 => 2i32,
+        other => hanzo_ml::bail!("qsa_gather_batched_index_values: unsupported out dtype {other:?}"),
+    };
+    let bt = block_tables.contiguous()?;
+    let pt = prior_tokens.contiguous()?;
+    let cm = if close_mask.dtype() == DType::F32 {
+        close_mask.contiguous()?
+    } else {
+        close_mask.to_dtype(DType::F32)?.contiguous()?
+    };
+    let scale_f32 = match (cache_dtype == 3, v_scale) {
+        (true, Some(sc)) => {
+            let sc = if sc.device().same_device(v_cache.device()) {
+                sc.clone()
+            } else {
+                sc.to_device(v_cache.device())?
+            };
+            Some(sc.to_dtype(DType::F32)?.contiguous()?)
+        }
+        _ => None,
+    };
+
+    let dev = v_cache.device().as_cuda_device()?;
+    let stream = dev.cuda_stream().cu_stream() as i64;
+    let v_ptr = {
+        let (s, l) = v_cache.storage_and_layout();
+        let hanzo_ml::Storage::Cuda(c) = &*s else {
+            hanzo_ml::bail!("qsa_gather_batched_index_values expects CUDA v_cache");
+        };
+        let off = l.start_offset();
+        match v_cache.dtype() {
+            DType::F16 => {
+                let sl = c.as_cuda_slice::<half::f16>()?;
+                sl.slice(off..).device_ptr(sl.stream()).0 as *const c_void
+            }
+            DType::BF16 => {
+                let sl = c.as_cuda_slice::<half::bf16>()?;
+                sl.slice(off..).device_ptr(sl.stream()).0 as *const c_void
+            }
+            DType::F32 => {
+                let sl = c.as_cuda_slice::<f32>()?;
+                sl.slice(off..).device_ptr(sl.stream()).0 as *const c_void
+            }
+            DType::F8E4M3 => {
+                let sl = c.as_cuda_slice::<float8::F8E4M3>()?;
+                sl.slice(off..).device_ptr(sl.stream()).0 as *const c_void
+            }
+            _ => unreachable!(),
+        }
+    };
+    let vs_ptr = if let Some(ref sc) = scale_f32 {
+        let (s, l) = sc.storage_and_layout();
+        let sl = match &*s {
+            hanzo_ml::Storage::Cuda(c) => c.as_cuda_slice::<f32>()?,
+            _ => hanzo_ml::bail!("v_scale must be CUDA f32"),
+        };
+        let ptr = sl.slice(l.start_offset()..).device_ptr(sl.stream()).0 as *const f32;
+        ptr
+    } else {
+        std::ptr::null()
+    };
+    let bt_ptr = {
+        let (s, l) = bt.storage_and_layout();
+        let sl = match &*s {
+            hanzo_ml::Storage::Cuda(c) => c.as_cuda_slice::<u32>()?,
+            _ => hanzo_ml::bail!("block_tables must be CUDA u32"),
+        };
+        let ptr = sl.slice(l.start_offset()..).device_ptr(sl.stream()).0 as *const u32;
+        ptr
+    };
+    let pt_ptr = {
+        let (s, l) = pt.storage_and_layout();
+        let sl = match &*s {
+            hanzo_ml::Storage::Cuda(c) => c.as_cuda_slice::<u32>()?,
+            _ => hanzo_ml::bail!("prior_tokens must be CUDA u32"),
+        };
+        let ptr = sl.slice(l.start_offset()..).device_ptr(sl.stream()).0 as *const u32;
+        ptr
+    };
+    let cm_ptr = {
+        let (s, l) = cm.storage_and_layout();
+        let sl = match &*s {
+            hanzo_ml::Storage::Cuda(c) => c.as_cuda_slice::<f32>()?,
+            _ => hanzo_ml::bail!("close_mask must be CUDA f32"),
+        };
+        let ptr = sl.slice(l.start_offset()..).device_ptr(sl.stream()).0 as *const f32;
+        ptr
+    };
+
+    let out_elems = batch_size * num_prior * dim;
+    let cache_layout = i32::from(is_hnd);
+
+    macro_rules! launch_out {
+        ($ty:ty) => {{
+            let out_buf = unsafe { dev.alloc::<$ty>(out_elems) }?;
+            unsafe {
+                super::ffi::qsa_gather_batched_index_values(
+                    v_ptr,
+                    vs_ptr,
+                    bt_ptr,
+                    pt_ptr,
+                    cm_ptr,
+                    out_buf.device_ptr(out_buf.stream()).0 as *mut c_void,
+                    batch_size as u32,
+                    num_prior as u32,
+                    dim as u32,
+                    block_size as u32,
+                    table_stride as u32,
+                    cache_layout,
+                    cache_dtype,
+                    out_dtype_code,
+                    stream,
+                );
+            }
+            let storage = hanzo_ml::CudaStorage::wrap_cuda_slice(out_buf, dev.clone());
+            Ok(Tensor::from_storage(
+                hanzo_ml::Storage::Cuda(storage),
+                (batch_size, num_prior, dim),
+                hanzo_ml::op::BackpropOp::none(),
+                false,
+            ))
+        }};
+    }
+
+    match out_dtype {
+        DType::F16 => launch_out!(half::f16),
+        DType::BF16 => launch_out!(half::bf16),
+        DType::F32 => launch_out!(f32),
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+#[allow(unused, clippy::too_many_arguments)]
+pub fn qsa_gather_batched_index_values_cuda(
+    _v_cache: &Tensor,
+    _v_scale: Option<&Tensor>,
+    _block_tables: &Tensor,
+    _prior_tokens: &Tensor,
+    _close_mask: &Tensor,
+    _dim: usize,
+    _block_size: usize,
+    _table_stride: usize,
+    _is_hnd: bool,
+    _out_dtype: hanzo_ml::DType,
+) -> Result<Tensor> {
+    hanzo_ml::bail!("qsa_gather_batched_index_values_cuda requires the cuda feature")
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::qsa_gather_batched_index_values_cuda;
+    use hanzo_ml::{DType, Device, Tensor};
+
+    #[test]
+    fn qsa_gather_batched_index_values_matches_reference() -> hanzo_ml::Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let (num_blocks, dim, block_size, batch, num_prior, table_stride) = (12, 64, 16, 4, 3, 4);
+        let bt: Vec<u32> = vec![
+            1, 4, 0, 0, // seq 0
+            7, 2, 9, 0, // seq 1
+            3, 5, 0, 0, // seq 2
+            11, 6, 8, 10, // seq 3
+        ];
+        let pt: Vec<u32> = vec![
+            0, 0, 0, // seq 0 (inactive)
+            16, 17, 18, // seq 1 (block 2, offs 0,1,2)
+            0, 0, 0, // seq 2 (inactive)
+            44, 45, 46, // seq 3 (block 8, offs 12,13,14)
+        ];
+        let cm: Vec<f32> = vec![0.0, 1.0, 0.0, 1.0];
+        let bt_t = Tensor::from_vec(bt.clone(), (batch * table_stride,), &dev)?;
+        let pt_t = Tensor::from_vec(pt.clone(), (batch, num_prior), &dev)?;
+        let cm_t = Tensor::from_vec(cm.clone(), (batch,), &dev)?;
+
+        // 1. Standard Value layout [num_blocks, 1, dim, block_size] in BF16.
+        let std_vals: Vec<f32> = (0..num_blocks * dim * block_size)
+            .map(|i| ((i % 97) as f32 - 48.0) * 0.05)
+            .collect();
+        let v_std = Tensor::from_vec(std_vals.clone(), (num_blocks, 1, dim, block_size), &dev)?
+            .to_dtype(DType::BF16)?;
+        let got_std = qsa_gather_batched_index_values_cuda(
+            &v_std,
+            None,
+            &bt_t,
+            &pt_t,
+            &cm_t,
+            dim,
+            block_size,
+            table_stride,
+            false,
+            DType::BF16,
+        )?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+        let std_bf16: Vec<f32> = std_vals
+            .iter()
+            .map(|&v| half::bf16::from_f32(v).to_f32())
+            .collect();
+        for b in 0..batch {
+            for p in 0..num_prior {
+                for d in 0..dim {
+                    let want = if cm[b] == 0.0 {
+                        0.0
+                    } else {
+                        let tok = pt[b * num_prior + p] as usize;
+                        let blk = bt[b * table_stride + tok / block_size] as usize;
+                        let off = tok % block_size;
+                        std_bf16[(blk * dim + d) * block_size + off]
+                    };
+                    let got = got_std[(b * num_prior + p) * dim + d];
+                    assert!((got - want).abs() < 1e-4, "std b={b} p={p} d={d}: got={got} want={want}");
+                }
+            }
+        }
+
+        // 2. FlashInfer HND layout [num_blocks, 1, block_size, dim] in BF16.
+        let hnd_vals: Vec<f32> = (0..num_blocks * block_size * dim)
+            .map(|i| ((i % 83) as f32 - 41.0) * 0.05)
+            .collect();
+        let v_hnd = Tensor::from_vec(hnd_vals.clone(), (num_blocks, 1, block_size, dim), &dev)?
+            .to_dtype(DType::BF16)?;
+        let got_hnd = qsa_gather_batched_index_values_cuda(
+            &v_hnd,
+            None,
+            &bt_t,
+            &pt_t,
+            &cm_t,
+            dim,
+            block_size,
+            table_stride,
+            true,
+            DType::BF16,
+        )?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+        let hnd_bf16: Vec<f32> = hnd_vals
+            .iter()
+            .map(|&v| half::bf16::from_f32(v).to_f32())
+            .collect();
+        for b in 0..batch {
+            for p in 0..num_prior {
+                for d in 0..dim {
+                    let want = if cm[b] == 0.0 {
+                        0.0
+                    } else {
+                        let tok = pt[b * num_prior + p] as usize;
+                        let blk = bt[b * table_stride + tok / block_size] as usize;
+                        let off = tok % block_size;
+                        hnd_bf16[(blk * block_size + off) * dim + d]
+                    };
+                    let got = got_hnd[(b * num_prior + p) * dim + d];
+                    assert!((got - want).abs() < 1e-4, "hnd b={b} p={p} d={d}: got={got} want={want}");
+                }
+            }
+        }
+        Ok(())
     }
 }

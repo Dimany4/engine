@@ -764,6 +764,27 @@ impl PagedAttention {
                 unpack_gathered_kv(&k_gathered, &kv_lens, key_value_heads, head_size, device)?;
             let v_batched =
                 unpack_gathered_kv(&v_gathered, &kv_lens, key_value_heads, head_size, device)?;
+            // Non-packed SDPA (Metal/Vulkan/CPU) has no flash_params causal flag; if a model
+            // omitted its explicit mask on a continuing prefill chunk (`!is_first_prompt_chunk`),
+            // synthesize the exact causal mask over `(seq_len, max_kv)` so chunked prefill stays
+            // mathematically identical across all models and backends.
+            let adjusted_mask = if matches!(adjusted_mask, AttentionMask::None)
+                && seq_len > 1
+                && flash_params.map_or(true, |fp| fp.causal)
+            {
+                let past_len = max_kv.saturating_sub(seq_len);
+                crate::layers_masker::CausalMasker.make_causal_mask(
+                    &Tensor::zeros((batch_size, seq_len), DType::U32, device)?,
+                    &[past_len].as_slice(),
+                    query.dtype(),
+                    &crate::layers_masker::CausalMaskConfig {
+                        sliding_window: sdpa_params.sliding_window,
+                        force_custom: true,
+                    },
+                )?
+            } else {
+                adjusted_mask
+            };
 
             return Sdpa.run_attention(
                 query,

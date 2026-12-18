@@ -257,9 +257,16 @@ debug = true
 # lto = true
 # opt-level = 3
 
+# Work around rustc 1.98 LLVM optimization hang when compiling hanzo-vision at opt-level=3.
+[profile.release.package.hanzo-vision]
+opt-level = 1
+
 [profile.dev]
 debug = true
 opt-level = 3
+
+[profile.dev.package.hanzo-vision]
+opt-level = 1
 
 [patch.crates-io]
 hanzo-kernel = { git = "https://github.com/hanzoai/ml.git", rev = "977a42e0891dc07d9a723dec4910ebe24e0f472f" }

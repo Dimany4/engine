@@ -255,9 +255,11 @@ impl AutoHardwareProfile {
         } else {
             "cpu"
         };
-        let sm_cap = std::env::var("CUDA_COMPUTE_CAP")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok());
+        let sm_cap = hanzo_engine::cuda_device_compute_cap(device).or_else(|| {
+            std::env::var("CUDA_COMPUTE_CAP")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+        });
         Self::for_backend(backend, sm_cap, cfg!(target_os = "ios"))
     }
 

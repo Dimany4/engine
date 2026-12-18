@@ -12,6 +12,10 @@ use hf_hub::Cache;
 pub use lora::Ordering;
 pub use pipeline::ModelCategory;
 pub use pipeline::Pipeline;
+pub use pipeline::{
+    resolve_paged_prefill_chunk_size, set_paged_prefill_chunk_size,
+    DEFAULT_PAGED_PREFILL_CHUNK_SIZE,
+};
 #[cfg(feature = "pyo3_macros")]
 use pyo3::exceptions::PyValueError;
 use std::collections::{HashMap, HashSet};
@@ -487,7 +491,10 @@ pub use utils::debug::{
 };
 pub use utils::memory_admission;
 pub use utils::memory_usage::MemoryUsage;
-pub use utils::normal::{ModelDType, TryIntoDType};
+pub use utils::normal::{
+    cuda_device_compute_cap, cuda_device_selection_info, log_selected_cuda_device,
+    CudaDeviceSelectionInfo, ModelDType, TryIntoDType,
+};
 pub use utils::{paged_attn_default, paged_attn_supported, using_flash_attn};
 
 // re-export llguidance for easier LlguidanceGrammar construction

@@ -90,25 +90,37 @@ fn main() -> Result<()> {
 
     ensure_real_nvcc();
 
-    let mut builder = cudaforge::KernelBuilder::new()
-        .source_glob("src/cuda/*.cu")
-        .arg("-std=c++17")
-        .arg("-O3")
-        .arg("-U__CUDA_NO_HALF_OPERATORS__")
-        .arg("-U__CUDA_NO_HALF_CONVERSIONS__")
-        .arg("-U__CUDA_NO_HALF2_OPERATORS__")
-        .arg("-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
-        .arg("--expt-relaxed-constexpr")
-        .arg("--expt-extended-lambda")
-        .arg("--use_fast_math")
-        .arg("--verbose")
-        .arg("--compiler-options")
-        .arg("-fPIC")
-        .arg(&header_hash_arg);
+    let cuda_archs = resolve_cuda_archs();
+    if cuda_archs.len() > 1 {
+        let list: Vec<String> = cuda_archs.iter().map(|a| a.to_nvcc_arch()).collect();
+        println!(
+            "cargo:warning=hanzo-paged-attn: building multi-SM CUDA fat binary for {}",
+            list.join(", ")
+        );
+    }
 
-    let compute_cap = builder.get_compute_cap().unwrap_or(80);
-    // Enable FP8 if compute capability >= 8.0 (Ampere and newer)
-    let using_fp8 = if compute_cap >= 80 {
+    let mut builder = apply_cuda_archs(
+        cudaforge::KernelBuilder::new()
+            .source_glob("src/cuda/*.cu")
+            .arg("-std=c++17")
+            .arg("-O3")
+            .arg("-U__CUDA_NO_HALF_OPERATORS__")
+            .arg("-U__CUDA_NO_HALF_CONVERSIONS__")
+            .arg("-U__CUDA_NO_HALF2_OPERATORS__")
+            .arg("-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
+            .arg("--expt-relaxed-constexpr")
+            .arg("--expt-extended-lambda")
+            .arg("--use_fast_math")
+            .arg("--verbose")
+            .arg("--compiler-options")
+            .arg("-fPIC")
+            .arg(&header_hash_arg),
+        &cuda_archs,
+    );
+
+    let min_compute_cap = cuda_archs.first().map(|a| a.base()).unwrap_or(80);
+    // Enable FP8 if every target SM in the binary is >= 8.0 (Ampere and newer)
+    let using_fp8 = if min_compute_cap >= 80 {
         builder = builder.arg("-DENABLE_FP8");
         true
     } else {
@@ -465,6 +477,81 @@ fn main() -> Result<()> {
     // Declare expected cfg values for check-cfg lint
     println!("cargo::rustc-check-cfg=cfg(has_fp8)");
     Ok(())
+}
+
+#[cfg(all(feature = "cuda", target_family = "unix"))]
+fn parse_cuda_arch_token(raw: &str) -> Option<cudaforge::GpuArch> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.contains('.') {
+        trimmed.replace('.', "")
+    } else {
+        trimmed.to_string()
+    };
+    cudaforge::GpuArch::parse(&normalized).ok()
+}
+
+#[cfg(all(feature = "cuda", target_family = "unix"))]
+fn parse_cuda_arch_list(raw: &str) -> Vec<cudaforge::GpuArch> {
+    let mut archs: Vec<cudaforge::GpuArch> = raw
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter_map(parse_cuda_arch_token)
+        .collect();
+    archs.sort_by_key(|a| a.base());
+    archs.dedup_by_key(|a| a.base());
+    archs
+}
+
+#[cfg(all(feature = "cuda", target_family = "unix"))]
+fn detect_all_nvidia_smi_archs() -> Vec<cudaforge::GpuArch> {
+    let output = match std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    parse_cuda_arch_list(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(all(feature = "cuda", target_family = "unix"))]
+fn resolve_cuda_archs() -> Vec<cudaforge::GpuArch> {
+    println!("cargo:rerun-if-env-changed=HANZO_CUDA_ARCHS");
+    println!("cargo:rerun-if-env-changed=CUDA_COMPUTE_CAP");
+
+    if let Ok(raw) = std::env::var("HANZO_CUDA_ARCHS") {
+        let archs = parse_cuda_arch_list(&raw);
+        if !archs.is_empty() {
+            return archs;
+        }
+    }
+    if let Ok(raw) = std::env::var("CUDA_COMPUTE_CAP") {
+        let archs = parse_cuda_arch_list(&raw);
+        if !archs.is_empty() {
+            return archs;
+        }
+    }
+    let detected = detect_all_nvidia_smi_archs();
+    if !detected.is_empty() {
+        return detected;
+    }
+    vec![cudaforge::GpuArch::auto_suffix(80)]
+}
+
+#[cfg(all(feature = "cuda", target_family = "unix"))]
+fn apply_cuda_archs(
+    mut builder: cudaforge::KernelBuilder,
+    archs: &[cudaforge::GpuArch],
+) -> cudaforge::KernelBuilder {
+    if let Some((primary, extras)) = archs.split_last() {
+        builder = builder.compute_cap_arch(&primary.to_string());
+        for arch in extras {
+            builder = builder.arg(&arch.to_gencode_arg());
+        }
+    }
+    builder
 }
 
 #[cfg(all(feature = "cuda", target_family = "unix"))]

@@ -1,16 +1,17 @@
 //! GPU tests for the CUTLASS block-FP8 lib. They fail, never skip, when no
-//! sm_121 device can be opened: a blocked GPU run is reported as blocked.
+//! matching sm_12x device can be opened: a blocked GPU run is reported as blocked.
 
 use super::*;
 
-fn gb10() -> Result<(Device, CudaDevice)> {
+fn sm12x_dev() -> Result<(Device, CudaDevice)> {
     let device = Device::new_cuda(0)?;
     let Device::Cuda(cuda) = device.clone() else {
         unreachable!()
     };
     if !device_supported(&cuda) {
         hanzo_ml::bail!(
-            "these tests need an sm_121 device, got {:?}",
+            "these tests need a {} device, got {:?}",
+            compiled_arch_name(),
             compute_cap(&cuda)?
         );
     }
@@ -33,7 +34,7 @@ fn tile_for_rows_splits_at_64_and_256() {
 #[test]
 fn kernels_prepare_on_sm121() -> Result<()> {
     const SMEM_OPT_IN: usize = 101_376;
-    let (_, cuda) = gb10()?;
+    let (_, cuda) = sm12x_dev()?;
     for tile in Tile::ALL {
         let r = prepare(&cuda, tile)?;
         println!(
@@ -83,7 +84,7 @@ fn ulps(a: u16, b: u16) -> i32 {
 #[test]
 fn matches_fixture_bitwise() -> Result<()> {
     use crate::blockwise_fp8::fixture;
-    let (dev, _) = gb10()?;
+    let (dev, _) = sm12x_dev()?;
     let fx = fixture::load()?;
     let mut failures = 0usize;
     for case in &fx.cases {
@@ -222,7 +223,7 @@ const T4_SHAPES: [(usize, usize); 4] = [(128, 128), (384, 640), (1280, 2560), (2
 #[test]
 fn tiles_agree_bitwise() -> Result<()> {
     use crate::blockwise_fp8::fixture;
-    let (dev, _) = gb10()?;
+    let (dev, _) = sm12x_dev()?;
     for (i, &(n, k)) in T4_SHAPES.iter().enumerate() {
         let cpu = operands(300, n, k, 0x5EED + i as u64)?;
         let reference = fixture::reference(&cpu.qa, &cpu.sa, &cpu.qw, &cpu.sw, 300)?;
@@ -265,7 +266,7 @@ fn tiles_agree_bitwise() -> Result<()> {
 /// T4: a row's output does not depend on how many rows ride with it.
 #[test]
 fn rows_are_independent() -> Result<()> {
-    let (dev, _) = gb10()?;
+    let (dev, _) = sm12x_dev()?;
     for (i, &(n, k)) in T4_SHAPES.iter().enumerate() {
         let gpu = operands(300, n, k, 0xA11 + i as u64)?.to(&dev)?;
         let full = bits(&matmul(&gpu.qa, &gpu.sa, &gpu.qw, &gpu.sw)?)?;
@@ -285,7 +286,7 @@ fn rows_are_independent() -> Result<()> {
 /// T4: strided and offset views read the same values as packed copies.
 #[test]
 fn views_match_contiguous() -> Result<()> {
-    let (dev, _) = gb10()?;
+    let (dev, _) = sm12x_dev()?;
     let (n, k) = (384, 640);
     for m in [1, 5, 65, 300] {
         // Row views: 3 leading rows before the operand, and 256 weight rows / 2 scale rows.
@@ -312,7 +313,7 @@ fn views_match_contiguous() -> Result<()> {
 /// a CUTLASS status or a bad address; M=0 is an empty result.
 #[test]
 fn rejects_unsupported_inputs() -> Result<()> {
-    let (dev, _) = gb10()?;
+    let (dev, _) = sm12x_dev()?;
     let expect_err = |r: Result<Tensor>, needle: &str, what: &str| {
         let e = r.expect_err(what).to_string();
         assert!(
@@ -428,7 +429,7 @@ fn overwrite(
 #[test]
 fn capturable_in_cuda_graph() -> Result<()> {
     use hanzo_ml::cuda::cudarc::driver::sys;
-    let (dev, cuda) = gb10()?;
+    let (dev, cuda) = sm12x_dev()?;
     // As the engine's capture paths do: no cross-stream event waits inside capture.
     unsafe { cuda.disable_event_tracking() };
     let stream = cuda.cuda_stream();

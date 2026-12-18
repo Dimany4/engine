@@ -7,6 +7,7 @@
 //! scales `[M, K/128]`, row-major. Output is bf16 `[M, N]`.
 
 use std::ffi::{c_void, CStr};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use float8::F8E4M3;
@@ -20,8 +21,22 @@ use crate::utils::slice_ptr;
 pub const BLOCK: usize = 128;
 const OPERAND_ALIGN: u64 = 16;
 const SCALE_ALIGN: u64 = 4;
+/// The Blackwell consumer/workstation/Spark part that carries the sm120 blockwise MMA
+/// (`sm_120a` for RTX 5090 / RTX PRO 6000 Blackwell; `sm_121a` for DGX Spark GB10).
 const SM_MAJOR: i32 = 12;
+#[cfg(blockwise_fp8_cutlass_sm = "120")]
+const SM_MINOR: i32 = 0;
+#[cfg(not(blockwise_fp8_cutlass_sm = "120"))]
 const SM_MINOR: i32 = 1;
+
+/// The family-specific SM architecture this CUTLASS library was compiled for (`sm_120a` or `sm_121a`).
+pub fn compiled_arch_name() -> &'static str {
+    if SM_MINOR == 0 {
+        "sm_120a"
+    } else {
+        "sm_121a"
+    }
+}
 
 /// The three sm_12x tiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,7 +138,7 @@ fn check(status: i32, what: &str) -> Result<()> {
     )
 }
 
-fn compute_cap(dev: &CudaDevice) -> Result<(i32, i32)> {
+pub(crate) fn compute_cap(dev: &CudaDevice) -> Result<(i32, i32)> {
     use hanzo_ml::cuda::cudarc::driver::sys::CUdevice_attribute as Attr;
     let stream = dev.cuda_stream();
     let ctx = stream.context();
@@ -136,9 +151,27 @@ fn compute_cap(dev: &CudaDevice) -> Result<(i32, i32)> {
     Ok((major, minor))
 }
 
-/// Whether this device runs the lib: it carries sm_121a code only.
+const MAX_CACHED_DEVICES: usize = 64;
+// 0 = unknown, 1 = unsupported, 2 = supported.
+static DEVICE_SUPPORTED_CACHE: [AtomicU8; MAX_CACHED_DEVICES] =
+    [const { AtomicU8::new(0) }; MAX_CACHED_DEVICES];
+
+/// Whether this device runs the compiled CUTLASS block-FP8 library (`sm_120a` or `sm_121a`).
+/// Cached per device ordinal after the first query (zero CUDA driver calls on the hot path).
 pub fn device_supported(dev: &CudaDevice) -> bool {
-    matches!(compute_cap(dev), Ok((SM_MAJOR, SM_MINOR)))
+    let ordinal = dev.cuda_stream().context().ordinal();
+    if ordinal < MAX_CACHED_DEVICES {
+        match DEVICE_SUPPORTED_CACHE[ordinal].load(Ordering::Acquire) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+        let supported = matches!(compute_cap(dev), Ok((SM_MAJOR, SM_MINOR)));
+        DEVICE_SUPPORTED_CACHE[ordinal].store(if supported { 2 } else { 1 }, Ordering::Release);
+        supported
+    } else {
+        matches!(compute_cap(dev), Ok((SM_MAJOR, SM_MINOR)))
+    }
 }
 
 /// Whether CUTLASS can run an `[N, K]` weight: full scale blocks in N and K.
@@ -146,8 +179,30 @@ pub fn shape_supported(n: usize, k: usize) -> bool {
     n > 0 && k > 0 && n % BLOCK == 0 && k % BLOCK == 0
 }
 
-/// Prepared once per (device, tile), outside any graph capture: sets the
-/// kernel's shared-memory attribute and reads the SM count.
+/// Whether contiguous CUDA operands meet CUTLASS alignment (16B for FP8, 4B for F32).
+pub(crate) fn operands_aligned(qa: &Tensor, sa: &Tensor, qw: &Tensor, sw: &Tensor) -> Result<bool> {
+    let check_align = |t: &Tensor, is_f32: bool, align: u64| -> Result<bool> {
+        let (storage, layout) = t.storage_and_layout();
+        let Storage::Cuda(s) = &*storage else {
+            return Ok(false);
+        };
+        let (ptr, _guard) = if is_f32 {
+            slice_ptr(s.as_cuda_slice::<f32>()?, layout.start_offset())
+        } else {
+            slice_ptr(s.as_cuda_slice::<F8E4M3>()?, layout.start_offset())
+        };
+        Ok(ptr % align == 0)
+    };
+    Ok(check_align(qa, false, OPERAND_ALIGN)?
+        && check_align(qw, false, OPERAND_ALIGN)?
+        && check_align(sa, true, SCALE_ALIGN)?
+        && check_align(sw, true, SCALE_ALIGN)?)
+}
+
+/// Prepared once per device, outside any graph capture: sets each tile kernel's
+/// shared-memory attribute and reads the SM count. All three tiles are prepared
+/// together on first use so switching M buckets never invokes `cudaFuncSetAttribute`
+/// inside an active CUDA graph capture.
 pub(crate) fn prepare(dev: &CudaDevice, tile: Tile) -> Result<Resources> {
     static PREPARED: OnceLock<Mutex<Vec<(i32, Tile, Resources)>>> = OnceLock::new();
     let cache = PREPARED.get_or_init(|| Mutex::new(Vec::new()));
@@ -160,13 +215,25 @@ pub(crate) fn prepare(dev: &CudaDevice, tile: Tile) -> Result<Resources> {
         .context()
         .bind_to_thread()
         .map_err(hanzo_ml::Error::wrap)?;
-    let mut resources = Resources::default();
-    check(
-        unsafe { hanzo_blockwise_fp8_prepare(device, tile.code(), &mut resources) },
-        "prepare",
-    )?;
-    guard.push((device, tile, resources));
-    Ok(resources)
+    for t in Tile::ALL {
+        if guard
+            .iter()
+            .any(|(d, existing, _)| *d == device && *existing == t)
+        {
+            continue;
+        }
+        let mut resources = Resources::default();
+        check(
+            unsafe { hanzo_blockwise_fp8_prepare(device, t.code(), &mut resources) },
+            "prepare",
+        )?;
+        guard.push((device, t, resources));
+    }
+    Ok(guard
+        .iter()
+        .find(|(d, t, _)| *d == device && *t == tile)
+        .expect("tile just prepared")
+        .2)
 }
 
 /// Bytes of scratch the tile needs at this shape (0 for all three: no split-K).

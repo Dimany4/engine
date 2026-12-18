@@ -940,4 +940,68 @@ extern "C" {
         scale: f32,
         stream: i64,
     );
+
+    pub(crate) fn causal_conv1d_update_indexed(
+        x: *const c_void,
+        weight: *const c_void,
+        conv_state_pool: *mut c_void,
+        slot_ids: *const u32,
+        output: *mut c_void,
+        batch_size: i32,
+        pool_cap: i32,
+        conv_dim: i32,
+        kernel_size: i32,
+        dtype: i32,
+        stream: i64,
+    );
+
+    pub(crate) fn gdn_decode_mixer_128_indexed(
+        mixed_qkv: *const f32,
+        a_in: *const f32,
+        b_in: *const f32,
+        z_in: *const f32,
+        neg_exp_a: *const f32,
+        dt_bias: *const f32,
+        norm_w: *const f32,
+        state_pool: *mut f32,
+        slot_ids: *const u32,
+        out: *mut c_void,
+        batch_size: i32,
+        pool_cap: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        eps: f32,
+        use_sigmoid: i32,
+        out_dtype: i32,
+        stream: i64,
+    );
+
+    pub(crate) fn scatter_rows_indexed(
+        src: *const c_void,
+        dst_pool: *mut c_void,
+        slot_ids: *const u32,
+        batch_size: i32,
+        pool_cap: i32,
+        row_elems: usize,
+        elem_bytes: i32,
+        stream: i64,
+    );
+
+    pub(crate) fn qsa_gather_batched_index_values(
+        v_cache: *const c_void,
+        v_scale: *const f32,
+        block_tables: *const u32,
+        prior_tokens: *const u32,
+        close_mask: *const f32,
+        out: *mut c_void,
+        batch_size: u32,
+        num_prior: u32,
+        dim: u32,
+        block_size: u32,
+        table_stride: u32,
+        cache_layout: i32,
+        cache_dtype: i32,
+        out_dtype: i32,
+        stream: i64,
+    );
 }

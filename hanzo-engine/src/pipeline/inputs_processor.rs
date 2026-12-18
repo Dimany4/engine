@@ -322,17 +322,27 @@ pub mod text_models_inputs_processor {
     }
 
     /// Fixed-address device buffers bound into a captured CUDA/ROCm decode graph for Zen6/Zen7 QSA
-    /// (covering both group-closing tokens and long-context sparse QSA tokens past `cfg.width()`).
+    /// (covering both single-sequence dense/group-closing/sparse steps and batched `B > 1` dense
+    /// steps with arbitrary per-sequence group-closing phases).
     #[derive(Clone, Debug)]
     pub struct QsaDecodeGraphMetadata {
         /// Whether this graph closes a compressed-key group (`(offset + 1) % ratio == 0`).
+        /// Always `true` in batched dense mode (`batch_size > 1`), where per-sequence closing is
+        /// masked on-device via `batch_close_mask`.
         pub closes_group: bool,
         /// Fixed sparse selection width (`Some(blocks * ratio + tail_len)`) when `offset + 1 > width`;
         /// `None` in dense mode (`offset + 1 <= width`).
         pub sparse_out_width: Option<usize>,
-        /// Stable device `U32` block table `[table_blocks]` per device.
+        /// Number of sequences covered by this QSA decode-graph metadata (`1` for single-sequence,
+        /// `B > 1` for batched dense decode graphs).
+        pub batch_size: usize,
+        /// Logical block-table row stride (`max_blocks_per_seq`) in `block_table`.
+        pub block_table_stride: usize,
+        /// Stable device `U32` block table (`[table_blocks]` for `B == 1`, `[B * table_blocks]`
+        /// row-major for `B > 1`) per device.
         pub block_table: HashMap<DeviceLocation, Tensor>,
-        /// Stable packed per-step `U32` control words `[3 + (ratio - 1).max(1)]` per device:
+        /// Stable packed per-step `U32` control words `[3 + (ratio - 1).max(1)]` per device
+        /// (single-sequence mode):
         /// - `[0..3]`: `[visible_g, tail_start, tail_len]` for `try_qsa_topk_expand`
         /// - `[3..3 + (ratio - 1)]`: prior raw-key token IDs (`[3]` is `group_start_pos`, or
         ///   `offset` when `ratio == 1`).
@@ -340,6 +350,15 @@ pub mod text_models_inputs_processor {
         /// Immutable bucket-constant `U32` group-end token indices `[cap_groups]` per device
         /// (`[ratio - 1, 2*ratio - 1, ..., cap_groups * ratio - 1]`), present in sparse mode.
         pub ends: Option<HashMap<DeviceLocation, Tensor>>,
+        /// Batched dense mode (`batch_size > 1`): stable `[B, (ratio - 1).max(1)]` `U32` prior
+        /// raw-key logical token indices per device, refreshed in place before `graph.launch()`.
+        pub batch_prior_tokens: Option<HashMap<DeviceLocation, Tensor>>,
+        /// Batched dense mode (`batch_size > 1`): stable `[B]` `U32` group-start RoPE positions
+        /// per device (`offset - (ratio - 1)` for closing rows, `0` otherwise).
+        pub batch_group_start_pos: Option<HashMap<DeviceLocation, Tensor>>,
+        /// Batched dense mode (`batch_size > 1`): stable `[B]` `F32` closing mask per device
+        /// (`1.0` for sequences where `(offset + 1) % ratio == 0`, `0.0` otherwise).
+        pub batch_close_mask: Option<HashMap<DeviceLocation, Tensor>>,
     }
 
     #[derive(Clone, Debug)]
@@ -403,9 +422,19 @@ pub mod text_models_inputs_processor {
         /// synchronous D2H copies on every full-attention layer in `try_paged_lsa`.
         pub block_tables_row0_cpu: Option<std::sync::Arc<Vec<usize>>>,
         pub full_block_tables_row0_cpu: Option<std::sync::Arc<Vec<usize>>>,
+        /// Per-sequence non-padding slot counts (`[batch]`) computed on CPU before uploading
+        /// `slot_mappings`, avoiding GPU->CPU stalls in `qsa::Batch::new` at `B >= 1`.
+        pub slot_real_lens_cpu: Option<Vec<usize>>,
+        /// Per-sequence block tables (`[batch][num_blocks]`, u32) on CPU, avoiding GPU->CPU
+        /// `block_tables` / FlashInfer CSR readbacks in `qsa::Batch::new` at `B > 1`.
+        pub block_tables_cpu: Option<std::sync::Arc<Vec<Vec<u32>>>>,
+        pub full_block_tables_cpu: Option<std::sync::Arc<Vec<Vec<u32>>>>,
         /// Host copy of single-token decode input IDs (`[batch]`) so Zen6/Zen7 PLE n-gram hashing
         /// avoids a synchronous `input_ids.to_vec2()` GPU->CPU round-trip on every decode step.
         pub decode_tokens_cpu: Option<Vec<u32>>,
+        /// Fixed-address hybrid recurrent state slot indices `[batch]` (`U32`) bound by batched
+        /// CUDA decode graphs so GDN and PLE layers index pool slots dynamically without re-capture.
+        pub recurrent_state_indices: Option<HashMap<DeviceLocation, Tensor>>,
         /// Fixed-address QSA decode-graph control buffers (populated only by CUDA/ROCm decode
         /// graph metadata buffers for QSA-equipped models).
         pub qsa_decode_graph: Option<QsaDecodeGraphMetadata>,
@@ -711,7 +740,11 @@ pub mod text_models_inputs_processor {
                 cu_seqlens_kv: None,
                 block_tables_row0_cpu: None,
                 full_block_tables_row0_cpu: None,
+                slot_real_lens_cpu: None,
+                block_tables_cpu: None,
+                full_block_tables_cpu: None,
                 decode_tokens_cpu: None,
+                recurrent_state_indices: None,
                 qsa_decode_graph: None,
             })
         }
@@ -962,7 +995,11 @@ pub mod text_models_inputs_processor {
                 cu_seqlens_kv: Some(cu_kv_map),
                 block_tables_row0_cpu: self.block_tables_row0_cpu.clone(),
                 full_block_tables_row0_cpu: self.full_block_tables_row0_cpu.clone(),
+                slot_real_lens_cpu: Some(query_lens.to_vec()),
+                block_tables_cpu: self.block_tables_cpu.clone(),
+                full_block_tables_cpu: self.full_block_tables_cpu.clone(),
                 decode_tokens_cpu: None,
+                recurrent_state_indices: None,
                 qsa_decode_graph: None,
             })
         }
@@ -1289,6 +1326,10 @@ pub mod text_models_inputs_processor {
             // Create paged attention tensors on CPU first (see comment above about CUDA contexts)
             let max_slot_mapping_len = slot_mappings.iter().map(|x| x.len()).max().unwrap();
             let prefill_query_lens = slot_mappings.iter().map(Vec::len).collect::<Vec<_>>();
+            let slot_real_lens_cpu: Vec<usize> = slot_mappings
+                .iter()
+                .map(|row| row.iter().filter(|&&s| s >= 0).count())
+                .collect();
             let slot_mappings = _make_tensor_with_pad(
                 slot_mappings,
                 max_slot_mapping_len,
@@ -1332,6 +1373,13 @@ pub mod text_models_inputs_processor {
                 block_valid_mask,
             ) = make_paged_kv_prefill_tensors(&prefill_query_lens, block_size)?;
             let block_tables_row0_cpu = block_tables.first().cloned().map(std::sync::Arc::new);
+            let block_tables_cpu: Option<std::sync::Arc<Vec<Vec<u32>>>> =
+                Some(std::sync::Arc::new(
+                    block_tables
+                        .iter()
+                        .map(|x| x.iter().map(|&v| v as u32).collect::<Vec<_>>())
+                        .collect::<Vec<_>>(),
+                ));
             let block_tables = _make_tensor_with_pad(
                 block_tables
                     .iter()
@@ -1393,6 +1441,17 @@ pub mod text_models_inputs_processor {
             } else {
                 None
             };
+            let full_block_tables_cpu: Option<std::sync::Arc<Vec<Vec<u32>>>> =
+                if sliding_window.is_some() {
+                    Some(std::sync::Arc::new(
+                        full_block_tables
+                            .iter()
+                            .map(|x| x.iter().map(|&v| v as u32).collect::<Vec<_>>())
+                            .collect::<Vec<_>>(),
+                    ))
+                } else {
+                    block_tables_cpu.clone()
+                };
             let (
                 full_block_tables_tensor,
                 full_context_lens_tensor,
@@ -1646,7 +1705,11 @@ pub mod text_models_inputs_processor {
                 },
                 block_tables_row0_cpu,
                 full_block_tables_row0_cpu,
+                slot_real_lens_cpu: Some(slot_real_lens_cpu),
+                block_tables_cpu,
+                full_block_tables_cpu,
                 decode_tokens_cpu: None,
+                recurrent_state_indices: None,
                 qsa_decode_graph: None,
             })
         } else {
@@ -1804,6 +1867,10 @@ pub mod text_models_inputs_processor {
         let paged_attn_meta = if let Some(paged_attn_input) = &paged_attn_metadata {
             // Create paged attention tensors on CPU first (see make_prompt_chunk for explanation)
             let max_slot_mapping_len = slot_mappings.iter().map(Vec::len).max().unwrap_or(1);
+            let slot_real_lens_cpu: Vec<usize> = slot_mappings
+                .iter()
+                .map(|row| row.iter().filter(|&&s| s >= 0).count())
+                .collect();
             let use_standard_metadata = should_emit_standard_metadata(
                 paged_attn_input.attention_backend,
                 crate::attention::LsaConfig::global().is_some(),
@@ -1857,6 +1924,28 @@ pub mod text_models_inputs_processor {
                 (full_block_tables.len() == 1)
                     .then(|| full_block_tables[0].clone())
                     .map(std::sync::Arc::new)
+            };
+            let per_seq_rows = (block_tables.len() / input_seqs.len().max(1)).max(1);
+            let block_tables_cpu: Option<std::sync::Arc<Vec<Vec<u32>>>> =
+                Some(std::sync::Arc::new(
+                    block_tables
+                        .iter()
+                        .step_by(per_seq_rows)
+                        .map(|r| r.iter().map(|&x| x as u32).collect::<Vec<_>>())
+                        .collect::<Vec<_>>(),
+                ));
+            let full_block_tables_cpu: Option<std::sync::Arc<Vec<Vec<u32>>>> = if full_matches_paged
+            {
+                block_tables_cpu.clone()
+            } else {
+                let full_per_seq = (full_block_tables.len() / input_seqs.len().max(1)).max(1);
+                Some(std::sync::Arc::new(
+                    full_block_tables
+                        .iter()
+                        .step_by(full_per_seq)
+                        .map(|r| r.iter().map(|&x| x as u32).collect::<Vec<_>>())
+                        .collect::<Vec<_>>(),
+                ))
             };
 
             let block_tables = _make_tensor_with_pad(
@@ -2093,7 +2182,11 @@ pub mod text_models_inputs_processor {
                 cu_seqlens_kv: None,
                 block_tables_row0_cpu,
                 full_block_tables_row0_cpu,
+                slot_real_lens_cpu: Some(slot_real_lens_cpu),
+                block_tables_cpu,
+                full_block_tables_cpu,
                 decode_tokens_cpu,
+                recurrent_state_indices: None,
                 qsa_decode_graph: None,
             })
         } else {

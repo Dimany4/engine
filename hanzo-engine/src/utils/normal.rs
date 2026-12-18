@@ -188,6 +188,128 @@ impl TryIntoDType for ModelDType {
     }
 }
 
+/// Runtime identity of a selected CUDA device, queried via the CUDA driver API
+/// before any PTX or CUTLASS kernel JIT runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CudaDeviceSelectionInfo {
+    pub ordinal: usize,
+    pub name: String,
+    pub pci_bus_id: String,
+    pub compute_cap_major: i32,
+    pub compute_cap_minor: i32,
+}
+
+impl CudaDeviceSelectionInfo {
+    /// Compute capability as `major * 10 + minor` (e.g. `120` for `sm_120`, `121` for `sm_121`).
+    pub fn sm_number(&self) -> u32 {
+        (self.compute_cap_major.max(0) as u32) * 10 + (self.compute_cap_minor.max(0) as u32)
+    }
+
+    /// Format a clear, single-line startup banner suitable for logging before PTX/CUTLASS JIT.
+    pub fn format_banner(
+        &self,
+        cuda_visible_devices: Option<&str>,
+        cuda_device_order: Option<&str>,
+    ) -> String {
+        let visible = cuda_visible_devices
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("<unset>");
+        let order = cuda_device_order
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("FASTEST_FIRST (default)");
+        format!(
+            "CUDA device selected: cuda:{} \"{}\" (pci={}, compute_cap=sm_{}{}, CUDA_VISIBLE_DEVICES={}, CUDA_DEVICE_ORDER={})",
+            self.ordinal,
+            self.name,
+            self.pci_bus_id,
+            self.compute_cap_major,
+            self.compute_cap_minor,
+            visible,
+            order,
+        )
+    }
+}
+
+/// Query the runtime CUDA device ordinal, name, PCI bus ID, and compute capability via the
+/// CUDA driver API without triggering any PTX/CUTLASS JIT compilation.
+#[cfg(feature = "cuda")]
+pub fn cuda_device_selection_info(device: &Device) -> Option<CudaDeviceSelectionInfo> {
+    let Device::Cuda(dev) = device else {
+        return None;
+    };
+    use hanzo_ml::cuda::cudarc::driver::{result, sys};
+    let stream = dev.cuda_stream();
+    let ctx = stream.context();
+    let ordinal = ctx.ordinal();
+    #[allow(clippy::cast_possible_truncation)]
+    let cu_device = result::device::get(ordinal as i32).ok()?;
+    let name = result::device::get_name(cu_device).unwrap_or_else(|_| "unknown".to_string());
+    let pci_bus_id = {
+        let mut buf = [0u8; 64];
+        #[allow(clippy::cast_possible_truncation)]
+        let status = unsafe {
+            sys::cuDeviceGetPCIBusId(
+                buf.as_mut_ptr() as *mut core::ffi::c_char,
+                buf.len() as core::ffi::c_int,
+                cu_device,
+            )
+        };
+        if status == sys::CUresult::CUDA_SUCCESS {
+            let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            String::from_utf8_lossy(&buf[..nul]).trim().to_string()
+        } else {
+            "unknown".to_string()
+        }
+    };
+    let compute_cap_major = unsafe {
+        result::device::get_attribute(
+            cu_device,
+            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+        )
+    }
+    .ok()?;
+    let compute_cap_minor = unsafe {
+        result::device::get_attribute(
+            cu_device,
+            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+        )
+    }
+    .ok()?;
+    Some(CudaDeviceSelectionInfo {
+        ordinal,
+        name,
+        pci_bus_id,
+        compute_cap_major,
+        compute_cap_minor,
+    })
+}
+
+/// Non-CUDA stub: always returns `None`.
+#[cfg(not(feature = "cuda"))]
+pub fn cuda_device_selection_info(_device: &Device) -> Option<CudaDeviceSelectionInfo> {
+    None
+}
+
+/// Runtime compute capability (`major * 10 + minor`, e.g. `120` for `sm_120`) for a CUDA device.
+pub fn cuda_device_compute_cap(device: &Device) -> Option<u32> {
+    cuda_device_selection_info(device).map(|info| info.sm_number())
+}
+
+/// Log the resolved CUDA device index, name, PCI bus ID, and compute capability (`sm_XX`)
+/// BEFORE any PTX or CUTLASS JIT runs, so heterogeneous dual-GPU setups immediately show which
+/// physical GPU was selected under `CUDA_VISIBLE_DEVICES` / `CUDA_DEVICE_ORDER`.
+pub fn log_selected_cuda_device(device: &Device) {
+    let Some(info) = cuda_device_selection_info(device) else {
+        return;
+    };
+    let visible = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    let order = std::env::var("CUDA_DEVICE_ORDER").ok();
+    let banner = info.format_banner(visible.as_deref(), order.as_deref());
+    once_log_info(banner);
+}
+
 /// Returns `true` if the given device has integrated/unified memory where CPU and GPU
 /// share the same physical memory. This includes:
 /// - Metal (Apple Silicon)
@@ -217,5 +339,31 @@ pub fn is_integrated_gpu(device: &Device) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuda_device_banner_formats_identity_and_env() {
+        let info = CudaDeviceSelectionInfo {
+            ordinal: 0,
+            name: "NVIDIA RTX PRO 6000 Blackwell".to_string(),
+            pci_bus_id: "0000:01:00.0".to_string(),
+            compute_cap_major: 12,
+            compute_cap_minor: 0,
+        };
+        assert_eq!(info.sm_number(), 120);
+        let banner = info.format_banner(Some("GPU-abc123"), Some("PCI_BUS_ID"));
+        assert_eq!(
+            banner,
+            "CUDA device selected: cuda:0 \"NVIDIA RTX PRO 6000 Blackwell\" (pci=0000:01:00.0, compute_cap=sm_120, CUDA_VISIBLE_DEVICES=GPU-abc123, CUDA_DEVICE_ORDER=PCI_BUS_ID)"
+        );
+
+        let unset = info.format_banner(None, None);
+        assert!(unset.contains("CUDA_VISIBLE_DEVICES=<unset>"));
+        assert!(unset.contains("CUDA_DEVICE_ORDER=FASTEST_FIRST (default)"));
     }
 }

@@ -349,12 +349,22 @@ pub fn forward_pooled(
             "Hybrid layer {layer_idx}: a new sequence shares a forward with a continuing one."
         );
     }
-    let (conv_state, recurrent_state) = match &slots {
-        PoolSlots::One { slot, .. } => (
+    let contiguous_range = match &slots {
+        PoolSlots::Many { host, .. } if !pool.conv_state.device().is_cuda() => {
+            contiguous_slot_range(host)
+        }
+        _ => None,
+    };
+    let (conv_state, recurrent_state) = match (&slots, contiguous_range) {
+        (PoolSlots::One { slot, .. }, _) => (
             pool.conv_state.narrow(0, *slot, 1)?,
             pool.recurrent_state.narrow(0, *slot, 1)?,
         ),
-        PoolSlots::Many { device, .. } => (
+        (PoolSlots::Many { .. }, Some((start, len))) => (
+            pool.conv_state.narrow(0, start, len)?,
+            pool.recurrent_state.narrow(0, start, len)?,
+        ),
+        (PoolSlots::Many { device, .. }, None) => (
             pool.gather_conv_state(device)?,
             pool.gather_recurrent_state(device)?,
         ),
@@ -373,8 +383,8 @@ pub fn forward_pooled(
     // a tensor onto its own storage.
     let conv = !shares_storage(&cache.conv_state, &pool.conv_state);
     let recurrent = !shares_storage(&cache.recurrent_state, &pool.recurrent_state);
-    match &slots {
-        PoolSlots::One { slot, .. } => {
+    match (&slots, contiguous_range) {
+        (PoolSlots::One { slot, .. }, _) => {
             if conv {
                 let conv = cache.conv_state.to_dtype(pool.conv_state.dtype())?;
                 pool.conv_state.slice_set(&conv.contiguous()?, 0, *slot)?;
@@ -387,12 +397,25 @@ pub fn forward_pooled(
                     .slice_set(&state.contiguous()?, 0, *slot)?;
             }
         }
-        PoolSlots::Many { host, .. } => {
+        (PoolSlots::Many { .. }, Some((start, _))) => {
             if conv {
-                pool.scatter_conv_state(host, &cache.conv_state)?;
+                let conv = cache.conv_state.to_dtype(pool.conv_state.dtype())?;
+                pool.conv_state.slice_set(&conv.contiguous()?, 0, start)?;
             }
             if recurrent {
-                pool.scatter_recurrent_state(host, &cache.recurrent_state)?;
+                let state = cache
+                    .recurrent_state
+                    .to_dtype(pool.recurrent_state.dtype())?;
+                pool.recurrent_state
+                    .slice_set(&state.contiguous()?, 0, start)?;
+            }
+        }
+        (PoolSlots::Many { device, host }, None) => {
+            if conv {
+                pool.scatter_conv_state_indexed(device, host, &cache.conv_state)?;
+            }
+            if recurrent {
+                pool.scatter_recurrent_state_indexed(device, host, &cache.recurrent_state)?;
             }
         }
     }
@@ -408,6 +431,59 @@ pub fn forward_pooled(
         delta_tape: t.delta_tape,
     }));
     Ok(out)
+}
+
+/// Direct in-place pool-indexed forward for single-token `PoolSlots::Many` decode (`seq == 1`,
+/// `trail == false`, continuing sequences `offset > 0`).
+///
+/// Hands the full `pool.conv_state` / `pool.recurrent_state` tensors plus GPU `slot_indices`
+/// directly to `forward`, eliminating all gather/scatter VRAM traffic (~1–2 GB/tok at `B=8` across
+/// 30 GDN layers) and keeping the step 100% CUDA-graph-capturable across arbitrary slot permutations.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub fn forward_pooled_direct(
+    pool: &mut RecurrentStatePool,
+    device_slots: &Tensor,
+    host_slots: &[u32],
+    layer_idx: usize,
+    forward: impl FnOnce(&Tensor, &mut Tensor, &Tensor) -> Result<Tensor>,
+) -> Result<Tensor> {
+    if host_slots.is_empty() {
+        hanzo_ml::bail!("Hybrid recurrent state indices are empty.");
+    }
+    let start_offsets: Vec<usize> = host_slots
+        .iter()
+        .map(|&id| pool.get_seqlen_offset(id as usize))
+        .collect();
+    let first_offset = start_offsets[0];
+    pool.ensure_materialized()?;
+    if first_offset == 0 || start_offsets.iter().any(|&o| o == 0) {
+        hanzo_ml::bail!(
+            "Hybrid layer {layer_idx}: forward_pooled_direct requires continuing sequences (offset > 0)."
+        );
+    }
+    let out = forward(&pool.conv_state, &mut pool.recurrent_state, device_slots)?;
+    for (&id, &offset) in host_slots.iter().zip(&start_offsets) {
+        pool.set_seqlen_offset(id as usize, offset + 1);
+    }
+    pool.set_trail(None);
+    Ok(out)
+}
+
+/// Returns `Some((start, len))` when `slots` is a non-empty contiguous ascending run
+/// `[start, start + 1, ..., start + len - 1]`, allowing a zero-copy `narrow` view on non-CUDA
+/// backends instead of gather/scatter.
+fn contiguous_slot_range(slots: &[u32]) -> Option<(usize, usize)> {
+    let &first = slots.first()?;
+    let start = first as usize;
+    if slots
+        .iter()
+        .enumerate()
+        .all(|(i, &s)| s as usize == start + i)
+    {
+        Some((start, slots.len()))
+    } else {
+        None
+    }
 }
 
 /// Whether two tensors are views of one storage.
@@ -1587,6 +1663,95 @@ mod tests {
         assert_eq!(conv, vec![1.0; 6]);
         assert_eq!(state, vec![2.0; 2]);
         assert_eq!(pool.get_seqlen_offset(slot), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn contiguous_slot_range_detection_and_pooled_parity() -> Result<()> {
+        assert_eq!(contiguous_slot_range(&[]), None);
+        assert_eq!(contiguous_slot_range(&[2]), Some((2, 1)));
+        assert_eq!(contiguous_slot_range(&[0, 1, 2, 3]), Some((0, 4)));
+        assert_eq!(contiguous_slot_range(&[3, 4, 5]), Some((3, 3)));
+        assert_eq!(contiguous_slot_range(&[0, 2, 1]), None);
+        assert_eq!(contiguous_slot_range(&[1, 1]), None);
+
+        let dev = Device::Cpu;
+        let cfg = RecurrentLayerConfig {
+            conv_dim: 2,
+            conv_width: 3,
+            state_dims: vec![2],
+            conv_dtype: DType::F32,
+            state_dtype: DType::F32,
+        };
+        let mut pool_contig = RecurrentStatePool::new_with_capacity(cfg.clone(), &dev, 6)?;
+        let mut pool_perm = RecurrentStatePool::new_with_capacity(cfg, &dev, 6)?;
+        let c_slots = [1u32, 2, 3];
+        let p_slots = [4u32, 0, 2];
+        let c_dev = Tensor::from_slice(&c_slots, c_slots.len(), &dev)?;
+        let p_dev = Tensor::from_slice(&p_slots, p_slots.len(), &dev)?;
+
+        let step = |cache: &mut GdnLayerCache| -> Result<Tensor> {
+            cache.conv_state = (&cache.conv_state + 1.5f64)?;
+            cache.recurrent_state = (&cache.recurrent_state + 2.25f64)?;
+            cache.seqlen_offset += 1;
+            Ok(cache.recurrent_state.clone())
+        };
+        let y_c = forward_pooled(
+            &mut pool_contig,
+            PoolSlots::Many {
+                device: &c_dev,
+                host: &c_slots,
+            },
+            0,
+            false,
+            step,
+        )?;
+        let y_p = forward_pooled(
+            &mut pool_perm,
+            PoolSlots::Many {
+                device: &p_dev,
+                host: &p_slots,
+            },
+            0,
+            false,
+            step,
+        )?;
+        assert_eq!(
+            y_c.flatten_all()?.to_vec1::<f32>()?,
+            y_p.flatten_all()?.to_vec1::<f32>()?
+        );
+        for (&cs, &ps) in c_slots.iter().zip(&p_slots) {
+            assert_eq!(
+                pool_contig
+                    .conv_state
+                    .i(cs as usize)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+                pool_perm
+                    .conv_state
+                    .i(ps as usize)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+            );
+            assert_eq!(
+                pool_contig
+                    .recurrent_state
+                    .i(cs as usize)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+                pool_perm
+                    .recurrent_state
+                    .i(ps as usize)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+            );
+            assert_eq!(pool_contig.get_seqlen_offset(cs as usize), 1);
+            assert_eq!(pool_perm.get_seqlen_offset(ps as usize), 1);
+        }
+        assert_eq!(
+            pool_contig.conv_state.i(0)?.flatten_all()?.to_vec1::<f32>()?,
+            vec![0.0; 6]
+        );
         Ok(())
     }
 

@@ -1635,6 +1635,40 @@ fn compute_in_memory_bundle_digest(bundle: &hanzo_quant::CompressedDeltaBundle) 
 /// (project_delta, 1.0)]`). An empty stack incurs zero overhead on the frozen base backbone.
 pub type RowDeltaStack = Vec<(Arc<hanzo_quant::CompressedDeltaBundle>, f32)>;
 
+/// A captured batch has a single weight binding and recurrence path. Only
+/// unpersonalized batches can share one graph. Check every row before converting
+/// such a batch to the empty selection understood by the pin and forward APIs.
+#[cfg(any(feature = "cuda", feature = "rocm", test))]
+pub(crate) fn decode_graph_rows<'a>(
+    batch: usize,
+    passes: &[usize],
+    adapter_skus: &'a [Option<String>],
+    delta_skus: &'a [Vec<String>],
+) -> std::result::Result<
+    DecodeGraphRows<'a>,
+    crate::models::zen7_telemetry::DecodeGraphFallbackReason,
+> {
+    use crate::models::zen7_telemetry::DecodeGraphFallbackReason;
+    if batch == 0
+        || [passes.len(), adapter_skus.len(), delta_skus.len()]
+            .iter()
+            .any(|&len| len != 0 && len != batch)
+        || passes.windows(2).any(|w| w[0] != w[1])
+    {
+        return Err(DecodeGraphFallbackReason::Other);
+    }
+    if batch == 1 {
+        return Ok((adapter_skus, delta_skus));
+    }
+    if adapter_skus.iter().any(Option::is_some) || delta_skus.iter().any(|row| !row.is_empty()) {
+        return Err(DecodeGraphFallbackReason::AdapterOrDelta);
+    }
+    Ok((&[], &[]))
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm", test))]
+type DecodeGraphRows<'a> = (&'a [Option<String>], &'a [Vec<String>]);
+
 /// Opt-in until GPU parity and latency qualify each backend. Read once per process.
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(crate) fn personalized_graphs_enabled() -> bool {
@@ -1847,6 +1881,30 @@ mod tests {
         let mut map = HashMap::new();
         map.insert((*spec.layers.start(), SwitchLinearProjection::Down), delta);
         Ok(LoadedSwitchLinearAdapter::from_deltas(spec, map))
+    }
+
+    #[test]
+    fn decode_graph_rows_only_batch_uniform_base_requests() {
+        use crate::models::zen7_telemetry::DecodeGraphFallbackReason::{AdapterOrDelta, Other};
+        let adapters = [None, Some("domain".into())];
+        let stacks = [vec![], vec!["project".into(), "personal".into()]];
+        let (sw, delta) = decode_graph_rows(1, &[2], &adapters[1..], &stacks[1..]).unwrap();
+        assert_eq!(sw, &adapters[1..]);
+        assert_eq!(delta, &stacks[1..]);
+        let (sw, delta) = decode_graph_rows(2, &[3, 3], &[None, None], &[vec![], vec![]])
+            .map(|(sw, delta)| (sw.len(), delta.len()))
+            .unwrap();
+        assert_eq!((sw, delta), (0, 0));
+        assert_eq!(
+            decode_graph_rows(2, &[], &adapters, &[]),
+            Err(AdapterOrDelta)
+        );
+        assert_eq!(decode_graph_rows(2, &[], &[], &stacks), Err(AdapterOrDelta));
+        assert_eq!(decode_graph_rows(2, &[1, 2], &[], &[]), Err(Other));
+        assert_eq!(decode_graph_rows(2, &[1], &[], &[]), Err(Other));
+        assert_eq!(decode_graph_rows(2, &[], &[None], &[]), Err(Other));
+        assert_eq!(decode_graph_rows(2, &[], &[], &[vec![]]), Err(Other));
+        assert_eq!(decode_graph_rows(0, &[], &[], &[]), Err(Other));
     }
 
     #[test]

@@ -298,6 +298,12 @@ impl<'a> SpeculativeCacheAccess for PagedSpeculativeCacheAccess<'a> {
         let full_block_tables_row0_cpu = full_block_tables
             .first()
             .map(|r| std::sync::Arc::new(r.clone()));
+        let block_tables_cpu = block_tables.first().map(|r| {
+            std::sync::Arc::new(vec![r.iter().map(|&x| x as u32).collect::<Vec<_>>()])
+        });
+        let full_block_tables_cpu = full_block_tables.first().map(|r| {
+            std::sync::Arc::new(vec![r.iter().map(|&x| x as u32).collect::<Vec<_>>()])
+        });
 
         let max_block_table_len = block_tables.iter().map(Vec::len).max().unwrap_or(1).max(1);
         let block_tables = repeated_table_tensor(&block_tables, max_block_table_len, &cpu)?;
@@ -366,7 +372,11 @@ impl<'a> SpeculativeCacheAccess for PagedSpeculativeCacheAccess<'a> {
                 cu_seqlens_kv: None,
                 block_tables_row0_cpu,
                 full_block_tables_row0_cpu,
+                slot_real_lens_cpu: Some(vec![verify_len]),
+                block_tables_cpu,
+                full_block_tables_cpu,
                 decode_tokens_cpu: None,
+                recurrent_state_indices: None,
                 qsa_decode_graph: None,
             }),
             flash_meta: FlashParams::empty(true),

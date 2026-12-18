@@ -1,5 +1,14 @@
 name: Release Binaries
 
+# Release artifact naming policy for Blackwell CUDA builds:
+#   CUTLASS block-scaled NVFP4/FP8 kernels compile for architecture-specific
+#   `sm_120a` (RTX PRO 6000 / RTX 5090, CUDA_COMPUTE_CAP=120, CUDA >= 12.8) vs
+#   `sm_121a` (NVIDIA GB10 / DGX Spark, CUDA_COMPUTE_CAP=121, CUDA >= 13.0).
+#   They are NOT mutually binary-compatible; NEVER publish an `sm_121a`-only
+#   binary labeled generically as `linux-arm64-cuda`.
+#   Always ship explicit `linux-arm64-cuda-sm120` and `linux-arm64-cuda-sm121`
+#   assets (via `build_cuda_arm64: true` below or `scripts/build-cuda-release.sh`).
+
 on:
   push:
     tags:
@@ -10,6 +19,11 @@ on:
         description: 'Release tag to build and attach binaries to (e.g. v1.7.110)'
         required: true
         type: string
+      build_cuda_arm64:
+        description: 'Also build explicit linux-arm64-cuda-sm120 & linux-arm64-cuda-sm121 on the self-hosted CUDA runner'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -75,3 +89,30 @@ jobs:
           gh release view "$TAG" >/dev/null 2>&1 || \
             gh release create "$TAG" --title "hanzo-engine $TAG" --generate-notes
           gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber
+
+  build-cuda-arm64:
+    name: hanzo-engine-linux-arm64-cuda-sm${{ matrix.cuda_compute_cap }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_cuda_arm64 }}
+    runs-on: [cuda]
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda_compute_cap: ["120", "121"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build, package, and upload linux-arm64-cuda-sm${{ matrix.cuda_compute_cap }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPLOAD_TAG: ${{ inputs.tag || github.ref_name }}
+          OUT_DIR: dist
+        run: |
+          set -euo pipefail
+          bash scripts/build-cuda-release.sh "${{ matrix.cuda_compute_cap }}"

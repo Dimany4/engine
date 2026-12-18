@@ -367,7 +367,7 @@ pub async fn completions(
     };
     let (tx, mut rx) = create_response_channel(None);
     let framing = Framing {
-        model: defaults.served_name.clone(),
+        model: defaults.served_name_for_request(&oairequest.model),
         include_usage: oairequest
             .stream_options
             .as_ref()
