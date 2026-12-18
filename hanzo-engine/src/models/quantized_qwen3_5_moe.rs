@@ -1856,7 +1856,7 @@ impl FusedMoe {
                 adapters.len()
             );
         }
-        if !deltas.is_empty() && deltas.len() != 1 && deltas.len() != batch {
+        if !deltas.is_empty() && deltas.len() != batch {
             hanzo_ml::bail!(
                 "CompressedDeltaBundle batch mismatch: {} bundles for batch size {batch}",
                 deltas.len()
@@ -1880,15 +1880,8 @@ impl FusedMoe {
                 .get(b)
                 .and_then(|o| o.as_deref())
                 .map(|a| (layer_idx, a));
-            let row_dl = if any_delta {
-                if deltas.len() == 1 {
-                    Some((layer_idx, deltas))
-                } else {
-                    Some((layer_idx, &deltas[b..b + 1]))
-                }
-            } else {
-                None
-            };
+            // Never broadcast a project stack to an unrelated batch row.
+            let row_dl = any_delta.then(|| (layer_idx, &deltas[b..b + 1]));
             rows.push(self.forward_biased_with_single_adapter(&x_row, bias, single_ad, row_dl)?);
         }
         Tensor::cat(&rows, 0)
@@ -1908,7 +1901,7 @@ impl FusedMoe {
         let has_adapter = adapter.is_some_and(|(l, ad)| ad.has_layer(l))
             || deltas.is_some_and(|(l, bundles)| {
                 bundles.iter().any(|entry| {
-                    entry.as_ref().is_some_and(|b| {
+                    entry.iter().any(|(b, _)| {
                         b.get_target(l, hanzo_quant::CompressedDeltaTarget::SharedExpertGate)
                             .is_some()
                             || b.get_target(l, hanzo_quant::CompressedDeltaTarget::SharedExpertUp)
@@ -3579,7 +3572,7 @@ impl QGatedDeltaNet {
         seq_len: usize,
         rd: DType,
         layer_idx: usize,
-        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+        deltas: &[crate::models::zen7_adapters::RowDeltaStack],
         prof_gdn_t0: Option<std::time::Instant>,
         device: &Device,
     ) -> Result<Tensor> {
@@ -3676,7 +3669,7 @@ impl QGatedDeltaNet {
         cache: &mut GdnLayerCache,
         mut probe: Option<&mut Vec<(&'static str, Tensor)>>,
         layer_idx: usize,
-        deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+        deltas: &[crate::models::zen7_adapters::RowDeltaStack],
     ) -> Result<Tensor> {
         let is_probed = probe.is_some();
         let mut note = |name: &'static str, t: &Tensor| {
