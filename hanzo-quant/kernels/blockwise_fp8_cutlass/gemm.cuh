@@ -33,7 +33,15 @@
 #include "cutlass/numeric_types.h"
 #include "cutlass/util/packed_stride.hpp"
 
+// sm_120a requires CUDA >= 12.8; sm_121a (GB10) requires CUDA >= 13.0.
+#ifndef HANZO_BLOCKWISE_FP8_TARGET_SM_MINOR
+#define HANZO_BLOCKWISE_FP8_TARGET_SM_MINOR 1
+#endif
+#if HANZO_BLOCKWISE_FP8_TARGET_SM_MINOR >= 1
 static_assert(CUDART_VERSION >= 13000);
+#else
+static_assert(CUDART_VERSION >= 12080);
+#endif
 
 namespace hanzo_blockwise_fp8 {
 using namespace cute;

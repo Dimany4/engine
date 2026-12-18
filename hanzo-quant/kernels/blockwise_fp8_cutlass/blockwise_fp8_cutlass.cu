@@ -49,7 +49,7 @@ extern "C" int hanzo_blockwise_fp8_prepare(int32_t device, int32_t tile,
   error = cudaGetDeviceProperties(&props, device);
   if (error != cudaSuccess)
     return -static_cast<int>(error);
-  if (props.major != 12 || props.minor != 1)
+  if (props.major != 12 || props.minor != HANZO_BLOCKWISE_FP8_TARGET_SM_MINOR)
     return -static_cast<int>(cudaErrorNotSupported);
   hanzo_blockwise_fp8_context context{device, props.multiProcessorCount, tile};
   switch (tile) {

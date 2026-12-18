@@ -40,15 +40,15 @@ fn cuda_version_from_build_system() -> (usize, usize) {
 const CUTLASS_COMMIT: &str = "b46b16d003484063bca4ed365e44095c4c6ed633";
 
 /// Resolve the CUTLASS SM12x family-specific arch (`120a` for RTX 5090 / RTX PRO 6000 Blackwell,
-/// `121a` for DGX Spark GB10) for block-scaled NVFP4 GEMM & fused MoE kernels.
+/// `121a` for DGX Spark GB10) for block-scaled NVFP4 and blockwise FP8 GEMM kernels.
 ///
 /// - `sm_120a` (compute capability 12.0) requires CUDA >= 12.8 on Linux.
 /// - `sm_121a` (compute capability 12.1, GB10) requires CUDA >= 13.0 on Linux.
 /// - `sm_100a` (compute capability 10.0, B200/GB200) uses UMMA / tcgen05 (`cutlass::arch::Sm100`),
 ///   which is distinct from `cutlass::arch::Sm120` warp-level MMA; it returns `None` here so it
-///   uses the CUDA WMMA/vecmat NVFP4 kernels cleanly with an explicit build & runtime warning.
+///   uses the CUDA WMMA/vecmat / SIMT kernels cleanly with an explicit build & runtime warning.
 #[cfg(feature = "cuda")]
-fn cutlass_nvfp4_sm12x_arch(
+fn cutlass_sm12x_arch(
     cuda_major: usize,
     cuda_minor: usize,
     compute_cap: usize,
@@ -64,13 +64,6 @@ fn cutlass_nvfp4_sm12x_arch(
     }
 }
 
-/// The CUTLASS sm_121a block-FP8 lib needs Blackwell tensor cores and the CUDA 13 toolkit
-/// that can target them. Measured on a GB10 with CUDA 13.0.
-#[cfg(feature = "cuda")]
-fn cutlass_sm121_supported(cuda_major: usize, compute_cap: usize, target: &str) -> bool {
-    cuda_major >= 13 && compute_cap == 121 && target.contains("linux")
-}
-
 fn main() -> Result<(), String> {
     // Declare expected cfg values for check-cfg lint
     println!("cargo::rustc-check-cfg=cfg(has_marlin_kernels)");
@@ -84,6 +77,7 @@ fn main() -> Result<(), String> {
     println!("cargo::rustc-check-cfg=cfg(has_nvfp4_cutlass_kernels)");
     println!("cargo::rustc-check-cfg=cfg(nvfp4_cutlass_sm, values(\"120\", \"121\"))");
     println!("cargo::rustc-check-cfg=cfg(has_blockwise_fp8_cutlass_kernels)");
+    println!("cargo::rustc-check-cfg=cfg(blockwise_fp8_cutlass_sm, values(\"120\", \"121\"))");
 
     #[cfg(feature = "cuda")]
     {
@@ -214,8 +208,8 @@ fn main() -> Result<(), String> {
 
         println!("cargo:rustc-cfg=feature=\"cuda-{cuda_major}0{cuda_minor}0\"");
 
-        let nvfp4_sm12x = cutlass_nvfp4_sm12x_arch(cuda_major, cuda_minor, compute_cap, &target);
-        if let Some((arch_flag, sm_cfg, sm_minor)) = nvfp4_sm12x {
+        let cutlass_sm12x = cutlass_sm12x_arch(cuda_major, cuda_minor, compute_cap, &target);
+        if let Some((arch_flag, sm_cfg, sm_minor)) = cutlass_sm12x {
             let sm_minor_define = match sm_minor {
                 0 => "-DHANZO_NVFP4_TARGET_SM_MINOR=0",
                 1 => "-DHANZO_NVFP4_TARGET_SM_MINOR=1",
@@ -261,9 +255,12 @@ fn main() -> Result<(), String> {
             );
         }
 
-        let cutlass_sm121 = cutlass_sm121_supported(cuda_major, compute_cap, &target);
-
-        if cutlass_sm121 {
+        if let Some((arch_flag, sm_cfg, sm_minor)) = cutlass_sm12x {
+            let sm_minor_define = match sm_minor {
+                0 => "-DHANZO_BLOCKWISE_FP8_TARGET_SM_MINOR=0",
+                1 => "-DHANZO_BLOCKWISE_FP8_TARGET_SM_MINOR=1",
+                other => panic!("unexpected SM12x minor version: {other}"),
+            };
             // The three sm_12x blockwise FP8 tiles (swap-AB, pingpong, cooperative), one per
             // translation unit. Default contraction (--fmad=true, no fast-math): the mainloop's
             // per-128-K promotion is a single FFMA, and splitting it rounds twice.
@@ -276,9 +273,11 @@ fn main() -> Result<(), String> {
                 ])
                 .watch(["kernels/blockwise_fp8_cutlass"])
                 .out_dir(build_dir.clone())
-                .compute_cap_arch("121a")
+                // Blockwise sm120 MMA is a family-specific feature: plain sm_120/sm_121 will not do.
+                .compute_cap_arch(arch_flag)
                 .arg("-std=c++17")
                 .arg("-O3")
+                .arg(sm_minor_define)
                 .arg("-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
                 .arg("--expt-relaxed-constexpr")
                 .arg("--expt-extended-lambda")
@@ -300,6 +299,7 @@ fn main() -> Result<(), String> {
                 .expect("Build hanzo block-FP8 CUTLASS lib failed!");
             println!("cargo:rustc-link-lib=hanzoblockwisefp8");
             println!("cargo:rustc-cfg=has_blockwise_fp8_cutlass_kernels");
+            println!("cargo:rustc-cfg=blockwise_fp8_cutlass_sm=\"{sm_cfg}\"");
         }
 
         // cuTile needs CUDA >= 13.1: its JIT toolchain (`tileiras`) ships with 13.1+, not 13.0, so a

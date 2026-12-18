@@ -8,6 +8,8 @@ pub use ops::{fp8_blockwise_dequantize, fp8_blockwise_quantize};
 #[cfg(feature = "cuda")]
 #[allow(unused_imports)]
 pub(crate) use ops::{fp8_blockwise_matmul, fp8_indexed_moe_gemm};
+#[cfg(feature = "cuda")]
+pub use ops::{w8a8_matmul, ENV_DISABLE_CUTLASS_FP8};
 
 #[cfg(feature = "cuda")]
 mod ffi;

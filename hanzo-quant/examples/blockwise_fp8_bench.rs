@@ -16,7 +16,7 @@ fn main() -> hanzo_ml::Result<()> {
 
 #[cfg(not(has_blockwise_fp8_cutlass_kernels))]
 fn main() {
-    eprintln!("built without the sm_121 block-FP8 CUTLASS lib: rebuild with --features cuda and CUDA_COMPUTE_CAP=121");
+    eprintln!("built without the sm_12x block-FP8 CUTLASS lib: rebuild with --features cuda and CUDA_COMPUTE_CAP=120 or 121");
     std::process::exit(2);
 }
 
@@ -26,8 +26,9 @@ mod bench {
 
     use float8::F8E4M3;
     use hanzo_ml::cuda::cudarc::driver::sys;
-    use hanzo_ml::{Device, Result, Tensor};
+    use hanzo_ml::{DType, Device, Result, Tensor};
     use hanzo_quant::blockwise_fp8::cutlass::{self, Tile, BLOCK};
+    use hanzo_quant::blockwise_fp8::w8a8_matmul;
 
     const L2_ROTATION: usize = 48 << 20;
     const MAX_COPIES: usize = 8;
@@ -120,10 +121,34 @@ mod bench {
 
     pub fn run() -> Result<()> {
         let mut out_path = std::path::PathBuf::from("target/blockwise_fp8.hanzo.jsonl");
+        let mut use_w8a8 = false;
+        let mut shapes: Vec<(usize, usize)> = SHAPES.to_vec();
+        let mut rows: Vec<usize> = ROWS.to_vec();
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
             match a.as_str() {
                 "--out" => out_path = args.next().expect("--out takes a path").into(),
+                "--w8a8" => use_w8a8 = true,
+                "--rows" => {
+                    let s = args.next().expect("--rows takes comma-separated ints");
+                    rows = s
+                        .split(',')
+                        .map(|v| v.parse::<usize>().expect("invalid row count"))
+                        .collect();
+                }
+                "--shapes" => {
+                    let s = args.next().expect("--shapes takes comma-separated NxK");
+                    shapes = s
+                        .split(',')
+                        .map(|pair| {
+                            let (n, k) = pair.split_once('x').expect("shape must be NxK");
+                            (
+                                n.parse::<usize>().expect("invalid N"),
+                                k.parse::<usize>().expect("invalid K"),
+                            )
+                        })
+                        .collect();
+                }
                 other => panic!("unknown argument {other}"),
             }
         }
@@ -131,17 +156,33 @@ mod bench {
         let Device::Cuda(dev) = device.clone() else {
             unreachable!()
         };
-        if !cutlass::device_supported(&dev) {
-            hanzo_ml::bail!("the block-FP8 CUTLASS lib runs on sm_121 only");
+        if !use_w8a8 && !cutlass::device_supported(&dev) {
+            hanzo_ml::bail!(
+                "the block-FP8 CUTLASS lib was built for {} only",
+                cutlass::compiled_arch_name()
+            );
         }
         // The engine's capture paths run without cross-stream event tracking.
         unsafe { dev.disable_event_tracking() };
         let stream = dev.cuda_stream();
         let ctx = stream.context();
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
         let mut out = std::fs::File::create(&out_path)?;
 
-        for &(n, k) in &SHAPES {
-            let m_max = *ROWS.iter().max().unwrap();
+        let run_gemm = |qa: &Tensor, sa: &Tensor, qw: &Tensor, sw: &Tensor| -> Result<Tensor> {
+            if use_w8a8 {
+                w8a8_matmul(qa, sa, qw, sw, &[BLOCK, BLOCK], DType::BF16)
+            } else {
+                cutlass::matmul(qa, sa, qw, sw)
+            }
+        };
+
+        for &(n, k) in &shapes {
+            let m_max = *rows.iter().max().unwrap();
             let qa_all = Tensor::from_vec(codes(m_max * k, 11), (m_max, k), &Device::Cpu)?
                 .to_device(&device)?;
             let sa_all = Tensor::full(1e-2f32, (m_max, k / BLOCK), &device)?;
@@ -157,12 +198,12 @@ mod bench {
                 .collect::<Result<_>>()?;
             let copy_gbps = copy_ceiling(&dev, n * k)?;
 
-            for &m in &ROWS {
+            for &m in &rows {
                 let c = copies(m, n, k);
                 let qa = qa_all.narrow(0, 0, m)?;
                 let sa = sa_all.narrow(0, 0, m)?;
                 for (qw, sw) in &weights[..c] {
-                    cutlass::matmul(&qa, &sa, qw, sw)?;
+                    run_gemm(&qa, &sa, qw, sw)?;
                 }
                 wrap(stream.synchronize())?;
                 wrap(
@@ -170,7 +211,7 @@ mod bench {
                 )?;
                 let captured: Result<Vec<Tensor>> = weights[..c]
                     .iter()
-                    .map(|(qw, sw)| cutlass::matmul(&qa, &sa, qw, sw))
+                    .map(|(qw, sw)| run_gemm(&qa, &sa, qw, sw))
                     .collect();
                 let graph = wrap(stream.end_capture(
                     sys::CUgraphInstantiate_flags_enum::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
