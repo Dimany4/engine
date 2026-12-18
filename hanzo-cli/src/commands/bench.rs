@@ -82,8 +82,11 @@ pub async fn run_bench(
             runtime.gamma(),
         )
         .with_prompt_lookup_optional(runtime.prompt_lookup_ngram, runtime.gamma())
+        .with_sa_bypass_threshold_optional(runtime.sa_bypass_threshold)
         .with_dflash_optional(runtime.dflash.clone(), runtime.dflash_block_size)
+        .with_no_dflash(runtime.no_dflash)
         .with_lsa_optional(runtime.lsa_config())
+        .with_no_lsa(runtime.no_lsa)
         .set_paged_attn(paged_attn)
         .with_cpu(cpu)
         .with_seed_optional(global.seed)

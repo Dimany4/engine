@@ -128,7 +128,8 @@ impl Defaults {
             let mapped = match effort.trim().to_lowercase().as_str() {
                 "minimal" | "low" => "low",
                 "medium" => "medium",
-                "high" | "xhigh" => "xhigh",
+                "high" => "high",
+                "xhigh" => "xhigh",
                 "none" => anyhow::bail!(
                     "--reasoning-effort none is not a default effort; to turn thinking off by default use --enable-thinking 0"
                 ),
@@ -201,7 +202,14 @@ mod tests {
         assert_eq!(d.temperature, Some(0.6));
         assert_eq!(d.top_k, Some(20));
         assert_eq!(d.presence_penalty, Some(-1.5));
-        assert_eq!(d.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(d.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(
+            parse(&["--reasoning-effort", "xhigh"])
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("xhigh")
+        );
         assert_eq!(d.enable_thinking, Some(false));
         assert_eq!(d.answer_room, Some(0));
         assert_eq!(

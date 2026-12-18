@@ -1031,10 +1031,36 @@ impl Qwen3DFlash2 {
         })?;
         let hidden_norm = RmsNorm::new(h, cfg.rms_norm_eps, vb.pp("hidden_norm"))?;
 
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            layers.push(DFlash2Layer::load(&cfg, vb.pp("layers").pp(i), i)?);
-        }
+        let allow_parallel = !matches!(
+            std::env::var("HANZO_PARALLEL_LOAD").as_deref(),
+            Ok("0" | "false" | "FALSE" | "no" | "NO")
+        ) && (device.is_metal() || device.is_cpu())
+            && cfg.num_hidden_layers > 1;
+        let layers = if allow_parallel {
+            use rayon::prelude::*;
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8);
+            match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+                Ok(pool) => pool.install(|| {
+                    (0..cfg.num_hidden_layers)
+                        .into_par_iter()
+                        .map(|i| DFlash2Layer::load(&cfg, vb.pp("layers").pp(i), i))
+                        .collect::<Result<Vec<_>>>()
+                })?,
+                Err(_) => (0..cfg.num_hidden_layers)
+                    .into_par_iter()
+                    .map(|i| DFlash2Layer::load(&cfg, vb.pp("layers").pp(i), i))
+                    .collect::<Result<Vec<_>>>()?,
+            }
+        } else {
+            let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+            for i in 0..cfg.num_hidden_layers {
+                layers.push(DFlash2Layer::load(&cfg, vb.pp("layers").pp(i), i)?);
+            }
+            layers
+        };
 
         let norm = RmsNorm::new(h, cfg.rms_norm_eps, vb.pp("norm"))?;
         let selector = CandidateSelector::load(&cfg, vb.pp("candidate_selector"))?;

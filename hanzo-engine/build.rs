@@ -111,6 +111,8 @@ fn main() {
         use std::process::Command;
         println!("cargo:rerun-if-changed=build.rs");
         println!("cargo:rerun-if-changed=src/rocm/sort.hip.cpp");
+        println!("cargo:rerun-if-changed=src/rocm/qsa.hip.cpp");
+        println!("cargo:rerun-if-changed=src/rocm/gdn.hip.cpp");
         let build_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
         let rocm_path = std::env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".to_string());
@@ -133,23 +135,29 @@ fn main() {
         let is_windows = std::env::var("CARGO_CFG_TARGET_OS")
             .map(|s| s == "windows")
             .unwrap_or(cfg!(windows));
-        let obj = build_dir.join("sort.hip.o");
-        let mut cmd = Command::new(&hipcc);
-        cmd.args(["-c", "-std=c++17", "-O3"]);
-        if !is_windows {
-            cmd.arg("-fPIC");
+        let hip_sources = [
+            ("src/rocm/sort.hip.cpp", "sort.hip.o"),
+            ("src/rocm/qsa.hip.cpp", "qsa.hip.o"),
+            ("src/rocm/gdn.hip.cpp", "gdn.hip.o"),
+        ];
+        let mut objs = Vec::with_capacity(hip_sources.len());
+        for (src, obj_name) in hip_sources {
+            let obj = build_dir.join(obj_name);
+            let mut cmd = Command::new(&hipcc);
+            cmd.args(["-c", "-std=c++17", "-O3"]);
+            if !is_windows {
+                cmd.arg("-fPIC");
+            }
+            let status = cmd
+                .arg(format!("--offload-arch={gfx}"))
+                .arg(src)
+                .arg("-o")
+                .arg(&obj)
+                .status()
+                .unwrap_or_else(|e| panic!("failed to invoke hipcc for {src}: {e}"));
+            assert!(status.success(), "hipcc failed to compile {src}");
+            objs.push(obj);
         }
-        let status = cmd
-            .arg(format!("--offload-arch={gfx}"))
-            .arg("src/rocm/sort.hip.cpp")
-            .arg("-o")
-            .arg(&obj)
-            .status()
-            .expect("failed to invoke hipcc for src/rocm/sort.hip.cpp");
-        assert!(
-            status.success(),
-            "hipcc failed to compile src/rocm/sort.hip.cpp"
-        );
 
         // Archive into a static library so the Rust linker pulls in the fatbin.
         // windows-msvc rustc resolves `static=hanzorocm` to `hanzorocm.lib`, while
@@ -181,13 +189,18 @@ fn main() {
                     }
                 })
         };
-        let status = Command::new(&ar)
-            .arg("rcs")
-            .arg(&lib)
-            .arg(&obj)
+        let mut ar_cmd = Command::new(&ar);
+        ar_cmd.arg("rcs").arg(&lib);
+        for obj in &objs {
+            ar_cmd.arg(obj);
+        }
+        let status = ar_cmd
             .status()
-            .expect("failed to invoke ar/llvm-ar to archive sort.hip.o");
-        assert!(status.success(), "ar/llvm-ar failed to archive sort.hip.o");
+            .expect("failed to invoke ar/llvm-ar to archive ROCm HIP objects");
+        assert!(
+            status.success(),
+            "ar/llvm-ar failed to archive ROCm HIP objects"
+        );
 
         println!("cargo:rustc-link-search=native={}", build_dir.display());
         println!("cargo:rustc-link-lib=static=hanzorocm");

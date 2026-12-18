@@ -321,6 +321,27 @@ pub mod text_models_inputs_processor {
         pub kv_cache_manager: Arc<tokio::sync::Mutex<KVCacheManager>>,
     }
 
+    /// Fixed-address device buffers bound into a captured CUDA/ROCm decode graph for Zen6/Zen7 QSA
+    /// (covering both group-closing tokens and long-context sparse QSA tokens past `cfg.width()`).
+    #[derive(Clone, Debug)]
+    pub struct QsaDecodeGraphMetadata {
+        /// Whether this graph closes a compressed-key group (`(offset + 1) % ratio == 0`).
+        pub closes_group: bool,
+        /// Fixed sparse selection width (`Some(blocks * ratio + tail_len)`) when `offset + 1 > width`;
+        /// `None` in dense mode (`offset + 1 <= width`).
+        pub sparse_out_width: Option<usize>,
+        /// Stable device `U32` block table `[table_blocks]` per device.
+        pub block_table: HashMap<DeviceLocation, Tensor>,
+        /// Stable packed per-step `U32` control words `[3 + (ratio - 1).max(1)]` per device:
+        /// - `[0..3]`: `[visible_g, tail_start, tail_len]` for `try_qsa_topk_expand`
+        /// - `[3..3 + (ratio - 1)]`: prior raw-key token IDs (`[3]` is `group_start_pos`, or
+        ///   `offset` when `ratio == 1`).
+        pub step_words: HashMap<DeviceLocation, Tensor>,
+        /// Immutable bucket-constant `U32` group-end token indices `[cap_groups]` per device
+        /// (`[ratio - 1, 2*ratio - 1, ..., cap_groups * ratio - 1]`), present in sparse mode.
+        pub ends: Option<HashMap<DeviceLocation, Tensor>>,
+    }
+
     #[derive(Clone, Debug)]
     #[allow(dead_code)]
     pub struct PagedAttentionInputMetadata {
@@ -382,6 +403,12 @@ pub mod text_models_inputs_processor {
         /// synchronous D2H copies on every full-attention layer in `try_paged_lsa`.
         pub block_tables_row0_cpu: Option<std::sync::Arc<Vec<usize>>>,
         pub full_block_tables_row0_cpu: Option<std::sync::Arc<Vec<usize>>>,
+        /// Host copy of single-token decode input IDs (`[batch]`) so Zen6/Zen7 PLE n-gram hashing
+        /// avoids a synchronous `input_ids.to_vec2()` GPU->CPU round-trip on every decode step.
+        pub decode_tokens_cpu: Option<Vec<u32>>,
+        /// Fixed-address QSA decode-graph control buffers (populated only by CUDA/ROCm decode
+        /// graph metadata buffers for QSA-equipped models).
+        pub qsa_decode_graph: Option<QsaDecodeGraphMetadata>,
     }
 
     #[cfg(all(feature = "cuda", target_family = "unix"))]
@@ -684,6 +711,8 @@ pub mod text_models_inputs_processor {
                 cu_seqlens_kv: None,
                 block_tables_row0_cpu: None,
                 full_block_tables_row0_cpu: None,
+                decode_tokens_cpu: None,
+                qsa_decode_graph: None,
             })
         }
 
@@ -933,6 +962,8 @@ pub mod text_models_inputs_processor {
                 cu_seqlens_kv: Some(cu_kv_map),
                 block_tables_row0_cpu: self.block_tables_row0_cpu.clone(),
                 full_block_tables_row0_cpu: self.full_block_tables_row0_cpu.clone(),
+                decode_tokens_cpu: None,
+                qsa_decode_graph: None,
             })
         }
     }
@@ -1615,6 +1646,8 @@ pub mod text_models_inputs_processor {
                 },
                 block_tables_row0_cpu,
                 full_block_tables_row0_cpu,
+                decode_tokens_cpu: None,
+                qsa_decode_graph: None,
             })
         } else {
             None
@@ -1659,6 +1692,7 @@ pub mod text_models_inputs_processor {
         // one-token decode and the driver clears the stale staged proposals.
         let use_staged_speculative =
             crate::speculative::staging::staged_batch_width(input_seqs).is_some();
+        let mut decode_tokens_cpu = Some(Vec::with_capacity(input_seqs.len()));
         for (seq, ctxt) in input_seqs.iter().zip(toks) {
             let staged_speculative = if use_staged_speculative {
                 seq.active_staged_speculative_tokens()
@@ -1669,6 +1703,17 @@ pub mod text_models_inputs_processor {
             let mut ctxt = ctxt[start_pos..].to_vec();
             ctxt.extend(staged_speculative.iter().copied().map(T::from));
             let query_len = ctxt.len();
+            if query_len == 1 {
+                if let (Some(ref mut host_toks), Some(&tok)) =
+                    (&mut decode_tokens_cpu, seq.get_toks().last())
+                {
+                    host_toks.push(tok);
+                } else {
+                    decode_tokens_cpu = None;
+                }
+            } else {
+                decode_tokens_cpu = None;
+            }
             let effective_context_len = start_pos + query_len;
             seqlen_offsets.push(start_pos);
             context_lens.push((0, query_len));
@@ -2048,6 +2093,8 @@ pub mod text_models_inputs_processor {
                 cu_seqlens_kv: None,
                 block_tables_row0_cpu,
                 full_block_tables_row0_cpu,
+                decode_tokens_cpu,
+                qsa_decode_graph: None,
             })
         } else {
             None

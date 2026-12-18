@@ -304,7 +304,7 @@ pub enum Effort {
 }
 
 /// Maps a `reasoning_effort` value, case-insensitively: minimal and low are low, medium is
-/// medium, high and xhigh are the top level, none turns thinking off.
+/// medium, high is high, xhigh is xhigh, none turns thinking off.
 pub fn parse_effort(value: &str) -> Result<Effort, ApiError> {
     if value.trim().eq_ignore_ascii_case("none") {
         return Ok(Effort::Off);
@@ -312,7 +312,8 @@ pub fn parse_effort(value: &str) -> Result<Effort, ApiError> {
     match value.to_lowercase().as_str() {
         "minimal" | "low" => Ok(Effort::Level(ReasoningEffort::Low)),
         "medium" => Ok(Effort::Level(ReasoningEffort::Medium)),
-        "high" | "xhigh" => Ok(Effort::Level(ReasoningEffort::High)),
+        "high" => Ok(Effort::Level(ReasoningEffort::High)),
+        "xhigh" => Ok(Effort::Level(ReasoningEffort::XHigh)),
         _ => Err(ApiError::invalid(format!(
             "reasoning_effort '{value}' unsupported; use minimal|low|medium|high|xhigh|none"
         ))),
@@ -935,7 +936,8 @@ mod tests {
             ("LOW", Effort::Level(ReasoningEffort::Low)),
             ("medium", Effort::Level(ReasoningEffort::Medium)),
             ("High", Effort::Level(ReasoningEffort::High)),
-            ("xhigh", Effort::Level(ReasoningEffort::High)),
+            ("xhigh", Effort::Level(ReasoningEffort::XHigh)),
+            ("XHIGH", Effort::Level(ReasoningEffort::XHigh)),
             (" None ", Effort::Off),
         ];
         for (value, expected) in cases {

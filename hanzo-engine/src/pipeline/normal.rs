@@ -1480,12 +1480,14 @@ impl NormalPipeline {
         let overlay_snap = self.model.memory_overlay_snapshot()?;
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
         let effective_passes = self.model.effective_decode_passes(passes);
+        let qsa_cfg = self.model.qsa_decode_graph_config();
         let pool_gen = self.model.recurrent_pool_generation();
         let key = CudaDecodeGraphKey::new(input_ids, metadata, cache_config.block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
             .with_recurrent_pool_gen(pool_gen)
             .with_overlay_rev(overlay_rev)
-            .with_passes(effective_passes);
+            .with_passes(effective_passes)
+            .with_qsa_mode(qsa_cfg, seqlen_offsets, metadata, cache_config.block_size);
 
         let mut state = self
             .cuda_decode_graph
@@ -1519,6 +1521,7 @@ impl NormalPipeline {
         let ngram_embed = self.model.compute_decode_ngram_embed(
             prior,
             input_ids,
+            metadata.decode_tokens_cpu.as_deref(),
             overlay_snap.as_ref(),
             memory_scope,
         )?;
@@ -1545,13 +1548,19 @@ impl NormalPipeline {
         let Device::Cuda(cuda_device) = input_ids.device() else {
             return Ok(None);
         };
+        let (metadata_buffers, rebound_metadata) = CudaDecodeGraphMetadataBuffers::new_with_qsa(
+            metadata,
+            seqlen_offsets,
+            cache_config.block_size,
+            qsa_cfg,
+        )?;
         let _htod_cache_guard = cuda_device.enable_cuda_graph_htod_cache();
 
         let mut ctx = ModelForwardContext::new(
             seqlen_offsets,
             context_lens,
             position_ids,
-            Some((kv_cache.as_slice(), metadata)),
+            Some((kv_cache.as_slice(), &rebound_metadata)),
             flash_meta,
         )
         .with_prior(prior)
@@ -1573,9 +1582,9 @@ impl NormalPipeline {
                 context_lens,
                 position_ids,
                 kv_cache,
-                metadata,
+                metadata_buffers,
+                rebound_metadata,
                 flash_meta,
-                cache_config.block_size,
                 passes,
             )
         };
@@ -1616,15 +1625,13 @@ impl NormalPipeline {
         context_lens: &[(usize, usize)],
         position_ids: &[usize],
         kv_cache: Vec<(Tensor, Tensor)>,
-        metadata: &PagedAttentionInputMetadata,
+        metadata_buffers: CudaDecodeGraphMetadataBuffers,
+        metadata: PagedAttentionInputMetadata,
         flash_meta: &FlashParams,
-        block_size: usize,
         passes: &[usize],
     ) -> hanzo_ml::Result<CudaDecodeGraphEntry> {
         let input_ids = Var::from_tensor(input_ids)?;
         let ngram_embed = ngram_embed.map(Var::from_tensor).transpose()?;
-        let (metadata_buffers, metadata) =
-            CudaDecodeGraphMetadataBuffers::new(metadata, seqlen_offsets, block_size)?;
         let graph_input_ids = input_ids.as_detached_tensor();
         let graph_ngram_embed = ngram_embed.as_ref().map(Var::as_detached_tensor);
 

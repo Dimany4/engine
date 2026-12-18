@@ -43,6 +43,15 @@ impl SpeculativeAttachInfo {
         }
     }
 
+    /// Whether this drafter requires single-pass target hidden-state capture (`DFlash`, `DSpark`),
+    /// which is unavailable for multi-pass looped forwards (`passes > 1`).
+    pub fn requires_hidden_capture(&self) -> bool {
+        matches!(
+            self.kind,
+            SpeculativeAttachKind::Dflash { .. } | SpeculativeAttachKind::Dspark { .. }
+        )
+    }
+
     pub fn mtp(assistant: String, n_predict: usize) -> Self {
         Self {
             kind: SpeculativeAttachKind::Mtp {

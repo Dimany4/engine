@@ -302,8 +302,14 @@ pub struct ServerBuilder {
     /// `block_size` of 0 drafts the checkpoint's full trained block.
     dflash: Option<(String, usize)>,
 
+    /// Explicitly opt out of automatic Zen 7 DFlash 2 discovery (`--no-dflash`).
+    no_dflash: bool,
+
     /// Optional Latent Sparse Attention (Paged-LSA) config.
     lsa: Option<hanzo_engine::LsaConfig>,
+
+    /// Explicitly opt out of default-on Latent Sparse Attention (`--no-lsa`).
+    no_lsa: bool,
 
     /// Draft tokens proposed per target verification step.
     gamma: usize,
@@ -351,7 +357,9 @@ impl Default for ServerBuilder {
             prompt_lookup_ngram: defaults::PROMPT_LOOKUP_NGRAM,
             sa_bypass_threshold: defaults::SA_BYPASS_THRESHOLD,
             dflash: defaults::DFLASH,
+            no_dflash: false,
             lsa: None,
+            no_lsa: false,
             gamma: defaults::GAMMA,
             disable_eos_stop: false,
             code_exec_config: None,
@@ -726,9 +734,27 @@ impl ServerBuilder {
         self
     }
 
+    /// Explicitly disable automatic Zen 7 DFlash 2 discovery (`--no-dflash`).
+    pub fn with_no_dflash(mut self, no_dflash: bool) -> Self {
+        self.no_dflash = no_dflash;
+        if no_dflash {
+            self.dflash = None;
+        }
+        self
+    }
+
     /// Configure Latent Sparse Attention (Paged-LSA) without disabling PagedAttention.
     pub fn with_lsa_optional(mut self, lsa: Option<hanzo_engine::LsaConfig>) -> Self {
         self.lsa = lsa;
+        self
+    }
+
+    /// Explicitly disable default-on Latent Sparse Attention (`--no-lsa`).
+    pub fn with_no_lsa(mut self, no_lsa: bool) -> Self {
+        self.no_lsa = no_lsa;
+        if no_lsa {
+            self.lsa = None;
+        }
         self
     }
 
@@ -840,6 +866,7 @@ impl ServerBuilder {
         if tgt_non_granular_index.is_some() {
             self.max_seqs = 1;
         }
+        hanzo_engine::set_hybrid_initial_pool_capacity_hint(self.max_seqs);
 
         let device = if let Some(device) = self.device {
             device
@@ -847,8 +874,27 @@ impl ServerBuilder {
             init_device(self.cpu, self.seed)?
         };
 
+        let auto_profile = crate::auto_profile::AutoHardwareProfile::detect_for_device(&device);
+        auto_profile.log_startup();
+        if self.no_lsa {
+            hanzo_engine::LsaConfig::clear();
+        }
+        let model_hint = model_id_hint(&model).unwrap_or_default();
+        let effective_dflash = if self.draft_model.is_some() || self.mtp_config.is_some() {
+            self.dflash.clone()
+        } else {
+            crate::auto_profile::auto_discover_dflash_for_model(
+                &model_hint,
+                self.dflash.as_ref(),
+                self.no_dflash,
+            )
+        };
         let mapper = init_mapper(&self.num_device_layers, &auto_device_map_params);
-        let paged_attn = configure_paged_attn(&device, self.paged_attn);
+        let paged_attn = crate::auto_profile::auto_paged_attn_for_dflash(
+            &device,
+            self.paged_attn,
+            effective_dflash.is_some(),
+        );
 
         let cache_config = init_cache_config(
             self.paged_attn_block_size,
@@ -894,7 +940,7 @@ impl ServerBuilder {
         )?;
         info!("Model loaded.");
 
-        if let Some((path, block_size)) = self.dflash.clone() {
+        if let Some((path, block_size)) = effective_dflash.clone() {
             pipeline
                 .lock()
                 .await
@@ -1018,6 +1064,7 @@ impl ServerBuilder {
         if tgt_non_granular_index.is_some() {
             self.max_seqs = 1;
         }
+        hanzo_engine::set_hybrid_initial_pool_capacity_hint(self.max_seqs);
 
         let device = if let Some(device) = self.device {
             device
@@ -1046,6 +1093,21 @@ impl ServerBuilder {
 
         hanzo_instance_info(&*loader);
 
+        let auto_profile = crate::auto_profile::AutoHardwareProfile::detect_for_device(&device);
+        auto_profile.log_startup();
+        if self.no_lsa {
+            hanzo_engine::LsaConfig::clear();
+        }
+        let multi_model_hint = model_id_hint(&model).unwrap_or_else(|| first_model.model_id.clone());
+        let effective_dflash = if self.draft_model.is_some() || self.mtp_config.is_some() {
+            self.dflash.clone()
+        } else {
+            crate::auto_profile::auto_discover_dflash_for_model(
+                &multi_model_hint,
+                self.dflash.as_ref(),
+                self.no_dflash,
+            )
+        };
         let mapper = init_mapper(
             &first_model
                 .num_device_layers
@@ -1053,7 +1115,11 @@ impl ServerBuilder {
                 .or(self.num_device_layers.clone()),
             &auto_device_map_params,
         );
-        let paged_attn = configure_paged_attn(&device, self.paged_attn);
+        let paged_attn = crate::auto_profile::auto_paged_attn_for_dflash(
+            &device,
+            self.paged_attn,
+            effective_dflash.is_some(),
+        );
 
         let cache_config = init_cache_config(
             self.paged_attn_block_size,
@@ -1085,7 +1151,7 @@ impl ServerBuilder {
             isq,
             cache_config,
         )?;
-        if let Some((path, block_size)) = self.dflash.clone() {
+        if let Some((path, block_size)) = effective_dflash.clone() {
             pipeline
                 .lock()
                 .await
@@ -1863,6 +1929,24 @@ enum BaseModelKey {
     Normal {
         model_id: String,
     },
+}
+
+fn model_id_hint(model: &ModelSelected) -> Option<String> {
+    match base_model_key(model) {
+        Some(BaseModelKey::Normal { model_id }) => Some(model_id),
+        Some(BaseModelKey::Gguf {
+            quantized_model_id,
+            quantized_filename,
+        }) => {
+            let p = std::path::Path::new(&quantized_model_id);
+            if p.is_dir() {
+                Some(p.join(&quantized_filename).to_string_lossy().to_string())
+            } else {
+                Some(quantized_model_id)
+            }
+        }
+        None => None,
+    }
 }
 
 fn base_model_key(model: &ModelSelected) -> Option<BaseModelKey> {

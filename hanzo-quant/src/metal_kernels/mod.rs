@@ -1135,15 +1135,18 @@ pub fn call_afq_qmm(
             };
             (group_dims, grid_dims)
         } else {
-            // Prefer the BM=64 BN=32 tile when prefill is large enough.
+            // Prefer BM=64 BN=64 BK=32 on large prefill projections (2x X reuse and MMA density)
+            // and BM=64 BN=32 BK=32 for smaller N multiples of 32 (e.g. N=64 -> 2 tiles).
+            // Only unbatched, non-gather dispatches instantiate the 64x* tile variants.
             let wn = 2;
             let wm = 2;
-            let use_tile_64_32 = b >= 64 && o.is_multiple_of(32);
-            let use_tile_64_64 = b >= 64 && o.is_multiple_of(64);
-            let (bm, bn) = if use_tile_64_32 {
-                (64, 32)
-            } else if use_tile_64_64 {
+            let use_tile_64_64 = !batched && !gather && b >= 64 && o.is_multiple_of(64) && o >= 128;
+            let use_tile_64_32 =
+                !use_tile_64_64 && !batched && !gather && b >= 64 && o.is_multiple_of(32);
+            let (bm, bn) = if use_tile_64_64 {
                 (64, 64)
+            } else if use_tile_64_32 {
+                (64, 32)
             } else {
                 (32, 32)
             };
@@ -1234,10 +1237,10 @@ pub fn call_afq_qmm(
         name.push_str(&format!("_batch_{}", batched as usize));
     }
     if matrix && aligned && !batched && !gather && transpose {
-        if b >= 64 && o.is_multiple_of(32) {
-            name.push_str("_t_64_32_32");
-        } else if b >= 64 && o.is_multiple_of(64) {
+        if b >= 64 && o.is_multiple_of(64) && o >= 128 {
             name.push_str("_t_64_64_32");
+        } else if b >= 64 && o.is_multiple_of(32) {
+            name.push_str("_t_64_32_32");
         }
     }
 

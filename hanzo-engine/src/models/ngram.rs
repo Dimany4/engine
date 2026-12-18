@@ -250,32 +250,40 @@ fn advise_ple_mmap_resident(map: &memmap2::Mmap, first: usize, end: usize, label
     let ptr = unsafe { map.as_ptr().add(lo) };
     unsafe {
         let _ = libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_RANDOM);
-        let rc = libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_WILLNEED);
-        if rc != 0 {
-            tracing::debug!(
-                label,
-                bytes_mib = len / (1024 * 1024),
-                err = %std::io::Error::last_os_error(),
-                "PLE mmap MADV_WILLNEED advisory returned non-zero (continuing)"
-            );
-        }
-        if ple_mlock_requested() {
-            let lock_rc = libc::mlock(ptr as *const libc::c_void, len);
-            if lock_rc == 0 {
-                tracing::info!(
-                    label,
-                    bytes_mib = len / (1024 * 1024),
-                    "PLE mmap pinned in RAM via mlock (HANZO_PLE_MLOCK=1)"
-                );
-            } else {
-                tracing::warn!(
+        // iOS Jetsam counts page-faulted file pages against the app's strict memory budget:
+        // faulting the multi-GB PLE n-gram table with MADV_WILLNEED / mlock OOM-kills mobile
+        // builds. Keep MADV_RANDOM only so pages fault on demand and remain evictable.
+        #[cfg(not(target_os = "ios"))]
+        {
+            let rc = libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_WILLNEED);
+            if rc != 0 {
+                tracing::debug!(
                     label,
                     bytes_mib = len / (1024 * 1024),
                     err = %std::io::Error::last_os_error(),
-                    "HANZO_PLE_MLOCK=1 mlock failed (falling back to MADV_WILLNEED page-cache residency)"
+                    "PLE mmap MADV_WILLNEED advisory returned non-zero (continuing)"
                 );
             }
+            if ple_mlock_requested() {
+                let lock_rc = libc::mlock(ptr as *const libc::c_void, len);
+                if lock_rc == 0 {
+                    tracing::info!(
+                        label,
+                        bytes_mib = len / (1024 * 1024),
+                        "PLE mmap pinned in RAM via mlock (HANZO_PLE_MLOCK=1)"
+                    );
+                } else {
+                    tracing::warn!(
+                        label,
+                        bytes_mib = len / (1024 * 1024),
+                        err = %std::io::Error::last_os_error(),
+                        "HANZO_PLE_MLOCK=1 mlock failed (falling back to MADV_WILLNEED page-cache residency)"
+                    );
+                }
+            }
         }
+        #[cfg(target_os = "ios")]
+        let _ = label;
     }
 }
 

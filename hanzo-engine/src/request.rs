@@ -52,8 +52,10 @@ pub enum ReasoningEffort {
     /// Balanced reasoning depth
     #[default]
     Medium,
-    /// The deepest level: `xhigh` on templates that name it, `high` elsewhere.
+    /// High reasoning depth (`high` on Zen 7 / gpt-oss; `xhigh` only on templates lacking `high`)
     High,
+    /// Extreme reasoning depth (`xhigh` on templates that name it, `high` elsewhere)
+    XHigh,
 }
 
 impl ReasoningEffort {
@@ -63,6 +65,7 @@ impl ReasoningEffort {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
         }
     }
 }

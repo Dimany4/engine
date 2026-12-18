@@ -37,18 +37,18 @@ pub fn auto_halt_threshold() -> f32 {
 }
 
 /// Whether `reasoning_effort` implicitly selects a multi-pass loop count when explicit `passes`
-/// is omitted. Defaults to `false` (opt-in via `ENGINE_ZEN7_EFFORT_LOOPS=1`) so external OpenAI
-/// clients sending `reasoning_effort="high"` do not silently incur extra loop decode latency.
+/// is omitted. Defaults to `true` on looped Zen 7 checkpoints (`low=1, medium=2, high=3, xhigh=9`,
+/// clamped to the server's max passes); opt out with `ENGINE_ZEN7_EFFORT_LOOPS=0`.
 pub fn effort_loops_enabled() -> bool {
     std::env::var("ENGINE_ZEN7_EFFORT_LOOPS")
         .ok()
         .map(|v| {
-            matches!(
+            !matches!(
                 v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
+                "0" | "false" | "no" | "off"
             )
         })
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 /// Pass cap for `passes="auto"`: defaults to the checkpoint's trained pass count (clamped to
@@ -448,7 +448,7 @@ impl Limits {
     /// 1. Explicit `passes` (`Some(Passes::Count(n))` or `Some(Passes::Auto)`) always overrides.
     ///    `Passes::Auto` caps at `auto_max_passes(trained_passes, self.max)` so auto mode stays
     ///    within the trained range (e.g. 1..=3) unless explicitly raised.
-    /// 2. Otherwise, ONLY when `allow_effort_loops` is true (`ENGINE_ZEN7_EFFORT_LOOPS=1`) and
+    /// 2. Otherwise, when `allow_effort_loops` is true (default ON; `ENGINE_ZEN7_EFFORT_LOOPS=0` opts out) and
     ///    `self.max > 1`, map `reasoning_effort` implicitly.
     /// 3. Otherwise, fall back to `self.default`.
     pub fn resolve_request_with_policy(
@@ -1143,11 +1143,21 @@ mod tests {
             Ok((2, false))
         );
         assert_eq!(
-            lim9.resolve_request_with_policy(None, Some("high"), Some(3), true),
+            lim9.resolve_request_with_policy(
+                None,
+                Some(crate::request::ReasoningEffort::High.as_str()),
+                Some(3),
+                true
+            ),
             Ok((3, false))
         );
         assert_eq!(
-            lim9.resolve_request_with_policy(None, Some("xhigh"), Some(3), true),
+            lim9.resolve_request_with_policy(
+                None,
+                Some(crate::request::ReasoningEffort::XHigh.as_str()),
+                Some(3),
+                true
+            ),
             Ok((9, false))
         );
 
@@ -1252,5 +1262,30 @@ mod tests {
         assert_eq!(tel.trained_passes, Some(3));
         assert!(tel.halted_early);
         assert_eq!(tel.steps, 2);
+    }
+
+    #[test]
+    fn effort_loops_defaults_enabled_without_env_var() {
+        // Default policy with ENGINE_ZEN7_EFFORT_LOOPS unset is enabled (true).
+        if std::env::var_os("ENGINE_ZEN7_EFFORT_LOOPS").is_none() {
+            assert!(effort_loops_enabled());
+            let lim9 = Limits { default: 1, max: 9 };
+            assert_eq!(
+                lim9.resolve_request_with_effort(None, Some("low")),
+                Ok((1, false))
+            );
+            assert_eq!(
+                lim9.resolve_request_with_effort(None, Some("medium")),
+                Ok((2, false))
+            );
+            assert_eq!(
+                lim9.resolve_request_with_effort(None, Some("high")),
+                Ok((3, false))
+            );
+            assert_eq!(
+                lim9.resolve_request_with_effort(None, Some("xhigh")),
+                Ok((9, false))
+            );
+        }
     }
 }

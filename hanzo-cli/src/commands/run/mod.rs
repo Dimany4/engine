@@ -99,8 +99,11 @@ pub async fn run_interactive(
             runtime.gamma(),
         )
         .with_prompt_lookup_optional(runtime.prompt_lookup_ngram, runtime.gamma())
+        .with_sa_bypass_threshold_optional(runtime.sa_bypass_threshold)
         .with_dflash_optional(runtime.dflash.clone(), runtime.dflash_block_size)
+        .with_no_dflash(runtime.no_dflash)
         .with_lsa_optional(runtime.lsa_config())
+        .with_no_lsa(runtime.no_lsa)
         .with_paged_attn_cache_type(paged_cache_type);
 
     let sandbox_profile = default_sandbox_profile(&runtime);

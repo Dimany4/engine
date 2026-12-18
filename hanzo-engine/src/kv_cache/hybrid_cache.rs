@@ -148,12 +148,57 @@ pub struct RecurrentStatePool {
 }
 
 /// Initial pool capacity before dynamic growth.
+/// Mobile (iOS) starts at 1 slot (`61.9 MiB` instead of `247.5 MiB` for Zen 7's 30 GDN layers).
+#[cfg(target_os = "ios")]
+const INITIAL_POOL_CAPACITY: usize = 1;
+#[cfg(not(target_os = "ios"))]
 const INITIAL_POOL_CAPACITY: usize = 4;
+
+static INITIAL_POOL_CAPACITY_HINT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Hint the initial recurrent state pool capacity from the server's configured `max_seqs`.
+/// Clamped to `1..=INITIAL_POOL_CAPACITY` so `--max-seqs 1` allocates a single slot up front
+/// (saving 75% of initial GDN pool memory on single-user / mobile runs) while still doubling
+/// dynamically via [`RecurrentStatePool::grow`] if more sequences ever arrive.
+pub fn set_hybrid_initial_pool_capacity_hint(max_seqs: usize) {
+    INITIAL_POOL_CAPACITY_HINT.store(
+        max_seqs.clamp(1, INITIAL_POOL_CAPACITY),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+#[inline]
+fn resolve_initial_pool_capacity(max_seqs_hint: usize, is_ios: bool) -> usize {
+    let default_cap = if is_ios { 1 } else { 4 };
+    if max_seqs_hint == 0 {
+        default_cap
+    } else {
+        max_seqs_hint.clamp(1, default_cap)
+    }
+}
+
+#[inline]
+fn initial_pool_capacity() -> usize {
+    resolve_initial_pool_capacity(
+        INITIAL_POOL_CAPACITY_HINT.load(std::sync::atomic::Ordering::Relaxed),
+        cfg!(target_os = "ios"),
+    )
+}
 
 impl RecurrentStatePool {
     /// Create a new recurrent state pool of `config`'s shapes and dtypes.
     pub fn new(config: RecurrentLayerConfig, device: &Device) -> Result<Self> {
-        let capacity = INITIAL_POOL_CAPACITY;
+        Self::new_with_capacity(config, device, initial_pool_capacity())
+    }
+
+    /// Create a new recurrent state pool with an explicit initial slot capacity (`>= 1`).
+    pub fn new_with_capacity(
+        config: RecurrentLayerConfig,
+        device: &Device,
+        capacity: usize,
+    ) -> Result<Self> {
+        let capacity = capacity.max(1);
         let (conv_state, recurrent_state) = config.zeros(capacity, device)?;
 
         let free_slots: Vec<usize> = (0..capacity).rev().collect();
@@ -176,7 +221,7 @@ impl RecurrentStatePool {
     /// Create an unmaterialized recurrent state pool holding `0` device bytes until
     /// [`ensure_materialized`](Self::ensure_materialized) is called on first real use.
     pub fn new_lazy(config: RecurrentLayerConfig, device: &Device) -> Result<Self> {
-        let capacity = INITIAL_POOL_CAPACITY;
+        let capacity = initial_pool_capacity();
         let conv_state = Tensor::zeros((0,), config.conv_dtype, &Device::Cpu)?;
         let recurrent_state = Tensor::zeros((0,), config.state_dtype, &Device::Cpu)?;
 
@@ -1700,6 +1745,32 @@ mod tests {
             max_err < 1e-5,
             "DeltaTape rewind mismatch: max_err={max_err}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mobile_and_single_seq_initial_pool_capacity_cuts_footprint_4x_and_grows() -> Result<()> {
+        // Pure sizing logic: iOS always starts at 1; desktop defaults to 4, or 1 when max_seqs=1.
+        assert_eq!(resolve_initial_pool_capacity(0, true), 1);
+        assert_eq!(resolve_initial_pool_capacity(16, true), 1);
+        assert_eq!(resolve_initial_pool_capacity(0, false), 4);
+        assert_eq!(resolve_initial_pool_capacity(1, false), 1);
+        assert_eq!(resolve_initial_pool_capacity(2, false), 2);
+        assert_eq!(resolve_initial_pool_capacity(16, false), 4);
+
+        // Pool with capacity=1 holds 1/4 the bytes of capacity=4 and doubles cleanly to 2 on demand.
+        let cfg = config(&STATE, DType::BF16, DType::F32);
+        let pool4 = RecurrentStatePool::new_with_capacity(cfg.clone(), &Device::Cpu, 4)?;
+        let mut pool1 = RecurrentStatePool::new_with_capacity(cfg, &Device::Cpu, 1)?;
+        assert_eq!(pool1.capacity(), 1);
+        assert_eq!(pool1.allocated_bytes() * 4, pool4.allocated_bytes());
+
+        let s0 = pool1.allocate().expect("initial slot 0");
+        assert_eq!(s0, 0);
+        assert_eq!(pool1.capacity(), 1);
+        let s1 = pool1.allocate().expect("grown slot 1");
+        assert_eq!(s1, 1);
+        assert_eq!(pool1.capacity(), 2);
         Ok(())
     }
 }
