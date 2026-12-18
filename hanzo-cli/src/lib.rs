@@ -59,7 +59,8 @@ use args::{resolve_model_type, resolve_quantize_model_type, CacheCommand, Cli, C
 use commands::{
     run_bench, run_board, run_cache_delete, run_cache_list, run_calibrate, run_distill_cmd,
     run_doctor, run_eval, run_from_config, run_interactive, run_login, run_quantize, run_server,
-    run_train, run_tune, run_zen, BenchArgs, CalibrateArgs, DistillRunConfig, TrainRunConfig,
+    run_train, run_tune, run_tune_sweep, run_zen, BenchArgs, CalibrateArgs, DistillRunConfig,
+    TrainRunConfig,
 };
 
 const LOG_TARGETS: &[&str] = &[
@@ -182,9 +183,19 @@ pub async fn run_main() -> Result<()> {
             profile,
             json,
             emit_config,
+            sweep,
         } => {
-            let model_type = args::resolve_tune_model_type(model_type, default_model)?;
-            run_tune(model_type, cli.global, profile, json, emit_config).await?;
+            if sweep.is_sweep_mode() {
+                let model_type = if model_type.is_some() || default_model.model_id.is_some() {
+                    Some(args::resolve_tune_model_type(model_type, default_model)?)
+                } else {
+                    None
+                };
+                run_tune_sweep(model_type, cli.global, profile, json, emit_config, sweep).await?;
+            } else {
+                let model_type = args::resolve_tune_model_type(model_type, default_model)?;
+                run_tune(model_type, cli.global, profile, json, emit_config).await?;
+            }
         }
 
         Command::Eval {
