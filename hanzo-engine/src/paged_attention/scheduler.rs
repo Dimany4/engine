@@ -138,6 +138,7 @@ pub struct PagedAttentionScheduler {
     admitted: HashSet<usize>,
     /// Contended execution share reserved for decode in `(0.0, 1.0)`.
     decode_share: f64,
+    prefill_tuner: super::prefill_tuner::PrefillTuner,
     /// Decode time owed (nanoseconds) after contended prefill chunks.
     decode_debt_ns: f64,
     /// Whether the previous `schedule()` saw simultaneous decode and prefill demand.
@@ -167,6 +168,7 @@ impl PagedAttentionScheduler {
             waiting_counts: HashMap::new(),
             admitted: HashSet::new(),
             decode_share: resolve_default_decode_share(),
+            prefill_tuner: super::prefill_tuner::PrefillTuner::from_env(),
             decode_debt_ns: 0.0,
             contended: false,
             last_scheduled: None,
@@ -448,7 +450,11 @@ impl PagedAttentionScheduler {
                 if !scheduled.is_empty() {
                     let num_cached_tokens: Vec<usize> = scheduled
                         .iter()
-                        .map(|seq| get_mut_arcmutex!(seq).prefix_cache_len())
+                        .map(|seq| {
+                            let mut guard = get_mut_arcmutex!(seq);
+                            guard.prefill_budget = self.prefill_tuner.budget(contended);
+                            guard.prefix_cache_len()
+                        })
                         .collect();
                     self.last_scheduled = Some((ScheduledPhase::Prefill, contended));
                     logger.set_num_running(self.running_len());
@@ -631,7 +637,11 @@ impl PagedAttentionScheduler {
                 // even after bucketing removes sequences from non-contiguous positions.
                 let num_cached_tokens: Vec<usize> = scheduled
                     .iter()
-                    .map(|seq| get_mut_arcmutex!(seq).prefix_cache_len())
+                    .map(|seq| {
+                        let mut guard = get_mut_arcmutex!(seq);
+                        guard.prefill_budget = self.prefill_tuner.budget(contended);
+                        guard.prefix_cache_len()
+                    })
                     .collect();
 
                 self.last_scheduled = Some((ScheduledPhase::Prefill, contended));
@@ -921,6 +931,9 @@ impl Scheduler for PagedAttentionScheduler {
     }
     fn set_prefix_caching_enabled(&mut self, enabled: bool) {
         self.set_prefix_caching_enabled_sync(enabled);
+    }
+    fn record_prefill_sample(&mut self, tokens: usize, elapsed: Duration) {
+        self.prefill_tuner.observe(tokens, elapsed);
     }
     fn record_step_duration(&mut self, duration: Duration) {
         self.record_step_duration(duration);
@@ -1492,6 +1505,10 @@ mod continuous_batching_tests {
                 consecutive_prefill_chunks += 1;
                 max_consecutive_prefill_chunks =
                     max_consecutive_prefill_chunks.max(consecutive_prefill_chunks);
+                assert_eq!(
+                    get_mut_arcmutex!(out.scheduled[0]).prefill_budget,
+                    sched.prefill_tuner.budget(true)
+                );
                 b_prefill_chunks += 1;
 
                 // Simulate Pipeline::step() executing one 4096-token chunk (~1000ms).

@@ -704,6 +704,15 @@ impl Engine {
                             guards.iter_mut().map(|seq| &mut **seq).collect::<Vec<_>>();
 
                         let pre_step_offsets: Vec<usize>;
+                        let prefill_timer = (is_prompt
+                            && guards_mut.iter().all(|seq| {
+                                seq.prefill_budget.is_some()
+                                    && !seq.return_raw_logits
+                                    && !seq.has_images()
+                                    && !seq.has_audios()
+                                    && !seq.has_videos()
+                            }))
+                        .then(std::time::Instant::now);
                         let res = {
                             let mut pipeline = get_mut_arcmutex!(self.pipeline);
 
@@ -992,6 +1001,11 @@ impl Engine {
                             })
                             .sum();
                         self.logger.add_tokens_processed(total_processed_tokens);
+
+                        if let Some(start) = prefill_timer {
+                            scheduler
+                                .record_prefill_sample(total_processed_tokens, start.elapsed());
+                        }
 
                         // Capture recurrent states at full-block boundaries so hybrid models can
                         // reuse recurrent prefix state when paged prefix caching hits. The step

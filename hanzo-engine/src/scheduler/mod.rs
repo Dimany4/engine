@@ -85,6 +85,9 @@ pub trait Scheduler: Send + Sync {
     /// to synchronize with the global no_prefix_cache setting.
     fn set_prefix_caching_enabled(&mut self, enabled: bool);
 
+    /// Learn from a completed text prefill round that competed with decode.
+    fn record_prefill_sample(&mut self, _tokens: usize, _elapsed: std::time::Duration) {}
+
     /// Record the elapsed execution duration of the most recently scheduled step
     /// for decode-first fairness accounting under prefill/decode contention.
     fn record_step_duration(&mut self, _duration: std::time::Duration) {}

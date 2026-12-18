@@ -559,6 +559,7 @@ pub struct Sequence {
     staged_speculative_logits: Option<Tensor>,
 
     // Prefix caching
+    pub(crate) prefill_budget: Option<usize>,
     prefill_view_end: Option<usize>,
     prefill_prompt_toks: Option<Vec<u32>>,
     /// Number of tokens at the start of the prompt that are cached (KV already computed).
@@ -718,6 +719,7 @@ impl Sequence {
             response_index,
             creation_time,
             recognizer,
+            prefill_budget: None,
             prefill_view_end: None,
             prefill_prompt_toks: None,
             prefix_cache_len: 0,

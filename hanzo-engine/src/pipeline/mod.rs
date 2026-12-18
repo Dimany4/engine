@@ -324,6 +324,17 @@ pub(crate) fn recurrent_prefix_scope(
 /// Default maximum prompt tokens processed per yielded paged-attention prefill step.
 pub const DEFAULT_PAGED_PREFILL_CHUNK_SIZE: usize = 4096;
 
+// Decode debt can only be repaid after a forward finishes. On GB10 a single
+// 4096-token forward can take 40s. Bound work per mixed round across all rows,
+// leaving at least one KV block per row unless the caller chose a smaller cap.
+fn prefill_budget(max: usize, block: usize, rows: usize, budget: Option<usize>) -> usize {
+    let Some(budget) = budget else {
+        return max;
+    };
+    let blocks = (budget / rows.max(1) / block.max(1)).max(1);
+    max.min(blocks * block.max(1))
+}
+
 /// Process-wide override set via CLI `--prefill-chunk-size` (`0` means unset).
 static PAGED_PREFILL_CHUNK_SIZE_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
 
@@ -1836,7 +1847,12 @@ pub trait Pipeline:
                 let max_chunk_size =
                     if is_prompt && !return_raw_logits && !self.get_metadata().is_xlora {
                         if !has_multimodal {
-                            Some(self.paged_prefill_chunk_size().max(1))
+                            Some(prefill_budget(
+                                self.paged_prefill_chunk_size().max(1),
+                                pa_block_size,
+                                input_seqs.len(),
+                                input_seqs.iter().filter_map(|seq| seq.prefill_budget).min(),
+                            ))
                         } else if has_hybrid {
                             // Keep multimodal prompts intact across image placeholders while
                             // still allowing hybrid models to split at block-aligned snapshot
@@ -3199,6 +3215,15 @@ mod resumable_chunked_prefill_tests {
         fn category(&self) -> ModelCategory {
             ModelCategory::Text
         }
+    }
+
+    #[test]
+    fn contended_prefill_limits_the_batch_and_respects_smaller_caps() {
+        assert_eq!(super::prefill_budget(4096, 32, 1, None), 4096);
+        assert_eq!(super::prefill_budget(4096, 32, 1, Some(128)), 128);
+        assert_eq!(super::prefill_budget(4096, 32, 2, Some(128)), 64);
+        assert_eq!(super::prefill_budget(4096, 32, 24, Some(128)), 32);
+        assert_eq!(super::prefill_budget(16, 32, 1, Some(128)), 16);
     }
 
     #[test]

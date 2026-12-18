@@ -8,6 +8,7 @@ pub mod block_hash;
 pub mod block_pool;
 mod cache_engine;
 mod config;
+mod prefill_tuner;
 /// Encoder output cache for multimodal models (vision/audio encoder outputs).
 pub mod encoder_cache;
 /// KV Cache Manager: high-level block allocation, prefix cache lookups, per-request tracking.
