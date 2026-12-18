@@ -898,6 +898,7 @@ impl ServerBuilder {
         };
 
         let auto_profile = crate::auto_profile::AutoHardwareProfile::detect_for_device(&device);
+        auto_profile.apply_runtime_defaults(&device);
         auto_profile.log_startup();
         if self.no_lsa {
             hanzo_engine::LsaConfig::clear();
@@ -1121,6 +1122,7 @@ impl ServerBuilder {
         hanzo_instance_info(&*loader);
 
         let auto_profile = crate::auto_profile::AutoHardwareProfile::detect_for_device(&device);
+        auto_profile.apply_runtime_defaults(&device);
         auto_profile.log_startup();
         if self.no_lsa {
             hanzo_engine::LsaConfig::clear();

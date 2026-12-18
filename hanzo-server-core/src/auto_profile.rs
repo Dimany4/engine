@@ -3,10 +3,39 @@
 
 use std::path::{Path, PathBuf};
 
-use hanzo_engine::{LsaConfig, PrefixMode, PrefixStats};
+use hanzo_engine::{LsaConfig, PrefixMode, PrefixStats, SparseKvTierConfig};
 use hanzo_ml::Device;
 use serde::{Deserialize, Serialize};
 use tracing::info;
+
+/// Resolved zero-config QSA/LSA sparse KV tiering & idle-session flexing summary exposed in
+/// `/health` and startup logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparseKvTierProfile {
+    pub enabled: bool,
+    pub page_size: usize,
+    pub hot_pages_per_session: usize,
+    pub gpu_hot_budget_mib: usize,
+    pub idle_flex_threshold_ms: u64,
+    pub min_offload_context_tokens: usize,
+    pub nvme_cold_tier: bool,
+    pub radix_prefix_sharing: bool,
+}
+
+impl SparseKvTierProfile {
+    pub fn from_config(cfg: &SparseKvTierConfig) -> Self {
+        Self {
+            enabled: cfg.enabled,
+            page_size: cfg.page_size,
+            hot_pages_per_session: cfg.hot_pages_per_session,
+            gpu_hot_budget_mib: cfg.gpu_hot_budget_bytes / (1024 * 1024),
+            idle_flex_threshold_ms: cfg.idle_flex_threshold_ms,
+            min_offload_context_tokens: cfg.min_offload_context_tokens,
+            nvme_cold_tier: cfg.nvme_cold_dir.is_some(),
+            radix_prefix_sharing: cfg.radix_prefix_sharing,
+        }
+    }
+}
 
 /// Active Latent Sparse Attention (Paged-LSA) summary for `/health` and startup logs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +52,7 @@ pub struct LsaProfile {
 pub struct SpeculativeEncodingStatus {
     pub qsa_sparse_prefill: bool,
     pub lsa: LsaProfile,
+    pub sparse_kv_tier: SparseKvTierProfile,
     pub prefix_cache_enabled: bool,
     pub prefix_cache_mode: String,
     pub prefix_cache_hit_rate: Option<f64>,
@@ -38,6 +68,7 @@ pub struct AutoHardwareProfile {
     pub paged_attn_default: bool,
     pub recommended_max_seqs: usize,
     pub lsa: LsaProfile,
+    pub sparse_kv_tier: SparseKvTierProfile,
     pub dflash_auto_discover: bool,
     pub decode_graphs: bool,
     pub chunked_wy_gdn: bool,
@@ -65,6 +96,11 @@ pub fn lsa_env_disabled() -> bool {
 /// Returns `true` when `ENGINE_ZEN6_CUDA_GRAPHS` or `HANZO_ZEN6_CUDA_GRAPHS` explicitly disables CUDA graphs.
 pub fn cuda_graphs_env_disabled() -> bool {
     env_is_explicitly_disabled("ENGINE_ZEN6_CUDA_GRAPHS", "HANZO_ZEN6_CUDA_GRAPHS")
+}
+
+/// Returns `true` when `ENGINE_SPARSE_KV_TIER` explicitly disables sparse KV cold-page tiering.
+pub fn sparse_kv_tier_env_disabled() -> bool {
+    SparseKvTierConfig::env_disabled()
 }
 
 fn env_is_explicitly_disabled(primary: &str, legacy: &str) -> bool {
@@ -234,6 +270,7 @@ pub fn speculative_encoding_summary(
     SpeculativeEncodingStatus {
         qsa_sparse_prefill: profile.qsa_sparse_prefill,
         lsa: active_lsa_profile(),
+        sparse_kv_tier: profile.sparse_kv_tier.clone(),
         prefix_cache_enabled,
         prefix_cache_mode,
         prefix_cache_hit_rate,
@@ -287,6 +324,8 @@ impl AutoHardwareProfile {
         let lsa = active_lsa_profile();
         let dflash_auto_discover = !dflash_env_disabled();
         let effort_loops = hanzo_engine::recurrence::effort_loops_enabled();
+        let sparse_cfg = SparseKvTierConfig::for_backend(backend, cuda_sm_cap, is_ios);
+        let sparse_kv_tier = SparseKvTierProfile::from_config(&sparse_cfg);
 
         match backend {
             "cuda" => {
@@ -305,6 +344,7 @@ impl AutoHardwareProfile {
                     paged_attn_default: true,
                     recommended_max_seqs,
                     lsa,
+                    sparse_kv_tier,
                     dflash_auto_discover,
                     decode_graphs: !cuda_graphs_env_disabled(),
                     chunked_wy_gdn: true,
@@ -319,6 +359,7 @@ impl AutoHardwareProfile {
                 paged_attn_default: true,
                 recommended_max_seqs: 2,
                 lsa,
+                sparse_kv_tier,
                 dflash_auto_discover,
                 decode_graphs: false,
                 chunked_wy_gdn: true,
@@ -332,6 +373,7 @@ impl AutoHardwareProfile {
                 paged_attn_default: true,
                 recommended_max_seqs: 8,
                 lsa,
+                sparse_kv_tier,
                 dflash_auto_discover,
                 decode_graphs: false,
                 chunked_wy_gdn: true,
@@ -345,6 +387,7 @@ impl AutoHardwareProfile {
                 paged_attn_default: true,
                 recommended_max_seqs: 16,
                 lsa,
+                sparse_kv_tier,
                 dflash_auto_discover,
                 decode_graphs: true,
                 chunked_wy_gdn: true,
@@ -358,6 +401,7 @@ impl AutoHardwareProfile {
                 paged_attn_default: true,
                 recommended_max_seqs: 8,
                 lsa,
+                sparse_kv_tier,
                 dflash_auto_discover,
                 decode_graphs: false,
                 chunked_wy_gdn: false,
@@ -371,6 +415,7 @@ impl AutoHardwareProfile {
                 paged_attn_default: false,
                 recommended_max_seqs: 4,
                 lsa,
+                sparse_kv_tier,
                 dflash_auto_discover,
                 decode_graphs: false,
                 chunked_wy_gdn: false,
@@ -380,12 +425,25 @@ impl AutoHardwareProfile {
         }
     }
 
+    /// Install the zero-config [`SparseKvTierConfig`] resolved for this hardware profile into
+    /// the engine-wide active config slot (unless explicitly opted out via
+    /// `ENGINE_SPARSE_KV_TIER=0`).
+    pub fn apply_runtime_defaults(&self, device: &Device) {
+        let sm_cap = hanzo_engine::cuda_device_compute_cap(device).or_else(|| {
+            std::env::var("CUDA_COMPUTE_CAP")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+        });
+        let cfg = SparseKvTierConfig::for_backend(&self.backend, sm_cap, cfg!(target_os = "ios"));
+        SparseKvTierConfig::set_global(cfg);
+    }
+
     /// Log a concise one-line startup banner summarizing all active zero-env-var optimizations.
     pub fn log_startup(&self) {
         info!(
             "AutoHardwareProfile [{}] backend={} kv_cache={} paged_attn_default={} max_seqs={} \
-             lsa={}(min_seq={},k={},p={}) dflash_auto={} graphs={} chunked_wy={} qsa_sparse={} \
-             effort_loops={}",
+             lsa={}(min_seq={},k={},p={}) sparse_kv_tier={}(page={},hot={},idle_flex_ms={},radix={}) \
+             dflash_auto={} graphs={} chunked_wy={} qsa_sparse={} effort_loops={}",
             self.profile_name,
             self.backend,
             self.kv_cache_dtype,
@@ -395,6 +453,11 @@ impl AutoHardwareProfile {
             self.lsa.min_seq_len,
             self.lsa.top_k,
             self.lsa.top_p,
+            self.sparse_kv_tier.enabled,
+            self.sparse_kv_tier.page_size,
+            self.sparse_kv_tier.hot_pages_per_session,
+            self.sparse_kv_tier.idle_flex_threshold_ms,
+            self.sparse_kv_tier.radix_prefix_sharing,
             self.dflash_auto_discover,
             self.decode_graphs,
             self.chunked_wy_gdn,
@@ -505,5 +568,36 @@ mod tests {
         assert!(enc.prefix_cache_enabled);
         assert_eq!(enc.prefix_cache_mode, "blocks(16)");
         assert_eq!(enc.prefix_cache_hit_rate, Some(0.95));
+        assert!(enc.sparse_kv_tier.enabled);
+        assert_eq!(enc.sparse_kv_tier.page_size, 64);
+        assert_eq!(enc.sparse_kv_tier.hot_pages_per_session, 128);
+        assert!(enc.sparse_kv_tier.radix_prefix_sharing);
+    }
+
+    #[test]
+    fn sparse_kv_tier_zero_config_defaults_cover_all_backends() {
+        for (backend, sm, is_ios, expected_hot) in [
+            ("cuda", Some(121), false, 128usize),
+            ("cuda", Some(89), false, 128),
+            ("cuda", Some(80), false, 64),
+            ("metal", None, false, 128),
+            ("metal", None, true, 32),
+            ("rocm", None, false, 128),
+            ("vulkan", None, false, 96),
+            ("cpu", None, false, 64),
+        ] {
+            let profile = AutoHardwareProfile::for_backend(backend, sm, is_ios);
+            assert!(profile.sparse_kv_tier.enabled);
+            assert_eq!(profile.sparse_kv_tier.page_size, 64);
+            assert_eq!(profile.sparse_kv_tier.hot_pages_per_session, expected_hot);
+            assert!(profile.sparse_kv_tier.idle_flex_threshold_ms > 0);
+            assert!(profile.sparse_kv_tier.radix_prefix_sharing);
+        }
+
+        let cpu_profile = AutoHardwareProfile::for_backend("cpu", None, false);
+        cpu_profile.apply_runtime_defaults(&Device::Cpu);
+        let global = SparseKvTierConfig::global().expect("global sparse kv tier config set");
+        assert!(global.enabled);
+        assert_eq!(global.page_size, 64);
     }
 }
