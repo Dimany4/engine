@@ -58,6 +58,32 @@ pub struct FormatOptions {
     #[arg(long = "num-loops", default_value_t = 1)]
     #[serde(default = "default_num_loops")]
     pub num_loops: usize,
+
+    /// Zen 7 recurrent loop execution mode (`fixed` or `adaptive`). In `adaptive` mode, easy
+    /// tokens exit early at 1 pass via on-device residual convergence (`ENGINE_ZEN7_LOOP_EPSILON`)
+    /// while hard reasoning tokens run `2..=num_loops` passes.
+    #[arg(long = "loop-mode")]
+    #[serde(default)]
+    pub loop_mode: Option<LoopModeArg>,
+}
+
+/// CLI/config value enum for `--loop-mode fixed|adaptive`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LoopModeArg {
+    /// Fixed pass depth per request.
+    Fixed,
+    /// Adaptive residual/entropy-gated latent recurrence across passes `1..=max_passes`.
+    Adaptive,
+}
+
+impl From<LoopModeArg> for hanzo_engine::recurrence::LoopMode {
+    fn from(arg: LoopModeArg) -> Self {
+        match arg {
+            LoopModeArg::Fixed => Self::Fixed,
+            LoopModeArg::Adaptive => Self::Adaptive,
+        }
+    }
 }
 
 /// Model format type

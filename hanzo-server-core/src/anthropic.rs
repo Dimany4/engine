@@ -1102,6 +1102,7 @@ impl AnthropicMessagesRequest {
             max_tool_rounds: self.max_tool_rounds,
             truncate_sequence: self.truncate_sequence,
             passes: None,
+            loop_mode: None,
             adaptive_recurrence: None,
             execution_mode: None,
         })

@@ -579,8 +579,10 @@ pub struct Sequence {
     memory_scope: crate::memory::RequestMemoryScope,
     /// Passes of a looped model's span this request runs.
     passes: usize,
-    /// Whether `passes="auto"` convergence halting was requested.
+    /// Whether `passes="auto"` / adaptive convergence halting was requested.
     auto_passes: bool,
+    /// Active loop mode (`Fixed` or `Adaptive`) for this sequence.
+    loop_mode: crate::recurrence::LoopMode,
     /// Active SwitchLinear MoE LoRA adapter SKU for this request (e.g. `"zen7-coder"`), if any.
     adapter_sku: Option<String>,
     /// Optional block-aligned prefix length where a hybrid model's paged prefill should
@@ -726,6 +728,7 @@ impl Sequence {
             memory_scope: crate::memory::RequestMemoryScope::none(),
             passes: 1,
             auto_passes: false,
+            loop_mode: crate::recurrence::LoopMode::Fixed,
             adapter_sku: None,
             recurrent_snapshot_target: None,
             suffix,
@@ -1010,6 +1013,14 @@ impl Sequence {
 
     pub fn auto_passes(&self) -> bool {
         self.auto_passes
+    }
+
+    pub fn set_loop_mode(&mut self, mode: crate::recurrence::LoopMode) {
+        self.loop_mode = mode;
+    }
+
+    pub fn loop_mode(&self) -> crate::recurrence::LoopMode {
+        self.loop_mode
     }
 
     pub fn record_loop_step(&self, step: &crate::recurrence::StepLapTrace, selected: usize) {
@@ -2463,6 +2474,39 @@ mod tests {
             Some("Let me think\n\nTime is up, answering.\n")
         );
         assert_eq!(seq.get_response_content().as_deref(), Some("\n\n42"));
+    }
+
+    #[test]
+    fn eighty_five_percent_think_budget_guard_closes_before_max_tokens_and_emits_answer() {
+        use crate::reasoning_parsers::tag_based::default_thinking_budget;
+
+        let max_tokens = 20usize;
+        let budget = default_thinking_budget(max_tokens, CLOSE.len());
+        assert_eq!(budget, 16);
+        assert!(budget + CLOSE.len() < max_tokens);
+
+        let mut seq = thinking_sequence();
+        seq.set_thinking_budget(budget, CLOSE.to_vec());
+
+        // Simulate a long PhD STEM derivation burning the entire 85% thinking budget.
+        for i in 0..budget {
+            assert_eq!(seq.forced_token(), None);
+            push(&mut seq, 20 + i as u32, "step ");
+        }
+
+        // At budget exhaustion, </think> close tokens are forced gracefully before max_tokens.
+        for (token, text) in CLOSE.iter().zip(CLOSE_TEXT) {
+            assert_eq!(seq.forced_token(), Some(*token));
+            push(&mut seq, *token, text);
+        }
+        assert_eq!(seq.forced_token(), None);
+        assert!(!seq.in_reasoning());
+
+        // Remaining token budget emits the final answer rather than empty content (finish=length).
+        push(&mut seq, 99, "Answer: B");
+        seq.finalize_reasoning();
+        assert_eq!(seq.get_response_content().as_deref(), Some("\n\nAnswer: B"));
+        assert!(seq.get_reasoning_content().unwrap().contains("step "));
     }
 
     #[test]

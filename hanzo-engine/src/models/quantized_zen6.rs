@@ -2934,17 +2934,23 @@ impl ModelWeights {
         let resume = step.kv_layer;
         let tokens = (anchor.dim(0)? * anchor.dim(1)?) as u64;
         let top = rows.iter().copied().max().unwrap_or(1);
-        let halt_threshold = if recurrence::step_auto_halt() {
-            Some(recurrence::auto_halt_threshold())
+        let step_mode = recurrence::step_loop_mode();
+        let adaptive_gate = if recurrence::step_auto_halt() {
+            Some(match step_mode {
+                recurrence::LoopMode::Adaptive => recurrence::AdaptiveGateConfig::from_env(),
+                recurrence::LoopMode::Fixed => {
+                    recurrence::AdaptiveGateConfig::legacy_auto(recurrence::auto_halt_threshold())
+                }
+            })
         } else {
             None
         };
-        let (states, mut trace) = recurrence::run_observed(
+        let (states, mut trace) = recurrence::run_observed_adaptive(
             Some(&lp.mixer),
             u,
             top,
             anchor,
-            halt_threshold,
+            adaptive_gate,
             recurrence::step_observe(),
             |call, mut h| {
                 if call.first && call.pass > 0 {
@@ -3483,6 +3489,8 @@ impl ModelWeights {
                             passes_requested: 1,
                             passes_executed: 1,
                             halted_early: false,
+                            adaptive_mode: recurrence::step_loop_mode()
+                                == recurrence::LoopMode::Adaptive,
                             halt_threshold: None,
                             trained_passes: self.looped.as_ref().map(|l| l.mixer.trained_passes()),
                             laps: vec![recurrence::LapStat {

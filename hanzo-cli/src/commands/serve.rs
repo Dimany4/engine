@@ -432,6 +432,9 @@ pub(crate) fn convert_to_model_selected(
             if format.num_loops > 1 {
                 hanzo_engine::recurrence::serve_passes(format.num_loops);
             }
+            if let Some(mode) = format.loop_mode {
+                hanzo_engine::recurrence::set_loop_mode(mode.into());
+            }
             // If user explicitly specified a quantized format, handle it
             let format_type = format.format.unwrap_or(ModelFormat::Plain);
             let has_lora = adapter.lora.is_some();
@@ -612,6 +615,9 @@ fn convert_text_model(
     let format_type = format_opts.format.unwrap_or(ModelFormat::Plain);
     if format_opts.num_loops > 1 {
         hanzo_engine::recurrence::serve_passes(format_opts.num_loops);
+    }
+    if let Some(mode) = format_opts.loop_mode {
+        hanzo_engine::recurrence::set_loop_mode(mode.into());
     }
     let has_lora = adapter.lora.is_some();
     let has_xlora = adapter.xlora.is_some();

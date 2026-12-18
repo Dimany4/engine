@@ -1806,6 +1806,9 @@ impl GGUFPipeline {
             Model::Zen6(ref model) => model.effective_decode_passes(passes),
             _ => 1,
         };
+        if crate::recurrence::step_auto_halt() && effective_passes > 1 {
+            return Ok(None);
+        }
         let qsa_cfg = match self.model {
             Model::Zen6(ref model) => model.qsa_config(),
             _ => None,
@@ -2360,6 +2363,9 @@ impl GGUFPipeline {
             Model::Zen6(ref model) => model.effective_decode_passes(passes),
             _ => 1,
         };
+        if crate::recurrence::step_auto_halt() && effective_passes > 1 {
+            return Ok(None);
+        }
         let qsa_cfg = match self.model {
             Model::Zen6(ref model) => model.qsa_config(),
             _ => None,

@@ -1220,13 +1220,31 @@ pub(crate) struct HaltRow {
     pub prompt: bool,
 }
 
-/// Whether a forward step may halt early on convergence.
+/// Whether a forward step may halt early on convergence under legacy `passes="auto"`.
 ///
 /// A halt clamps every row of the step to the executed lap count, so only a lone Auto prompt row
 /// in a single-chunk prefill may halt: a fixed-pass row batched with it must keep its own count,
 /// and every chunk of a chunked prefill must run the same count so the cache banks stay aligned.
 pub(crate) fn auto_halt_allowed(rows: &[HaltRow], single_chunk: bool) -> bool {
     single_chunk && matches!(rows, [r] if r.auto && r.prompt)
+}
+
+/// Whether a forward step may halt early under the active [`crate::recurrence::LoopMode`].
+///
+/// - [`crate::recurrence::LoopMode::Fixed`]: delegates to [`auto_halt_allowed`] (prefill-only).
+/// - [`crate::recurrence::LoopMode::Adaptive`]: permits early convergence exit for both a lone
+///   single-chunk prompt AND a lone adaptive decode step; whenever a step halts early,
+///   [`apply_loop_trace`] monotonically narrows `seq.set_passes(executed)` so active cache banks
+///   remain 100% aligned.
+pub(crate) fn adaptive_halt_allowed(
+    rows: &[HaltRow],
+    single_chunk: bool,
+    mode: crate::recurrence::LoopMode,
+) -> bool {
+    match mode {
+        crate::recurrence::LoopMode::Fixed => auto_halt_allowed(rows, single_chunk),
+        crate::recurrence::LoopMode::Adaptive => single_chunk && matches!(rows, [r] if r.auto),
+    }
 }
 
 /// Tell the target what the next forward is: the sequences it runs and, for a hybrid target,
@@ -1284,8 +1302,16 @@ fn announce_forward<P: Pipeline + ?Sized>(
             prompt: input_seqs[idx].is_prompt(),
         })
         .collect();
-    let allow_auto_halt = auto_halt_allowed(&rows, single_chunk);
-    crate::recurrence::begin_step_observation(allow_auto_halt);
+    let step_mode = if seq_indices
+        .iter()
+        .any(|&idx| input_seqs[idx].loop_mode() == crate::recurrence::LoopMode::Adaptive)
+    {
+        crate::recurrence::LoopMode::Adaptive
+    } else {
+        crate::recurrence::loop_mode()
+    };
+    let allow_auto_halt = adaptive_halt_allowed(&rows, single_chunk, step_mode);
+    crate::recurrence::begin_step_observation_with_mode(allow_auto_halt, step_mode);
     if pipeline.has_hybrid_cache() {
         let verify_len =
             crate::speculative::staging::staged_batch_width(input_seqs).map(|width| width + 1);
@@ -2965,6 +2991,40 @@ mod loop_policy_tests {
             ..AUTO
         };
         assert!(!auto_halt_allowed(&[decode], true));
+        assert!(!super::adaptive_halt_allowed(
+            &[decode],
+            true,
+            crate::recurrence::LoopMode::Fixed
+        ));
+    }
+
+    #[test]
+    fn adaptive_mode_allows_lone_prompt_and_lone_decode_halt_only() {
+        let decode = HaltRow {
+            prompt: false,
+            ..AUTO
+        };
+        assert!(super::adaptive_halt_allowed(
+            &[AUTO],
+            true,
+            crate::recurrence::LoopMode::Adaptive
+        ));
+        assert!(super::adaptive_halt_allowed(
+            &[decode],
+            true,
+            crate::recurrence::LoopMode::Adaptive
+        ));
+        // Mixed batches or chunked prefill still never shorten a peer's pass count.
+        assert!(!super::adaptive_halt_allowed(
+            &[decode, FIXED],
+            true,
+            crate::recurrence::LoopMode::Adaptive
+        ));
+        assert!(!super::adaptive_halt_allowed(
+            &[AUTO],
+            false,
+            crate::recurrence::LoopMode::Adaptive
+        ));
     }
 
     /// (shape, passes), standing in for `CudaDecodeGraphKey`.
@@ -3013,6 +3073,7 @@ mod loop_trace_tests {
             passes_requested: budget,
             passes_executed: executed,
             halted_early: true,
+            adaptive_mode: false,
             halt_threshold: Some(0.08),
             trained_passes: Some(3),
             laps: vec![

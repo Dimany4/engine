@@ -1460,6 +1460,9 @@ impl NormalPipeline {
             return Ok(None);
         }
         let effective_passes = self.model.effective_decode_passes(passes);
+        if crate::recurrence::step_auto_halt() && effective_passes > 1 {
+            return Ok(None);
+        }
         if self.model.has_speculative_proposer()
             || (effective_passes <= 1 && self.draft_needs_target_hiddens())
         {

@@ -163,6 +163,11 @@ pub fn validate_execution_capabilities(
                     "unsupported_recurrence: passes=\"auto\" requested but model '{model_id}' has no compatible loop weights; refusing silent substitution"
                 ));
             }
+            (None, Passes::Adaptive) => {
+                return Err(format!(
+                    "unsupported_recurrence: passes=\"adaptive\" requested but model '{model_id}' has no compatible loop weights; refusing silent substitution"
+                ));
+            }
             (None, Passes::Count(n)) => {
                 return Err(format!(
                     "unsupported_recurrence: passes={n} requested but model '{model_id}' has no compatible loop weights; refusing silent substitution"

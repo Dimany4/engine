@@ -1170,7 +1170,10 @@ pub async fn parse_request(
             truncate_sequence: oairequest.truncate_sequence.unwrap_or(false),
             cache_salt: None,
             memory_namespaces: None,
-            passes: oairequest.passes,
+            passes: oairequest.passes.or_else(|| {
+                (oairequest.loop_mode == Some(hanzo_engine::recurrence::LoopMode::Adaptive))
+                    .then_some(hanzo_engine::recurrence::Passes::Adaptive)
+            }),
         })),
         is_streaming,
     ))
@@ -1281,11 +1284,15 @@ pub async fn chatcompletions(
     // `masked_diffusion`, `sparse_attention`), loop pass requests (`passes`), and selective
     // `adaptive_recurrence` before dispatching any inference work.
     let model_cfg = state.config(model_id.as_deref()).ok();
+    let effective_passes = oairequest.passes.or_else(|| {
+        (oairequest.loop_mode == Some(hanzo_engine::recurrence::LoopMode::Adaptive))
+            .then_some(hanzo_engine::recurrence::Passes::Adaptive)
+    });
     if let Some(ref cfg) = model_cfg {
         if let Err(msg) = crate::adaptive_inference::validate_execution_capabilities(
             model_id.as_deref().unwrap_or("default"),
             cfg,
-            oairequest.passes,
+            effective_passes,
             oairequest.adaptive_recurrence.as_ref(),
             oairequest.execution_mode,
             is_streaming,

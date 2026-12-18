@@ -17,6 +17,24 @@
 pub const THINK_OPEN_TAG: &str = "<think>";
 pub const THINK_CLOSE_TAG: &str = "</think>";
 
+/// Default percentage of `max_tokens` allocated to the `<think>...</think>` block before
+/// forcing a graceful `</think>` close so the model always has room to emit its final answer.
+pub const DEFAULT_THINK_BUDGET_RATIO_PCT: usize = 85;
+
+/// Whether the engine-level 85% think-budget guard is enabled when `max_len` is set on a
+/// `<think>`-tag model. Defaults to `true`; opt out via `ENGINE_ZEN7_THINK_BUDGET_GUARD=0`.
+pub fn think_budget_guard_enabled() -> bool {
+    std::env::var("ENGINE_ZEN7_THINK_BUDGET_GUARD")
+        .ok()
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
+        .unwrap_or(true)
+}
+
 /// The sentence written before `</think>` when the thinking budget runs out.
 pub const THINKING_CLOSE_LEAD: &str = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n";
 
@@ -37,6 +55,81 @@ pub fn thinking_close(tokenizer: &tokenizers::Tokenizer) -> anyhow::Result<Optio
     close.push(end);
     close.extend(encode("\n\n")?);
     Ok(Some(close))
+}
+
+/// Minimal graceful close sequence (`</think>\n\n`) used when `max_len` is too tight to fit
+/// [`THINKING_CLOSE_LEAD`] while still leaving answer tokens.
+pub fn thinking_close_compact(
+    tokenizer: &tokenizers::Tokenizer,
+) -> anyhow::Result<Option<Vec<u32>>> {
+    let Some(end) = tokenizer.token_to_id(THINK_CLOSE_TAG) else {
+        return Ok(None);
+    };
+    let encoding = tokenizer
+        .encode_fast("\n\n", false)
+        .map_err(anyhow::Error::msg)?;
+    let mut close = Vec::with_capacity(1 + encoding.get_ids().len());
+    close.push(end);
+    close.extend_from_slice(encoding.get_ids());
+    Ok(Some(close))
+}
+
+/// Choose the graceful close sequence for `max_len`: prefers the full [`thinking_close`] lead,
+/// falling back to [`thinking_close_compact`] when `max_len` is too tight to leave answer room.
+pub fn thinking_close_for_max_len(
+    tokenizer: &tokenizers::Tokenizer,
+    max_len: Option<usize>,
+) -> anyhow::Result<Option<Vec<u32>>> {
+    let Some(full) = thinking_close(tokenizer)? else {
+        return Ok(None);
+    };
+    if let Some(limit) = max_len {
+        if limit <= full.len().saturating_add(8) {
+            return thinking_close_compact(tokenizer);
+        }
+    }
+    Ok(Some(full))
+}
+
+/// Default 85% think-block token budget for a given `max_len` and `close_len`, guaranteed to
+/// leave room for both the forced `</think>` close sequence and final answer tokens.
+pub fn default_thinking_budget(max_len: usize, close_len: usize) -> usize {
+    if max_len == 0 {
+        return 0;
+    }
+    let eighty_five_pct = max_len.saturating_mul(DEFAULT_THINK_BUDGET_RATIO_PCT) / 100;
+    let max_before_close = max_len.saturating_sub(close_len.saturating_add(1));
+    eighty_five_pct.min(max_before_close)
+}
+
+/// Clamp an explicit thinking budget so `budget + close_len < max_len` always holds, ensuring
+/// `</think>` completes before hitting `max_len` and never truncates mid-close with empty content.
+pub fn clamp_thinking_budget(budget: usize, max_len: usize, close_len: usize) -> usize {
+    if budget == 0 || max_len == 0 {
+        return 0;
+    }
+    let max_before_close = max_len.saturating_sub(close_len.saturating_add(1));
+    budget.min(max_before_close)
+}
+
+/// Resolve the effective thinking budget for a sequence given optional explicit budget, `max_len`,
+/// and close-sequence token length.
+pub fn resolve_effective_thinking_budget(
+    explicit_budget: Option<usize>,
+    max_len: Option<usize>,
+    close_len: usize,
+    guard_enabled: bool,
+) -> Option<usize> {
+    match (explicit_budget, max_len) {
+        (Some(explicit), Some(limit)) if guard_enabled => {
+            Some(clamp_thinking_budget(explicit, limit, close_len))
+        }
+        (Some(explicit), _) => Some(explicit),
+        (None, Some(limit)) if guard_enabled && limit > close_len => {
+            Some(default_thinking_budget(limit, close_len))
+        }
+        (None, _) => None,
+    }
 }
 
 /// The bare channel token (used for template detection).
@@ -470,6 +563,43 @@ mod tests {
             Some(vec![1, 3, 2])
         );
         assert_eq!(thinking_close(&word_tokenizer(false)).unwrap(), None);
+        assert_eq!(
+            thinking_close_compact(&word_tokenizer(true)).unwrap(),
+            Some(vec![3, 2])
+        );
+        assert_eq!(
+            thinking_close_for_max_len(&word_tokenizer(true), Some(64)).unwrap(),
+            Some(vec![1, 3, 2])
+        );
+        assert_eq!(
+            thinking_close_for_max_len(&word_tokenizer(true), Some(8)).unwrap(),
+            Some(vec![3, 2])
+        );
+    }
+
+    #[test]
+    fn think_budget_85_percent_guard_always_leaves_close_and_answer_room() {
+        // Large STEM budgets: exact 85% ceiling leaving 15% for </think> + final answer.
+        assert_eq!(default_thinking_budget(8192, 22), 6963);
+        assert_eq!(default_thinking_budget(4096, 22), 3481);
+        assert_eq!(default_thinking_budget(2048, 22), 1740);
+        // Tight budgets: never overflows max_len mid-close; budget + close_len < max_len.
+        let tight = default_thinking_budget(64, 22);
+        assert_eq!(tight, 41);
+        assert!(tight + 22 < 64);
+        // Explicit budget near max_len gets clamped so </think> always finishes before max_len.
+        assert_eq!(
+            resolve_effective_thinking_budget(Some(100), Some(100), 22, true),
+            Some(77)
+        );
+        assert_eq!(
+            resolve_effective_thinking_budget(None, Some(4096), 22, true),
+            Some(3481)
+        );
+        assert_eq!(
+            resolve_effective_thinking_budget(None, Some(4096), 22, false),
+            None
+        );
     }
 
     #[test]
