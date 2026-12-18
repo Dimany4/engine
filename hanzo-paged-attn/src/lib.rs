@@ -7,6 +7,10 @@ pub mod kivi;
 // against.
 pub mod quant;
 
+// Production 4-bit (Q4 RHT + group-64 Lloyd-Max) and 3-bit Polar/TurboQuant (Q3 Polar-16 K /
+// Polar-128 V) packed KV-cache reference, packing contract, and portable CPU fallback.
+pub mod kv_quant;
+
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 mod cuda;
 #[cfg(all(feature = "cuda", target_family = "unix"))]

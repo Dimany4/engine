@@ -1,6 +1,9 @@
 use crate::cuda::backend::flashinfer::{gather_kv_cache_flashinfer, is_flashinfer_cache};
 use crate::cuda::backend::slice_ptr;
-use crate::cuda::ffi::gather_kv_cache as ffi_gather_kv_cache;
+use crate::cuda::ffi::{
+    gather_kv_cache as ffi_gather_kv_cache, gather_kv_cache_packed as ffi_gather_kv_cache_packed,
+};
+use crate::kv_quant::PackedKvFormat;
 use float8::F8E4M3;
 use hanzo_ml::backend::BackendStorage;
 use hanzo_ml::{DType, IndexOp, Result, Storage, Tensor};
@@ -47,6 +50,124 @@ pub fn gather_kv_cache(
             "gather_kv_cache expects i32/u32 cu_seq_lens (got {:?})",
             cu_seq_lens.dtype()
         );
+    }
+
+    if cache_dtype == DType::U32 {
+        let k_dims5 = key_cache.dims5()?;
+        let v_dims4 = value_cache.dims4()?;
+        let fmt = PackedKvFormat::from_cache_shapes(k_dims5, v_dims4).ok_or_else(|| {
+            hanzo_ml::Error::Msg(format!(
+                "unrecognized packed U32 KV cache shapes: key_cache={k_dims5:?}, value_cache={v_dims4:?}"
+            ))
+        })?;
+        let is_q3: u32 = match fmt {
+            PackedKvFormat::Q4 { .. } => 0,
+            PackedKvFormat::Q3 { .. } => 1,
+            PackedKvFormat::Int8 { .. } => {
+                hanzo_ml::bail!("Int8 U32 KV cache gather is not supported on CUDA; use Q4, Q3, or F8E4M3")
+            }
+        };
+        let num_kv_heads = k_dims5.1;
+        let block_size = k_dims5.2;
+        let head_size = fmt.head_size();
+        let cu_seq_lens_len = cu_seq_lens.dims1()?;
+        let num_seqs = cu_seq_lens_len - 1;
+        let num_tokens = if cu_seq_lens.dtype() == DType::I32 {
+            cu_seq_lens.i(cu_seq_lens_len - 1)?.to_scalar::<i32>()? as usize
+        } else {
+            cu_seq_lens.i(cu_seq_lens_len - 1)?.to_scalar::<u32>()? as usize
+        };
+        if num_tokens == 0 {
+            return Ok((
+                Tensor::zeros((0, num_kv_heads, head_size), out_dtype, key_cache.device())?,
+                Tensor::zeros((0, num_kv_heads, head_size), out_dtype, key_cache.device())?,
+            ));
+        }
+        let k_out = Tensor::zeros((num_tokens, num_kv_heads, head_size), out_dtype, key_cache.device())?;
+        let v_out = Tensor::zeros((num_tokens, num_kv_heads, head_size), out_dtype, key_cache.device())?;
+        let out_dtype_code: u32 = match out_dtype {
+            DType::F16 => 0,
+            DType::BF16 => 1,
+            DType::F32 => 2,
+            other => hanzo_ml::bail!("gather_kv_cache only supports f16, bf16, f32 output (got {other:?})"),
+        };
+        {
+            let (kc_s, kc_l) = key_cache.storage_and_layout();
+            let kc_s = match &*kc_s {
+                Storage::Cuda(s) => s,
+                _ => hanzo_ml::bail!("key_cache must be a cuda tensor"),
+            };
+            let (vc_s, vc_l) = value_cache.storage_and_layout();
+            let vc_s = match &*vc_s {
+                Storage::Cuda(s) => s,
+                _ => hanzo_ml::bail!("value_cache must be a cuda tensor"),
+            };
+            let (kc_ptr, _kc_guard) = slice_ptr(kc_s.as_cuda_slice::<u32>()?, kc_l.start_offset());
+            let (vc_ptr, _vc_guard) = slice_ptr(vc_s.as_cuda_slice::<u32>()?, vc_l.start_offset());
+
+            let (ko_s, ko_l) = k_out.storage_and_layout();
+            let ko_s = match &*ko_s {
+                Storage::Cuda(s) => s,
+                _ => hanzo_ml::bail!("k_out must be a cuda tensor"),
+            };
+            let (vo_s, vo_l) = v_out.storage_and_layout();
+            let vo_s = match &*vo_s {
+                Storage::Cuda(s) => s,
+                _ => hanzo_ml::bail!("v_out must be a cuda tensor"),
+            };
+            let (ko_ptr, _ko_guard) = match out_dtype {
+                DType::F16 => slice_ptr(ko_s.as_cuda_slice::<half::f16>()?, ko_l.start_offset()),
+                DType::BF16 => slice_ptr(ko_s.as_cuda_slice::<half::bf16>()?, ko_l.start_offset()),
+                DType::F32 => slice_ptr(ko_s.as_cuda_slice::<f32>()?, ko_l.start_offset()),
+                _ => unreachable!(),
+            };
+            let (vo_ptr, _vo_guard) = match out_dtype {
+                DType::F16 => slice_ptr(vo_s.as_cuda_slice::<half::f16>()?, vo_l.start_offset()),
+                DType::BF16 => slice_ptr(vo_s.as_cuda_slice::<half::bf16>()?, vo_l.start_offset()),
+                DType::F32 => slice_ptr(vo_s.as_cuda_slice::<f32>()?, vo_l.start_offset()),
+                _ => unreachable!(),
+            };
+            let (bt_s, bt_l) = block_table.storage_and_layout();
+            let bt_s = match &*bt_s {
+                Storage::Cuda(s) => s,
+                _ => hanzo_ml::bail!("block_table must be a cuda tensor"),
+            };
+            let (bt_ptr, _bt_guard) = slice_ptr(bt_s.as_cuda_slice::<u32>()?, bt_l.start_offset());
+            let (cu_s, cu_l) = cu_seq_lens.storage_and_layout();
+            let cu_s = match &*cu_s {
+                Storage::Cuda(s) => s,
+                _ => hanzo_ml::bail!("cu_seq_lens must be a cuda tensor"),
+            };
+            let (cu_ptr, _cu_guard) = if cu_seq_lens.dtype() == DType::I32 {
+                slice_ptr(cu_s.as_cuda_slice::<i32>()?, cu_l.start_offset())
+            } else {
+                slice_ptr(cu_s.as_cuda_slice::<u32>()?, cu_l.start_offset())
+            };
+            let (_, block_table_stride) = bt_l.shape().dims2()?;
+            let dev = kc_s.device();
+            unsafe {
+                ffi_gather_kv_cache_packed(
+                    kc_ptr as *const core::ffi::c_void,
+                    vc_ptr as *const core::ffi::c_void,
+                    ko_ptr as *const core::ffi::c_void,
+                    vo_ptr as *const core::ffi::c_void,
+                    bt_ptr as *const i32,
+                    cu_ptr as *const i32,
+                    num_tokens as i32,
+                    num_seqs as i32,
+                    block_size as i32,
+                    block_table_stride as i32,
+                    num_kv_heads as i32,
+                    head_size as i32,
+                    fmt.key_words_per_token() as i32,
+                    fmt.value_words_per_token() as i32,
+                    is_q3,
+                    out_dtype_code,
+                    dev.cuda_stream().cu_stream(),
+                );
+            }
+        }
+        return Ok((k_out, v_out));
     }
 
     // Extract dimensions from cache shapes

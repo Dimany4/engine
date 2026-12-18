@@ -109,9 +109,13 @@ struct Args {
     #[arg(long = "pa-ctxt-len")]
     paged_ctxt_len: Option<usize>,
 
-    /// PagedAttention KV cache type (auto or f8e4m3).
+    /// PagedAttention KV cache type (`auto`, `fp8`/`f8e4m3`, `int8`, `q4`/`int4`, `q3`/`turboquant`/`polar`).
     /// Defaults to `auto`.
-    #[arg(long = "pa-cache-type", value_parser = parse_cache_type)]
+    #[arg(
+        long = "pa-cache-type",
+        visible_alias = "kv-cache-dtype",
+        value_parser = parse_cache_type
+    )]
     cache_type: Option<PagedCacheType>,
 
     /// Block size (number of tokens per block) for PagedAttention. If this is not set and the device is CUDA, it will default to 32.

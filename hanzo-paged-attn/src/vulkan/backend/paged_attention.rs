@@ -7,6 +7,9 @@
 // alibi, no softcapping, no attention sinks yet -- those bail. v1 (non-partitioned)
 // kernel only.
 
+use crate::kv_quant::{
+    paged_attention_packed_cpu, reshape_and_cache_packed_in_place, PackedKvFormat,
+};
 use hanzo_ml::vulkan::{PagedAttnArgs, ReshapeCacheArgs};
 use hanzo_ml::{
     backend::BackendStorage, CpuStorage, DType, Layout, Result, Shape, Storage, Tensor,
@@ -166,6 +169,28 @@ pub fn paged_attention(
     softcapping: f32,
     sinks: Option<&Tensor>,
 ) -> Result<Tensor> {
+    if key_cache.dtype() == DType::U32 {
+        if let Ok(k5) = key_cache.dims5() {
+            if let Ok(v4) = value_cache.dims4() {
+                if matches!(
+                    PackedKvFormat::from_cache_shapes(k5, v4),
+                    Some(PackedKvFormat::Q4 { .. } | PackedKvFormat::Q3 { .. })
+                ) {
+                    return paged_attention_packed_cpu(
+                        q,
+                        key_cache,
+                        value_cache,
+                        block_tables,
+                        context_lens,
+                        alibi_slopes,
+                        softmax_scale,
+                        softcapping,
+                        sinks,
+                    );
+                }
+            }
+        }
+    }
     let op = PagedAttention {
         softmax_scale,
         softcapping,
@@ -218,10 +243,24 @@ pub fn reshape_and_cache(
     let (sm, _sm_l) = slot_mapping.storage_and_layout();
     let sm = as_vulkan(&sm, "slot_mapping")?;
 
-    // int8-packed KV cache ([num_blocks, num_kv_heads, block_size, wpt, 1] u32): symmetric per-token
-    // int8 quantize-on-write. block_size is at dims5().2; scales are computed per-token in-shader.
+    // Packed U32 KV cache: Int8 uses the native Vulkan q8 shader; Q4/Q3 use the
+    // portable RHT + Lloyd-Max / Polar packed kernel path until SPIR-V shader codegen lands.
     if key_cache.dtype() == DType::U32 {
-        let (_nb, _nkv, block_size, _wpt, _one) = kc_l.shape().dims5()?;
+        let k5 = kc_l.shape().dims5()?;
+        let v4 = value_cache.dims4()?;
+        if matches!(
+            PackedKvFormat::from_cache_shapes(k5, v4),
+            Some(PackedKvFormat::Q4 { .. } | PackedKvFormat::Q3 { .. })
+        ) {
+            return reshape_and_cache_packed_in_place(
+                key,
+                value,
+                key_cache,
+                value_cache,
+                slot_mapping,
+            );
+        }
+        let (_nb, _nkv, block_size, _wpt, _one) = k5;
         let args = ReshapeCacheArgs {
             key: k,
             value: v,

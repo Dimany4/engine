@@ -31,6 +31,8 @@ const REF_DECODER_KV_LAYERS: usize = 36;
 pub enum KvPhasePolicy {
     Bf16Only,
     Fp8Always,
+    Q4Always,
+    Q3Always,
     PhaseAware { min_fp8_decode_ctx: usize },
 }
 
@@ -55,14 +57,16 @@ impl KvPhasePolicy {
             "auto" | "phase_aware" | "prefill_bf16_decode_fp8" => Some(Self::default()),
             "bf16" | "bf16_only" => Some(Self::Bf16Only),
             "fp8" | "f8e4m3" | "fp8_always" => Some(Self::Fp8Always),
+            "q4" | "int4" | "q4_always" => Some(Self::Q4Always),
+            "q3" | "turboquant" | "polar" | "q3_always" => Some(Self::Q3Always),
             _ => None,
         }
     }
 
-    /// Prefill computes causal attention over full-precision activations under PhaseAware.
+    /// Prefill computes causal attention over full-precision activations under PhaseAware / Q4 / Q3.
     pub fn prefill_compute_dtype(&self, act_dtype: DType) -> DType {
         match self {
-            Self::Bf16Only | Self::PhaseAware { .. } => act_dtype,
+            Self::Bf16Only | Self::Q4Always | Self::Q3Always | Self::PhaseAware { .. } => act_dtype,
             Self::Fp8Always => DType::F8E4M3,
         }
     }
@@ -71,6 +75,7 @@ impl KvPhasePolicy {
         match *self {
             Self::Bf16Only => act_dtype,
             Self::Fp8Always => DType::F8E4M3,
+            Self::Q4Always | Self::Q3Always => DType::U32,
             Self::PhaseAware { min_fp8_decode_ctx } => {
                 if context_len >= min_fp8_decode_ctx {
                     DType::F8E4M3
@@ -85,6 +90,8 @@ impl KvPhasePolicy {
         match *self {
             Self::Bf16Only => PagedCacheType::Auto,
             Self::Fp8Always => PagedCacheType::F8E4M3,
+            Self::Q4Always => PagedCacheType::Q4,
+            Self::Q3Always => PagedCacheType::Q3,
             Self::PhaseAware { min_fp8_decode_ctx } => {
                 if context_len >= min_fp8_decode_ctx {
                     PagedCacheType::F8E4M3
@@ -103,10 +110,27 @@ impl KvPhasePolicy {
         kv_heads: usize,
         head_dim: usize,
     ) -> usize {
-        let elem_bytes = self
-            .decode_page_dtype(act_dtype, context_len)
-            .size_in_bytes();
-        2 * kv_layers * kv_heads * head_dim * elem_bytes
+        match *self {
+            Self::Q4Always => {
+                kv_layers
+                    * kv_heads
+                    * (2 * hanzo_paged_attn::kv_quant::q4_words_per_token(head_dim))
+                    * 4
+            }
+            Self::Q3Always => {
+                kv_layers
+                    * kv_heads
+                    * (hanzo_paged_attn::kv_quant::q3_key_words_per_token(head_dim)
+                        + hanzo_paged_attn::kv_quant::q3_value_words_per_token(head_dim))
+                    * 4
+            }
+            _ => {
+                let elem_bytes = self
+                    .decode_page_dtype(act_dtype, context_len)
+                    .size_in_bytes();
+                2 * kv_layers * kv_heads * head_dim * elem_bytes
+            }
+        }
     }
 }
 

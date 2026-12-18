@@ -41,9 +41,14 @@ pub struct PagedAttentionOptions {
     #[arg(long = "pa-block-size")]
     pub block_size: Option<usize>,
 
-    /// KV cache quantization type
-    #[arg(long = "pa-cache-type", default_value = "auto", value_parser = parse_cache_type)]
-    #[serde(default)]
+    /// KV cache quantization type (`auto`, `fp8`/`f8e4m3`, `int8`, `q4`/`int4`, `q3`/`turboquant`/`polar`)
+    #[arg(
+        long = "pa-cache-type",
+        visible_alias = "kv-cache-dtype",
+        default_value = "auto",
+        value_parser = parse_cache_type
+    )]
+    #[serde(default, alias = "kv_cache_dtype")]
     pub cache_type: PagedCacheType,
 }
 

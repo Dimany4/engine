@@ -10,6 +10,7 @@
 // the static shapes (num_seqs, num_heads, head_size), never on a host-side
 // seqlen, which is what enables decode hipGraph capture later.
 
+use crate::kv_quant::PackedKvFormat;
 use crate::rocm::ffi;
 use half::{bf16, f16};
 use hanzo_ml::backend::BackendStorage;
@@ -70,6 +71,181 @@ struct PagedAttention {
 impl PagedAttention {
     fn rocm_fwd_inner(&self, q: &RocmStorage, q_l: &Layout) -> Result<(RocmStorage, Shape)> {
         let dtype = q.dtype();
+
+        if self.key_cache.dtype() == DType::U32 {
+            let dtype_code: u32 = match dtype {
+                DType::F16 => 0,
+                DType::BF16 => 1,
+                DType::F32 => 2,
+                dt => hanzo_ml::bail!("packed paged-attention on rocm supports f16/bf16/f32 ({dt:?})"),
+            };
+            let dev = q.device().clone();
+            let out_shape = q_l.shape().clone();
+            let (num_seqs, num_heads, head_size) = q_l.shape().dims3()?;
+
+            let (kc, kc_l) = self.key_cache.storage_and_layout();
+            let kc = match &*kc {
+                Storage::Rocm(kc) => kc,
+                _ => hanzo_ml::bail!("key_cache must be a rocm tensor"),
+            };
+            let (vc, vc_l) = self.value_cache.storage_and_layout();
+            let vc = match &*vc {
+                Storage::Rocm(vc) => vc,
+                _ => hanzo_ml::bail!("value_cache must be a rocm tensor"),
+            };
+            let (bt, bt_l) = self.block_tables.storage_and_layout();
+            let bt = match &*bt {
+                Storage::Rocm(bt) => bt,
+                _ => hanzo_ml::bail!("block_tables must be a rocm tensor"),
+            };
+            let (cl, cl_l) = self.context_lens.storage_and_layout();
+            let cl = match &*cl {
+                Storage::Rocm(cl) => cl,
+                _ => hanzo_ml::bail!("context_lens must be a rocm tensor"),
+            };
+
+            let k_dims5 = kc_l.shape().dims5()?;
+            let v_dims4 = vc_l.shape().dims4()?;
+            let fmt = PackedKvFormat::from_cache_shapes(k_dims5, v_dims4).ok_or_else(|| {
+                hanzo_ml::Error::Msg(format!(
+                    "unrecognized packed U32 KV cache shapes: key_cache={k_dims5:?}, value_cache={v_dims4:?}"
+                ))
+            })?;
+            let is_q3: u32 = match fmt {
+                PackedKvFormat::Q4 { .. } => 0,
+                PackedKvFormat::Q3 { .. } => 1,
+                PackedKvFormat::Int8 { .. } => {
+                    hanzo_ml::bail!("Int8 U32 KV cache is not supported on ROCm; use Q4 or Q3")
+                }
+            };
+            if head_size != fmt.head_size() {
+                hanzo_ml::bail!(
+                    "packed paged-attention head_size mismatch: q={head_size}, cache={}",
+                    fmt.head_size()
+                );
+            }
+            let (_num_blocks, num_kv_heads, block_size, _, _) = k_dims5;
+            let (num_seqs_bt, max_num_blocks_per_seq) = bt_l.shape().dims2()?;
+            if num_seqs_bt != num_seqs || num_seqs != cl_l.shape().dims1()? {
+                hanzo_ml::bail!("packed paged-attention batch dimension mismatch");
+            }
+
+            let kc_ptr = slice_ptr_at(&kc.slice, kc_l.start_offset());
+            let vc_ptr = slice_ptr_at(&vc.slice, vc_l.start_offset());
+            let bt_ptr = slice_ptr_at(&bt.slice, bt_l.start_offset()) as *const c_int;
+            let cl_ptr = slice_ptr_at(&cl.slice, cl_l.start_offset()) as *const c_int;
+            let alibi_ptr = if let Some(alibi_slopes) = self.alibi_slopes.as_ref() {
+                let (a, a_l) = alibi_slopes.storage_and_layout();
+                let a = match &*a {
+                    Storage::Rocm(a) => a,
+                    _ => hanzo_ml::bail!("alibi_slopes must be a rocm tensor"),
+                };
+                slice_ptr_at(&a.slice, a_l.start_offset()) as *const f32
+            } else {
+                std::ptr::null()
+            };
+            let sinks_ptr = if let Some(sinks) = self.sinks.as_ref() {
+                let (s, s_l) = sinks.storage_and_layout();
+                let s = match &*s {
+                    Storage::Rocm(s) => s,
+                    _ => hanzo_ml::bail!("sinks must be a rocm tensor"),
+                };
+                slice_ptr_at(&s.slice, s_l.start_offset()) as *const f32
+            } else {
+                std::ptr::null()
+            };
+
+            let partition_size = V2_PARTITION_SIZE;
+            let effective_max_ctx = (max_num_blocks_per_seq * block_size)
+                .min(self.max_context_len)
+                .max(1);
+            let max_num_partitions = if num_seqs * num_heads > 512 {
+                1
+            } else {
+                effective_max_ctx.div_ceil(partition_size)
+            };
+
+            let stats = num_seqs * num_heads * max_num_partitions;
+            let exp_sums = if max_num_partitions > 1 {
+                Some(dev.alloc::<f32>(stats)?)
+            } else {
+                None
+            };
+            let max_logits = if max_num_partitions > 1 {
+                Some(dev.alloc::<f32>(stats)?)
+            } else {
+                None
+            };
+            let tmp_out = if max_num_partitions > 1 {
+                Some(dev.alloc::<f32>(stats * head_size)?)
+            } else {
+                None
+            };
+            let exp_ptr = exp_sums
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |b| b.as_ptr() as *mut f32);
+            let max_ptr = max_logits
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |b| b.as_ptr() as *mut f32);
+            let tmp_ptr = tmp_out
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |b| b.as_ptr() as *mut f32);
+
+            let elem_count = out_shape.elem_count();
+            let stream_raw = dev.stream().as_raw() as i64;
+            let q_ptr = slice_ptr_at(&q.slice, q_l.start_offset());
+
+            macro_rules! launch_packed {
+                ($variant:ident, $ty:ty) => {{
+                    let out = dev.alloc::<$ty>(elem_count)?;
+                    let status = unsafe {
+                        ffi::rocm_paged_attention_packed(
+                            out.as_ptr() as *const std::ffi::c_void,
+                            exp_ptr,
+                            max_ptr,
+                            tmp_ptr,
+                            q_ptr,
+                            kc_ptr,
+                            vc_ptr,
+                            alibi_ptr,
+                            sinks_ptr,
+                            num_kv_heads as c_int,
+                            self.softmax_scale,
+                            self.softcapping,
+                            bt_ptr,
+                            cl_ptr,
+                            block_size as c_int,
+                            head_size as c_int,
+                            num_seqs as c_int,
+                            num_heads as c_int,
+                            max_num_blocks_per_seq as c_int,
+                            q_l.stride()[0] as c_int,
+                            fmt.key_words_per_token() as c_int,
+                            fmt.value_words_per_token() as c_int,
+                            partition_size as c_int,
+                            max_num_partitions as c_int,
+                            is_q3,
+                            dtype_code,
+                            stream_raw,
+                        )
+                    };
+                    launched(status, "rocm_paged_attention_packed", effective_max_ctx)?;
+                    RocmStorage {
+                        slice: RocmStorageSlice::$variant(out),
+                        device: dev.clone(),
+                    }
+                }};
+            }
+
+            let out = match dtype {
+                DType::F16 => launch_packed!(F16, f16),
+                DType::BF16 => launch_packed!(BF16, bf16),
+                DType::F32 => launch_packed!(F32, f32),
+                _ => unreachable!(),
+            };
+            return Ok((out, out_shape));
+        }
+
         let cache_dtype = match self.key_cache.dtype() {
             DType::F16 => 0u32,
             DType::BF16 => 1,
@@ -465,6 +641,83 @@ fn update_cache(
         DType::F32 => 2,
         dtype => hanzo_ml::bail!("dtype {dtype:?} is not supported on rocm"),
     };
+
+    if key_cache.dtype() == DType::U32 {
+        let (k, k_l) = key.storage_and_layout();
+        let k = match &*k {
+            Storage::Rocm(k) => k,
+            _ => hanzo_ml::bail!("key must be a rocm tensor"),
+        };
+        let (v, v_l) = value.storage_and_layout();
+        let v = match &*v {
+            Storage::Rocm(v) => v,
+            _ => hanzo_ml::bail!("value must be a rocm tensor"),
+        };
+        let (kc, kc_l) = key_cache.storage_and_layout();
+        let kc = match &*kc {
+            Storage::Rocm(kc) => kc,
+            _ => hanzo_ml::bail!("key_cache must be a rocm tensor"),
+        };
+        let (vc, vc_l) = value_cache.storage_and_layout();
+        let vc = match &*vc {
+            Storage::Rocm(vc) => vc,
+            _ => hanzo_ml::bail!("value_cache must be a rocm tensor"),
+        };
+        let (s, s_l) = slot_mapping.storage_and_layout();
+        let s = match &*s {
+            Storage::Rocm(s) => s,
+            _ => hanzo_ml::bail!("slot_mapping must be a rocm tensor"),
+        };
+
+        let (num_tokens, num_heads, head_size) = k_l.shape().dims3()?;
+        let k_dims5 = kc_l.shape().dims5()?;
+        let v_dims4 = vc_l.shape().dims4()?;
+        let fmt = PackedKvFormat::from_cache_shapes(k_dims5, v_dims4).ok_or_else(|| {
+            hanzo_ml::Error::Msg(format!(
+                "unrecognized packed U32 KV cache shapes: key_cache={k_dims5:?}, value_cache={v_dims4:?}"
+            ))
+        })?;
+        let is_q3: u32 = match fmt {
+            PackedKvFormat::Q4 { .. } => 0,
+            PackedKvFormat::Q3 { .. } => 1,
+            PackedKvFormat::Int8 { .. } => {
+                hanzo_ml::bail!("Int8 U32 KV cache is not supported on ROCm; use Q4 or Q3")
+            }
+        };
+        if head_size != fmt.head_size() || num_heads != k_dims5.1 {
+            hanzo_ml::bail!("packed reshape_and_cache shape mismatch on rocm");
+        }
+        let s_ptr = match &s.slice {
+            RocmStorageSlice::I64(m) => unsafe {
+                m.offset_ptr(s_l.start_offset()) as *const core::ffi::c_long
+            },
+            _ => hanzo_ml::bail!("slot_mapping must be an i64 rocm tensor"),
+        };
+        let stream_raw = k.device().stream().as_raw() as i64;
+        let status = unsafe {
+            ffi::rocm_reshape_and_cache_packed(
+                slice_ptr_at(&k.slice, k_l.start_offset()),
+                slice_ptr_at(&v.slice, v_l.start_offset()),
+                slice_ptr_at(&kc.slice, kc_l.start_offset()),
+                slice_ptr_at(&vc.slice, vc_l.start_offset()),
+                s_ptr,
+                num_tokens as c_int,
+                num_heads as c_int,
+                head_size as c_int,
+                k_dims5.2 as c_int,
+                k_l.stride()[0] as c_int,
+                v_l.stride()[0] as c_int,
+                fmt.key_words_per_token() as c_int,
+                fmt.value_words_per_token() as c_int,
+                is_q3,
+                internal_type,
+                stream_raw,
+            )
+        };
+        launched(status, "rocm_reshape_and_cache_packed", num_tokens)?;
+        return Ok(());
+    }
+
     let cache_dtype = match key_cache.dtype() {
         DType::F16 => 0u32,
         DType::BF16 => 1,
