@@ -186,6 +186,7 @@ async fn greedy_complete(
         truncate_sequence: false,
         files: None,
         cache_salt: None,
+        delta_skus: Vec::new(),
         memory_namespaces: None,
         passes: None,
     }));

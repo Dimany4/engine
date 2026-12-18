@@ -24,7 +24,8 @@ use hanzo_ml::{DType, Device, Result, Tensor, Var, D};
 use hanzo_nn::optim::{adamw, Update};
 
 use crate::memory::solver::{
-    solve_alpha_edit_dual_low_rank, truncated_svd, Mat, WoodburyRlsState,
+    solve_alpha_edit_dual_low_rank, solve_tikhonov_covariance_low_rank, truncated_svd, Mat,
+    WoodburyRlsState,
 };
 use crate::models::quantized_zen6::ModelWeights;
 use crate::models::zen7_lora::{
@@ -94,6 +95,11 @@ pub struct Tier2AlphaEditConfig {
     /// MEMIT-AlphaEdit residual across (`1` = single-layer fast path; `4..=8` = multi-layer
     /// sequential quantization-aware MEMIT-AlphaEdit).
     pub num_layers: usize,
+    /// Full-covariance Tikhonov anchor preservation weight `λ_0` in
+    /// `G = K_1 K_1^T + λ_0 K_0 K_0^T + μ I`. When `> 0.0` (default `10.0`), uses exact
+    /// full-covariance Tikhonov protection across 100% of anchor tokens without subspace
+    /// saturation; when `<= 0.0`, uses hard null-space truncation (`I - U_0 U_0^T`).
+    pub anchor_lambda: f64,
 }
 
 impl Default for Tier2AlphaEditConfig {
@@ -108,6 +114,7 @@ impl Default for Tier2AlphaEditConfig {
             target_l2_reg: 1e-3,
             target_margin: 3.0,
             num_layers: 1,
+            anchor_lambda: 10.0,
         }
     }
 }
@@ -138,6 +145,37 @@ pub const EXPANDED_ANCHOR_PROMPTS: &[&str] = &[
     "Translate \"good morning\" to Spanish in two words.",
 ];
 
+/// Default maximum number of caller `(prompt, answer)` examples for which resident
+/// `engine:neural_edit` automatically enables deterministic 4-view paraphrase augmentation.
+pub const DEFAULT_AUGMENT_MAX_EXAMPLES: usize = 32;
+
+/// Deterministically expands a single prompt into 4 structural views so last-layer AlphaEdit
+/// covers a broader local semantic neighborhood around each fact with zero extra backprop steps:
+///
+/// 0. Original prompt (preserved verbatim).
+/// 1. Concise lookup form (`Answer directly: ...`).
+/// 2. Technical verification form (`Verify and state the exact answer: ...`).
+/// 3. Direct-answer suffix form (`... Answer concisely.`).
+///
+/// When `enable` is `false` or `prompt` is whitespace-only, returns `[prompt]` unchanged.
+pub fn augment_neural_edit_prompt_views(prompt: &str, enable: bool) -> Vec<String> {
+    let p = prompt.trim();
+    if !enable || p.is_empty() {
+        return vec![prompt.to_string()];
+    }
+    let suffix_view = if p.ends_with(['?', '.', '!']) {
+        format!("{p} Answer concisely.")
+    } else {
+        format!("{p}. Answer concisely.")
+    };
+    vec![
+        prompt.to_string(),
+        format!("Answer directly: {p}"),
+        format!("Verify and state the exact answer: {p}"),
+        suffix_view,
+    ]
+}
+
 /// High-level request for in-process zero-double-load Tier 2 Closed-Form AlphaEdit (+ optional
 /// persistent incremental Woodbury RLS) directly on a live resident [`ModelWeights`].
 #[derive(Clone, Debug)]
@@ -166,6 +204,10 @@ pub struct InProcessTier2CompileSpec {
     /// Optional number of upper decoder layers to spread `engine:neural_edit` across (`1` default;
     /// `4..=8` enables sequential quantization-aware multi-layer MEMIT-AlphaEdit).
     pub edit_layers: Option<usize>,
+    /// Deterministically expand each `(prompt, answer)` into 4 structural paraphrase views via
+    /// [`augment_neural_edit_prompt_views`] before frozen forward capture (default `true` for
+    /// resident `engine:neural_edit` when `examples.len() <= DEFAULT_AUGMENT_MAX_EXAMPLES`).
+    pub augment_paraphrases: bool,
 }
 
 /// Runs Tier 2 Closed-Form Dual AlphaEdit (or persistent incremental Woodbury RLS when
@@ -191,26 +233,33 @@ pub fn compile_tier2_in_process(
         format!("<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n")
     };
 
-    let mut examples: Vec<Example> = Vec::with_capacity(spec.examples.len());
+    let views_per_example = if spec.augment_paraphrases { 4 } else { 1 };
+    let mut examples: Vec<Example> =
+        Vec::with_capacity(spec.examples.len().saturating_mul(views_per_example));
     for (prompt, answer) in &spec.examples {
-        let p_str = if has_chat {
-            format_chat(prompt.trim())
-        } else {
-            prompt.clone()
-        };
         let a_str = if has_chat {
             format!("{}<|im_end|>", answer.trim())
         } else {
             answer.clone()
         };
-        let p_ids = encode(&p_str)?;
         let a_ids = encode(&a_str)?;
-        if p_ids.is_empty() || a_ids.is_empty() {
+        if a_ids.is_empty() {
             continue;
         }
-        let ex = Example::from_turns(&[(p_ids, false), (a_ids, true)]);
-        if ex.learned() > 0 {
-            examples.push(ex);
+        for view in augment_neural_edit_prompt_views(prompt, spec.augment_paraphrases) {
+            let p_str = if has_chat {
+                format_chat(view.trim())
+            } else {
+                view
+            };
+            let p_ids = encode(&p_str)?;
+            if p_ids.is_empty() {
+                continue;
+            }
+            let ex = Example::from_turns(&[(p_ids, false), (a_ids.clone(), true)]);
+            if ex.learned() > 0 {
+                examples.push(ex);
+            }
         }
     }
     if examples.is_empty() {
@@ -350,31 +399,78 @@ fn mat_to_f32_tensor(m: &Mat, dev: &Device) -> Result<Tensor> {
     Tensor::from_vec(m.to_f32_vec(), (m.rows, m.cols), dev)
 }
 
-fn compute_min_margin(logits_2d: &Tensor, targets: &[u32]) -> Result<(f32, usize)> {
-    let logits_cpu = logits_2d.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
-    let (m, vocab) = logits_cpu.dims2()?;
-    let flat = logits_cpu.flatten_all()?.to_vec1::<f32>()?;
-    let mut min_margin = f32::INFINITY;
-    let mut exact_hits = 0usize;
-    for (i, &tgt) in targets.iter().enumerate().take(m) {
-        let row = &flat[i * vocab..(i + 1) * vocab];
-        let tgt_idx = tgt as usize;
-        if tgt_idx >= vocab {
-            hanzo_ml::bail!("target token {tgt_idx} out of vocab bounds {vocab}");
-        }
-        let tgt_val = row[tgt_idx];
-        let mut best_other = f32::NEG_INFINITY;
-        for (v_idx, &val) in row.iter().enumerate() {
-            if v_idx != tgt_idx && val > best_other {
-                best_other = val;
+/// Fast margin & exact-hit check for Tier 2 tail optimization.
+///
+/// For small vocabularies (`m * vocab <= 2_000_000`, e.g. unit-test fixtures), computes the exact
+/// `z_t - max_{j != t} z_j`. For full-scale vocabularies (e.g. Zen 7's 262,144-token vocab), avoids
+/// transferring gigabytes of logits to CPU by keeping `argmax` on device (transferring only `8 * m`
+/// bytes) and deriving the exact mathematical lower bound from per-token NLL:
+/// since `1 - p_t = sum_{j != t} p_j >= p_best_other`, `ln(p_t / (1 - p_t)) <= z_t - z_best_other`.
+fn compute_gpu_margin_stats(
+    logits_2d: &Tensor,
+    nll_rows: &Tensor,
+    targets: &[u32],
+) -> Result<(f32, usize)> {
+    let (m, vocab) = logits_2d.dims2()?;
+    if m.saturating_mul(vocab) <= 2_000_000 {
+        let logits_cpu = logits_2d.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+        let flat = logits_cpu.flatten_all()?.to_vec1::<f32>()?;
+        let mut min_margin = f32::INFINITY;
+        let mut exact_hits = 0usize;
+        for (i, &tgt) in targets.iter().enumerate().take(m) {
+            let row = &flat[i * vocab..(i + 1) * vocab];
+            let tgt_idx = tgt as usize;
+            if tgt_idx >= vocab {
+                hanzo_ml::bail!("target token {tgt_idx} out of vocab bounds {vocab}");
+            }
+            let tgt_val = row[tgt_idx];
+            let mut best_other = f32::NEG_INFINITY;
+            for (v_idx, &val) in row.iter().enumerate() {
+                if v_idx != tgt_idx && val > best_other {
+                    best_other = val;
+                }
+            }
+            let margin = tgt_val - best_other;
+            if margin > 0.0 {
+                exact_hits += 1;
+            }
+            if margin < min_margin {
+                min_margin = margin;
             }
         }
-        let margin = tgt_val - best_other;
-        if margin > 0.0 {
-            exact_hits += 1;
+        return Ok((min_margin, exact_hits));
+    }
+
+    let argmax_vec = logits_2d
+        .argmax(1)?
+        .to_dtype(DType::U32)?
+        .to_device(&Device::Cpu)?
+        .to_vec1::<u32>()?;
+    let nll_vec = nll_rows
+        .to_dtype(DType::F32)?
+        .to_device(&Device::Cpu)?
+        .to_vec1::<f32>()?;
+
+    let mut min_margin = f32::INFINITY;
+    let mut exact_hits = 0usize;
+    for i in 0..m.min(targets.len()) {
+        let tgt = targets[i];
+        if (tgt as usize) >= vocab {
+            hanzo_ml::bail!("target token {tgt} out of vocab bounds {vocab}");
         }
-        if margin < min_margin {
-            min_margin = margin;
+        let is_hit = argmax_vec[i] == tgt;
+        if is_hit {
+            exact_hits += 1;
+            let p_t = (-f64::from(nll_vec[i])).exp().clamp(1e-30, 1.0 - 1e-7);
+            let margin_lb = (p_t / (1.0 - p_t)).ln() as f32;
+            if margin_lb < min_margin {
+                min_margin = margin_lb;
+            }
+        } else {
+            let neg_margin = -(nll_vec[i].max(1e-6));
+            if neg_margin < min_margin {
+                min_margin = neg_margin;
+            }
         }
     }
     Ok((min_margin, exact_hits))
@@ -445,12 +541,14 @@ pub fn solve_tier2_alphaedit_compressed_delta(
     let base_moe_all = Tensor::cat(&base_moe_slices, 1)?.contiguous()?; // [1, M, H]
     let gate_all = Tensor::cat(&gate_slices, 1)?.contiguous()?; // [1, M, 1]
     let d_out = base_moe_all.dim(2)?;
-    let tail_dev = base_moe_all.device().clone();
 
-    // 2. Frozen forward capture over anchor prompts to build preservation subspace K_0.
+    // 2. Frozen forward capture over anchor prompts to build preservation covariance K_0.
     let mut anchor_keys: Vec<Vec<f32>> = Vec::new();
-    let max_anchor_cols = ((d_in as f64) * cfg.max_anchor_subspace_fraction.clamp(0.0, 0.9))
-        .floor() as usize;
+    let max_anchor_cols = if cfg.anchor_lambda > 0.0 {
+        d_in.saturating_mul(4).max(256)
+    } else {
+        ((d_in as f64) * cfg.max_anchor_subspace_fraction.clamp(0.0, 0.9)).floor() as usize
+    };
     if max_anchor_cols > 0 {
         for seq in anchor_sequences {
             if seq.is_empty() {
@@ -480,92 +578,23 @@ pub fn solve_tier2_alphaedit_compressed_delta(
     }
 
     // 3. Causally exact last-layer target vector solve for V_1 = delta_down [1, M, H]
-    //    through ONLY combine + head + lm_head (zero decoder layers!).
-    //    Pre-dequantize `lm_head` once for fast, differentiable GEMMs on GGUF/NVFP4/FP8.
+    //    through ONLY combine + head + lm_head (zero decoder layers!), micro-batched on GPU.
     let w_out_t = model
         .dequantize_output_weight(base_moe_all.dtype())?
         .t()?
         .contiguous()?;
-    let delta_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
-    let targets_t = Tensor::new(targets.as_slice(), &dev)?;
-    let m_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
-    let v_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
-    let mut target_steps_run = 0usize;
-    let mut target_final_ce = f64::INFINITY;
-    let mut target_min_margin = f32::NEG_INFINITY;
-
-    for step in 1..=cfg.target_opt_steps.max(1) {
-        let logits = model.eval_last_layer_tail_logits_cached(
+    let (edit_vals, target_steps_run, target_final_ce, target_min_margin, _) =
+        solve_tail_target_residual(
+            model,
             &x_mid_all,
             &inj_all,
             &base_moe_all,
             &gate_all,
-            delta_var.as_tensor(),
-            Some(&w_out_t),
+            &targets,
+            &w_out_t,
+            cfg,
         )?;
-        let logits_2d = logits.squeeze(0)?.to_dtype(DType::F32)?;
-        let log_probs = hanzo_nn::ops::log_softmax(&logits_2d, D::Minus1)?;
-        let nll = log_probs
-            .gather(&targets_t.unsqueeze(1)?, 1)?
-            .squeeze(1)?
-            .neg()?
-            .mean_all()?;
-        target_final_ce = f64::from(nll.to_scalar::<f32>()?);
-        let (min_margin, hits) = compute_min_margin(&logits_2d, &targets)?;
-        target_min_margin = min_margin;
-        target_steps_run = step;
-
-        if hits == m_edits && min_margin >= cfg.target_margin {
-            break;
-        }
-
-        let loss = if cfg.target_l2_reg > 0.0 {
-            let reg = (delta_var.as_tensor().sqr()?.mean_all()? * cfg.target_l2_reg)?;
-            let reg = if !reg.device().same_device(nll.device()) {
-                reg.to_device(nll.device())?
-            } else {
-                reg
-            };
-            (nll + reg)?
-        } else {
-            nll
-        };
-        let grads = loss.backward()?;
-        let Some(g) = grads.get(delta_var.as_tensor()) else {
-            hanzo_ml::bail!(
-                "Tier 2 target solve received None gradient for delta_var at step {step} (tail projection is non-differentiable)"
-            );
-        };
-        let g_f32 = g.to_dtype(DType::F32)?;
-        let step_i32 = step as i32;
-        let beta1 = 0.9f64;
-        let beta2 = 0.999f64;
-        let upd = Update {
-            lr: cfg.target_opt_lr,
-            beta1,
-            beta2,
-            eps: 1e-8,
-            weight_decay: 0.0,
-            scale_m: 1.0 / (1.0 - beta1.powi(step_i32)),
-            scale_v: 1.0 / (1.0 - beta2.powi(step_i32)),
-            grad_scale: 1.0,
-        };
-        adamw(&delta_var, &g_f32, &m_var, &v_var, &upd)?;
-    }
     drop(w_out_t);
-
-    // 4. Closed-form dual-space AlphaEdit null-space projection + exact Eckart-Young low-rank SVD.
-    let v_flat = delta_var
-        .as_tensor()
-        .squeeze(0)?
-        .to_dtype(DType::F32)?
-        .to_device(&Device::Cpu)?
-        .flatten_all()?
-        .to_vec1::<f32>()?;
-    let mut edit_vals: Vec<Vec<f32>> = Vec::with_capacity(m_edits);
-    for i in 0..m_edits {
-        edit_vals.push(v_flat[i * d_out..(i + 1) * d_out].to_vec());
-    }
 
     let k_edit = mat_from_row_vectors(&edit_keys, d_in)?;
     let v_edit = mat_from_row_vectors(&edit_vals, d_out)?;
@@ -575,14 +604,25 @@ pub fn solve_tier2_alphaedit_compressed_delta(
         Some(mat_from_row_vectors(&anchor_keys, d_in)?)
     };
 
-    let solved = solve_alpha_edit_dual_low_rank(
-        &k_edit,
-        &v_edit,
-        k_anchor.as_ref(),
-        cfg.max_rank,
-        cfg.ridge_mu,
-        cfg.null_threshold,
-    )?;
+    let solved = if cfg.anchor_lambda > 0.0 {
+        solve_tikhonov_covariance_low_rank(
+            &k_edit,
+            &v_edit,
+            k_anchor.as_ref(),
+            cfg.max_rank,
+            cfg.anchor_lambda,
+            cfg.ridge_mu,
+        )?
+    } else {
+        solve_alpha_edit_dual_low_rank(
+            &k_edit,
+            &v_edit,
+            k_anchor.as_ref(),
+            cfg.max_rank,
+            cfg.ridge_mu,
+            cfg.null_threshold,
+        )?
+    };
 
     // 5. Export directly into zero-materialization `CompressedDeltaBundle` (`scale = 1.0`).
     let a_t = mat_to_f32_tensor(&solved.a, &Device::Cpu)?;
@@ -627,7 +667,11 @@ pub fn solve_tier2_alphaedit_compressed_delta(
 
 /// Solves for the minimal-norm additive residual `delta_down` (`[1, M, d_out]`) at the final
 /// decoder layer through ONLY `combine + head + lm_head` (zero decoder layers in backward).
-/// Returns `(edit_vals, steps_run, final_ce, min_margin, all_hit_before_opt)`.
+///
+/// Because each token position `i in 0..M` is completely independent through the final norm +
+/// `lm_head`, optimization is micro-batched in slices of `M_CHUNK = 512` positions to bound peak
+/// logit memory to `<= 512 MiB` even when compiling thousands of tokens on Zen 7's 262k vocabulary.
+/// Returns `(edit_vals, max_steps_run, weighted_final_ce, global_min_margin, all_hit_before_opt)`.
 fn solve_tail_target_residual(
     model: &ModelWeights,
     x_mid_all: &Tensor,
@@ -638,97 +682,126 @@ fn solve_tail_target_residual(
     w_out_t: &Tensor,
     cfg: &Tier2AlphaEditConfig,
 ) -> Result<(Vec<Vec<f32>>, usize, f64, f32, bool)> {
+    const M_CHUNK: usize = 512;
     let m_edits = targets.len();
     let d_out = base_moe_all.dim(2)?;
     let tail_dev = base_moe_all.device().clone();
-    let targets_t = Tensor::new(targets, &model.device)?;
 
-    let delta_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
-    let m_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
-    let v_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
-    let mut target_steps_run = 0usize;
-    let mut target_final_ce = f64::INFINITY;
-    let mut target_min_margin = f32::NEG_INFINITY;
-    let mut all_hit_before = false;
+    let mut edit_vals: Vec<Vec<f32>> = Vec::with_capacity(m_edits);
+    let mut max_steps_run = 0usize;
+    let mut total_ce_sum = 0.0f64;
+    let mut global_min_margin = f32::INFINITY;
+    let mut all_hit_before = true;
 
-    for step in 1..=cfg.target_opt_steps.max(1) {
-        let logits = model.eval_last_layer_tail_logits_cached(
-            x_mid_all,
-            inj_all,
-            base_moe_all,
-            gate_all,
-            delta_var.as_tensor(),
-            Some(w_out_t),
-        )?;
-        let logits_2d = logits.squeeze(0)?.to_dtype(DType::F32)?;
-        let log_probs = hanzo_nn::ops::log_softmax(&logits_2d, D::Minus1)?;
-        let nll = log_probs
-            .gather(&targets_t.unsqueeze(1)?, 1)?
-            .squeeze(1)?
-            .neg()?
-            .mean_all()?;
-        target_final_ce = f64::from(nll.to_scalar::<f32>()?);
-        let (min_margin, hits) = compute_min_margin(&logits_2d, targets)?;
-        target_min_margin = min_margin;
-        target_steps_run = step;
+    for chunk_start in (0..m_edits).step_by(M_CHUNK) {
+        let chunk_len = (m_edits - chunk_start).min(M_CHUNK);
+        let x_mid_c = x_mid_all.narrow(1, chunk_start, chunk_len)?.contiguous()?;
+        let inj_c = inj_all.narrow(1, chunk_start, chunk_len)?.contiguous()?;
+        let base_moe_c = base_moe_all.narrow(1, chunk_start, chunk_len)?.contiguous()?;
+        let gate_c = gate_all.narrow(1, chunk_start, chunk_len)?.contiguous()?;
+        let targets_c = &targets[chunk_start..chunk_start + chunk_len];
+        let targets_t = Tensor::new(targets_c, &model.device)?;
 
-        if hits == m_edits && min_margin >= cfg.target_margin {
-            if step == 1 {
-                all_hit_before = true;
+        let delta_var = Var::zeros((1, chunk_len, d_out), DType::F32, &tail_dev)?;
+        let m_var = Var::zeros((1, chunk_len, d_out), DType::F32, &tail_dev)?;
+        let v_var = Var::zeros((1, chunk_len, d_out), DType::F32, &tail_dev)?;
+        let mut chunk_steps = 0usize;
+        let mut chunk_ce = f64::INFINITY;
+        let mut chunk_min_margin = f32::NEG_INFINITY;
+        let mut chunk_hit_before = false;
+
+        for step in 1..=cfg.target_opt_steps.max(1) {
+            let logits = model.eval_last_layer_tail_logits_cached(
+                &x_mid_c,
+                &inj_c,
+                &base_moe_c,
+                &gate_c,
+                delta_var.as_tensor(),
+                Some(w_out_t),
+            )?;
+            let logits_2d = logits.squeeze(0)?.to_dtype(DType::F32)?;
+            let log_probs = hanzo_nn::ops::log_softmax(&logits_2d, D::Minus1)?;
+            let nll_rows = log_probs
+                .gather(&targets_t.unsqueeze(1)?, 1)?
+                .squeeze(1)?
+                .neg()?;
+            let nll = nll_rows.mean_all()?;
+            chunk_ce = f64::from(nll.to_scalar::<f32>()?);
+            let (min_margin, hits) = compute_gpu_margin_stats(&logits_2d, &nll_rows, targets_c)?;
+            chunk_min_margin = min_margin;
+            chunk_steps = step;
+
+            if hits == chunk_len && min_margin >= cfg.target_margin {
+                if step == 1 {
+                    chunk_hit_before = true;
+                }
+                break;
             }
-            break;
+
+            let loss = if cfg.target_l2_reg > 0.0 {
+                let reg = (delta_var.as_tensor().sqr()?.mean_all()? * cfg.target_l2_reg)?;
+                let reg = if !reg.device().same_device(nll.device()) {
+                    reg.to_device(nll.device())?
+                } else {
+                    reg
+                };
+                (nll + reg)?
+            } else {
+                nll
+            };
+            let grads = loss.backward()?;
+            let Some(g) = grads.get(delta_var.as_tensor()) else {
+                hanzo_ml::bail!(
+                    "Tier 2 target solve received None gradient for delta_var at step {step}"
+                );
+            };
+            let g_f32 = g.to_dtype(DType::F32)?;
+            let step_i32 = step as i32;
+            let beta1 = 0.9f64;
+            let beta2 = 0.999f64;
+            let upd = Update {
+                lr: cfg.target_opt_lr,
+                beta1,
+                beta2,
+                eps: 1e-8,
+                weight_decay: 0.0,
+                scale_m: 1.0 / (1.0 - beta1.powi(step_i32)),
+                scale_v: 1.0 / (1.0 - beta2.powi(step_i32)),
+                grad_scale: 1.0,
+            };
+            adamw(&delta_var, &g_f32, &m_var, &v_var, &upd)?;
         }
 
-        let loss = if cfg.target_l2_reg > 0.0 {
-            let reg = (delta_var.as_tensor().sqr()?.mean_all()? * cfg.target_l2_reg)?;
-            let reg = if !reg.device().same_device(nll.device()) {
-                reg.to_device(nll.device())?
-            } else {
-                reg
-            };
-            (nll + reg)?
-        } else {
-            nll
-        };
-        let grads = loss.backward()?;
-        let Some(g) = grads.get(delta_var.as_tensor()) else {
-            hanzo_ml::bail!(
-                "Tier 2 target solve received None gradient for delta_var at step {step}"
-            );
-        };
-        let g_f32 = g.to_dtype(DType::F32)?;
-        let step_i32 = step as i32;
-        let beta1 = 0.9f64;
-        let beta2 = 0.999f64;
-        let upd = Update {
-            lr: cfg.target_opt_lr,
-            beta1,
-            beta2,
-            eps: 1e-8,
-            weight_decay: 0.0,
-            scale_m: 1.0 / (1.0 - beta1.powi(step_i32)),
-            scale_v: 1.0 / (1.0 - beta2.powi(step_i32)),
-            grad_scale: 1.0,
-        };
-        adamw(&delta_var, &g_f32, &m_var, &v_var, &upd)?;
+        let v_flat = delta_var
+            .as_tensor()
+            .squeeze(0)?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        for i in 0..chunk_len {
+            edit_vals.push(v_flat[i * d_out..(i + 1) * d_out].to_vec());
+        }
+        max_steps_run = max_steps_run.max(chunk_steps);
+        total_ce_sum += chunk_ce * (chunk_len as f64);
+        if chunk_min_margin < global_min_margin {
+            global_min_margin = chunk_min_margin;
+        }
+        if !chunk_hit_before {
+            all_hit_before = false;
+        }
     }
 
-    let v_flat = delta_var
-        .as_tensor()
-        .squeeze(0)?
-        .to_dtype(DType::F32)?
-        .to_device(&Device::Cpu)?
-        .flatten_all()?
-        .to_vec1::<f32>()?;
-    let mut edit_vals: Vec<Vec<f32>> = Vec::with_capacity(m_edits);
-    for i in 0..m_edits {
-        edit_vals.push(v_flat[i * d_out..(i + 1) * d_out].to_vec());
-    }
+    let target_final_ce = if m_edits > 0 {
+        total_ce_sum / (m_edits as f64)
+    } else {
+        0.0
+    };
     Ok((
         edit_vals,
-        target_steps_run,
+        max_steps_run,
         target_final_ce,
-        target_min_margin,
+        global_min_margin,
         all_hit_before,
     ))
 }
@@ -963,14 +1036,25 @@ pub fn solve_multilayer_alphaedit_compressed_delta(
 
         let k_edit = mat_from_row_vectors(&edit_keys_l, d_in)?;
         let v_edit = mat_from_row_vectors(&layer_vals, d_out)?;
-        let solved = solve_alpha_edit_dual_low_rank(
-            &k_edit,
-            &v_edit,
-            k_anchor_by_layer[step_idx].as_ref(),
-            cfg.max_rank,
-            cfg.ridge_mu,
-            cfg.null_threshold,
-        )?;
+        let solved = if cfg.anchor_lambda > 0.0 {
+            solve_tikhonov_covariance_low_rank(
+                &k_edit,
+                &v_edit,
+                k_anchor_by_layer[step_idx].as_ref(),
+                cfg.max_rank,
+                cfg.anchor_lambda,
+                cfg.ridge_mu,
+            )?
+        } else {
+            solve_alpha_edit_dual_low_rank(
+                &k_edit,
+                &v_edit,
+                k_anchor_by_layer[step_idx].as_ref(),
+                cfg.max_rank,
+                cfg.ridge_mu,
+                cfg.null_threshold,
+            )?
+        };
 
         sum_res_before += solved.residual_before;
         sum_res_after += solved.residual_after;
@@ -1367,85 +1451,23 @@ pub fn solve_tier2_woodbury_incremental(
     let base_moe_all = Tensor::cat(&base_moe_slices, 1)?.contiguous()?;
     let gate_all = Tensor::cat(&gate_slices, 1)?.contiguous()?;
     let d_out = base_moe_all.dim(2)?;
-    let tail_dev = base_moe_all.device().clone();
 
     let w_out_t = model
         .dequantize_output_weight(base_moe_all.dtype())?
         .t()?
         .contiguous()?;
-    let delta_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
-    let targets_t = Tensor::new(targets.as_slice(), &dev)?;
-    let m_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
-    let v_var = Var::zeros((1, m_edits, d_out), DType::F32, &tail_dev)?;
-    let mut target_steps_run = 0usize;
-    let mut target_final_ce = f64::INFINITY;
-    let mut target_min_margin = f32::NEG_INFINITY;
-
-    for step in 1..=cfg.target_opt_steps.max(1) {
-        let logits = model.eval_last_layer_tail_logits_cached(
+    let (edit_vals, target_steps_run, target_final_ce, target_min_margin, _) =
+        solve_tail_target_residual(
+            model,
             &x_mid_all,
             &inj_all,
             &base_moe_all,
             &gate_all,
-            delta_var.as_tensor(),
-            Some(&w_out_t),
+            &targets,
+            &w_out_t,
+            cfg,
         )?;
-        let logits_2d = logits.squeeze(0)?.to_dtype(DType::F32)?;
-        let log_probs = hanzo_nn::ops::log_softmax(&logits_2d, D::Minus1)?;
-        let nll = log_probs
-            .gather(&targets_t.unsqueeze(1)?, 1)?
-            .squeeze(1)?
-            .neg()?
-            .mean_all()?;
-        target_final_ce = f64::from(nll.to_scalar::<f32>()?);
-        let (min_margin, hits) = compute_min_margin(&logits_2d, &targets)?;
-        target_min_margin = min_margin;
-        target_steps_run = step;
-        if hits == m_edits && min_margin >= cfg.target_margin {
-            break;
-        }
-        let loss = if cfg.target_l2_reg > 0.0 {
-            let reg = (delta_var.as_tensor().sqr()?.mean_all()? * cfg.target_l2_reg)?;
-            let reg = if !reg.device().same_device(nll.device()) {
-                reg.to_device(nll.device())?
-            } else {
-                reg
-            };
-            (nll + reg)?
-        } else {
-            nll
-        };
-        let grads = loss.backward()?;
-        let Some(g) = grads.get(delta_var.as_tensor()) else {
-            hanzo_ml::bail!("Tier 2 Woodbury target solve received None gradient for delta_var");
-        };
-        let g_f32 = g.to_dtype(DType::F32)?;
-        let step_i32 = step as i32;
-        let upd = Update {
-            lr: cfg.target_opt_lr,
-            beta1: 0.9,
-            beta2: 0.999,
-            eps: 1e-8,
-            weight_decay: 0.0,
-            scale_m: 1.0 / (1.0 - 0.9f64.powi(step_i32)),
-            scale_v: 1.0 / (1.0 - 0.999f64.powi(step_i32)),
-            grad_scale: 1.0,
-        };
-        adamw(&delta_var, &g_f32, &m_var, &v_var, &upd)?;
-    }
     drop(w_out_t);
-
-    let v_flat = delta_var
-        .as_tensor()
-        .squeeze(0)?
-        .to_dtype(DType::F32)?
-        .to_device(&Device::Cpu)?
-        .flatten_all()?
-        .to_vec1::<f32>()?;
-    let mut edit_vals: Vec<Vec<f32>> = Vec::with_capacity(m_edits);
-    for i in 0..m_edits {
-        edit_vals.push(v_flat[i * d_out..(i + 1) * d_out].to_vec());
-    }
     let k_edit = mat_from_row_vectors(&edit_keys, d_in)?;
     let v_edit = mat_from_row_vectors(&edit_vals, d_out)?;
     let res_before = v_edit.frobenius_norm();
@@ -1604,6 +1626,7 @@ mod tests {
             &export_opts,
             &Tier2AlphaEditConfig {
                 ridge_mu: 1e-3,
+                anchor_lambda: 0.0,
                 ..Tier2AlphaEditConfig::default()
             },
         )?;
@@ -1851,6 +1874,102 @@ mod tests {
             .max_all()?
             .to_scalar::<f32>()?;
         assert_eq!(rb_diff, 0.0, "multi-layer rollback must be bit-exact 0.0");
+        Ok(())
+    }
+
+    #[test]
+    fn augment_neural_edit_prompt_views_is_deterministic_and_four_views() {
+        let q = "What port does service-omega listen on?";
+        assert_eq!(augment_neural_edit_prompt_views(q, false), vec![q.to_string()]);
+        assert_eq!(augment_neural_edit_prompt_views("   ", true), vec!["   ".to_string()]);
+
+        let v1 = augment_neural_edit_prompt_views(q, true);
+        let v2 = augment_neural_edit_prompt_views(q, true);
+        assert_eq!(v1, v2, "paraphrase augmentation must be strictly deterministic");
+        assert_eq!(v1.len(), 4);
+        assert_eq!(v1[0], q);
+        assert_eq!(v1[1], format!("Answer directly: {q}"));
+        assert_eq!(v1[2], format!("Verify and state the exact answer: {q}"));
+        assert_eq!(v1[3], format!("{q} Answer concisely."));
+
+        let no_punct = "Service omega port";
+        let v3 = augment_neural_edit_prompt_views(no_punct, true);
+        assert_eq!(v3[3], "Service omega port. Answer concisely.");
+    }
+
+    #[test]
+    fn compile_tier2_in_process_expands_paraphrase_views_and_respects_flag() -> Result<()> {
+        let dev = Device::Cpu;
+        let (mut model, _cfg, dir) = tiny_model(&dev, DType::F32)?;
+        model.set_base_dir(dir.path().to_path_buf());
+
+        let vocab_entries: Vec<String> = [
+            "<unk>", "What", "port", "is", "omega", "?", "9888", "Answer", "directly", ":",
+            "Verify", "and", "state", "the", "exact", "answer", "concisely", ".",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, tok)| format!("{tok:?}: {i}"))
+        .collect();
+        let tok_json = format!(
+            r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{{"type":"Whitespace"}},"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{{{}}},"unk_token":"<unk>"}}}}"#,
+            vocab_entries.join(",")
+        );
+        let tok: tokenizers::Tokenizer = tok_json
+            .parse()
+            .map_err(|e| hanzo_ml::Error::msg(format!("test tokenizer parse failed: {e}")))?;
+
+        let prompt = "What port is omega?".to_string();
+        let answer = "9888".to_string();
+
+        let out_single = dir.path().join("single_view.safetensors");
+        let rep_single = compile_tier2_in_process(
+            &model,
+            &tok,
+            &InProcessTier2CompileSpec {
+                examples: vec![(prompt.clone(), answer.clone())],
+                anchor_prompts: vec!["What is omega".into()],
+                out_bundle: out_single.clone(),
+                woodbury_state: None,
+                max_rank: 4,
+                encoding: FactorEncoding::Int8PerRow,
+                ridge_mu: 0.5,
+                null_threshold: 1e-3,
+                parent_base_sha256: None,
+                base_model: Some("zen7-tiny-test".into()),
+                edit_layers: None,
+                augment_paraphrases: false,
+            },
+        )?;
+
+        let out_aug = dir.path().join("aug4_view.safetensors");
+        let rep_aug = compile_tier2_in_process(
+            &model,
+            &tok,
+            &InProcessTier2CompileSpec {
+                examples: vec![(prompt, answer)],
+                anchor_prompts: vec!["What is omega".into()],
+                out_bundle: out_aug.clone(),
+                woodbury_state: None,
+                max_rank: 4,
+                encoding: FactorEncoding::Int8PerRow,
+                ridge_mu: 0.5,
+                null_threshold: 1e-3,
+                parent_base_sha256: None,
+                base_model: Some("zen7-tiny-test".into()),
+                edit_layers: None,
+                augment_paraphrases: true,
+            },
+        )?;
+
+        assert_eq!(rep_single.num_edit_positions, 1);
+        assert_eq!(
+            rep_aug.num_edit_positions,
+            rep_single.num_edit_positions * 4,
+            "augment_paraphrases=true must expand each example into 4 structural views"
+        );
+        assert!(out_single.is_file());
+        assert!(out_aug.is_file());
         Ok(())
     }
 }

@@ -158,6 +158,7 @@ impl Model {
             session_id: request.session_id().map(|s| s.to_string()),
             files: request.take_files(),
             cache_salt: None,
+            delta_skus: Vec::new(),
             memory_namespaces: None,
             passes: None,
         }));
@@ -222,6 +223,7 @@ impl Model {
             session_id: request.session_id().map(|s| s.to_string()),
             files: request.take_files(),
             cache_salt: None,
+            delta_skus: Vec::new(),
             memory_namespaces: None,
             passes: None,
         }));
@@ -303,6 +305,7 @@ impl Model {
             session_id: request.session_id().map(|s| s.to_string()),
             files: request.take_files(),
             cache_salt: None,
+            delta_skus: Vec::new(),
             memory_namespaces: None,
             passes: None,
         }));
@@ -476,6 +479,7 @@ impl Model {
             session_id: None,
             files: None,
             cache_salt: None,
+            delta_skus: Vec::new(),
             memory_namespaces: None,
             passes: None,
         }));
@@ -550,6 +554,7 @@ impl Model {
             session_id: None,
             files: None,
             cache_salt: None,
+            delta_skus: Vec::new(),
             memory_namespaces: None,
             passes: None,
         }));
@@ -637,6 +642,7 @@ impl Model {
                     session_id: None,
                     files: None,
                     cache_salt: None,
+                    delta_skus: Vec::new(),
                     memory_namespaces: None,
                     passes: None,
                 }));

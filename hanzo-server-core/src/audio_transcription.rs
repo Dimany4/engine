@@ -153,6 +153,7 @@ async fn transcribe_inner(state: SharedState, req: Request) -> Result<String> {
         cache_salt: None,
         memory_namespaces: None,
         passes: None,
+        delta_skus: Vec::new(),
     }));
     send_request(&state, request).await?;
 

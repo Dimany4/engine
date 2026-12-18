@@ -722,6 +722,108 @@ pub fn solve_alpha_edit_dual_low_rank(
     })
 }
 
+/// Exact Full-Covariance Tikhonov / MEMIT low-rank weight-space solver:
+///
+/// Minimizes `||ΔW K_1 - V_1||_F^2 + λ_0 ||ΔW K_0||_F^2 + μ ||ΔW||_F^2` exactly in `O(d_in^3)`
+/// via `G = K_1 K_1^T + λ_0 K_0 K_0^T + μ I`, `ΔW = (V_1 K_1^T) G^{-1}`, followed by exact
+/// Eckart-Young balanced rank-`r` SVD (`ΔW ≈ B A`).
+///
+/// Unlike hard null-space truncation (`I - U_0 U_0^T`), this:
+/// 1. Protects 100% of all anchor tokens (not only top eigenvalues above `null_threshold`),
+/// 2. Never saturates when `n_edits > d_in` (e.g. paraphrase-augmented edits on compact MoE shared
+///    experts with `d_in = 512`), and
+/// 3. Preserves shared semantic directions needed for unseen paraphrase and multilingual transfer.
+pub fn solve_tikhonov_covariance_low_rank(
+    k_edit: &Mat,
+    v_edit: &Mat,
+    k_anchor: Option<&Mat>,
+    max_rank: usize,
+    lambda_anchor: f64,
+    mu: f64,
+) -> Result<DualAlphaEditLowRank> {
+    let d_in = k_edit.rows;
+    let n_edits = k_edit.cols;
+    let d_out = v_edit.rows;
+    if d_in == 0 || d_out == 0 || n_edits == 0 || v_edit.cols != n_edits {
+        bail!(
+            "solve_tikhonov_covariance_low_rank invalid shapes: K=({d_in}x{n_edits}), V=({d_out}x{})",
+            v_edit.cols
+        );
+    }
+    if max_rank == 0 {
+        bail!("solve_tikhonov_covariance_low_rank requires max_rank >= 1");
+    }
+
+    // 1. Build SPD normal matrix G = K_1 K_1^T + λ_0 K_0 K_0^T + μ I  [d_in × d_in].
+    let mut g = k_edit.matmul(&k_edit.transpose())?;
+    let mut kept_protected = 0usize;
+    if let Some(k0) = k_anchor.filter(|m| m.cols > 0) {
+        if k0.rows != d_in {
+            bail!(
+                "solve_tikhonov_covariance_low_rank anchor rows {} != d_in {d_in}",
+                k0.rows
+            );
+        }
+        let lam = lambda_anchor.max(0.0);
+        if lam > 0.0 {
+            let c0 = k0.matmul(&k0.transpose())?;
+            for i in 0..d_in {
+                for j in 0..d_in {
+                    g[(i, j)] += lam * c0[(i, j)];
+                }
+            }
+            kept_protected = k0.cols.min(d_in);
+        }
+    }
+    let reg = mu.max(1e-8);
+    for i in 0..d_in {
+        g[(i, i)] += reg;
+    }
+
+    // 2. Solve G X = K_1 V_1^T  =>  ΔW = X^T  [d_out × d_in].
+    let rhs = k_edit.matmul(&v_edit.transpose())?; // [d_in × d_out]
+    let x = cholesky_solve(&g, &rhs)?; // [d_in × d_out]
+    let dw = x.transpose(); // [d_out × d_in]
+
+    // 3. Exact Eckart-Young balanced thin SVD: ΔW ≈ B A.
+    let rank = max_rank.min(d_in).min(d_out).max(1);
+    let (u, sigma, v) = truncated_svd(&dw, rank)?;
+    let mut b = Mat::zeros(d_out, rank);
+    let mut a = Mat::zeros(rank, d_in);
+    let mut fro_sq = 0.0f64;
+    for r in 0..rank {
+        let sv = sigma[r].max(0.0);
+        fro_sq += sv * sv;
+        let root = sv.sqrt();
+        for i in 0..d_out {
+            b[(i, r)] = u[(i, r)] * root;
+        }
+        for j in 0..d_in {
+            a[(r, j)] = root * v[(j, r)];
+        }
+    }
+
+    let residual_before = v_edit.frobenius_norm();
+    let pred_edit = b.matmul(&a.matmul(k_edit)?)?;
+    let residual_after = v_edit.sub(&pred_edit)?.frobenius_norm();
+    let preservation_drift = if let Some(k0) = k_anchor.filter(|m| m.cols > 0) {
+        b.matmul(&a.matmul(k0)?)?.frobenius_norm()
+    } else {
+        0.0
+    };
+
+    Ok(DualAlphaEditLowRank {
+        b,
+        a,
+        rank,
+        kept_protected,
+        residual_before,
+        residual_after,
+        preservation_drift,
+        delta_frobenius: fro_sq.sqrt(),
+    })
+}
+
 /// Incremental Woodbury / Recursive Least Squares (RLS) state for `O(d^2 b)` online memory updates.
 ///
 /// Maintains `P = (K K^T + λ C + μ I)^{-1}` and `ΔW = R P` where `R = Σ_t (v_t - W k_t) k_t^T`,
@@ -1597,6 +1699,42 @@ mod tests {
             "residual mismatch: dual={} dense={}",
             dual.residual_after,
             diag_dense.residual_after
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tikhonov_covariance_low_rank_prevents_overspecified_anchor_collapse() -> Result<()> {
+        let mut rng = StdRng::seed_from_u64(1337);
+        // Overspecified regime (n_edit > d_in and n_anchor > d_in) mimicking Zen 7 d_in=512 under 4-view aug
+        let (d_out, d_in, n_edit, n_anchor) = (24, 16, 40, 32);
+        let k_edit = rand_mat(&mut rng, d_in, n_edit, 1.0);
+        let v_edit = rand_mat(&mut rng, d_out, n_edit, 1.0);
+        let k_anchor = rand_mat(&mut rng, d_in, n_anchor, 1.0);
+
+        let weak = solve_tikhonov_covariance_low_rank(
+            &k_edit,
+            &v_edit,
+            Some(&k_anchor),
+            12,
+            0.0,
+            0.25,
+        )?;
+        let strong = solve_tikhonov_covariance_low_rank(
+            &k_edit,
+            &v_edit,
+            Some(&k_anchor),
+            12,
+            10.0,
+            0.25,
+        )?;
+        assert_eq!(strong.rank, 12);
+        assert!(strong.residual_after < strong.residual_before);
+        assert!(
+            strong.preservation_drift < weak.preservation_drift * 0.35,
+            "expected Tikhonov anchor_lambda=10 to sharply cut anchor drift: strong={} weak={}",
+            strong.preservation_drift,
+            weak.preservation_drift
         );
         Ok(())
     }

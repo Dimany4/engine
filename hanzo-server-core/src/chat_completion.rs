@@ -1171,6 +1171,7 @@ pub async fn parse_request(
             cache_salt: None,
             memory_namespaces: None,
             passes: oairequest.passes,
+            delta_skus: Vec::new(),
         })),
         is_streaming,
     ))

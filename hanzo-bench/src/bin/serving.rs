@@ -289,6 +289,7 @@ fn make_request(
         session_id: None,
         files: None,
         cache_salt: None,
+        delta_skus: Vec::new(),
         memory_namespaces: None,
         passes: None,
     }))

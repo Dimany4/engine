@@ -68,6 +68,7 @@ pub const CHECKSUMS_FILE: &str = "checksums.sha256";
 
 pub const DELTA_SHA256_HEADER: &str = "x-hanzo-delta-sha256";
 pub const DELTA_SKU_HEADER: &str = "x-hanzo-delta-sku";
+pub const DELTA_STACK_HEADER: &str = "x-hanzo-delta-stack";
 
 pub const ARTIFACT_KIND_COMPRESSED_DELTA: &str = "compressed_delta_bundle";
 pub const ARTIFACT_KIND_HMEM: &str = "hmem_memory_bank";
@@ -133,12 +134,22 @@ pub struct CompileFactInput {
     pub heldout_en: Vec<String>,
     #[serde(default)]
     pub heldout_multilingual: Vec<String>,
+    #[serde(default)]
+    pub correction_id: Option<String>,
+    #[serde(default)]
+    pub rejected_decision: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompileExperienceInput {
     pub id: String,
     pub summary: String,
+    #[serde(default)]
+    pub train_prompts: Vec<String>,
+    #[serde(default)]
+    pub correction_id: Option<String>,
+    #[serde(default)]
+    pub rejected_decision: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -195,6 +206,10 @@ pub struct CompileProjectRequest {
     /// Optional number of upper decoder layers for multi-layer MEMIT-AlphaEdit (`1` default; `4..=8` multi-layer).
     #[serde(default)]
     pub edit_layers: Option<usize>,
+    /// Optional deterministic 4-view paraphrase augmentation for in-process `engine:neural_edit`
+    /// (defaults to `true` when `examples.len() <= 32`, `false` otherwise).
+    #[serde(default)]
+    pub augment_paraphrases: Option<bool>,
 }
 
 fn default_scope() -> String {
@@ -607,10 +622,23 @@ impl ActiveProjectBinding {
         self
     }
 
+    /// Returns `true` if `req_model` either matches this binding's exact base model (`zen7`) or is
+    /// a domain specialist SKU rooted on the same shared backbone (`zen7-coder`, `zen7-math`, etc.).
+    fn model_matches_or_domain_variant(&self, req_model: &str) -> bool {
+        if req_model == "default" || req_model == self.summary.model_id {
+            return true;
+        }
+        let base = self.summary.model_id.as_str();
+        req_model.len() > base.len() + 1
+            && req_model.starts_with(base)
+            && req_model.as_bytes()[base.len()] == b'-'
+            && !is_direct_project_or_probe_sku(req_model)
+    }
+
     pub(crate) fn delta_sku_for_model(&self, requested_model: Option<&str>) -> Option<String> {
         let sku = self.summary.delta_sku.as_ref()?;
         if let Some(req_model) = requested_model {
-            if req_model != "default" && req_model != self.summary.model_id {
+            if !self.model_matches_or_domain_variant(req_model) {
                 return None;
             }
         }
@@ -952,7 +980,7 @@ pub(crate) fn resolve_request_project_binding(
     Ok(guard
         .active_by_namespace
         .get(&prod_ns)
-        .filter(|b| requested_model.is_none_or(|m| m == "default" || m == b.summary.model_id))
+        .filter(|b| requested_model.is_none_or(|m| b.model_matches_or_domain_variant(m)))
         .cloned())
 }
 
@@ -963,6 +991,8 @@ pub(crate) struct ResolvedProjectDispatch {
     pub effective_model_id: Option<String>,
     pub active_delta_sku: Option<String>,
     pub active_delta_sha256: Option<String>,
+    /// Ordered additive `CompressedDeltaBundle` stack (`[domain_expert, project_delta]`).
+    pub delta_skus: Vec<String>,
     pub binding: Option<ActiveProjectBinding>,
 }
 
@@ -1024,8 +1054,9 @@ pub(crate) fn resolve_and_authorize_inference_dispatch(
                             .or_else(|| binding.delta_sha256.clone());
                         return Ok(ResolvedProjectDispatch {
                             effective_model_id: Some(sku.clone()),
-                            active_delta_sku: Some(sku),
+                            active_delta_sku: Some(sku.clone()),
                             active_delta_sha256: sha,
+                            delta_skus: vec![sku],
                             binding: Some((*binding).clone()),
                         });
                     }
@@ -1051,10 +1082,22 @@ pub(crate) fn resolve_and_authorize_inference_dispatch(
                 .delta_sha256
                 .clone()
                 .or_else(|| binding.delta_sha256.clone());
+            // When the caller explicitly requests a domain specialist SKU (`zen7-coder`,
+            // `zen7-math`, etc.) rooted on the same shared backbone, compose `[domain_sku,
+            // project_delta_sku]` hierarchically without clobbering `effective_model_id`.
+            let is_domain_variant = normalized_model
+                .is_some_and(|m| m != binding.summary.model_id && m != sku.as_str());
+            let (effective_model_id, delta_skus) = if is_domain_variant {
+                let dom = normalized_model.unwrap().to_string();
+                (Some(dom.clone()), vec![dom, sku.clone()])
+            } else {
+                (Some(sku.clone()), vec![sku.clone()])
+            };
             return Ok(ResolvedProjectDispatch {
-                effective_model_id: Some(sku.clone()),
+                effective_model_id,
                 active_delta_sku: Some(sku),
                 active_delta_sha256: sha,
+                delta_skus,
                 binding: Some((*binding).clone()),
             });
         }
@@ -1062,6 +1105,7 @@ pub(crate) fn resolve_and_authorize_inference_dispatch(
             effective_model_id: normalized_model.map(str::to_string),
             active_delta_sku: None,
             active_delta_sha256: None,
+            delta_skus: Vec::new(),
             binding: Some((*binding).clone()),
         });
     }
@@ -1070,12 +1114,13 @@ pub(crate) fn resolve_and_authorize_inference_dispatch(
         effective_model_id: normalized_model.map(str::to_string),
         active_delta_sku: None,
         active_delta_sha256: None,
+        delta_skus: Vec::new(),
         binding: None,
     })
 }
 
-/// Attach `x-hanzo-delta-sha256` and `x-hanzo-delta-sku` response attribution headers whenever
-/// inference was dispatched through an active `CompressedDeltaBundle`.
+/// Attach `x-hanzo-delta-sha256`, `x-hanzo-delta-sku`, and (when composing a hierarchical domain
+/// + project stack) `x-hanzo-delta-stack` response attribution headers.
 pub(crate) fn attach_delta_attribution_headers(
     headers: &mut HeaderMap,
     dispatch: &ResolvedProjectDispatch,
@@ -1096,17 +1141,30 @@ pub(crate) fn attach_delta_attribution_headers(
             );
         }
     }
+    if dispatch.delta_skus.len() > 1 {
+        if let Ok(val) = axum::http::HeaderValue::from_str(&dispatch.delta_skus.join(",")) {
+            headers.insert(
+                axum::http::header::HeaderName::from_static(DELTA_STACK_HEADER),
+                val,
+            );
+        }
+    }
 }
 
-/// Apply the resolved project dispatch (`active_delta_sku` model routing and isolated `eval_probe`
-/// namespace/cache-salt pinning) onto an engine [`hanzo_engine::Request`].
+/// Apply the resolved project dispatch (`effective_model_id`, ordered hierarchical `delta_skus`,
+/// and isolated `eval_probe` namespace/cache-salt pinning) onto an engine [`hanzo_engine::Request`].
 pub(crate) fn apply_project_dispatch_to_request(
     request: &mut hanzo_engine::Request,
     dispatch: &ResolvedProjectDispatch,
 ) {
     if let hanzo_engine::Request::Normal(ref mut norm) = request {
-        if let Some(ref sku) = dispatch.active_delta_sku {
+        if let Some(ref model) = dispatch.effective_model_id {
+            norm.model_id = Some(model.clone());
+        } else if let Some(ref sku) = dispatch.active_delta_sku {
             norm.model_id = Some(sku.clone());
+        }
+        if !dispatch.delta_skus.is_empty() {
+            norm.delta_skus = dispatch.delta_skus.clone();
         }
         if let Some(ref pinned) = dispatch.binding {
             if pinned.is_eval_probe() {
@@ -2651,21 +2709,13 @@ fn parse_prompt_answer_pair(project_id: &str, text: &str) -> Option<(String, Str
             }
         }
     }
-    let words: Vec<&str> = trimmed.split_whitespace().collect();
-    if words.len() >= 4 {
-        let split = (words.len() / 2).max(2);
-        let prefix = words[..split].join(" ");
-        let suffix = words[split..].join(" ");
-        Some((
-            format!("Project {project_id}: {prefix}"),
-            format!(" {suffix}"),
-        ))
-    } else {
-        Some((
-            format!("Project {project_id} convention:"),
-            format!(" {trimmed}"),
-        ))
-    }
+    // Never bisect ordinary prose sentences halfway into prompt/answer pairs (which teaches
+    // sentence completion instead of the verified decision). Preserve the full verified rule as
+    // the target answer under a grounded project-decision prompt.
+    Some((
+        format!("Apply verified project decision rule for {project_id}:"),
+        trimmed.to_string(),
+    ))
 }
 
 fn extract_in_process_tier2_examples(
@@ -2673,20 +2723,59 @@ fn extract_in_process_tier2_examples(
     req: &CompileProjectRequest,
 ) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
+    let mut seen_pairs: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut seen_corr_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_answers: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let mut push_unique = |prompt: String, answer: String| {
+        let p = prompt.trim().to_string();
+        let a = answer.trim().to_string();
+        if p.is_empty() || a.is_empty() {
+            return;
+        }
+        let key = (p.to_ascii_lowercase(), a.to_ascii_lowercase());
+        if seen_pairs.insert(key) {
+            pairs.push((p, a));
+        }
+    };
+
     for f in &req.facts {
+        let ans = f.text.trim();
+        if ans.is_empty() {
+            continue;
+        }
+        if let Some(ref cid) = f.correction_id {
+            seen_corr_ids.insert(cid.clone());
+        }
+        seen_answers.insert(ans.to_ascii_lowercase());
         if !f.train_prompts.is_empty() {
             for p in &f.train_prompts {
-                if !p.trim().is_empty() && !f.text.trim().is_empty() {
-                    pairs.push((p.trim().to_string(), f.text.trim().to_string()));
-                }
+                push_unique(p.clone(), ans.to_string());
             }
-        } else if let Some(pair) = parse_prompt_answer_pair(project_id, &f.text) {
-            pairs.push(pair);
+        } else if let Some((q, a)) = parse_prompt_answer_pair(project_id, ans) {
+            push_unique(q, a);
         }
     }
     for e in &req.experiences {
-        if let Some(pair) = parse_prompt_answer_pair(project_id, &e.summary) {
-            pairs.push(pair);
+        let summary = e.summary.trim();
+        if summary.is_empty() {
+            continue;
+        }
+        if let Some(ref cid) = e.correction_id {
+            if seen_corr_ids.contains(cid) {
+                continue;
+            }
+        }
+        if seen_answers.contains(&summary.to_ascii_lowercase()) {
+            continue;
+        }
+        if !e.train_prompts.is_empty() {
+            for p in &e.train_prompts {
+                push_unique(p.clone(), summary.to_string());
+            }
+        } else if let Some((q, a)) = parse_prompt_answer_pair(project_id, summary) {
+            push_unique(q, a);
         }
     }
     pairs
@@ -2872,6 +2961,9 @@ pub(crate) async fn run_compile_job_with_engine(
                     .map(|c| c.prompt.clone())
                     .filter(|s| !s.trim().is_empty())
                     .collect();
+                let augment_paraphrases = req.augment_paraphrases.unwrap_or(
+                    examples.len() <= hanzo_engine::zen7_tier2::DEFAULT_AUGMENT_MAX_EXAMPLES,
+                );
                 let spec = hanzo_engine::zen7_tier2::InProcessTier2CompileSpec {
                     examples,
                     anchor_prompts,
@@ -2884,6 +2976,7 @@ pub(crate) async fn run_compile_job_with_engine(
                     parent_base_sha256: identity.base_model_sha256.clone(),
                     base_model: Some(identity.model_id.clone()),
                     edit_layers: req.edit_layers,
+                    augment_paraphrases,
                 };
                 let rep = engine_state
                     .compile_tier2_alphaedit(req.model.as_deref(), &spec)
@@ -7077,5 +7170,143 @@ mod tests {
         assert!(crate::route_registry::API_ROUTES
             .iter()
             .any(|r| r.path == "/v1/neural-edit" && r.methods == "POST"));
+        let req_default: CompileProjectRequest = serde_json::from_value(serde_json::json!({
+            "project_id": "proj-ne",
+            "revision": "rev-1",
+            "out_dir": "/tmp/out"
+        }))
+        .unwrap();
+        assert_eq!(req_default.augment_paraphrases, None);
+        let req_explicit: CompileProjectRequest = serde_json::from_value(serde_json::json!({
+            "project_id": "proj-ne",
+            "revision": "rev-1",
+            "out_dir": "/tmp/out",
+            "augment_paraphrases": false
+        }))
+        .unwrap();
+        assert_eq!(req_explicit.augment_paraphrases, Some(false));
+    }
+
+    #[test]
+    fn domain_variant_composes_delta_stack_without_clobbering_model_id() {
+        let _lock = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
+        let gw_auth = "deltastack-unit-gw";
+        std::env::set_var("ENGINE_GATEWAY_SHARED_SECRET", gw_auth);
+        let org = "org-deltastack-unit";
+        let proj = "proj-deltastack-unit";
+        let prod_ns = project_namespace(Some(org), proj);
+        let sku = project_delta_sku(Some(org), proj, "rev-ds-1");
+        let sha = "a".repeat(64);
+        let binding = ActiveProjectBinding {
+            summary: ActiveProjectSummary {
+                org_id: Some(org.to_string()),
+                project_id: proj.to_string(),
+                revision: "rev-ds-1".to_string(),
+                model_id: "zen7".to_string(),
+                namespace: prod_ns.clone(),
+                bank_id: "delta-proj-ds".to_string(),
+                delta_sku: Some(sku.clone()),
+                delta_sha256: Some(sha.clone()),
+                artifact_kind: ARTIFACT_KIND_COMPRESSED_DELTA.to_string(),
+                jin_encoder_model_id: None,
+                jin_encoder_sha256: None,
+                retrieval_mode: RetrievalMode::Semantic,
+                symbol_entries: 0,
+                activated_at: now_rfc3339(),
+            },
+            bank: None,
+            jin_encoder: None,
+            retrieval_mode: None,
+            hmem_sha256: None,
+            delta_sha256: Some(sha.clone()),
+            is_eval_probe: false,
+            mvcc_rev: 1,
+        };
+        {
+            let mut g = runtime().write().unwrap();
+            g.active_by_namespace
+                .insert(prod_ns.clone(), Arc::new(binding));
+        }
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(crate::tenant::GATEWAY_AUTH_HEADER, gw_auth.parse().unwrap());
+        hdrs.insert(crate::tenant::ORG_HEADER, org.parse().unwrap());
+        hdrs.insert(crate::tenant::PROJECT_HEADER, proj.parse().unwrap());
+        hdrs.insert(
+            crate::tenant::AUTHORIZED_PROJECTS_HEADER,
+            proj.parse().unwrap(),
+        );
+
+        // 1. Domain specialist SKU `zen7-coder` composes `[zen7-coder, project_delta_sku]`
+        //    WITHOUT clobbering `effective_model_id`.
+        let disp_dom =
+            resolve_and_authorize_inference_dispatch(&hdrs, Some("zen7-coder")).unwrap();
+        assert_eq!(disp_dom.effective_model_id.as_deref(), Some("zen7-coder"));
+        assert_eq!(disp_dom.active_delta_sku.as_deref(), Some(sku.as_str()));
+        assert_eq!(disp_dom.delta_skus, vec!["zen7-coder".to_string(), sku.clone()]);
+
+        let mut out_hdrs = HeaderMap::new();
+        attach_delta_attribution_headers(&mut out_hdrs, &disp_dom);
+        assert_eq!(
+            out_hdrs.get(DELTA_STACK_HEADER).and_then(|v| v.to_str().ok()),
+            Some(format!("zen7-coder,{sku}").as_str())
+        );
+
+        // 2. Base model `zen7` keeps single-SKU backward compatibility.
+        let disp_base = resolve_and_authorize_inference_dispatch(&hdrs, Some("zen7")).unwrap();
+        assert_eq!(disp_base.effective_model_id.as_deref(), Some(sku.as_str()));
+        assert_eq!(disp_base.delta_skus, vec![sku.clone()]);
+
+        // Cleanup
+        let mut g = runtime().write().unwrap();
+        g.active_by_namespace.remove(&prod_ns);
+        std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
+    }
+
+    #[test]
+    fn extract_in_process_tier2_examples_never_splits_sentence_halfway_and_deduplicates_linked() {
+        let rule = "No, use the existing shared component instead of creating another implementation.";
+        let req = CompileProjectRequest {
+            project_id: "proj-ui".to_string(),
+            revision: "rev-1".to_string(),
+            out_dir: "/tmp/out".to_string(),
+            facts: vec![
+                // Case 1: ordinary prose without train_prompts must NOT be split halfway
+                CompileFactInput {
+                    id: "f1".to_string(),
+                    text: rule.to_string(),
+                    ..Default::default()
+                },
+                // Case 2: decision-bound correction with explicit train_prompts + correction_id
+                CompileFactInput {
+                    id: "f2".to_string(),
+                    text: "Use our existing shared search component".to_string(),
+                    train_prompts: vec![
+                        "Task (project, procedural_correction): Add a search field to the header — What decision and approach should be used?".to_string(),
+                    ],
+                    correction_id: Some("corr_abc123".to_string()),
+                    rejected_decision: Some("create_new_search_component".to_string()),
+                    ..Default::default()
+                },
+            ],
+            experiences: vec![
+                // Linked duplicate of f2 (same correction_id & summary) must be deduplicated
+                CompileExperienceInput {
+                    id: "e2".to_string(),
+                    summary: "Use our existing shared search component".to_string(),
+                    correction_id: Some("corr_abc123".to_string()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let pairs = extract_in_process_tier2_examples("proj-ui", &req);
+        assert_eq!(pairs.len(), 2, "linked duplicate experience must be deduplicated: {pairs:?}");
+        // Full sentence preserved as answer (never chopped into half-sentence completion!)
+        assert_eq!(pairs[0].1, rule);
+        assert!(!pairs[0].0.contains("No, use the existing"));
+        // Explicit decision prompt preserved verbatim
+        assert!(pairs[1].0.contains("Add a search field to the header"));
+        assert_eq!(pairs[1].1, "Use our existing shared search component");
     }
 }

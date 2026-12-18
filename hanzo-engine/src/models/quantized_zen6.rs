@@ -1595,20 +1595,51 @@ impl ModelWeights {
         Ok(pool.acquire(sku, &self.device)?.into_iter().collect())
     }
 
-    /// Graph entries retain pins for their complete lifetime, including across LRU eviction.
-    #[cfg_attr(not(any(feature = "cuda", feature = "rocm", test)), allow(dead_code))]
-    pub(crate) fn pin_decode_personalization(
+    /// The server resolves authorization before constructing an explicit per-request
+    /// stack. A member may disappear after admission. Never run only part of the stack.
+    fn pin_row_deltas(
+        &self,
+        requested: Option<&str>,
+        explicit: &[String],
+    ) -> Result<Vec<crate::models::zen7_adapters::CompressedDeltaPin>> {
+        if explicit.is_empty() {
+            return self.pin_deltas(requested);
+        }
+        let mut pins = Vec::with_capacity(explicit.len());
+        for name in explicit {
+            let next = self.pin_deltas(Some(name))?;
+            if next.is_empty() {
+                hanzo_ml::bail!("Explicit delta stack member unavailable");
+            }
+            pins.extend(next);
+        }
+        Ok(pins)
+    }
+
+    #[cfg(test)]
+    fn pin_decode_personalization(
         &self,
         adapter_skus: &[Option<String>],
     ) -> Result<crate::models::zen7_adapters::Zen7PersonalizationPin> {
-        if adapter_skus.len() > 1 {
+        self.pin_decode_row(adapter_skus, &[])
+    }
+
+    /// Graph entries retain pins for their complete lifetime, including across LRU eviction.
+    #[cfg(any(feature = "cuda", feature = "rocm", test))]
+    pub(crate) fn pin_decode_row(
+        &self,
+        adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
+    ) -> Result<crate::models::zen7_adapters::Zen7PersonalizationPin> {
+        if adapter_skus.len() > 1 || delta_skus.len() > 1 {
             hanzo_ml::bail!("Personalized decode graph requires one sequence");
         }
         let req = adapter_skus.first().and_then(Option::as_deref);
+        let explicit = delta_skus.first().map(Vec::as_slice).unwrap_or_default();
         Ok(
             crate::models::zen7_adapters::Zen7PersonalizationPin::from_pins(
                 self.pin_adapter(req)?,
-                self.pin_deltas(req)?,
+                self.pin_row_deltas(req, explicit)?,
                 self.personalization_generation(),
             ),
         )
@@ -1629,6 +1660,13 @@ impl ModelWeights {
     /// Cache identity follows the exact bindings used in the forward pass, including
     /// the active SwitchLinear revision and the order of all delta members.
     pub fn compressed_delta_cache_tag(&self, sku: Option<&str>) -> Option<String> {
+        if sku
+            .or(self.default_delta_sku.as_deref())
+            .and_then(|s| self.delta_stack(s))
+            .is_some_and(|names| names.is_empty())
+        {
+            return None;
+        }
         let delta = sku
             .or(self.default_delta_sku.as_deref())
             .and_then(|resolved| {
@@ -2355,6 +2393,7 @@ impl ModelWeights {
                 &[],
                 &[],
                 &[],
+                &[],
             )
         };
         let e_fwd = ple_rows
@@ -2425,6 +2464,7 @@ impl ModelWeights {
             vec![(0, seq)],
             None,
             false,
+            &[],
             &[],
             &[],
             &[],
@@ -2511,6 +2551,7 @@ impl ModelWeights {
             vec![(0, seq)],
             None,
             false,
+            &[],
             &[],
             &[],
             &[],
@@ -2863,6 +2904,7 @@ impl ModelWeights {
             metadata,
             passes,
             &[],
+            &[],
         )
     }
 
@@ -2879,6 +2921,7 @@ impl ModelWeights {
         metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
         passes: &[usize],
         adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
     ) -> Result<Tensor> {
         self.forward_inner(
             input_ids,
@@ -2892,6 +2935,7 @@ impl ModelWeights {
             &[],
             passes,
             adapter_skus,
+            delta_skus,
         )
     }
 
@@ -2915,6 +2959,7 @@ impl ModelWeights {
             metadata,
             false,
             &all,
+            &[],
             &[],
             &[],
             &[],
@@ -2946,6 +2991,7 @@ impl ModelWeights {
             false,
             &scopes,
             &snaps,
+            &[],
             &[],
             &[],
         )
@@ -3005,6 +3051,39 @@ impl ModelWeights {
             pinned_snapshots,
             passes,
             adapter_skus,
+            &[],
+        )
+    }
+
+    /// Same as [`Self::forward_with_batch_memory_and_adapters`], additionally applying per-sequence
+    /// ordered hierarchical `CompressedDeltaBundle` stacks (`base + domain_expert + project_delta`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_batch_memory_adapters_and_deltas(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        scopes: &[crate::memory::RequestMemoryScope],
+        pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
+    ) -> Result<Tensor> {
+        self.forward_inner(
+            input_ids,
+            prior,
+            None,
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            false,
+            scopes,
+            pinned_snapshots,
+            passes,
+            adapter_skus,
+            delta_skus,
         )
     }
 
@@ -3030,6 +3109,7 @@ impl ModelWeights {
             metadata,
             false,
             &all,
+            &[],
             &[],
             &[],
             &[],
@@ -3156,8 +3236,12 @@ impl ModelWeights {
         pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
         passes: &[usize],
         adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
+        if !delta_skus.is_empty() && delta_skus.len() != b_sz {
+            hanzo_ml::bail!("Delta stack length does not match batch size");
+        }
         if !adapter_skus.is_empty() && adapter_skus.len() != b_sz {
             hanzo_ml::bail!("Adapter selection length does not match batch size");
         }
@@ -3186,10 +3270,11 @@ impl ModelWeights {
                 hanzo_ml::bail!("Transient weights require eager execution");
             }
             row_deltas = vec![vec![(bundle, 1.0f32)]; b_sz];
-        } else if self.compressed_deltas.is_some() {
+        } else if self.compressed_deltas.is_some() || delta_skus.iter().any(|row| !row.is_empty()) {
             row_deltas.reserve(b_sz);
             for b in 0..b_sz {
-                let pins = self.pin_deltas(requested(b))?;
+                let explicit = delta_skus.get(b).map(Vec::as_slice).unwrap_or_default();
+                let pins = self.pin_row_deltas(requested(b), explicit)?;
                 row_deltas.push(pins.iter().map(|pin| (pin.bundle_arc(), 1.0f32)).collect());
                 delta_pins.extend(pins);
             }
@@ -3733,7 +3818,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         let metadata = ctx.paged_metadata();
-        self.forward_with_batch_memory_and_adapters(
+        self.forward_with_batch_memory_adapters_and_deltas(
             input_ids,
             ctx.prior(),
             ctx.seqlen_offsets(),
@@ -3743,6 +3828,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
             ctx.memory_snapshots(),
             ctx.passes(),
             ctx.adapter_skus(),
+            ctx.delta_skus(),
         )
     }
     fn register_switch_linear_adapter(
@@ -3900,11 +3986,12 @@ impl crate::pipeline::NormalModel for ModelWeights {
         self.decode_graph_ineligible_reason(seqlen_offsets)
     }
     #[cfg(feature = "cuda")]
-    fn pin_decode_personalization(
+    fn pin_decode_row(
         &self,
         adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
     ) -> Result<crate::models::zen7_adapters::Zen7PersonalizationPin> {
-        self.pin_decode_personalization(adapter_skus)
+        ModelWeights::pin_decode_row(self, adapter_skus, delta_skus)
     }
     #[cfg(feature = "cuda")]
     fn forward_decode_graph(
@@ -3922,9 +4009,10 @@ impl crate::pipeline::NormalModel for ModelWeights {
                 ctx.paged_metadata(),
                 ctx.passes(),
                 ctx.adapter_skus(),
+                ctx.delta_skus(),
             )
         } else {
-            self.forward_with_batch_memory_and_adapters(
+            self.forward_with_batch_memory_adapters_and_deltas(
                 input_ids,
                 ctx.prior(),
                 ctx.seqlen_offsets(),
@@ -3934,6 +4022,7 @@ impl crate::pipeline::NormalModel for ModelWeights {
                 ctx.memory_snapshots(),
                 ctx.passes(),
                 ctx.adapter_skus(),
+                ctx.delta_skus(),
             )
         }
     }
@@ -7923,6 +8012,7 @@ pub(crate) mod tests {
                         Some((graph_p_kv.clone(), &rebound)),
                         &[],
                         &[],
+                        &[],
                     )?;
                     dev.synchronize()?;
                     let ids_var = Var::from_tensor(&ids)?;
@@ -7940,6 +8030,7 @@ pub(crate) mod tests {
                                     &[pos],
                                     vec![(0, 1)],
                                     Some((graph_p_kv.clone(), &rebound)),
+                                    &[],
                                     &[],
                                     &[],
                                 )
@@ -9717,6 +9808,13 @@ pub(crate) mod tests {
         m.set_default_compressed_delta_bundle(Some("stack".into()));
         let original = m.pin_decode_personalization(&[])?;
         assert!(original.is_personalized);
+        assert!(
+            original.same_bindings(&m.pin_decode_row(&[], &[vec!["alpha".into(), "beta".into()]])?)
+        );
+        assert!(m
+            .pin_decode_row(&[], &[vec!["alpha".into(), "missing".into()]])
+            .is_err());
+        assert!(m.pin_decode_row(&[], &[vec![], vec![]]).is_err());
         assert!(original.same_bindings(&m.pin_decode_personalization(&[Some("stack".into())])?));
         assert!(!original.same_bindings(&m.pin_decode_personalization(&[Some("reverse".into())])?));
         assert!(

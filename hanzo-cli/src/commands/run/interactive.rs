@@ -226,6 +226,7 @@ async fn oneshot_text(
         truncate_sequence: false,
         files: None,
         cache_salt: None,
+        delta_skus: Vec::new(),
         memory_namespaces: None,
         passes: None,
     }));
@@ -405,6 +406,7 @@ async fn oneshot_multimodal(
         truncate_sequence: false,
         files: None,
         cache_salt: None,
+        delta_skus: Vec::new(),
         memory_namespaces: None,
         passes: None,
     }));
@@ -829,6 +831,7 @@ async fn text_interactive_mode(
             truncate_sequence: false,
             files: None,
             cache_salt: None,
+            delta_skus: Vec::new(),
             memory_namespaces: None,
             passes: None,
         }));
@@ -1486,6 +1489,7 @@ async fn multimodal_interactive_mode(
             truncate_sequence: false,
             files: None,
             cache_salt: None,
+            delta_skus: Vec::new(),
             memory_namespaces: None,
             passes: None,
         }));
@@ -1648,6 +1652,7 @@ async fn diffusion_interactive_mode(
             truncate_sequence: false,
             files: None,
             cache_salt: None,
+            delta_skus: Vec::new(),
             memory_namespaces: None,
             passes: None,
         }));
@@ -1763,6 +1768,7 @@ async fn speech_interactive_mode(
             truncate_sequence: false,
             files: None,
             cache_salt: None,
+            delta_skus: Vec::new(),
             memory_namespaces: None,
             passes: None,
         }));

@@ -255,7 +255,7 @@ async fn build_engine(args: &Args) -> anyhow::Result<(Arc<Hanzo>, String, String
         .with_disable_eos_stop(true)
         .with_no_prefix_cache(false)
         .build()
-        .await?;
+        .await;
     Ok((hanzo, model_name, tokenizer_sha256))
 }
 

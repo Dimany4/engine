@@ -1428,6 +1428,7 @@ impl crate::speculative::driver::SpeculativePipelineExt for NormalPipeline {
             memory_scopes: Vec::new(),
             passes: Vec::new(),
             adapter_skus: Vec::new(),
+            delta_skus: Vec::new(),
         }))
     }
 }
@@ -1448,6 +1449,7 @@ impl NormalPipeline {
         memory_scope: &crate::memory::RequestMemoryScope,
         passes: &[usize],
         adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
     ) -> hanzo_ml::Result<Option<Tensor>> {
         use crate::models::zen7_telemetry::{self, DecodeGraphFallbackReason as FallbackReason};
         let Some((kv_cache, metadata)) = paged_attn_meta else {
@@ -1515,7 +1517,7 @@ impl NormalPipeline {
         let effective_passes = self.model.effective_decode_passes(passes);
         let qsa_cfg = self.model.qsa_decode_graph_config();
         let pool_gen = self.model.recurrent_pool_generation();
-        let pers_pin = self.model.pin_decode_personalization(adapter_skus)?;
+        let pers_pin = self.model.pin_decode_row(adapter_skus, delta_skus)?;
         let pers_gen = pers_pin.personalization_gen;
         let is_personalized = pers_pin.is_personalized;
         if is_personalized && !crate::models::zen7_adapters::personalized_graphs_enabled() {
@@ -1618,7 +1620,8 @@ impl NormalPipeline {
         )
         .with_prior(prior)
         .with_passes(passes)
-        .with_adapter_skus(adapter_skus);
+        .with_adapter_skus(adapter_skus)
+        .with_delta_skus(delta_skus);
         let warmup_logits =
             self.model
                 .forward_decode_graph(input_ids, ngram_embed.as_ref(), &mut ctx)?;
@@ -1642,6 +1645,7 @@ impl NormalPipeline {
                 pers_pin,
                 passes,
                 adapter_skus,
+                delta_skus,
             )
         };
         match capture_res {
@@ -1690,6 +1694,7 @@ impl NormalPipeline {
         personalization_pin: crate::models::zen7_adapters::Zen7PersonalizationPin,
         passes: &[usize],
         adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
     ) -> hanzo_ml::Result<CudaDecodeGraphEntry> {
         let input_ids = Var::from_tensor(input_ids)?;
         let ngram_embed = ngram_embed.map(Var::from_tensor).transpose()?;
@@ -1706,7 +1711,8 @@ impl NormalPipeline {
                     flash_meta,
                 )
                 .with_passes(passes)
-                .with_adapter_skus(adapter_skus);
+                .with_adapter_skus(adapter_skus)
+                .with_delta_skus(delta_skus);
                 self.model.forward_decode_graph(
                     &graph_input_ids,
                     graph_ngram_embed.as_ref(),
@@ -1963,6 +1969,7 @@ impl Pipeline for NormalPipeline {
             memory_scopes,
             passes,
             adapter_skus,
+            delta_skus,
         } = *inputs.downcast().expect("Downcast failed.");
         #[cfg(feature = "metal")]
         let adapter_active = self.model.has_default_switch_linear_adapter()
@@ -1972,6 +1979,11 @@ impl Pipeline for NormalPipeline {
                     self.model.has_switch_linear_adapter(sku)
                         || self.model.has_compressed_delta_bundle(sku)
                 })
+            })
+            || delta_skus.iter().any(|stack| {
+                stack
+                    .iter()
+                    .any(|sku| self.model.has_compressed_delta_bundle(sku))
             });
         #[cfg(feature = "metal")]
         let overlay_active = adapter_active
@@ -2026,6 +2038,7 @@ impl Pipeline for NormalPipeline {
                         &decode_scope,
                         &passes,
                         &adapter_skus,
+                        &delta_skus,
                     ) {
                         Ok(Some(logits)) => {
                             return Ok(ForwardInputsResult::CausalGeneration { logits })
@@ -2072,7 +2085,8 @@ impl Pipeline for NormalPipeline {
                 .with_prior(&prior)
                 .with_memory(&memory_snapshots, &memory_scopes)
                 .with_passes(&passes)
-                .with_adapter_skus(&adapter_skus);
+                .with_adapter_skus(&adapter_skus)
+                .with_delta_skus(&delta_skus);
                 self.model.forward(&input_ids, &mut ctx)?
             }
             true => self.model.xlora_forward(

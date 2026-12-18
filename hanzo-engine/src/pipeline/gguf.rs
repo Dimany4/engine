@@ -1652,6 +1652,7 @@ impl GGUFPipeline {
         paged_attn_meta: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
         passes: &[usize],
         adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
     ) -> Result<Tensor, hanzo_ml::Error> {
         match self.model {
             Model::Llama(ref model) => {
@@ -1685,6 +1686,7 @@ impl GGUFPipeline {
                     paged_attn_meta,
                     passes,
                     adapter_skus,
+                    delta_skus,
                 )
             }
             Model::Deepseek2(ref model) => {
@@ -1727,6 +1729,7 @@ impl GGUFPipeline {
         memory_scope: &crate::memory::RequestMemoryScope,
         passes: &[usize],
         adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
     ) -> Result<Option<Tensor>, hanzo_ml::Error> {
         use crate::models::zen7_telemetry::{self, DecodeGraphFallbackReason as FallbackReason};
         let (batch, q_len) = input_ids.dims2()?;
@@ -1801,7 +1804,7 @@ impl GGUFPipeline {
             _ => None,
         };
         let pers_pin = match self.model {
-            Model::Zen6(ref model) => model.pin_decode_personalization(adapter_skus)?,
+            Model::Zen6(ref model) => model.pin_decode_row(adapter_skus, delta_skus)?,
             _ => crate::models::zen7_adapters::Zen7PersonalizationPin::none(0),
         };
         let pool_gen = self.model.recurrent_pool_generation();
@@ -1910,6 +1913,7 @@ impl GGUFPipeline {
             Some((kv_cache.to_vec(), &rebound_metadata)),
             passes,
             adapter_skus,
+            delta_skus,
         )?;
         input_ids.device().synchronize()?;
 
@@ -1929,6 +1933,7 @@ impl GGUFPipeline {
                 pers_pin,
                 passes,
                 adapter_skus,
+                delta_skus,
             )
         };
         match capture_res {
@@ -1980,6 +1985,7 @@ impl GGUFPipeline {
         personalization_pin: crate::models::zen7_adapters::Zen7PersonalizationPin,
         passes: &[usize],
         adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
     ) -> Result<CudaDecodeGraphEntry, hanzo_ml::Error> {
         let input_ids_var = Var::from_tensor(input_ids)?;
         let ngram_embed_var = ngram_embed.map(Var::from_tensor).transpose()?;
@@ -1996,6 +2002,7 @@ impl GGUFPipeline {
                     Some((kv_cache.to_vec(), &rebound_metadata)),
                     passes,
                     adapter_skus,
+                    delta_skus,
                 )
             })?;
 
@@ -2295,6 +2302,7 @@ impl GGUFPipeline {
         memory_scope: &crate::memory::RequestMemoryScope,
         passes: &[usize],
         adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
     ) -> Result<Option<Tensor>, hanzo_ml::Error> {
         use crate::models::zen7_telemetry::{self, DecodeGraphFallbackReason as FallbackReason};
         let (batch, q_len) = input_ids.dims2()?;
@@ -2373,7 +2381,7 @@ impl GGUFPipeline {
             _ => None,
         };
         let pers_pin = match self.model {
-            Model::Zen6(ref model) => model.pin_decode_personalization(adapter_skus)?,
+            Model::Zen6(ref model) => model.pin_decode_row(adapter_skus, delta_skus)?,
             _ => crate::models::zen7_adapters::Zen7PersonalizationPin::none(0),
         };
         let pool_gen = self.model.recurrent_pool_generation();
@@ -2472,6 +2480,7 @@ impl GGUFPipeline {
             Some((kv_cache.to_vec(), &rebound_metadata)),
             passes,
             adapter_skus,
+            delta_skus,
         )?;
         input_ids.device().synchronize()?;
 
@@ -2490,6 +2499,7 @@ impl GGUFPipeline {
                 pers_pin,
                 passes,
                 adapter_skus,
+                delta_skus,
             )
         };
         match capture_res {
@@ -2537,6 +2547,7 @@ impl GGUFPipeline {
         personalization_pin: crate::models::zen7_adapters::Zen7PersonalizationPin,
         passes: &[usize],
         adapter_skus: &[Option<String>],
+        delta_skus: &[Vec<String>],
     ) -> Result<RocmDecodeGraphEntry, hanzo_ml::Error> {
         use crate::pipeline::rocm_graph::{
             begin_rocm_capture, end_rocm_capture_discard, rocm_device,
@@ -2559,6 +2570,7 @@ impl GGUFPipeline {
             Some((kv_cache.to_vec(), &rebound_metadata)),
             passes,
             adapter_skus,
+            delta_skus,
         ) {
             Ok(logits) => logits,
             Err(err) => {
@@ -3013,6 +3025,7 @@ impl Pipeline for GGUFPipeline {
             memory_scopes,
             passes,
             adapter_skus,
+            delta_skus,
         } = *inputs.downcast().expect("Downcast failed.");
         #[cfg(any(feature = "cuda", feature = "vulkan"))]
         let adapter_active = match &self.model {
@@ -3024,6 +3037,9 @@ impl Pipeline for GGUFPipeline {
                             m.has_switch_linear_adapter(sku) || m.has_compressed_delta_bundle(sku)
                         })
                     })
+                    || delta_skus
+                        .iter()
+                        .any(|stack| stack.iter().any(|sku| m.has_compressed_delta_bundle(sku)))
             }
             _ => false,
         };
@@ -3097,6 +3113,7 @@ impl Pipeline for GGUFPipeline {
                     graph_memory_scope,
                     &passes,
                     &adapter_skus,
+                    &delta_skus,
                 ) {
                     Ok(Some(logits)) => {
                         return if return_raw_logits {
@@ -3129,6 +3146,7 @@ impl Pipeline for GGUFPipeline {
                     graph_memory_scope,
                     &passes,
                     &adapter_skus,
+                    &delta_skus,
                 ) {
                     Ok(Some(logits)) => {
                         return if return_raw_logits {
@@ -3233,7 +3251,7 @@ impl Pipeline for GGUFPipeline {
             Model::Qwen35(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
             }
-            Model::Zen6(ref model) => model.forward_with_batch_memory_and_adapters(
+            Model::Zen6(ref model) => model.forward_with_batch_memory_adapters_and_deltas(
                 &input_ids,
                 &prior,
                 &seqlen_offsets,
@@ -3243,6 +3261,7 @@ impl Pipeline for GGUFPipeline {
                 &memory_snapshots,
                 &passes,
                 &adapter_skus,
+                &delta_skus,
             )?,
             Model::Qwen3Next(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
@@ -3764,6 +3783,7 @@ impl crate::speculative::driver::SpeculativePipelineExt for GGUFPipeline {
             memory_scopes: vec![crate::memory::RequestMemoryScope::none()],
             passes: Vec::new(),
             adapter_skus: Vec::new(),
+            delta_skus: Vec::new(),
         }))
     }
 }

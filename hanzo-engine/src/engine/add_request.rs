@@ -28,6 +28,70 @@ use crate::{
 
 use super::{agentic_loop, Engine, TERMINATE_ALL_NEXT_STEP};
 
+/// The server passes the authorized domain first, followed by project and personal
+/// residuals. A SwitchLinear-only domain is carried separately by adapter_sku.
+fn resolve_stack(
+    sku: Option<&str>,
+    has_switch: bool,
+    has_delta: bool,
+    members: &[String],
+    registered: impl Fn(&str) -> bool,
+) -> Option<Vec<String>> {
+    use crate::models::zen7_adapters::normalize_adapter_sku;
+    if members.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut stack = Vec::with_capacity(members.len());
+    let mut seen = std::collections::HashSet::new();
+    if let Some(primary) = sku.filter(|_| has_delta) {
+        if members.first().map(String::as_str) != Some(primary) {
+            stack.push(primary.to_owned());
+            seen.insert(normalize_adapter_sku(primary));
+        }
+    }
+    for (idx, member) in members.iter().enumerate() {
+        if member.is_empty()
+            || member.trim() != member
+            || !seen.insert(normalize_adapter_sku(member))
+        {
+            return None;
+        }
+        if idx == 0 && has_switch && !has_delta && Some(member.as_str()) == sku {
+            continue;
+        }
+        if !registered(member) {
+            return None;
+        }
+        stack.push(member.clone());
+    }
+    Some(stack)
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_delta_stack_rejects_missing_duplicate_or_misordered_members() {
+    let domain = Some("coder");
+    let members = ["coder".to_string(), "project".to_string()];
+    assert_eq!(
+        resolve_stack(domain, true, false, &members, |s| s == "project"),
+        Some(vec!["project".into()])
+    );
+    assert_eq!(
+        resolve_stack(domain, false, true, &members, |_| true),
+        Some(members.to_vec())
+    );
+    assert!(resolve_stack(domain, false, true, &members, |s| s == "coder").is_none());
+    assert!(resolve_stack(
+        domain,
+        false,
+        true,
+        &["project".into(), "coder".into()],
+        |_| true
+    )
+    .is_none());
+    assert!(resolve_stack(None, false, false, &["a".into(), "org/A".into()], |_| true).is_none());
+}
+
 impl Engine {
     pub async fn handle_request(self: Arc<Self>, request: Request) {
         match request {
@@ -781,6 +845,7 @@ impl Engine {
             let (
                 pinned_memory_snapshot,
                 active_adapter_sku,
+                active_delta_skus,
                 has_switch_adapter,
                 delta_salt_tag,
                 exec_backend,
@@ -796,10 +861,28 @@ impl Engine {
                 } else {
                     None
                 };
-                let delta_tag = pipeline.compressed_delta_cache_tag(sku.as_deref());
+                let stack =
+                    resolve_stack(sku.as_deref(), has_sw, has_dl, &request.delta_skus, |id| {
+                        pipeline.has_compressed_delta_bundle(id)
+                    });
+                let delta_tag = stack.as_ref().and_then(|members| {
+                    super::selected_weights_tag(&*pipeline, sku.as_deref(), members)
+                });
+                let Some(stack_skus) =
+                    stack.filter(|members| (!has_dl && members.is_empty()) || delta_tag.is_some())
+                else {
+                    drop(pipeline);
+                    let _ = request
+                        .response
+                        .send(Response::ValidationError(
+                            "Requested delta stack is unavailable or invalid".into(),
+                        ))
+                        .await;
+                    return;
+                };
                 let backend = crate::recurrence::device_backend_name(&pipeline.device());
                 let drafter = pipeline.drafter();
-                (snap, sku, has_sw, delta_tag, backend, drafter)
+                (snap, sku, stack_skus, has_sw, delta_tag, backend, drafter)
             };
             let memory_salt_tag = pinned_memory_snapshot
                 .as_ref()
@@ -810,6 +893,7 @@ impl Engine {
             seq.set_execution_admission(exec_backend, passes, auto_passes);
             seq.set_adapter_sku(active_adapter_sku.clone());
             seq.admitted_personalization = delta_salt_tag.clone();
+            seq.set_delta_skus(active_delta_skus);
             // A prefix block holds the KV of the passes, SwitchLinear adapter, and
             // CompressedDeltaBundle that wrote it, so only equal pass counts, equal adapter SKUs,
             // and equal content-addressed delta bundles share prefix/KV/recurrent cache.
@@ -1158,7 +1242,8 @@ fn should_force_serial_for_request(
 ) -> bool {
     explicit_serial
         || (passes > 1
-            && drafter.is_some_and(crate::speculative::SpeculativeAttachInfo::requires_hidden_capture))
+            && drafter
+                .is_some_and(crate::speculative::SpeculativeAttachInfo::requires_hidden_capture))
 }
 
 fn resolve_passes(

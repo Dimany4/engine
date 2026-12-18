@@ -178,9 +178,10 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     /// Pins any device-resident adapters and compressed delta bundles active for a single-sequence
     /// decode step so CUDA decode graphs can safely capture and replay personalized inference.
     #[cfg(feature = "cuda")]
-    fn pin_decode_personalization(
+    fn pin_decode_row(
         &self,
         _adapter_skus: &[Option<String>],
+        _delta_skus: &[Vec<String>],
     ) -> hanzo_ml::Result<crate::models::zen7_adapters::Zen7PersonalizationPin> {
         Ok(crate::models::zen7_adapters::Zen7PersonalizationPin::none(
             0,

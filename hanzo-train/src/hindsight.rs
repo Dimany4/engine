@@ -1,6 +1,6 @@
 //! Experimental per-correction objective for a frozen model and a local adapter.
 //! Only the frozen teacher receives the hindsight context. This module does not
-//! load records, update parameters, or save models.
+//! load records, alter the backbone, or save models.
 
 use anyhow::{ensure, Result};
 use hanzo_ml::{DType, Tensor, D};
@@ -99,6 +99,69 @@ pub fn pairwise_loss(margin: &Tensor, beta: f64) -> Result<Tensor> {
     let zero = Tensor::new(0f32, scaled.device())?;
     let logits = Tensor::stack(&[scaled, zero], 0)?;
     Ok(log_softmax(&logits, 0)?.narrow(0, 0, 1)?.sum_all()?.neg()?)
+}
+
+/// In-memory linear preference head over frozen, task-conditioned feature
+/// vectors. Create a separate head for each authorized principal/scope. Callers
+/// supply one verified pair per update. Discard and replay active pairs on
+/// withdrawal. No gradients flow into the encoder or previous updates.
+pub struct DensePreferenceRanker {
+    weights: Tensor,
+}
+
+impl DensePreferenceRanker {
+    pub fn new(width: usize, device: &hanzo_ml::Device) -> Result<Self> {
+        ensure!(width > 0, "empty feature vector");
+        Ok(Self {
+            weights: Tensor::zeros(width, DType::F32, device)?,
+        })
+    }
+
+    fn normalize(&self, features: &Tensor) -> Result<Tensor> {
+        ensure!(
+            features.dims() == self.weights.dims(),
+            "unexpected feature shape"
+        );
+        let frozen = features.detach().to_dtype(DType::F32)?;
+        let norm = frozen.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt();
+        ensure!(norm.is_finite() && norm > 0., "invalid feature norm");
+        Ok((frozen / f64::from(norm))?)
+    }
+
+    pub fn score(&self, features: &Tensor) -> Result<f32> {
+        let score = (&self.weights * self.normalize(features)?)?
+            .sum_all()?
+            .to_scalar::<f32>()?;
+        ensure!(score.is_finite(), "non-finite ranker score");
+        Ok(score)
+    }
+
+    /// One SGD step on the negative log likelihood of a verified preference.
+    /// Returns the pre-update pairwise loss. Invalid steps leave weights intact.
+    pub fn update(&mut self, chosen: &Tensor, rejected: &Tensor, step: f64) -> Result<f32> {
+        ensure!(step.is_finite() && step > 0., "invalid ranker step");
+        let difference = (self.normalize(chosen)? - self.normalize(rejected)?)?;
+        ensure!(
+            difference.sqr()?.sum_all()?.to_scalar::<f32>()? > 0.,
+            "identical features"
+        );
+        let weights = hanzo_ml::Var::from_tensor(&self.weights)?;
+        let margin = (weights.as_tensor() * difference)?.sum_all()?;
+        let loss = pairwise_loss(&margin, 1.)?;
+        let value = loss.to_scalar::<f32>()?;
+        ensure!(value.is_finite(), "non-finite pairwise loss");
+        let grads = loss.backward()?;
+        let g = grads
+            .get(weights.as_tensor())
+            .ok_or_else(|| anyhow::anyhow!("missing ranker gradient"))?;
+        let next = (&self.weights - (g * step)?)?.detach();
+        ensure!(
+            next.sqr()?.sum_all()?.to_scalar::<f32>()?.is_finite(),
+            "invalid ranker weights"
+        );
+        self.weights = next;
+        Ok(value)
+    }
 }
 
 // Take exactly the next-token predictions that correspond to answer tokens.
@@ -328,6 +391,29 @@ mod tests {
         }
         assert!(losses(&pair(), dummy, dummy, &[], 1.).is_err());
         assert!(losses(&pair(), dummy, dummy, &d, 0.).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dense_ranker_improves_only_the_selected_head() -> Result<()> {
+        let mut head = DensePreferenceRanker::new(3, &Device::Cpu)?;
+        let control = DensePreferenceRanker::new(3, &Device::Cpu)?;
+        let chosen = Tensor::new(&[2f32, 0., 0.], &Device::Cpu)?;
+        let rejected = Tensor::new(&[0f32, 1., 0.], &Device::Cpu)?;
+        let unrelated = Tensor::new(&[0f32, 0., 1.], &Device::Cpu)?;
+        let before = head.update(&chosen, &rejected, 0.5)?;
+        assert!((before - 2f32.ln()).abs() < 1e-6);
+        assert!((head.score(&chosen)? - 0.25).abs() < 1e-6);
+        assert!((head.score(&rejected)? + 0.25).abs() < 1e-6);
+        assert!(head.update(&chosen, &rejected, 0.5)? < before);
+        assert_eq!(head.score(&unrelated)?, 0.);
+        assert_eq!(control.score(&chosen)?, 0.);
+        let saved = head.score(&chosen)?;
+        let bad = Tensor::new(&[1f32, f32::NAN, 0.], &Device::Cpu)?;
+        assert!(head.update(&bad, &rejected, 0.5).is_err());
+        assert!(head.update(&chosen, &chosen, 0.5).is_err());
+        assert!(head.update(&chosen, &rejected, f64::MAX).is_err());
+        assert_eq!(head.score(&chosen)?, saved);
         Ok(())
     }
 

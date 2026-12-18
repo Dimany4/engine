@@ -96,6 +96,108 @@ struct Mix {
     kappa: Vec<Tensor>,
 }
 
+/// Environment variable pointing to an optional calibrated Layer-27 hidden-state confidence probe
+/// JSON artifact (`HiddenStateConfidenceProbe`) for `L=1` default → confidence-gated `L=2` routing.
+pub const ENV_ZEN7_CONFIDENCE_PROBE_PATH: &str = "HANZO_CONFIDENCE_PROBE_PATH";
+
+/// Calibrated linear ridge + Platt scaling hidden-state error-probability probe evaluated at
+/// pass-0 core exit (`layer = core_end - 1`, Layer 27 on 40-layer Zen 7).
+///
+/// Computes `z = w · h_last + intercept`, `p_err = sigmoid(z / platt_temp + platt_bias)`, and
+/// escalates from `L=1` to `L=2` iff `p_err >= tau`. Because `Passes::Auto` evaluates this once
+/// at prefill-end, non-escalated prompts never run pass 1 (zero extra compute, zero KV/GDN skew,
+/// streaming-safe).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct HiddenStateConfidenceProbe {
+    #[serde(default = "default_probe_schema")]
+    pub schema_version: String,
+    pub layer_idx: usize,
+    pub hidden_size: usize,
+    pub weights: Vec<f32>,
+    #[serde(default)]
+    pub intercept: f32,
+    #[serde(default = "default_platt_temp")]
+    pub platt_temp: f32,
+    #[serde(default)]
+    pub platt_bias: f32,
+    #[serde(default = "default_probe_tau")]
+    pub tau: f32,
+    #[serde(default)]
+    pub auroc: Option<f32>,
+    #[serde(default)]
+    pub ece: Option<f32>,
+}
+
+fn default_probe_schema() -> String {
+    "zen7.hidden_state_confidence_probe.v1".to_string()
+}
+
+fn default_platt_temp() -> f32 {
+    1.0
+}
+
+fn default_probe_tau() -> f32 {
+    0.5
+}
+
+impl HiddenStateConfidenceProbe {
+    /// Load and fail-closed validate a serialized JSON probe artifact.
+    pub fn from_json_file(path: &Path, expected_hidden: usize) -> Result<Self> {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            hanzo_ml::Error::Msg(format!("reading confidence probe {}: {e}", path.display()))
+        })?;
+        let probe: Self = serde_json::from_str(&raw).map_err(|e| {
+            hanzo_ml::Error::Msg(format!("parsing confidence probe {}: {e}", path.display()))
+        })?;
+        probe.validate(expected_hidden)?;
+        Ok(probe)
+    }
+
+    pub fn validate(&self, expected_hidden: usize) -> Result<()> {
+        if self.hidden_size != expected_hidden || self.weights.len() != expected_hidden {
+            hanzo_ml::bail!(
+                "confidence probe hidden_size/weights ({}/{}) != model hidden ({expected_hidden})",
+                self.hidden_size,
+                self.weights.len()
+            );
+        }
+        if !self.intercept.is_finite()
+            || !self.platt_temp.is_finite()
+            || self.platt_temp <= 0.0
+            || !self.platt_bias.is_finite()
+            || !self.tau.is_finite()
+            || !(0.0 < self.tau && self.tau < 1.0)
+            || !self.weights.iter().all(|w| w.is_finite())
+        {
+            hanzo_ml::bail!("confidence probe contains non-finite or out-of-range parameters");
+        }
+        Ok(())
+    }
+
+    /// Predict calibrated error probability `p_err in (0, 1)` from a single `[hidden]` state.
+    pub fn predict_error_prob(&self, h: &[f32]) -> Result<f32> {
+        if h.len() != self.weights.len() {
+            hanzo_ml::bail!(
+                "confidence probe input dim {} != weights dim {}",
+                h.len(),
+                self.weights.len()
+            );
+        }
+        let mut z = f64::from(self.intercept);
+        for (&w, &x) in self.weights.iter().zip(h.iter()) {
+            z += f64::from(w) * f64::from(x);
+        }
+        let logit = z / f64::from(self.platt_temp) + f64::from(self.platt_bias);
+        let p = 1.0 / (1.0 + (-logit.clamp(-40.0, 40.0)).exp());
+        Ok(p as f32)
+    }
+
+    /// Returns `true` iff `predict_error_prob(h) >= tau` (should escalate `L=1 -> L=2`).
+    pub fn should_escalate_l2(&self, h: &[f32]) -> Result<bool> {
+        Ok(self.predict_error_prob(h)? >= self.tau)
+    }
+}
+
 pub(crate) struct Zen7Loop {
     cfg: LoopConfig,
     /// Active pass ceiling (`cfg.num_passes..=MAX_LOOP_PASSES`); passes beyond `cfg.num_passes`
@@ -107,6 +209,8 @@ pub(crate) struct Zen7Loop {
     mixers: Vec<Mix>,
     /// `[pass - 1][layer - core_start]`, `[experts]` f32.
     bias: Vec<Vec<Tensor>>,
+    /// Optional calibrated Layer-27 pass-0 confidence probe for streaming-safe `L=1 -> L=2`.
+    confidence_probe: Option<HiddenStateConfidenceProbe>,
 }
 
 /// What the file must hold: tensor name (without the prefix of the file) -> dtype and shape.
@@ -469,6 +573,20 @@ impl Zen7Loop {
                     .collect::<Result<Vec<_>>>()
             })
             .collect::<Result<Vec<_>>>()?;
+        let probe_path = std::env::var(ENV_ZEN7_CONFIDENCE_PROBE_PATH)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                path.parent()
+                    .map(|p| p.join("zen7_confidence_probe.json"))
+                    .filter(|p| p.is_file())
+            });
+        let confidence_probe = match probe_path {
+            Some(ref p) => Some(HiddenStateConfidenceProbe::from_json_file(p, shape.hidden)?),
+            None => None,
+        };
         Ok(Self {
             max_passes: cfg.num_passes,
             cfg: cfg.clone(),
@@ -477,7 +595,19 @@ impl Zen7Loop {
             entry,
             mixers,
             bias,
+            confidence_probe,
         })
+    }
+
+    /// Attach an in-memory calibrated [`HiddenStateConfidenceProbe`] (validating hidden dimension).
+    #[allow(dead_code)]
+    pub(crate) fn with_confidence_probe(
+        mut self,
+        probe: HiddenStateConfidenceProbe,
+    ) -> Result<Self> {
+        probe.validate(self.shape.hidden)?;
+        self.confidence_probe = Some(probe);
+        Ok(self)
     }
 
     /// Extend the active pass ceiling up to [`MAX_LOOP_PASSES`] (9x) by reusing the deepest
@@ -1168,6 +1298,26 @@ impl Mixer for Zen7Loop {
         self.bias
             .get(idx)?
             .get(layer.checked_sub(self.cfg.core_start)?)
+    }
+
+    fn probe_should_escalate(&self, exit_state: &Tensor) -> Result<Option<bool>> {
+        let Some(ref probe) = self.confidence_probe else {
+            return Ok(None);
+        };
+        let (b, s, _n, h) = exit_state.dims4()?;
+        if b != 1 || s == 0 || h != self.shape.hidden {
+            return Ok(None);
+        }
+        // Pool across streams at the final prompt token (`[1, 1, n, h]` -> `[h]`, ~8 KiB DtoH).
+        let h_last = exit_state
+            .narrow(1, s - 1, 1)?
+            .to_dtype(DType::F32)?
+            .mean(2)?
+            .squeeze(0)?
+            .squeeze(0)?
+            .to_device(&Device::Cpu)?
+            .to_vec1::<f32>()?;
+        Ok(Some(probe.should_escalate_l2(&h_last)?))
     }
 }
 
@@ -1897,5 +2047,91 @@ pub(crate) mod tests {
         assert!(!outcome_accept.telemetry.fell_back_to_baseline);
         assert!(outcome_accept.telemetry.answer_changed);
         assert_eq!(outcome_accept.telemetry.improved_scored_check, Some(true));
+    }
+
+    #[test]
+    fn hidden_state_confidence_probe_gates_pass0_l1_vs_l2_and_validates_json() -> Result<()> {
+        let probe = HiddenStateConfidenceProbe {
+            schema_version: default_probe_schema(),
+            layer_idx: 27,
+            hidden_size: H,
+            weights: vec![2.0, -1.0, 0.5, 0.0],
+            intercept: -0.5,
+            platt_temp: 1.0,
+            platt_bias: 0.0,
+            tau: 0.55,
+            auroc: Some(0.86),
+            ece: Some(0.03),
+        };
+        probe.validate(H)?;
+
+        // Round-trip through JSON file
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("zen7_confidence_probe.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&probe).unwrap()).unwrap();
+        let loaded = HiddenStateConfidenceProbe::from_json_file(&path, H)?;
+
+        // Confident state -> low error probability -> stay at L=1 (do not escalate)
+        let h_easy = vec![-1.0f32, 1.5, 0.0, 0.0];
+        assert!(loaded.predict_error_prob(&h_easy)? < loaded.tau);
+        assert!(!loaded.should_escalate_l2(&h_easy)?);
+
+        // Uncertain/hard state -> high error probability -> escalate to L=2
+        let h_hard = vec![1.5f32, -0.5, 1.0, 0.0];
+        assert!(loaded.predict_error_prob(&h_hard)? >= loaded.tau);
+        assert!(loaded.should_escalate_l2(&h_hard)?);
+
+        // Wire into Zen7Loop and verify pass-0 prefill halting (`L=1` vs `L=2`) in `run_observed`
+        let c = cfg(3, (1, 3), &[2]);
+        let s = Shape {
+            streams: N,
+            hidden: H,
+            layers: 4,
+            experts: EXPERTS,
+        };
+        let wpath = tmp.path().join("zen7_loop_weights.safetensors");
+        let wbytes = file(&c, &s, false);
+        std::fs::write(&wpath, &wbytes).unwrap();
+        let lp = Zen7Loop::load(&wpath, &c, s, &Device::Cpu)?;
+        assert!(lp.confidence_probe.is_some());
+
+        let unroll = crate::recurrence::Unroll::new(4, 1, 3, 3)?;
+        let easy_anchor = Tensor::from_vec(
+            h_easy.repeat(N),
+            (1, 1, N, H),
+            &Device::Cpu,
+        )?;
+        let (states_easy, trace_easy) = crate::recurrence::run_observed(
+            Some(&lp),
+            &unroll,
+            3,
+            easy_anchor,
+            Some(0.08),
+            true,
+            |_, x| Ok(x),
+        )?;
+        assert_eq!(states_easy.len(), 1, "easy state must halt at L=1");
+        assert!(trace_easy.halted_early);
+
+        let hard_anchor = Tensor::from_vec(
+            h_hard.repeat(N),
+            (1, 1, N, H),
+            &Device::Cpu,
+        )?;
+        let (states_hard, _) = crate::recurrence::run_observed(
+            Some(&lp),
+            &unroll,
+            3,
+            hard_anchor,
+            Some(0.08),
+            true,
+            |_, x| Ok((x * 1.15)?),
+        )?;
+        assert!(
+            states_hard.len() >= 2,
+            "uncertain state must escalate to at least L=2, got {}",
+            states_hard.len()
+        );
+        Ok(())
     }
 }

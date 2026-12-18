@@ -1829,20 +1829,14 @@ impl FusedMoe {
         let any_adapter = adapters
             .iter()
             .any(|a| a.as_ref().is_some_and(|ad| ad.has_layer(layer_idx)));
-        let any_delta = deltas.iter().any(|stack| {
-            stack.iter().any(|(b, gain)| {
-                *gain != 0.0
-                    && (b
-                        .get_target(layer_idx, CompressedDeltaTarget::SharedExpertGate)
-                        .is_some()
-                        || b.get_target(layer_idx, CompressedDeltaTarget::SharedExpertUp)
-                            .is_some()
-                        || b.get_target(layer_idx, CompressedDeltaTarget::SharedExpertDown)
-                            .is_some()
-                        || b.get_target(layer_idx, CompressedDeltaTarget::MoeGate)
-                            .is_some())
-            })
-        });
+        let any_delta = [
+            CompressedDeltaTarget::SharedExpertGate,
+            CompressedDeltaTarget::SharedExpertUp,
+            CompressedDeltaTarget::SharedExpertDown,
+            CompressedDeltaTarget::MoeGate,
+        ]
+        .iter()
+        .any(|&t| crate::models::zen7_adapters::any_compressed_delta_target(deltas, layer_idx, t));
         if !any_adapter && !any_delta {
             return self.forward_biased(xs, bias);
         }

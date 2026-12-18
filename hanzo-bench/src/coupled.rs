@@ -447,6 +447,7 @@ pub async fn run_one_coupled_tokens(
         files: None,
         // Salt each repetition uniquely so prefix caching never hides prefill compute.
         cache_salt: Some(unique_salt),
+        delta_skus: Vec::new(),
         memory_namespaces: memory_namespaces.map(|ns| ns.to_vec()),
         passes: None,
     }));

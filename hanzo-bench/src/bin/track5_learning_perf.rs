@@ -5,20 +5,7 @@
 //! All token arrays are exact tokenizer IDs, all bundles are CompressedDeltaBundle
 //! files with parent_base_sha256, and the .hmem bank must be private.
 //!
-//! {
-//!   "coder_bundle": "domain.safetensors",
-//!   "personal_bundle": "personal.safetensors",
-//!   "project_bundles": ["a.safetensors","b.safetensors","c.safetensors","d.safetensors"],
-//!   "next_revision_bundle": "a-v2.safetensors",
-//!   "correction_bank": "correction.hmem",
-//!   "correction_prompt": [1,2], "correction_target": [3],
-//!   "retrieval_key": "a symbol_index key in correction.hmem",
-//!   "prompt": [1,2], "revision_prompt": [4,5], "revision_target": [6],
-//!   "reference_sha256": {"base":"...", "coder":"...", "personal":"...",
-//!     "project-alpha":"...", "project-beta":"...", "project-gamma":"...",
-//!     "project-delta":"...", "track5-combined":"...",
-//!     "base_ple":"...", "retrieval_project":"..."}
-//! }
+//! See LEARNING.md for the workload schema, a sample invocation and receipt semantics.
 //!
 //! Hash the fixed --n-gen greedy output token IDs as consecutive little-endian
 //! u32s on an independently qualified reference. Choose a discriminating prompt:
@@ -106,7 +93,7 @@ struct CompileEvidence {
     // Relative to this stream's wall clock, measured outside the engine mutex.
     start_ms: f64,
     finish_ms: f64,
-    request_end_ms: f64,
+    earliest_last_token_ms: f64,
     engine_compile_ms: f64,
     edit_positions: usize,
     rank: usize,
@@ -118,6 +105,7 @@ struct ConcurrentBatch {
     projects: usize,
     rep: usize,
     wall_ms: f64,
+    decode_overlap_lower_bound_ms: f64,
     aggregate_completion_tokens_per_s: f64,
     // Counter snapshots are process-global. Per-stream counters in a batch overlap.
     streams: BTreeMap<String, CoupledRep>,
@@ -183,6 +171,7 @@ fn verify_rep(rep: &CoupledRep) -> bool {
         && rep.generated_tokens > 0
         && rep.ttft_ms.is_finite()
         && rep.ttft_ms > 0.0
+        && rep.itl_ms.iter().all(|t| t.is_finite() && *t >= 0.)
         && rep.e2e_ms.is_finite()
         && rep.e2e_ms > 0.0
         && (rep.generated_tokens == 1
@@ -259,6 +248,7 @@ impl Bench<'_> {
                 barrier.wait().await;
                 // Intentionally identical salt across tenants. The runtime must
                 // enforce its own revision and tenant separation.
+                let began = start.elapsed().as_secs_f64() * 1e3;
                 let r = run_one_coupled_tokens(
                     &engine,
                     &shape,
@@ -270,12 +260,19 @@ impl Bench<'_> {
                     None,
                 )
                 .await?;
-                Ok::<_, anyhow::Error>((sku.to_owned(), r))
+                let ended = start.elapsed().as_secs_f64() * 1e3;
+                // Bracket the actual submit instant without sharing clock state
+                // between requests. Charge all caller overhead against overlap.
+                let first_upper = ended - r.e2e_ms + r.ttft_ms;
+                let last_lower = began + r.ttft_ms + r.itl_ms.iter().sum::<f64>();
+                Ok::<_, anyhow::Error>((sku.to_owned(), r, first_upper, last_lower))
             });
         }
         let mut streams = BTreeMap::new();
+        let mut bounds = (0.0_f64, f64::INFINITY);
         while let Some(res) = tasks.join_next().await {
-            let (sku, stream) = res??;
+            let (sku, stream, first, last) = res??;
+            bounds = (bounds.0.max(first), bounds.1.min(last));
             streams.insert(sku, stream);
         }
         let wall_ms = start.elapsed().as_secs_f64() * 1e3;
@@ -288,6 +285,7 @@ impl Bench<'_> {
             projects: count,
             rep,
             wall_ms,
+            decode_overlap_lower_bound_ms: (bounds.1 - bounds.0).max(0.),
             aggregate_completion_tokens_per_s: 1e3 * total as f64 / wall_ms,
             streams,
             batch_telemetry: hanzo_engine::zen7_telemetry::snapshot().delta_since(&prior),
@@ -345,14 +343,15 @@ impl Bench<'_> {
             Some(tx),
         )
         .await;
-        let request_end_ms = start.elapsed().as_secs_f64() * 1e3;
         let (start_ms, finish_ms, report, content_sha256) = compile.await??;
+        let stream = stream?;
+        let earliest_last_token_ms = stream.ttft_ms + stream.itl_ms.iter().sum::<f64>();
         Ok((
-            stream?,
+            stream,
             CompileEvidence {
                 start_ms,
                 finish_ms,
-                request_end_ms,
+                earliest_last_token_ms,
                 engine_compile_ms: report.elapsed_ms,
                 edit_positions: report.num_edit_positions,
                 rank: report.effective_rank,
@@ -372,6 +371,17 @@ async fn main() -> Result<()> {
     );
     ensure!(args.n_gen >= 2, "need decode tokens after prefill");
     ensure!(!args.json.exists(), "receipt already exists");
+    for var in [
+        "ENGINE_BASE_MODEL_SHA256",
+        "ENGINE_TOKENIZER_SHA256",
+        "HANZO_BASE_MODEL_SHA256",
+        "HANZO_TOKENIZER_SHA256",
+    ] {
+        ensure!(
+            std::env::var_os(var).is_none(),
+            "unset {var} to measure actual artifacts"
+        );
+    }
     let bytes = std::fs::read(&args.workload)?;
     let workload: Workload = serde_json::from_slice(&bytes)?;
     let dir = args.workload.parent().unwrap_or(Path::new("."));
@@ -405,7 +415,11 @@ async fn main() -> Result<()> {
     #[cfg(all(feature = "metal", not(feature = "rocm"), not(feature = "vulkan")))]
     let device = Device::new_metal(0)?;
     #[cfg(all(not(feature = "metal"), not(feature = "rocm"), not(feature = "vulkan")))]
-    let device = Device::cuda_if_available(0)?;
+    let device = if cfg!(feature = "cuda") {
+        Device::new_cuda(0)?
+    } else {
+        Device::Cpu
+    };
     device.set_seed(args.seed)?;
 
     let cache_config = if paged_attn_supported() {
@@ -446,6 +460,9 @@ async fn main() -> Result<()> {
         .await
         .tokenizer()
         .context("missing tokenizer")?;
+    let mut tokenizer_json = serde_json::to_value(tokenizer.as_ref())?;
+    tokenizer_json.sort_all_objects();
+    let tokenizer_digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&tokenizer_json)?));
     let hanzo = Builder::new(pipeline, scheduler_config, false, None)
         .with_disable_eos_stop(true)
         .with_no_prefix_cache(false)
@@ -477,7 +494,9 @@ async fn main() -> Result<()> {
         workload: &workload,
         generation: args.n_gen,
     };
-    let frozen = bench.single(BASE, 0).await?;
+    let frozen = bench
+        .run("frozen", &workload.prompt, args.n_gen, 0, None, None)
+        .await?;
     evidence.add("frozen", frozen);
 
     // Compare the same live probe before, authorized, unauthorized and unmounted.
@@ -549,7 +568,7 @@ async fn main() -> Result<()> {
     evidence.add(
         "post-correction",
         bench
-            .run("visibility", cue, length, 0, None, Some(ns))
+            .run("post-correction", cue, length, 0, None, Some(ns))
             .await?,
     );
 
@@ -605,6 +624,10 @@ async fn main() -> Result<()> {
         .run("revision-warm", prompt, length, 0, Some(NEXT), None)
         .await?;
     evidence.add("revision-warm", warm);
+    let next_bytes = hanzo
+        .compressed_delta_resident_bytes(None)
+        .await
+        .context("missing v2 residency")?;
     let old = bench
         .run("revision", prompt, length, 0, Some(PROJECTS[0]), None)
         .await?;
@@ -623,7 +646,8 @@ async fn main() -> Result<()> {
         && new.output_sha256 == goal
         && old_hash != goal
         && evidence.matches("revision-warm", &goal)
-        && bytes_before > 0
+        && next_bytes > 0
+        && bytes_before > next_bytes
         && hanzo.compressed_delta_resident_bytes(None).await == Some(bytes_before);
     evidence.add("revision-active", new);
     evidence.check(
@@ -812,8 +836,8 @@ async fn main() -> Result<()> {
         Ok(((args.n_gen - 1) * rows.len()) as f64 / seconds)
     };
     let base = base_tps(BASE)?;
-    let project = degradation(base_tps(PROJECTS[0])?, base)?;
-    let stack = degradation(base_tps(STACK)?, base)?;
+    let project = decode_overhead(base, base_tps(PROJECTS[0])?)?;
+    let stack = decode_overhead(base, base_tps(STACK)?)?;
     evidence.check(
         "active project decode time overhead (%)",
         "<=5",
@@ -846,8 +870,8 @@ async fn main() -> Result<()> {
                 && c.edit_positions > 0
                 && c.engine_compile_ms > 0.
                 && c.finish_ms > c.start_ms
-                && c.finish_ms - c.engine_compile_ms < c.request_end_ms
-                && c.start_ms < c.request_end_ms
+                && c.finish_ms - c.engine_compile_ms < c.earliest_last_token_ms
+                && c.start_ms < c.earliest_last_token_ms
         })
         .count();
     evidence.check(
@@ -866,6 +890,17 @@ async fn main() -> Result<()> {
         )?;
         evidence.check(metric, "<=10", delta, delta <= 10.);
     }
+    let overlap = evidence
+        .batches
+        .iter()
+        .map(|b| b.decode_overlap_lower_bound_ms)
+        .fold(f64::INFINITY, f64::min);
+    evidence.check(
+        "minimum cross-project decode overlap (ms)",
+        ">0",
+        overlap,
+        overlap > 0.,
+    );
     evidence.check("cross-scope mismatches", "0", leaks as f64, leaks == 0);
     let rollback = evidence.matches("rollback", &references[BASE])
         && evidence.matches("post-correction", &old_answer)
@@ -904,6 +939,11 @@ async fn main() -> Result<()> {
         "schema": "hanzo.track5.v2", "workload_sha256": format!("{:x}", Sha256::digest(&bytes)),
         "backend": hanzo_bench::measure::BACKEND, "device": format!("{:?}", device.location()),
         "seed": args.seed, "repetitions": args.repetitions, "n_gen": args.n_gen,
+        "engine_revision": hanzo_engine::GIT_REVISION, "sampler": "greedy-top-k-1",
+        "live_tokenizer_sha256": tokenizer_digest,
+        "personalized_graphs_requested": std::env::var("HANZO_ZEN7_PERSONALIZED_GRAPHS").as_deref() == Ok("1"),
+        "flash_attn": cfg!(feature = "flash-attn"), "cuda_full": cfg!(feature = "cuda-full"),
+        "cudnn": cfg!(feature = "cudnn"),
         "paged_ctxt_len": args.paged_ctxt_len, "reference_sha256": references,
         "before": before, "with_adapters": loaded, "after": after,
         "evidence": evidence, "overall_passed": passed,

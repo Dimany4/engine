@@ -84,7 +84,13 @@ pub fn degradation(base: f64, candidate: f64) -> Result<f64> {
         base.is_finite() && base > 0. && candidate.is_finite() && candidate > 0.,
         "missing or invalid latency sample"
     );
-    Ok(100. * (candidate / base - 1.))
+    Ok((candidate - base) * 100. / base)
+}
+
+/// Decode time per token is the reciprocal of throughput. A 5% throughput
+/// drop costs 5.26% in decode time, which exceeds the project budget.
+pub fn decode_overhead(base_tps: f64, candidate_tps: f64) -> Result<f64> {
+    degradation(candidate_tps, base_tps)
 }
 
 #[cfg(test)]
@@ -140,6 +146,14 @@ mod tests {
         assert!(!replay_pass(99, 99, 100., 101, 99));
         assert!(!replay_pass(99, 0, 100., 100, 99));
         assert!(!replay_pass(0, 0, 100., 1, 0));
+    }
+
+    #[test]
+    fn avoid_roundoff_at_release_thresholds() {
+        assert!(decode_overhead(100., 95.).unwrap() > 5.);
+        assert!(decode_overhead(105., 100.).unwrap() <= 5.);
+        assert!(decode_overhead(110., 100.).unwrap() <= 10.);
+        assert!(decode_overhead(111., 100.).unwrap() > 10.);
     }
 
     #[test]

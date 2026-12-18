@@ -589,6 +589,15 @@ pub trait Mixer: Send + Sync {
     fn router_bias(&self, _layer: usize, _pass: usize) -> Option<&Tensor> {
         None
     }
+
+    /// Optional pass-0 hidden-state confidence probe (e.g. calibrated Layer-27 ridge + Platt
+    /// scaling). Under `Passes::Auto` at prefill-end (`halt_threshold.is_some()`), returning
+    /// `Ok(Some(false))` halts cleanly after `pass == 0` (`L=1` default, zero pass-1 compute and
+    /// zero KV/GDN cache skew); returning `Ok(Some(true))` escalates to `L=2`; `Ok(None)` defers
+    /// to standard `delta_rms` convergence early-exit.
+    fn probe_should_escalate(&self, _exit_state: &Tensor) -> Result<Option<bool>> {
+        Ok(None)
+    }
 }
 
 /// One layer call of [`run`].
@@ -700,6 +709,16 @@ pub fn run_observed(
         });
         states.push(h);
         LAP_METRICS.record_laps(1);
+
+        if pass == 0 && halt_threshold.is_some() && passes > 1 {
+            if let Some(m) = mixer {
+                if m.probe_should_escalate(&states[0])? == Some(false) {
+                    halted_early = true;
+                    LAP_METRICS.record_early_halt((passes - 1) as u64);
+                    break;
+                }
+            }
+        }
 
         if pass > 0 {
             if let (Some(thresh), Some(d)) = (halt_threshold, delta_rms) {

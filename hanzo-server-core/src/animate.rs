@@ -164,6 +164,7 @@ async fn animate_inner(state: SharedState, req: AnimateRequest) -> Result<Vec<u8
         cache_salt: None,
         memory_namespaces: None,
         passes: None,
+        delta_skus: Vec::new(),
     }));
     send_request(&state, request).await?;
 

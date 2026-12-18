@@ -192,15 +192,37 @@ fn model_fingerprint(meta: &crate::pipeline::GeneralMetadata) -> u64 {
     h
 }
 
+/// Keep the admission salt and the pre-forward revision check identical. An ordered
+/// stack is invalid as a whole if a single member is absent or revoked.
+fn selected_weights_tag(
+    pipeline: &dyn Pipeline,
+    sku: Option<&str>,
+    stack: &[String],
+) -> Option<String> {
+    let primary = pipeline.compressed_delta_cache_tag(sku);
+    if stack.is_empty() {
+        return primary;
+    }
+    let mut tag = format!("delta_stack_v2:{}", primary.as_deref().unwrap_or_default());
+    for member in stack {
+        if !pipeline.has_compressed_delta_bundle(member) {
+            return None;
+        }
+        tag.push('|');
+        tag.push_str(&pipeline.compressed_delta_cache_tag(Some(member))?);
+    }
+    Some(tag)
+}
+
 /// A remount must never write new logits or KV under an old revision's cache salt.
 /// Check under the same pipeline lock as the forward. Only retire affected requests.
 async fn reject_stale_personalization(
     seqs: &mut [&mut crate::sequence::Sequence],
-    current_tag: impl Fn(Option<&str>) -> Option<String>,
+    current_tag: impl Fn(Option<&str>, &[String]) -> Option<String>,
 ) -> bool {
     let mut rejected = false;
     for seq in seqs {
-        if seq.admitted_personalization != current_tag(seq.adapter_sku()) {
+        if seq.admitted_personalization != current_tag(seq.adapter_sku(), seq.delta_skus()) {
             let _ = seq
                 .responder()
                 .send(crate::Response::ValidationError(
@@ -512,9 +534,10 @@ impl Engine {
                         self.logger.beat(Phase::Decode);
                         let res = {
                             let mut pipeline = get_mut_arcmutex!(self.pipeline);
-                            if reject_stale_personalization(&mut scheduled.completion, |sku| {
-                                pipeline.compressed_delta_cache_tag(sku)
-                            })
+                            if reject_stale_personalization(
+                                &mut scheduled.completion,
+                                |sku, stack| selected_weights_tag(&*pipeline, sku, stack),
+                            )
                             .await
                             {
                                 scheduled.completion = std::mem::take(&mut scheduled.completion)
@@ -597,8 +620,8 @@ impl Engine {
                         let prompt_exec_time = {
                             let mut pipeline = get_mut_arcmutex!(self.pipeline);
 
-                            if reject_stale_personalization(&mut scheduled.prompt, |sku| {
-                                pipeline.compressed_delta_cache_tag(sku)
+                            if reject_stale_personalization(&mut scheduled.prompt, |sku, stack| {
+                                selected_weights_tag(&*pipeline, sku, stack)
                             })
                             .await
                             {
@@ -755,8 +778,8 @@ impl Engine {
                         let res = {
                             let mut pipeline = get_mut_arcmutex!(self.pipeline);
 
-                            if reject_stale_personalization(&mut guards_mut, |sku| {
-                                pipeline.compressed_delta_cache_tag(sku)
+                            if reject_stale_personalization(&mut guards_mut, |sku, stack| {
+                                selected_weights_tag(&*pipeline, sku, stack)
                             })
                             .await
                             {
@@ -1252,13 +1275,13 @@ mod tests {
         a.set_state(SequenceState::RunningCompletion);
         b.set_state(SequenceState::RunningCompletion);
         assert!(
-            !super::reject_stale_personalization(&mut [&mut a, &mut b], |sku| {
+            !super::reject_stale_personalization(&mut [&mut a, &mut b], |sku, _| {
                 sku.map(|_| "v1".to_string())
             })
             .await
         );
         assert!(
-            super::reject_stale_personalization(&mut [&mut a, &mut b], |sku| {
+            super::reject_stale_personalization(&mut [&mut a, &mut b], |sku, _| {
                 sku.map(|_| "v2".to_string())
             })
             .await
