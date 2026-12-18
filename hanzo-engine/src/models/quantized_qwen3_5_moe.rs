@@ -1948,18 +1948,23 @@ impl FusedMoe {
         #[cfg(feature = "metal")]
         let has_adapter = adapter.is_some_and(|(l, ad)| ad.has_layer(l))
             || deltas.is_some_and(|(l, bundles)| {
-                bundles.iter().any(|entry| {
-                    entry.as_ref().is_some_and(|b| {
-                        b.get_target(l, hanzo_quant::CompressedDeltaTarget::SharedExpertGate)
-                            .is_some()
-                            || b.get_target(l, hanzo_quant::CompressedDeltaTarget::SharedExpertUp)
-                                .is_some()
-                            || b.get_target(l, hanzo_quant::CompressedDeltaTarget::SharedExpertDown)
-                                .is_some()
-                            || b.get_target(l, hanzo_quant::CompressedDeltaTarget::MoeGate)
-                                .is_some()
-                    })
-                })
+                crate::models::zen7_adapters::any_compressed_delta_target(
+                    bundles,
+                    l,
+                    hanzo_quant::CompressedDeltaTarget::SharedExpertGate,
+                ) || crate::models::zen7_adapters::any_compressed_delta_target(
+                    bundles,
+                    l,
+                    hanzo_quant::CompressedDeltaTarget::SharedExpertUp,
+                ) || crate::models::zen7_adapters::any_compressed_delta_target(
+                    bundles,
+                    l,
+                    hanzo_quant::CompressedDeltaTarget::SharedExpertDown,
+                ) || crate::models::zen7_adapters::any_compressed_delta_target(
+                    bundles,
+                    l,
+                    hanzo_quant::CompressedDeltaTarget::MoeGate,
+                )
             });
         let (batch, seq_len, hidden_dim) = xs.dims3()?;
         let xs = xs.reshape(((), hidden_dim))?;

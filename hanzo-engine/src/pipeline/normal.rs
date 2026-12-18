@@ -2030,7 +2030,7 @@ impl Pipeline for NormalPipeline {
             passes,
             adapter_skus,
         } = *inputs.downcast().expect("Downcast failed.");
-        #[cfg(any(feature = "cuda", feature = "metal"))]
+        #[cfg(feature = "metal")]
         let adapter_active = self.model.has_default_switch_linear_adapter()
             || self.model.has_default_compressed_delta_bundle()
             || adapter_skus.iter().any(|s| {

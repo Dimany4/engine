@@ -218,7 +218,7 @@ fn greedy_params(max_len: usize) -> SamplingParams {
 /// `CompletionTokens` conventions so cross-runtime runs receive identical token IDs).
 pub fn deterministic_prompt_tokens(n: usize, seed_offset: u32) -> Vec<u32> {
     (0..n)
-        .map(|i| 1000u32 + ((i as u32).wrapping_mul(37).wrapping_add(seed_offset) % 8192))
+        .map(|i| 10u32 + ((i as u32).wrapping_mul(37).wrapping_add(seed_offset) % 400))
         .collect()
 }
 

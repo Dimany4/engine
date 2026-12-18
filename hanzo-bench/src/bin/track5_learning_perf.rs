@@ -176,7 +176,7 @@ fn write_synthetic_delta_bundle(
 
 async fn run_concurrent_projects(
     hanzo: &Arc<Hanzo>,
-    skus: &[String],
+    skus: &[Option<String>],
     n_prompt: usize,
     n_gen: usize,
     salt_prefix: &str,
@@ -184,12 +184,13 @@ async fn run_concurrent_projects(
     let before = zen7_telemetry::snapshot();
     let t0 = Instant::now();
     let mut set = JoinSet::new();
-    for (idx, sku) in skus.iter().enumerate() {
+    for (idx, sku_opt) in skus.iter().enumerate() {
         let hanzo = Arc::clone(hanzo);
-        let sku = sku.clone();
-        let salt = format!("{salt_prefix}-{idx}-{sku}");
+        let sku_opt = sku_opt.clone();
+        let label = sku_opt.clone().unwrap_or_else(|| "base".to_string());
+        let salt = format!("{salt_prefix}-{idx}-{label}");
         set.spawn(async move {
-            let sender = hanzo.get_sender(Some(&sku))?;
+            let sender = hanzo.get_sender(sku_opt.as_deref())?;
             let (tx, mut rx) = channel(8_192);
             let req = Request::Normal(Box::new(NormalRequest {
                 id: hanzo.next_request_id(),
@@ -218,7 +219,7 @@ async fn run_concurrent_projects(
                 agent_approval_notifier: None,
                 max_tool_rounds: None,
                 tool_dispatch_url: None,
-                model_id: Some(sku.clone()),
+                model_id: sku_opt.clone(),
                 truncate_sequence: false,
                 session_id: None,
                 files: None,
@@ -268,21 +269,26 @@ async fn run_concurrent_projects(
             let ttft_ms = first.map_or(0.0, |f| (f - submit).as_secs_f64() * 1e3);
             let mut h = Sha256::new();
             h.update(text.as_bytes());
-            Ok::<_, anyhow::Error>((sku, format!("{:x}", h.finalize()), toks, ttft_ms, itl))
+            Ok::<_, anyhow::Error>((idx, label, format!("{:x}", h.finalize()), toks, ttft_ms, itl))
         });
     }
 
     let mut total_toks = 0usize;
     let mut ttfts = Vec::new();
     let mut all_itl = Vec::new();
-    let mut outputs = Vec::new();
+    let mut indexed_outputs = Vec::new();
     while let Some(res) = set.join_next().await {
-        let (sku, sha, toks, ttft_ms, itl) = res??;
+        let (idx, label, sha, toks, ttft_ms, itl) = res??;
         total_toks += toks;
         ttfts.push(ttft_ms);
         all_itl.extend(itl);
-        outputs.push((sku, sha));
+        indexed_outputs.push((idx, label, sha));
     }
+    indexed_outputs.sort_by_key(|(idx, _, _)| *idx);
+    let outputs = indexed_outputs
+        .into_iter()
+        .map(|(_, label, sha)| (label, sha))
+        .collect();
     let elapsed_s = t0.elapsed().as_secs_f64();
     let after = zen7_telemetry::snapshot();
     let agg_tps = total_toks as f64 / elapsed_s.max(1e-6);
@@ -689,21 +695,77 @@ async fn main() -> Result<()> {
     ));
 
     // 9. Two concurrent projects (isolation + throughput)
+    // Measure matched-batch (c=2) references to isolate cross-project leakage from cuBLAS m=1 vs
+    // m=2 BF16 GEMM kernel tiling differences:
+    //   - `base` co-scheduled with `project-alpha` must match `base` co-scheduled with `base` bit-for-bit
+    //   - `project-alpha` co-scheduled with `project-beta` must match `project-alpha` co-scheduled with `base`
+    //   - `project-beta` co-scheduled with `project-alpha` must match `project-beta` co-scheduled with `base`
+    let (_, _, _, _, _, outs_bb, _) = run_concurrent_projects(
+        &hanzo,
+        &[None, None],
+        args.n_prompt,
+        args.n_gen,
+        "track5-iso-bb",
+    )
+    .await?;
+    let (_, _, _, _, _, outs_ba, _) = run_concurrent_projects(
+        &hanzo,
+        &[None, Some("project-alpha".into())],
+        args.n_prompt,
+        args.n_gen,
+        "track5-iso-ba",
+    )
+    .await?;
+    let (_, _, _, _, _, outs_ab_ref, _) = run_concurrent_projects(
+        &hanzo,
+        &[Some("project-alpha".into()), None],
+        args.n_prompt,
+        args.n_gen,
+        "track5-iso-a0",
+    )
+    .await?;
+    let (_, _, _, _, _, outs_b0_ref, _) = run_concurrent_projects(
+        &hanzo,
+        &[None, Some("project-beta".into())],
+        args.n_prompt,
+        args.n_gen,
+        "track5-iso-0b",
+    )
+    .await?;
     let (tps2, ttft2, p50_2, p95_2, p99_2, outs2, tel2) = run_concurrent_projects(
         &hanzo,
-        &["project-alpha".into(), "project-beta".into()],
+        &[Some("project-alpha".into()), Some("project-beta".into())],
         args.n_prompt,
         args.n_gen,
         "track5-conc2",
     )
     .await?;
-    for (sku, sha) in &outs2 {
-        if sku == "project-alpha" && *sha != proj_a_sha {
-            leakage_count += 1;
-        }
-        if sku == "project-beta" && *sha != proj_b_sha {
-            leakage_count += 1;
-        }
+    let base_c2_sha = &outs_bb[0].1;
+    let base_with_a_sha = &outs_ba[0].1;
+    let proj_a_c2_ref = &outs_ab_ref[0].1;
+    let proj_b_c2_ref = &outs_b0_ref[1].1;
+    let proj_a_c2_sha = &outs2[0].1;
+    let proj_b_c2_sha = &outs2[1].1;
+    eprintln!(
+        "isolation_audit: base_c1={} base_c2(0,0)={} base_c2(0,A)={} | A_c1={} A_c2(A,0)={} A_c2(A,B)={} | B_c1={} B_c2(0,B)={} B_c2(A,B)={}",
+        &base_sha[..8],
+        &base_c2_sha[..8],
+        &base_with_a_sha[..8],
+        &proj_a_sha[..8],
+        &proj_a_c2_ref[..8],
+        &proj_a_c2_sha[..8],
+        &proj_b_sha[..8],
+        &proj_b_c2_ref[..8],
+        &proj_b_c2_sha[..8],
+    );
+    if base_with_a_sha != base_c2_sha {
+        leakage_count += 1;
+    }
+    if proj_a_c2_sha != proj_a_c2_ref {
+        leakage_count += 1;
+    }
+    if proj_b_c2_sha != proj_b_c2_ref {
+        leakage_count += 1;
     }
     configs.push(ConfigMeasurement {
         name: "two_concurrent_projects".into(),
@@ -730,10 +792,10 @@ async fn main() -> Result<()> {
     let (tps4, ttft4, p50_4, p95_4, p99_4, outs4, tel4) = run_concurrent_projects(
         &hanzo,
         &[
-            "project-alpha".into(),
-            "project-beta".into(),
-            "project-gamma".into(),
-            "project-delta".into(),
+            Some("project-alpha".into()),
+            Some("project-beta".into()),
+            Some("project-gamma".into()),
+            Some("project-delta".into()),
         ],
         args.n_prompt,
         args.n_gen,
