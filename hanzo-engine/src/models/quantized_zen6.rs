@@ -3701,6 +3701,12 @@ impl crate::pipeline::NormalModel for ModelWeights {
     fn memory_overlay_handle(&self) -> Option<crate::memory::LiveMemoryOverlayHandle> {
         ModelWeights::memory_overlay_handle(self)
     }
+    fn set_speculative_capture_paused(&self, paused: bool) {
+        self.spec_capture.set_forward_paused(paused);
+    }
+    fn is_speculative_capture_paused(&self) -> bool {
+        self.spec_capture.is_forward_paused()
+    }
     fn xlora_forward(
         &self,
         _input_ids: &Tensor,

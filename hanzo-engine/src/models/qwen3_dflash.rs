@@ -954,6 +954,7 @@ struct DFlashContextSegment {
 struct DFlashContextCache {
     trunk: Option<DFlashContextSegment>,
     tail: Option<DFlashContextSegment>,
+    stream_id: u64,
     last_row_probe: Vec<f32>,
 }
 
@@ -1521,14 +1522,18 @@ impl Qwen3DFlash2 {
         if let Some(cache) = guard.as_mut() {
             let cached_start = cache.start_pos();
             let cached_end = cache.end_pos();
+            let identity_ok = if target_hiddens.stream_id != 0 {
+                cache.stream_id == target_hiddens.stream_id
+            } else {
+                self.probe_row(target_hiddens, cached_end - 1)
+                    .map(|p| p == cache.last_row_probe)
+                    .unwrap_or(false)
+            };
             let can_extend = cached_start <= ctx_start
                 && ctx_start <= cached_end
                 && cached_end <= ctx_end
                 && cached_end > 0
-                && self
-                    .probe_row(target_hiddens, cached_end - 1)
-                    .map(|p| p == cache.last_row_probe)
-                    .unwrap_or(false);
+                && identity_ok;
             if can_extend {
                 if ctx_start > cached_start {
                     if let Some(ref mut trunk) = cache.trunk {
@@ -1577,7 +1582,9 @@ impl Qwen3DFlash2 {
                             });
                         }
                     }
-                    cache.last_row_probe = self.probe_row(target_hiddens, ctx_end - 1)?;
+                    if target_hiddens.stream_id == 0 {
+                        cache.last_row_probe = self.probe_row(target_hiddens, ctx_end - 1)?;
+                    }
                     if cache
                         .tail
                         .as_ref()
@@ -1602,7 +1609,11 @@ impl Qwen3DFlash2 {
         }
 
         let layer_kv = self.project_context_slice(target_hiddens, ctx_start, ctx_end)?;
-        let last_row_probe = self.probe_row(target_hiddens, ctx_end - 1)?;
+        let last_row_probe = if target_hiddens.stream_id == 0 {
+            self.probe_row(target_hiddens, ctx_end - 1)?
+        } else {
+            Vec::new()
+        };
         *guard = Some(DFlashContextCache {
             trunk: Some(DFlashContextSegment {
                 start_pos: ctx_start,
@@ -1610,6 +1621,7 @@ impl Qwen3DFlash2 {
                 layer_kv,
             }),
             tail: None,
+            stream_id: target_hiddens.stream_id,
             last_row_probe,
         });
         Ok(clone_segments(guard.as_ref().unwrap()))
@@ -1746,7 +1758,10 @@ impl Qwen3DFlash2 {
             let layer_ctx_len = ctx_end.saturating_sub(layer_ctx_start);
             layer_starts.push(layer_ctx_start);
 
-            let mask = if window.is_none() && ctx_end <= anchor_pos {
+            let max_dist = (anchor_pos + bs - 1).saturating_sub(layer_ctx_start);
+            let all_unmasked =
+                ctx_end <= anchor_pos && window.is_none_or(|w| max_dist < w);
+            let mask = if all_unmasked {
                 None
             } else if let Some(earlier) = (0..layer_idx)
                 .find(|&e| self.cfg.layer_window(e) == window && layer_starts[e] == layer_ctx_start)
@@ -1981,13 +1996,11 @@ impl Qwen3DFlash2 {
         layer.o_proj.forward(&out)
     }
 
-    /// Gather + expand the neox RoPE cos/sin rows for the given positions.
+    /// Gather the neox RoPE cos/sin rows `[L, hd/2]` for the given positions.
     fn rope_cos_sin(&self, positions: &Tensor) -> Result<(Tensor, Tensor)> {
         let (cos, sin) = self.rotary.get_cos_sin()?; // [max_pos, hd/2]
         let cos = cos.index_select(positions, 0)?; // [L, hd/2]
         let sin = sin.index_select(positions, 0)?;
-        let cos = Tensor::cat(&[&cos, &cos], D::Minus1)?; // [L, hd]
-        let sin = Tensor::cat(&[&sin, &sin], D::Minus1)?;
         Ok((cos, sin))
     }
 }
@@ -2087,8 +2100,12 @@ fn rotate_half(x: &Tensor) -> Result<Tensor> {
     Tensor::cat(&[&x2.neg()?, &x1], D::Minus1)
 }
 
-/// Apply neox RoPE. `x`: `[heads, L, head_dim]`; `cos`/`sin`: `[L, head_dim]`.
+/// Apply neox RoPE. `x`: `[heads, L, head_dim]`; `cos`/`sin`: `[L, head_dim / 2]` (or `[L, head_dim]`).
 fn apply_rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+    let hd = x.dim(D::Minus1)?;
+    if cos.dim(D::Minus1)? * 2 == hd {
+        return hanzo_nn::rotary_emb::rope(&x.unsqueeze(0)?.contiguous()?, cos, sin)?.squeeze(0);
+    }
     let cos = cos.unsqueeze(0)?; // [1, L, head_dim]
     let sin = sin.unsqueeze(0)?;
     let rot = rotate_half(x)?;

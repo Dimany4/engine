@@ -229,6 +229,13 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn memory_overlay_handle(&self) -> Option<crate::memory::LiveMemoryOverlayHandle> {
         None
     }
+    /// Pause or resume speculative hidden-state capture for the current forward pass.
+    fn set_speculative_capture_paused(&self, _paused: bool) {}
+    /// Whether speculative hidden-state capture is currently paused for the active forward.
+    #[allow(dead_code)]
+    fn is_speculative_capture_paused(&self) -> bool {
+        false
+    }
 }
 
 /// Metadata for loading a model with ISQ or device mapping.

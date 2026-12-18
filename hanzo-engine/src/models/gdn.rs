@@ -498,9 +498,28 @@ fn shares_storage(a: &Tensor, b: &Tensor) -> bool {
 pub fn l2_norm(x: &Tensor, eps: f64) -> Result<Tensor> {
     // x * rsqrt(sum(x^2) + eps), expressed via the fused rms_norm kernel
     // (x * rsqrt(mean(x^2) + e) * w): w = 1/sqrt(n), e = eps/n makes it exact.
+    // Cache the constant `1/sqrt(n)` weight per `(n, dtype, device)` so multi-token
+    // GDN decode / speculative verify doesn't allocate 60 GPU buffers + 60 affine
+    // kernels per forward pass (and stays CUDA-graph safe).
+    static WEIGHT_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(usize, DType, hanzo_ml::DeviceLocation), Tensor>>,
+    > = std::sync::OnceLock::new();
     let n = x.dim(D::Minus1)?;
-    let scale = (n as f64).sqrt().recip();
-    let weight = Tensor::ones(n, x.dtype(), x.device())?.affine(scale, 0.0)?;
+    let dtype = x.dtype();
+    let dev = x.device();
+    let key = (n, dtype, dev.location());
+    let weight = {
+        let cache = WEIGHT_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = guard.get(&key) {
+            w.clone()
+        } else {
+            let scale = (n as f64).sqrt().recip();
+            let w = Tensor::ones(n, dtype, dev)?.affine(scale, 0.0)?;
+            guard.insert(key, w.clone());
+            w
+        }
+    };
     hanzo_nn::ops::rms_norm(&x.contiguous()?, &weight, (eps / n as f64) as f32)
 }
 
