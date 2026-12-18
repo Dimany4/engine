@@ -138,7 +138,10 @@ pub use models::zen7_loop::{
     MeasurableEscalationSignal, DEFAULT_ADAPTIVE_PASSES, ENV_ZEN7_ADAPTIVE_L2,
     ENV_ZEN7_ADAPTIVE_L3_EXPERIMENTAL, MAX_ADAPTIVE_EXPERIMENTAL_PASSES,
 };
-pub use models::{zen5, zen7, zen7_lora, zen7_merge, zen7_tier2, zen7_train, zen_family};
+pub use models::{
+    zen5, zen7, zen7_adapters, zen7_lora, zen7_merge, zen7_telemetry, zen7_tier2, zen7_train,
+    zen_family,
+};
 
 /// Load a Zen 7 GGUF model (optionally split across main + PLE GGUF files) with an
 /// eager single-slot hybrid cache for offline Stage-1/Stage-2 programmable memory compilation.
@@ -1774,6 +1777,17 @@ impl Hanzo {
                 .map_err(|_| Error::SenderPoisoned)?;
             if let Some(base_id) = adapters.get(model_id) {
                 return Ok(base_id.clone());
+            }
+            if model_id.contains('+') {
+                let parts = models::zen7_adapters::parse_delta_stack_skus(model_id);
+                if let Some(first) = parts.first().and_then(|p| adapters.get(*p)) {
+                    if parts
+                        .iter()
+                        .all(|p| adapters.get(*p).is_none_or(|b| b == first))
+                    {
+                        return Ok(first.clone());
+                    }
+                }
             }
         }
         let aliases = self

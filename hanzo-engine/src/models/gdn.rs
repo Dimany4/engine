@@ -7,7 +7,35 @@
 use hanzo_ml::{DType, Device, IndexOp, Module, Result, Tensor, D};
 use hanzo_nn::Linear;
 use hanzo_quant::{QuantMethod, QuantizedConfig, RowParallelLayer, ShardedVarBuilder};
+use std::cell::Cell;
 use std::sync::Arc;
+
+thread_local! {
+    static GRAPH_CAPTURE_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// RAII guard marking that the current thread is recording a CUDA/ROCm decode graph.
+/// During graph capture (which immediately follows the eager warmup step for the same token),
+/// `RecurrentStatePool::seqlen_offset` has already been advanced by warmup and must neither trip
+/// the continuing-step desync check nor be double-advanced during capture recording.
+pub(crate) struct GraphCaptureGuard;
+
+impl Drop for GraphCaptureGuard {
+    fn drop(&mut self) {
+        GRAPH_CAPTURE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn enter_graph_capture() -> GraphCaptureGuard {
+    GRAPH_CAPTURE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    GraphCaptureGuard
+}
+
+#[inline]
+pub(crate) fn is_graph_capture_active() -> bool {
+    GRAPH_CAPTURE_DEPTH.with(|d| d.get() > 0)
+}
 
 use crate::{
     device_map::DeviceMapper,
@@ -324,10 +352,11 @@ pub fn forward_pooled_masked(
     active_rows: Option<&[bool]>,
     forward: impl FnOnce(&mut GdnLayerCache) -> Result<Tensor>,
 ) -> Result<Tensor> {
+    let capturing = is_graph_capture_active();
     let (slot_ids, start_offsets) = match &slots {
         PoolSlots::One { slot, offset } => {
             let pool_offset = pool.get_seqlen_offset(*slot);
-            if *offset > 0 && pool_offset != *offset {
+            if *offset > 0 && !capturing && pool_offset != *offset {
                 hanzo_ml::bail!(
                     "Hybrid layer {layer_idx}: recurrent state desync on slot {slot} (pool_offset={pool_offset}, seqlen_offset={offset})"
                 );
@@ -496,9 +525,11 @@ pub fn forward_pooled_masked(
         }
     }
     let advanced = cache.seqlen_offset.saturating_sub(effective_offset);
-    for (row, (&id, &offset)) in slot_ids.iter().zip(&start_offsets).enumerate() {
-        if is_active(row) {
-            pool.set_seqlen_offset(id as usize, offset + advanced);
+    if !capturing {
+        for (row, (&id, &offset)) in slot_ids.iter().zip(&start_offsets).enumerate() {
+            if is_active(row) {
+                pool.set_seqlen_offset(id as usize, offset + advanced);
+            }
         }
     }
     pool.set_trail(cache.trail.map(|t| RecurrentTrail {
@@ -540,8 +571,10 @@ pub fn forward_pooled_direct(
         );
     }
     let out = forward(&pool.conv_state, &mut pool.recurrent_state, device_slots)?;
-    for (&id, &offset) in host_slots.iter().zip(&start_offsets) {
-        pool.set_seqlen_offset(id as usize, offset + 1);
+    if !is_graph_capture_active() {
+        for (&id, &offset) in host_slots.iter().zip(&start_offsets) {
+            pool.set_seqlen_offset(id as usize, offset + 1);
+        }
     }
     pool.set_trail(None);
     Ok(out)
@@ -589,7 +622,7 @@ pub fn l2_norm(x: &Tensor, eps: f64) -> Result<Tensor> {
     let weight = {
         let cache = WEIGHT_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(w) = guard.get(&key) {
+        if let Some(w) = guard.get(&key).filter(|w| w.device().same_device(dev)) {
             w.clone()
         } else {
             let scale = (n as f64).sqrt().recip();

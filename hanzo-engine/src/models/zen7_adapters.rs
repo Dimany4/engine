@@ -1219,6 +1219,10 @@ pub struct CompressedDeltaPin {
 }
 
 impl CompressedDeltaPin {
+    pub fn sku(&self) -> &str {
+        &self.key
+    }
+
     pub fn bundle(&self) -> &hanzo_quant::CompressedDeltaBundle {
         &self.bundle
     }
@@ -1579,67 +1583,180 @@ fn compute_in_memory_bundle_digest(bundle: &hanzo_quant::CompressedDeltaBundle) 
     hex::encode(h.finalize())
 }
 
+/// Ordered additive stack of zero-materialization [`hanzo_quant::CompressedDeltaBundle`] layers
+/// with per-layer gains applied to a single batch row (e.g. `[(domain_expert, 1.0),
+/// (project_delta, 1.0)]`). An empty stack incurs zero overhead on the frozen base backbone.
+pub type RowDeltaStack = Vec<(Arc<hanzo_quant::CompressedDeltaBundle>, f32)>;
+
+/// Splits an optional `+`-delimited delta stack SKU string (e.g. `"zen7-coder+project-alpha"`)
+/// into ordered individual SKUs. Single SKUs without `'+'` yield a 1-element slice.
+pub fn parse_delta_stack_skus(sku: &str) -> Vec<&str> {
+    sku.split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// RAII pin holding every device-resident adapter and compressed delta bundle referenced by a
+/// captured CUDA/ROCm decode graph, together with a collision-resistant signature (`sig`) and
+/// monotonic model personalization generation (`gen`).
+///
+/// Storing this pin inside `CudaDecodeGraphEntry` / `RocmDecodeGraphEntry` guarantees that LRU
+/// eviction can never free GPU weights baked into a captured graph, while bumping `gen` on mount,
+/// unmount, revision update, or rollback immediately evicts stale graph entries and drops their
+/// pins.
+#[derive(Default)]
+pub struct Zen7PersonalizationPin {
+    _adapter_pins: Vec<AdapterPin>,
+    _delta_pins: Vec<CompressedDeltaPin>,
+    pub personalization_sig: u64,
+    pub personalization_gen: u64,
+    pub is_personalized: bool,
+}
+
+impl Zen7PersonalizationPin {
+    pub fn none(personalization_gen: u64) -> Self {
+        Self {
+            _adapter_pins: Vec::new(),
+            _delta_pins: Vec::new(),
+            personalization_sig: 0,
+            personalization_gen,
+            is_personalized: false,
+        }
+    }
+
+    pub fn from_batch_pins(
+        adapter_pins: Vec<AdapterPin>,
+        delta_pins: Vec<CompressedDeltaPin>,
+        row_order_sig: u64,
+        personalization_gen: u64,
+    ) -> Self {
+        use std::hash::{Hash, Hasher};
+        let is_personalized = !adapter_pins.is_empty() || !delta_pins.is_empty();
+        let personalization_sig = if !is_personalized {
+            0
+        } else {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            0x7e27_a0a9_u64.hash(&mut h);
+            row_order_sig.hash(&mut h);
+            adapter_pins.len().hash(&mut h);
+            for ap in &adapter_pins {
+                ap.adapter().spec.sku.hash(&mut h);
+                (Arc::as_ptr(&ap.adapter_arc()) as usize).hash(&mut h);
+            }
+            delta_pins.len().hash(&mut h);
+            for dp in &delta_pins {
+                dp.sku().hash(&mut h);
+                (Arc::as_ptr(&dp.bundle_arc()) as usize).hash(&mut h);
+            }
+            h.finish().max(1)
+        };
+        Self {
+            _adapter_pins: adapter_pins,
+            _delta_pins: delta_pins,
+            personalization_sig,
+            personalization_gen,
+            is_personalized,
+        }
+    }
+}
+
 /// Returns `true` if any batch row carries a [`hanzo_quant::CompressedDeltaBundle`] with a module
 /// targeting `(layer_idx, target)`.
 #[inline]
 pub(crate) fn any_compressed_delta_target(
-    deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    deltas: &[RowDeltaStack],
     layer_idx: usize,
     target: hanzo_quant::CompressedDeltaTarget,
 ) -> bool {
-    deltas.iter().any(|d| {
-        d.as_ref()
-            .is_some_and(|b| b.get_target(layer_idx, target).is_some())
+    deltas.iter().any(|stack| {
+        stack
+            .iter()
+            .any(|(b, gain)| *gain != 0.0 && b.get_target(layer_idx, target).is_some())
     })
 }
 
-/// Applies per-batch-row [`hanzo_quant::CompressedDeltaBundle`] residuals for `(layer_idx, target)`
-/// onto `y_base` (`[batch, ..., n_out]`) using unrotated input `x` (`[batch, ..., k_in]`).
+#[inline]
+fn stacks_equal(a: &RowDeltaStack, b: &RowDeltaStack) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|((ba, ga), (bb, gb))| Arc::ptr_eq(ba, bb) && ga.to_bits() == gb.to_bits())
+}
+
+fn apply_stack_to_tensor(
+    x: &Tensor,
+    y_base: Tensor,
+    layer_idx: usize,
+    target: hanzo_quant::CompressedDeltaTarget,
+    stack: &RowDeltaStack,
+) -> Result<Tensor> {
+    let mut matching: Vec<(&hanzo_quant::CompressedDeltaModule, f32)> = Vec::new();
+    for (bundle, gain) in stack {
+        if *gain == 0.0 {
+            continue;
+        }
+        if let Some(m) = bundle.get_target(layer_idx, target) {
+            matching.push((m, *gain));
+        }
+    }
+    if matching.is_empty() {
+        return Ok(y_base);
+    }
+    if matching.len() == 1 && (matching[0].1 - 1.0).abs() < f32::EPSILON {
+        return matching[0].0.apply_residual_into(x, &y_base);
+    }
+    let out_dtype = y_base.dtype();
+    let mut acc = y_base.to_dtype(DType::F32)?;
+    for (m, gain) in matching {
+        let mut r = m.apply_residual(x, DType::F32)?;
+        if (gain - 1.0).abs() >= f32::EPSILON {
+            r = (r * f64::from(gain))?;
+        }
+        acc = (acc + r)?;
+    }
+    if acc.dtype() == out_dtype {
+        Ok(acc)
+    } else {
+        acc.to_dtype(out_dtype)
+    }
+}
+
+/// Applies per-batch-row [`RowDeltaStack`] residuals for `(layer_idx, target)` onto `y_base`
+/// (`[batch, ..., n_out]`) using unrotated input `x` (`[batch, ..., k_in]`).
 ///
 /// Zero overhead when `deltas` is empty or has no module for `(layer_idx, target)`.
 /// Supports both uniform batches (single fused GPU call) and mixed-SKU batches (preserving bit-exact
-/// base output on rows where `deltas[b]` is `None` or lacks `target`).
+/// base output on rows where `deltas[b]` is empty or lacks `target`).
 pub(crate) fn apply_batch_compressed_delta(
     x: &Tensor,
     y_base: Tensor,
     layer_idx: usize,
     target: hanzo_quant::CompressedDeltaTarget,
-    deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    deltas: &[RowDeltaStack],
 ) -> Result<Tensor> {
     if !any_compressed_delta_target(deltas, layer_idx, target) {
         return Ok(y_base);
     }
     let batch = x.dim(0)?;
-    if deltas.len() == 1
-        || deltas.windows(2).all(|w| match (&w[0], &w[1]) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        })
-    {
-        if let Some(m) = deltas[0]
-            .as_deref()
-            .and_then(|b| b.get_target(layer_idx, target))
-        {
-            return m.apply_residual_into(x, &y_base);
-        }
-        return Ok(y_base);
+    if deltas.len() == 1 || deltas.windows(2).all(|w| stacks_equal(&w[0], &w[1])) {
+        return apply_stack_to_tensor(x, y_base, layer_idx, target, &deltas[0]);
     }
     if deltas.len() != batch {
         hanzo_ml::bail!(
-            "CompressedDeltaBundle batch mismatch: {} bundles for batch size {batch}",
+            "CompressedDeltaBundle batch mismatch: {} stacks for batch size {batch}",
             deltas.len()
         );
     }
     let mut rows = Vec::with_capacity(batch);
-    for (b, entry) in deltas.iter().enumerate() {
+    for (b, stack) in deltas.iter().enumerate() {
         let y_row = y_base.narrow(0, b, 1)?;
-        if let Some(m) = entry
-            .as_deref()
-            .and_then(|bundle| bundle.get_target(layer_idx, target))
+        if stack
+            .iter()
+            .any(|(bundle, gain)| *gain != 0.0 && bundle.get_target(layer_idx, target).is_some())
         {
             let x_row = x.narrow(0, b, 1)?;
-            rows.push(m.apply_residual_into(&x_row, &y_row)?);
+            rows.push(apply_stack_to_tensor(&x_row, y_row, layer_idx, target, stack)?);
         } else {
             rows.push(y_row);
         }
