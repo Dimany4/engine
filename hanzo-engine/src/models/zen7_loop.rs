@@ -2096,11 +2096,7 @@ pub(crate) mod tests {
         assert!(lp.confidence_probe.is_some());
 
         let unroll = crate::recurrence::Unroll::new(4, 1, 3, 3)?;
-        let easy_anchor = Tensor::from_vec(
-            h_easy.repeat(N),
-            (1, 1, N, H),
-            &Device::Cpu,
-        )?;
+        let easy_anchor = Tensor::from_vec(h_easy.repeat(N), (1, 1, N, H), &Device::Cpu)?;
         let (states_easy, trace_easy) = crate::recurrence::run_observed(
             Some(&lp),
             &unroll,
@@ -2113,11 +2109,7 @@ pub(crate) mod tests {
         assert_eq!(states_easy.len(), 1, "easy state must halt at L=1");
         assert!(trace_easy.halted_early);
 
-        let hard_anchor = Tensor::from_vec(
-            h_hard.repeat(N),
-            (1, 1, N, H),
-            &Device::Cpu,
-        )?;
+        let hard_anchor = Tensor::from_vec(h_hard.repeat(N), (1, 1, N, H), &Device::Cpu)?;
         let (states_hard, _) = crate::recurrence::run_observed(
             Some(&lp),
             &unroll,

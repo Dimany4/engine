@@ -672,7 +672,7 @@ pub fn solve_alpha_edit_dual_low_rank(
     // 3. Exact Eckart-Young balanced low-rank SVD of ΔW = Y K_p^T without materializing [d_out × d_in].
     let k_eff = n_edits.min(d_in);
     let (u_k, s_k, v_k) = truncated_svd(&k_proj, k_eff)?; // K_p = U_k diag(s_k) V_k^T
-    // M = Y V_k diag(s_k)  [d_out × k_eff]
+                                                          // M = Y V_k diag(s_k)  [d_out × k_eff]
     let mut m = y.matmul(&v_k)?;
     for i in 0..d_out {
         for j in 0..k_eff {
@@ -1712,22 +1712,10 @@ mod tests {
         let v_edit = rand_mat(&mut rng, d_out, n_edit, 1.0);
         let k_anchor = rand_mat(&mut rng, d_in, n_anchor, 1.0);
 
-        let weak = solve_tikhonov_covariance_low_rank(
-            &k_edit,
-            &v_edit,
-            Some(&k_anchor),
-            12,
-            0.0,
-            0.25,
-        )?;
-        let strong = solve_tikhonov_covariance_low_rank(
-            &k_edit,
-            &v_edit,
-            Some(&k_anchor),
-            12,
-            10.0,
-            0.25,
-        )?;
+        let weak =
+            solve_tikhonov_covariance_low_rank(&k_edit, &v_edit, Some(&k_anchor), 12, 0.0, 0.25)?;
+        let strong =
+            solve_tikhonov_covariance_low_rank(&k_edit, &v_edit, Some(&k_anchor), 12, 10.0, 0.25)?;
         assert_eq!(strong.rank, 12);
         assert!(strong.residual_after < strong.residual_before);
         assert!(

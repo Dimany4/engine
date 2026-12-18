@@ -5048,7 +5048,12 @@ impl ModelWeights {
                                     layer_idx,
                                     |conv_pool, rec_pool, slot_ids| {
                                         gdn.forward_indexed_decode_with_deltas(
-                                            &normed, conv_pool, rec_pool, slot_ids, layer_idx, &[],
+                                            &normed,
+                                            conv_pool,
+                                            rec_pool,
+                                            slot_ids,
+                                            layer_idx,
+                                            &[],
                                         )
                                     },
                                 )?

@@ -69,15 +69,14 @@ pub use kv_cache::{
     active_hybrid_residency_policy, active_kv_phase_policy, evaluate_multiturn_hybrid_prefix_reuse,
     evaluate_phase_aware_kv_precision, hybrid_prefix_cache_enabled,
     set_hybrid_initial_pool_capacity_hint, set_hybrid_prefix_cache_override,
-    set_kv_phase_policy_override,
-    verify_hybrid_prefix_provenance_isolation, CacheProvenance, HybridBudgetDims, HybridEvalConfig,
-    HybridMultiturnEvalReport, HybridPrefixCheckpoint, HybridPrefixRadixCache, HybridPrefixStats,
-    HybridReplayStep, HybridRequestBinding, HybridResidencyBudget, HybridResidencyPolicy,
-    HybridStateCheckpoint, HybridStateContract, KvPhaseEvalReport, KvPhasePointMetrics,
-    KvPhasePolicy, PleResidencyController, PleResidencyStats, PleResidencyTier,
-    ProvenanceIsolationReport, RecurrentPrecisionFloor, SummaryStats, TurnReuseMetrics,
-    DEFAULT_MIN_FP8_DECODE_CTX, DEFAULT_PLE_GPU_BUDGET_BYTES, ENV_ENGINE_HYBRID_PREFIX_CACHE,
-    ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_KV_PHASE_POLICY,
+    set_kv_phase_policy_override, verify_hybrid_prefix_provenance_isolation, CacheProvenance,
+    HybridBudgetDims, HybridEvalConfig, HybridMultiturnEvalReport, HybridPrefixCheckpoint,
+    HybridPrefixRadixCache, HybridPrefixStats, HybridReplayStep, HybridRequestBinding,
+    HybridResidencyBudget, HybridResidencyPolicy, HybridStateCheckpoint, HybridStateContract,
+    KvPhaseEvalReport, KvPhasePointMetrics, KvPhasePolicy, PleResidencyController,
+    PleResidencyStats, PleResidencyTier, ProvenanceIsolationReport, RecurrentPrecisionFloor,
+    SummaryStats, TurnReuseMetrics, DEFAULT_MIN_FP8_DECODE_CTX, DEFAULT_PLE_GPU_BUDGET_BYTES,
+    ENV_ENGINE_HYBRID_PREFIX_CACHE, ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_KV_PHASE_POLICY,
 };
 pub use models::compiled_graph::{
     compiled_graph_enabled, detect_hw_profile, dtype_to_quant_format,
@@ -171,13 +170,10 @@ pub fn load_zen7_safetensors_for_compile(
 ) -> hanzo_ml::Result<(Zen6ModelWeights, usize)> {
     let cfg_path = model_dir.join("config.json");
     let cfg_raw = std::fs::read_to_string(&cfg_path).map_err(hanzo_ml::Error::msg)?;
-    let cfg_raw = crate::pipeline::QuantizationConfigShim::merge_sibling_hf_quant_config(
-        &cfg_path,
-        cfg_raw,
-    )
-    .map_err(hanzo_ml::Error::msg)?;
-    let cfg: models::zen6::Config =
-        serde_json::from_str(&cfg_raw).map_err(hanzo_ml::Error::msg)?;
+    let cfg_raw =
+        crate::pipeline::QuantizationConfigShim::merge_sibling_hf_quant_config(&cfg_path, cfg_raw)
+            .map_err(hanzo_ml::Error::msg)?;
+    let cfg: models::zen6::Config = serde_json::from_str(&cfg_raw).map_err(hanzo_ml::Error::msg)?;
     let num_experts = cfg.text().num_experts;
     let mut shards: Vec<std::path::PathBuf> = std::fs::read_dir(model_dir)
         .map_err(hanzo_ml::Error::msg)?
@@ -185,14 +181,11 @@ pub fn load_zen7_safetensors_for_compile(
         .filter(|p| {
             p.is_file()
                 && p.extension().and_then(|s| s.to_str()) == Some("safetensors")
-                && !p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| {
-                        n.contains(".bak")
-                            || n == "adapters.safetensors"
-                            || n == "zen7_loop_weights.safetensors"
-                    })
+                && !p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                    n.contains(".bak")
+                        || n == "adapters.safetensors"
+                        || n == "zen7_loop_weights.safetensors"
+                })
         })
         .collect();
     shards.sort();
@@ -1836,8 +1829,7 @@ impl Hanzo {
                 base.clone()
             } else {
                 drop(adapters);
-                self.resolve_alias(&requested)
-                    .map_err(|e| e.to_string())?
+                self.resolve_alias(&requested).map_err(|e| e.to_string())?
             }
         };
         let engines = self
@@ -2036,10 +2028,7 @@ impl Hanzo {
             };
             inst.reboot_state.pipeline.clone()
         };
-        let removed = pipeline
-            .lock()
-            .await
-            .unmount_compressed_delta_bundle(sku);
+        let removed = pipeline.lock().await.unmount_compressed_delta_bundle(sku);
         if sku != resolved_base {
             if let Ok(mut adapters) = self.adapter_models.write() {
                 adapters.remove(sku);
@@ -3259,9 +3248,9 @@ impl<'a> NeuralEdit<'a> {
         self,
         out_bundle: impl Into<std::path::PathBuf>,
     ) -> Result<models::zen7_tier2::Tier2AlphaEditReport, String> {
-        let augment_paraphrases = self.augment_paraphrases.unwrap_or(
-            self.examples.len() <= models::zen7_tier2::DEFAULT_AUGMENT_MAX_EXAMPLES,
-        );
+        let augment_paraphrases = self
+            .augment_paraphrases
+            .unwrap_or(self.examples.len() <= models::zen7_tier2::DEFAULT_AUGMENT_MAX_EXAMPLES);
         let spec = models::zen7_tier2::InProcessTier2CompileSpec {
             examples: self.examples,
             anchor_prompts: self.anchor_prompts,
@@ -3281,5 +3270,3 @@ impl<'a> NeuralEdit<'a> {
             .await
     }
 }
-
-

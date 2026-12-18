@@ -35,8 +35,8 @@ use hanzo_engine::zen7_lora::{
 };
 use hanzo_engine::zen7_tier2::{
     augment_neural_edit_prompt_views, solve_multilayer_alphaedit_compressed_delta,
-    solve_tier2_alphaedit_compressed_delta, solve_tier2_woodbury_incremental,
-    Tier2AlphaEditConfig, EXPANDED_ANCHOR_PROMPTS,
+    solve_tier2_alphaedit_compressed_delta, solve_tier2_woodbury_incremental, Tier2AlphaEditConfig,
+    EXPANDED_ANCHOR_PROMPTS,
 };
 use hanzo_engine::zen7_train::{
     AnchorExample, CompositeWeights, Config as TrainConfig, Example, PleRowTable, Schedule, Trainer,
@@ -539,7 +539,9 @@ fn verify_tier2_bundle_nonlinear(
     let check_ids = anchor_seqs
         .first()
         .or_else(|| probes.first().map(|(ids, _)| ids))
-        .ok_or_else(|| anyhow::anyhow!("verify_tier2_bundle_nonlinear requires at least one probe"))?
+        .ok_or_else(|| {
+            anyhow::anyhow!("verify_tier2_bundle_nonlinear requires at least one probe")
+        })?
         .clone();
 
     let base_before = eval_single_logits(model, &check_ids, None, dev)?;
@@ -662,8 +664,9 @@ fn main() -> Result<()> {
             ),
         };
 
-    let tok = Tokenizer::from_file(&args.tokenizer)
-        .map_err(|e| anyhow::anyhow!("failed to load tokenizer {}: {e}", args.tokenizer.display()))?;
+    let tok = Tokenizer::from_file(&args.tokenizer).map_err(|e| {
+        anyhow::anyhow!("failed to load tokenizer {}: {e}", args.tokenizer.display())
+    })?;
     let corpus_raw = std::fs::read_to_string(&args.corpus)
         .with_context(|| format!("failed to read corpus {}", args.corpus.display()))?;
     let corpus: EvalCorpus = serde_json::from_str(&corpus_raw)
@@ -674,8 +677,8 @@ fn main() -> Result<()> {
     }
 
     // Build training examples STRICTLY from `train_prompts` -> `answer` (+ `<|im_end|>`).
-    let has_chat_tokens_corpus = tok.token_to_id("<|im_start|>").is_some()
-        && tok.token_to_id("<|im_end|>").is_some();
+    let has_chat_tokens_corpus =
+        tok.token_to_id("<|im_start|>").is_some() && tok.token_to_id("<|im_end|>").is_some();
     let mut train_examples: Vec<Example> = Vec::new();
     let mut train_cue_positions: Vec<Vec<usize>> = Vec::new();
     let mut train_probes: Vec<(Vec<u32>, String)> = Vec::new();
@@ -736,7 +739,10 @@ fn main() -> Result<()> {
 
     let compiler_mode = args.mode.trim().to_ascii_lowercase();
     if !matches!(compiler_mode.as_str(), "tier2" | "tier3" | "adaptive") {
-        bail!("unsupported --mode '{}' (expected tier2|tier3|adaptive)", args.mode);
+        bail!(
+            "unsupported --mode '{}' (expected tier2|tier3|adaptive)",
+            args.mode
+        );
     }
 
     let load_bare = || -> Result<Zen7ModelWeights> {
@@ -774,8 +780,8 @@ fn main() -> Result<()> {
             .with_moe_gate(moe_gate)
             .with_ple_value(args.optimize_ple_value);
         let mut m: Zen7ModelWeights = if let Some(ref model_dir) = args.model_dir {
-            let (m, _experts) =
-                training_scope.load(|| load_zen7_safetensors_for_compile(model_dir, &dev, dtype))?;
+            let (m, _experts) = training_scope
+                .load(|| load_zen7_safetensors_for_compile(model_dir, &dev, dtype))?;
             m
         } else {
             let mut paths = vec![args.gguf.clone().unwrap()];
@@ -841,10 +847,19 @@ fn main() -> Result<()> {
             None
         };
 
-    let mut tier2_accepted: Option<(usize, usize, Vec<String>, usize, String, Option<String>, f64)> =
-        None;
+    let mut tier2_accepted: Option<(
+        usize,
+        usize,
+        Vec<String>,
+        usize,
+        String,
+        Option<String>,
+        f64,
+    )> = None;
     if !args.eval_only && matches!(compiler_mode.as_str(), "tier2" | "adaptive") {
-        let model_ref = bare_model_opt.as_mut().expect("bare model loaded for tier2/adaptive");
+        let model_ref = bare_model_opt
+            .as_mut()
+            .expect("bare model loaded for tier2/adaptive");
         let export_opts = CompressedDeltaExportOptions {
             encoding,
             parent_base_sha256: parent_base_sha256_resolved.clone(),
@@ -1015,77 +1030,77 @@ fn main() -> Result<()> {
                 peak: args.lr,
                 floor: args.lr_floor,
                 warmup: args.warmup,
-            total: args.steps,
-        },
-        clip: args.clip,
-        weight_decay: args.weight_decay,
-        checkpoint: args.checkpoint,
-    };
+                total: args.steps,
+            },
+            clip: args.clip,
+            weight_decay: args.weight_decay,
+            checkpoint: args.checkpoint,
+        };
 
-    let mut trainer = Trainer::new(&model, adapter.clone(), train_cfg)?;
-    if args.optimize_ple_rows {
-        let mut cue_rows = Vec::new();
-        for ex in &train_examples {
-            cue_rows.extend(model.ple_hash_rows(&[], &ex.ids)?);
+        let mut trainer = Trainer::new(&model, adapter.clone(), train_cfg)?;
+        if args.optimize_ple_rows {
+            let mut cue_rows = Vec::new();
+            for ex in &train_examples {
+                cue_rows.extend(model.ple_hash_rows(&[], &ex.ids)?);
+            }
+            let head_width = model.ple_head_width()?;
+            let table = PleRowTable::new(cue_rows, head_width, &dev)?;
+            println!(
+                "[ple] Attached {} trainable sparse PLE rows (head_width={})",
+                table.num_rows(),
+                head_width
+            );
+            trainer = trainer.with_ple_rows(table)?;
         }
-        let head_width = model.ple_head_width()?;
-        let table = PleRowTable::new(cue_rows, head_width, &dev)?;
-        println!(
-            "[ple] Attached {} trainable sparse PLE rows (head_width={})",
-            table.num_rows(),
-            head_width
-        );
-        trainer = trainer.with_ple_rows(table)?;
-    }
 
-    if let Some(ref resume_dir) = args.resume_dir {
-        trainer.resume(resume_dir)?;
-        println!(
-            "[resume] Restored exact AdamW state from {} at step {}",
-            resume_dir.display(),
-            trainer.step_count()
-        );
-    }
-
-    let comp_weights = CompositeWeights {
-        lambda_p: args.lambda_p,
-        lambda_i: args.lambda_i,
-        lambda_r: args.lambda_r,
-        lambda_q: args.lambda_q,
-        quant_encoding: encoding,
-    };
-
-    let t_train = Instant::now();
-    let mut loss_curve: Vec<StepPoint> = Vec::with_capacity(args.steps);
-    let bs = args.batch_size.max(1).min(train_examples.len());
-    let mut cursor = 0usize;
-
-    println!(
-        "[train] Starting {} steps (batch={}, checkpoint={}, facts={}, train_examples={})",
-        args.steps,
-        bs,
-        args.checkpoint,
-        facts.len(),
-        train_examples.len()
-    );
-    for step_idx in 0..args.steps {
-        let t_step = Instant::now();
-        let mut batch = Vec::with_capacity(bs);
-        let mut cue_pos = Vec::with_capacity(bs);
-        for _ in 0..bs {
-            batch.push(train_examples[cursor].clone());
-            cue_pos.push(train_cue_positions[cursor].clone());
-            cursor = (cursor + 1) % train_examples.len();
+        if let Some(ref resume_dir) = args.resume_dir {
+            trainer.resume(resume_dir)?;
+            println!(
+                "[resume] Restored exact AdamW state from {} at step {}",
+                resume_dir.display(),
+                trainer.step_count()
+            );
         }
-        let st = trainer.train_step_composite(
-            &batch,
-            &anchors,
-            &cue_pos,
-            &target_first_tokens,
-            &comp_weights,
-        )?;
-        let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+
+        let comp_weights = CompositeWeights {
+            lambda_p: args.lambda_p,
+            lambda_i: args.lambda_i,
+            lambda_r: args.lambda_r,
+            lambda_q: args.lambda_q,
+            quant_encoding: encoding,
+        };
+
+        let t_train = Instant::now();
+        let mut loss_curve: Vec<StepPoint> = Vec::with_capacity(args.steps);
+        let bs = args.batch_size.max(1).min(train_examples.len());
+        let mut cursor = 0usize;
+
         println!(
+            "[train] Starting {} steps (batch={}, checkpoint={}, facts={}, train_examples={})",
+            args.steps,
+            bs,
+            args.checkpoint,
+            facts.len(),
+            train_examples.len()
+        );
+        for step_idx in 0..args.steps {
+            let t_step = Instant::now();
+            let mut batch = Vec::with_capacity(bs);
+            let mut cue_pos = Vec::with_capacity(bs);
+            for _ in 0..bs {
+                batch.push(train_examples[cursor].clone());
+                cue_pos.push(train_cue_positions[cursor].clone());
+                cursor = (cursor + 1) % train_examples.len();
+            }
+            let st = trainer.train_step_composite(
+                &batch,
+                &anchors,
+                &cue_pos,
+                &target_first_tokens,
+                &comp_weights,
+            )?;
+            let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+            println!(
             "  step {:>3}/{:<3} | total={:.4} ans={:.4} pres={:.4} intf={:.4} rout={:.4} quant={:.5} | gnorm={:.3} lr={:.2e} ({:.0} ms)",
             step_idx + 1,
             args.steps,
@@ -1099,113 +1114,118 @@ fn main() -> Result<()> {
             st.rate,
             step_ms
         );
-        loss_curve.push(StepPoint {
-            step: step_idx + 1,
-            total_loss: st.total_loss,
-            loss_answer: st.loss_answer,
-            loss_preservation: st.loss_preservation,
-            loss_interference: st.loss_interference,
-            loss_routing: st.loss_routing,
-            loss_quantization: st.loss_quantization,
-            grad_norm: st.grad_norm,
-            lr: st.rate,
-            tokens: st.tokens,
-            step_ms,
-        });
-        let es_thresh = if args.early_stop_loss > 0.0 {
-            args.early_stop_loss
-        } else if compiler_mode == "adaptive" {
-            0.05
-        } else {
-            0.0
-        };
-        if es_thresh > 0.0 && step_idx + 1 >= args.warmup.max(4) && st.loss_answer <= es_thresh {
+            loss_curve.push(StepPoint {
+                step: step_idx + 1,
+                total_loss: st.total_loss,
+                loss_answer: st.loss_answer,
+                loss_preservation: st.loss_preservation,
+                loss_interference: st.loss_interference,
+                loss_routing: st.loss_routing,
+                loss_quantization: st.loss_quantization,
+                grad_norm: st.grad_norm,
+                lr: st.rate,
+                tokens: st.tokens,
+                step_ms,
+            });
+            let es_thresh = if args.early_stop_loss > 0.0 {
+                args.early_stop_loss
+            } else if compiler_mode == "adaptive" {
+                0.05
+            } else {
+                0.0
+            };
+            if es_thresh > 0.0 && step_idx + 1 >= args.warmup.max(4) && st.loss_answer <= es_thresh
+            {
+                println!(
+                    "  [early-stop] Halting Tier 3 at step {}/{} (ans_loss={:.4} <= {:.4})",
+                    step_idx + 1,
+                    args.steps,
+                    st.loss_answer,
+                    es_thresh
+                );
+                break;
+            }
+        }
+        let train_elapsed_seconds = t_train.elapsed().as_secs_f64();
+
+        if let Some(ref save_dir) = args.save_ckpt_dir {
+            trainer.checkpoint(save_dir)?;
             println!(
-                "  [early-stop] Halting Tier 3 at step {}/{} (ans_loss={:.4} <= {:.4})",
-                step_idx + 1,
-                args.steps,
-                st.loss_answer,
-                es_thresh
+                "[ckpt] Saved exact AdamW checkpoint to {}",
+                save_dir.display()
             );
-            break;
         }
-    }
-    let train_elapsed_seconds = t_train.elapsed().as_secs_f64();
 
-    if let Some(ref save_dir) = args.save_ckpt_dir {
-        trainer.checkpoint(save_dir)?;
-        println!("[ckpt] Saved exact AdamW checkpoint to {}", save_dir.display());
-    }
-
-    let parent_base_sha256 = resolve_parent_base_sha256(&args);
-    let export_opts = CompressedDeltaExportOptions {
-        encoding,
-        parent_base_sha256: parent_base_sha256.clone(),
-        base_model: Some("zen7".into()),
-        gdn_tiled_v_heads: model.gdn_tiled_v_heads(),
-    };
-    let report = export_lora_to_compressed_delta_bundle(&adapter, &args.out_bundle, &export_opts)?;
-    println!(
-        "[export] Wrote {} ({:.2} MiB, {} modules, encoding={:?}, sha256={})",
-        report.path.display(),
-        report.file_bytes as f64 / (1024.0 * 1024.0),
-        report.modules_exported,
-        report.encoding,
-        &report.content_sha256[..16]
-    );
-
-    let mut hmem_rows_written = 0usize;
-    let hmem_path_str = if let Some(ref hmem_path) = args.out_hmem {
-        let mut bank = MemoryBank::new(
-            "zen7-compiled-ple",
-            "semantic",
-            model.ple_head_width()?,
-            RowQuant::Int8,
-            hanzo_engine::memory::MoDEGate::Constant { gain: 1.0 },
-        );
-        bank.provenance.ple_hash_fingerprint = model.ple_hash_fingerprint().ok();
-        if let Some(tbl) = trainer.ple_rows() {
-            hmem_rows_written = tbl.export_to_memory_bank(&mut bank)?;
-        }
-        if let Some(lr) = export_ple_value_lora_to_low_rank_delta(&adapter)? {
-            bank.value_proj_delta = Some(lr);
-        }
-        if let Some(parent) = hmem_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        bank.save_hmem(hmem_path)?;
+        let parent_base_sha256 = resolve_parent_base_sha256(&args);
+        let export_opts = CompressedDeltaExportOptions {
+            encoding,
+            parent_base_sha256: parent_base_sha256.clone(),
+            base_model: Some("zen7".into()),
+            gdn_tiled_v_heads: model.gdn_tiled_v_heads(),
+        };
+        let report =
+            export_lora_to_compressed_delta_bundle(&adapter, &args.out_bundle, &export_opts)?;
         println!(
-            "[export] Wrote PLE MemoryBank {} (rows={}, has_value_proj={})",
-            hmem_path.display(),
-            hmem_rows_written,
-            bank.value_proj_delta.is_some()
+            "[export] Wrote {} ({:.2} MiB, {} modules, encoding={:?}, sha256={})",
+            report.path.display(),
+            report.file_bytes as f64 / (1024.0 * 1024.0),
+            report.modules_exported,
+            report.encoding,
+            &report.content_sha256[..16]
         );
-        Some(hmem_path.display().to_string())
-    } else {
-        None
-    };
 
-    // Drop training-hooked model + trainer cleanly so eval runs on a fresh unhooked serving model.
-    let trainable_params = adapter.trainable_params();
-    drop(trainer);
-    drop(model);
-    (
-        trainable_params,
-        report.modules_exported,
-        report.skipped_modules,
-        report.file_bytes,
-        report.content_sha256,
-        report.parent_base_sha256,
-        hmem_path_str,
-        hmem_rows_written,
-        train_elapsed_seconds,
-        loss_curve,
-    )
+        let mut hmem_rows_written = 0usize;
+        let hmem_path_str = if let Some(ref hmem_path) = args.out_hmem {
+            let mut bank = MemoryBank::new(
+                "zen7-compiled-ple",
+                "semantic",
+                model.ple_head_width()?,
+                RowQuant::Int8,
+                hanzo_engine::memory::MoDEGate::Constant { gain: 1.0 },
+            );
+            bank.provenance.ple_hash_fingerprint = model.ple_hash_fingerprint().ok();
+            if let Some(tbl) = trainer.ple_rows() {
+                hmem_rows_written = tbl.export_to_memory_bank(&mut bank)?;
+            }
+            if let Some(lr) = export_ple_value_lora_to_low_rank_delta(&adapter)? {
+                bank.value_proj_delta = Some(lr);
+            }
+            if let Some(parent) = hmem_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            bank.save_hmem(hmem_path)?;
+            println!(
+                "[export] Wrote PLE MemoryBank {} (rows={}, has_value_proj={})",
+                hmem_path.display(),
+                hmem_rows_written,
+                bank.value_proj_delta.is_some()
+            );
+            Some(hmem_path.display().to_string())
+        } else {
+            None
+        };
+
+        // Drop training-hooked model + trainer cleanly so eval runs on a fresh unhooked serving model.
+        let trainable_params = adapter.trainable_params();
+        drop(trainer);
+        drop(model);
+        (
+            trainable_params,
+            report.modules_exported,
+            report.skipped_modules,
+            report.file_bytes,
+            report.content_sha256,
+            report.parent_base_sha256,
+            hmem_path_str,
+            hmem_rows_written,
+            train_elapsed_seconds,
+            loss_curve,
+        )
     };
 
     let cspec = CompressedDeltaSpec::from_path("zen7-compiled-mem", &args.out_bundle)?;
-    let (bundle_resident_bytes, eval_summary, eval_elapsed_seconds) =
-        if args.eval || args.eval_only {
+    let (bundle_resident_bytes, eval_summary, eval_elapsed_seconds) = if args.eval || args.eval_only
+    {
         let mut model = match bare_model_opt.take() {
             Some(m) => m,
             None => load_bare()?,
@@ -1411,7 +1431,11 @@ fn main() -> Result<()> {
             summary.base_while_mounted_max_logit_diff,
             summary.unmount_rollback_max_logit_diff,
         );
-        (resident, Some(summary), Some(t_eval.elapsed().as_secs_f64()))
+        (
+            resident,
+            Some(summary),
+            Some(t_eval.elapsed().as_secs_f64()),
+        )
     } else {
         let loaded = hanzo_quant::CompressedDeltaBundle::load(&args.out_bundle, &Device::Cpu)?;
         (loaded.resident_bytes(), None, None)
@@ -1683,7 +1707,10 @@ fn build_pack_prompt_answer(project_id: &str, text: &str) -> Option<(String, Str
             format!(" {suffix}"),
         ))
     } else {
-        Some((format!("Project {project_id} convention:"), format!(" {trimmed}")))
+        Some((
+            format!("Project {project_id} convention:"),
+            format!(" {trimmed}"),
+        ))
     }
 }
 
@@ -1700,9 +1727,9 @@ fn run_gen_compile_pack() -> Result<()> {
     let pack: GenCompilationPack = serde_json::from_str(&pack_raw)
         .with_context(|| format!("parsing compilation pack {}", cmd.pack.display()))?;
 
-    let model_dir = cmd
-        .model_dir
-        .or_else(|| env_non_empty(&["HANZO_BASE_MODEL_DIR", "ENGINE_MODEL_DIR"]).map(PathBuf::from));
+    let model_dir = cmd.model_dir.or_else(|| {
+        env_non_empty(&["HANZO_BASE_MODEL_DIR", "ENGINE_MODEL_DIR"]).map(PathBuf::from)
+    });
     let gguf = cmd
         .gguf
         .or_else(|| env_non_empty(&["HANZO_BASE_MODEL_GGUF"]).map(PathBuf::from));
@@ -1735,8 +1762,12 @@ fn run_gen_compile_pack() -> Result<()> {
         );
     }
 
-    let base_model_sha256 = compute_canonical_base_sha256(&base_dir)
-        .map_err(|e| anyhow::anyhow!("computing canonical base_model_sha256 for {}: {e}", base_dir.display()))?;
+    let base_model_sha256 = compute_canonical_base_sha256(&base_dir).map_err(|e| {
+        anyhow::anyhow!(
+            "computing canonical base_model_sha256 for {}: {e}",
+            base_dir.display()
+        )
+    })?;
     let tokenizer_sha256 = sha256_file_streaming(&tokenizer_path)?;
 
     let device_str = cmd
@@ -1768,9 +1799,7 @@ fn run_gen_compile_pack() -> Result<()> {
 
     let rank = cmd
         .rank
-        .or_else(|| {
-            env_non_empty(&["HANZO_COMPILER_RANK"]).and_then(|s| s.parse::<usize>().ok())
-        })
+        .or_else(|| env_non_empty(&["HANZO_COMPILER_RANK"]).and_then(|s| s.parse::<usize>().ok()))
         .unwrap_or_else(|| {
             if cfg_hidden.is_some_and(|h| h <= 256) {
                 4
@@ -1809,10 +1838,11 @@ fn run_gen_compile_pack() -> Result<()> {
         .or_else(|| env_non_empty(&["HANZO_COMPILER_LR"]).and_then(|s| s.parse::<f64>().ok()))
         .unwrap_or(2e-4);
 
-    let tok = Tokenizer::from_file(&tokenizer_path)
-        .map_err(|e| anyhow::anyhow!("failed to load tokenizer {}: {e}", tokenizer_path.display()))?;
-    let has_chat_tokens = tok.token_to_id("<|im_start|>").is_some()
-        && tok.token_to_id("<|im_end|>").is_some();
+    let tok = Tokenizer::from_file(&tokenizer_path).map_err(|e| {
+        anyhow::anyhow!("failed to load tokenizer {}: {e}", tokenizer_path.display())
+    })?;
+    let has_chat_tokens =
+        tok.token_to_id("<|im_start|>").is_some() && tok.token_to_id("<|im_end|>").is_some();
 
     let project_id = if !cmd.project_id.trim().is_empty() {
         cmd.project_id.trim().to_string()
@@ -1917,7 +1947,10 @@ fn run_gen_compile_pack() -> Result<()> {
         }
     }
     if train_examples.is_empty() {
-        bail!("compilation pack {} produced zero trainable examples", cmd.pack.display());
+        bail!(
+            "compilation pack {} produced zero trainable examples",
+            cmd.pack.display()
+        );
     }
 
     let load_pack_bare = || -> Result<Zen7ModelWeights> {

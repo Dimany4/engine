@@ -2000,10 +2000,8 @@ impl Batch {
                         .as_ref()
                         .or(meta.block_tables_row0_cpu.as_ref())
                         .is_some_and(|r| !r.is_empty());
-                let lens = if let Some(host_lens) = meta
-                    .slot_real_lens_cpu
-                    .as_ref()
-                    .filter(|l| l.len() == b_sz)
+                let lens = if let Some(host_lens) =
+                    meta.slot_real_lens_cpu.as_ref().filter(|l| l.len() == b_sz)
                 {
                     host_lens.clone()
                 } else if seq == 1
@@ -2215,12 +2213,11 @@ impl Batch {
                             let packed_t = Tensor::from_vec(packed, (ts.len(), max_len), dev)?;
                             let mut views = Vec::with_capacity(ts.len());
                             for (b, row) in ts.iter().enumerate() {
-                                views.push(
-                                    packed_t
-                                        .narrow(0, b, 1)?
-                                        .squeeze(0)?
-                                        .narrow(0, 0, row.len())?,
-                                );
+                                views.push(packed_t.narrow(0, b, 1)?.squeeze(0)?.narrow(
+                                    0,
+                                    0,
+                                    row.len(),
+                                )?);
                             }
                             Some(views)
                         }
@@ -2328,13 +2325,13 @@ impl Batch {
         let table_gpu = pick(&meta.block_table).ok_or_else(|| {
             hanzo_ml::Error::msg("QSA batched graph decode: missing device block table")
         })?;
-        let batch_prior_tokens = meta
-            .batch_prior_tokens
-            .as_ref()
-            .and_then(pick)
-            .ok_or_else(|| {
-                hanzo_ml::Error::msg("QSA batched graph decode: missing batch_prior_tokens")
-            })?;
+        let batch_prior_tokens =
+            meta.batch_prior_tokens
+                .as_ref()
+                .and_then(pick)
+                .ok_or_else(|| {
+                    hanzo_ml::Error::msg("QSA batched graph decode: missing batch_prior_tokens")
+                })?;
         let batch_group_start_pos = meta
             .batch_group_start_pos
             .as_ref()
@@ -3902,10 +3899,7 @@ mod tests {
         assert_eq!(batch_multi.spans, vec![(17, 1), (35, 1), (7, 1), (19, 1)]);
         assert_eq!(
             batch_multi.tables,
-            Some((
-                vec![vec![0, 4], vec![1, 5, 9], vec![2], vec![3, 6]],
-                16
-            ))
+            Some((vec![vec![0, 4], vec![1, 5, 9], vec![2], vec![3, 6]], 16))
         );
         Ok(())
     }

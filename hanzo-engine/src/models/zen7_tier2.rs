@@ -514,7 +514,10 @@ pub fn solve_tier2_alphaedit_compressed_delta(
         let ids_t = Tensor::new(ex.ids.as_slice(), &dev)?.unsqueeze(0)?;
         let tail = model.capture_last_layer_alphaedit_tail(&ids_t)?;
         layer_idx_opt = Some(tail.layer_idx);
-        let act_cpu = tail.act_unrot.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+        let act_cpu = tail
+            .act_unrot
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
         let (_seq, sff) = act_cpu.dims2()?;
         d_in_opt = Some(sff);
         let act_flat = act_cpu.flatten_all()?.to_vec1::<f32>()?;
@@ -531,7 +534,9 @@ pub fn solve_tier2_alphaedit_compressed_delta(
 
     let m_edits = targets.len();
     if m_edits == 0 {
-        hanzo_ml::bail!("solve_tier2_alphaedit_compressed_delta: examples contain zero learned tokens");
+        hanzo_ml::bail!(
+            "solve_tier2_alphaedit_compressed_delta: examples contain zero learned tokens"
+        );
     }
     let layer_idx = layer_idx_opt.unwrap();
     let d_in = d_in_opt.unwrap();
@@ -556,7 +561,10 @@ pub fn solve_tier2_alphaedit_compressed_delta(
             }
             let ids_t = Tensor::new(seq.as_slice(), &dev)?.unsqueeze(0)?;
             let tail = model.capture_last_layer_alphaedit_tail(&ids_t)?;
-            let act_cpu = tail.act_unrot.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+            let act_cpu = tail
+                .act_unrot
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?;
             let (s_len, sff) = act_cpu.dims2()?;
             if sff != d_in {
                 continue;
@@ -697,7 +705,9 @@ fn solve_tail_target_residual(
         let chunk_len = (m_edits - chunk_start).min(M_CHUNK);
         let x_mid_c = x_mid_all.narrow(1, chunk_start, chunk_len)?.contiguous()?;
         let inj_c = inj_all.narrow(1, chunk_start, chunk_len)?.contiguous()?;
-        let base_moe_c = base_moe_all.narrow(1, chunk_start, chunk_len)?.contiguous()?;
+        let base_moe_c = base_moe_all
+            .narrow(1, chunk_start, chunk_len)?
+            .contiguous()?;
         let gate_c = gate_all.narrow(1, chunk_start, chunk_len)?.contiguous()?;
         let targets_c = &targets[chunk_start..chunk_start + chunk_len];
         let targets_t = Tensor::new(targets_c, &model.device)?;
@@ -839,7 +849,9 @@ pub fn solve_multilayer_alphaedit_compressed_delta(
     }
     let t0 = Instant::now();
     if examples.is_empty() {
-        hanzo_ml::bail!("solve_multilayer_alphaedit_compressed_delta requires at least one example");
+        hanzo_ml::bail!(
+            "solve_multilayer_alphaedit_compressed_delta requires at least one example"
+        );
     }
 
     let last_idx = total_layers - 1;
@@ -863,15 +875,17 @@ pub fn solve_multilayer_alphaedit_compressed_delta(
             tail_dtype_opt = Some(cap.last_tail.base_moe_out.dtype());
         }
         for (idx, l_io) in cap.layers.iter().enumerate() {
-            let act_cpu = l_io.act_unrot.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+            let act_cpu = l_io
+                .act_unrot
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?;
             let (s_len, sff) = act_cpu.dims2()?;
             let d_in = *d_in_opt.get_or_insert(sff);
             if sff != d_in {
                 continue;
             }
-            let max_anchor_cols = ((d_in as f64)
-                * cfg.max_anchor_subspace_fraction.clamp(0.0, 0.9))
-            .floor() as usize;
+            let max_anchor_cols =
+                ((d_in as f64) * cfg.max_anchor_subspace_fraction.clamp(0.0, 0.9)).floor() as usize;
             if max_anchor_cols == 0 || anchor_keys_by_layer[idx].len() >= max_anchor_cols {
                 continue;
             }
@@ -913,7 +927,10 @@ pub fn solve_multilayer_alphaedit_compressed_delta(
     }
 
     // Pre-dequantize `lm_head` once and reuse across all `K` sequential layers.
-    let w_out_t = model.dequantize_output_weight(tail_dtype)?.t()?.contiguous()?;
+    let w_out_t = model
+        .dequantize_output_weight(tail_dtype)?
+        .t()?
+        .contiguous()?;
 
     // 2. Sequential layer-by-layer MEMIT + Quantization-Aware Dual AlphaEdit.
     let mut accumulated_modules: BTreeMap<String, Factors> = BTreeMap::new();
@@ -954,14 +971,13 @@ pub fn solve_multilayer_alphaedit_compressed_delta(
                 continue;
             }
             let ids_t = Tensor::new(ex.ids.as_slice(), &dev)?.unsqueeze(0)?;
-            let cap = model.capture_layers_alphaedit(
-                &ids_t,
-                layer_l,
-                layer_l,
-                partial_bundle.clone(),
-            )?;
+            let cap =
+                model.capture_layers_alphaedit(&ids_t, layer_l, layer_l, partial_bundle.clone())?;
             let l_io = &cap.layers[0];
-            let act_cpu = l_io.act_unrot.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+            let act_cpu = l_io
+                .act_unrot
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?;
             let (_seq, sff) = act_cpu.dims2()?;
             let act_flat = act_cpu.flatten_all()?.to_vec1::<f32>()?;
             let gl_flat = l_io
@@ -1359,7 +1375,11 @@ impl PersistentWoodburyAlphaEdit {
             let tv = st.tensor(name).map_err(hanzo_ml::Error::msg)?;
             let b = tv.data();
             if b.len() != rows * cols * 8 {
-                hanzo_ml::bail!("woodbury tensor '{name}' byte len {} != {}", b.len(), rows * cols * 8);
+                hanzo_ml::bail!(
+                    "woodbury tensor '{name}' byte len {} != {}",
+                    b.len(),
+                    rows * cols * 8
+                );
             }
             let data: Vec<f64> = b
                 .chunks_exact(8)
@@ -1427,7 +1447,10 @@ pub fn solve_tier2_woodbury_incremental(
         let ids_t = Tensor::new(ex.ids.as_slice(), &dev)?.unsqueeze(0)?;
         let tail = model.capture_last_layer_alphaedit_tail(&ids_t)?;
         layer_idx_opt = Some(tail.layer_idx);
-        let act_cpu = tail.act_unrot.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+        let act_cpu = tail
+            .act_unrot
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
         let (_seq, sff) = act_cpu.dims2()?;
         d_in_opt = Some(sff);
         let act_flat = act_cpu.flatten_all()?.to_vec1::<f32>()?;
@@ -1490,8 +1513,8 @@ pub fn solve_tier2_woodbury_incremental(
         (loaded, n_prot)
     } else {
         let mut anchor_keys: Vec<Vec<f32>> = Vec::new();
-        let max_anchor_cols = ((d_in as f64) * cfg.max_anchor_subspace_fraction.clamp(0.0, 0.9))
-            .floor() as usize;
+        let max_anchor_cols =
+            ((d_in as f64) * cfg.max_anchor_subspace_fraction.clamp(0.0, 0.9)).floor() as usize;
         if max_anchor_cols > 0 {
             for seq in anchor_sequences {
                 if seq.is_empty() {
@@ -1499,7 +1522,10 @@ pub fn solve_tier2_woodbury_incremental(
                 }
                 let ids_t = Tensor::new(seq.as_slice(), &dev)?.unsqueeze(0)?;
                 let tail = model.capture_last_layer_alphaedit_tail(&ids_t)?;
-                let act_cpu = tail.act_unrot.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+                let act_cpu = tail
+                    .act_unrot
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?;
                 let (s_len, sff) = act_cpu.dims2()?;
                 if sff != d_in {
                     continue;
@@ -1536,7 +1562,8 @@ pub fn solve_tier2_woodbury_incremental(
 
     let upd_stats = state.update_kv(&k_edit, &v_edit)?;
     state.save(state_path)?;
-    let (eff_rank, export) = state.export_compressed_delta_bundle(cfg.max_rank, out_path, export_opts)?;
+    let (eff_rank, export) =
+        state.export_compressed_delta_bundle(cfg.max_rank, out_path, export_opts)?;
 
     let pres_drift = if state.u0.cols > 0 {
         state.rls.dw.matmul(&state.u0)?.frobenius_norm()
@@ -1687,7 +1714,10 @@ mod tests {
             .abs()?
             .max_all()?
             .to_scalar::<f32>()?;
-        assert_eq!(base_diff, 0.0, "base SKU must stay bit-exact 0.0 while mounted");
+        assert_eq!(
+            base_diff, 0.0,
+            "base SKU must stay bit-exact 0.0 while mounted"
+        );
 
         let adapted_anchor_logits = eval_seq(&model, &anchor_ids, Some("tier2-sku"))?;
         let anchor_diff = adapted_anchor_logits
@@ -1713,8 +1743,8 @@ mod tests {
     }
 
     #[test]
-    fn persistent_woodbury_incremental_matches_batch_alphaedit_and_preserves_nullspace() -> Result<()>
-    {
+    fn persistent_woodbury_incremental_matches_batch_alphaedit_and_preserves_nullspace(
+    ) -> Result<()> {
         use crate::memory::solver::solve_alpha_edit_dual_low_rank;
         let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
         let state_path = dir.path().join("woodbury_state.safetensors");
@@ -1724,7 +1754,9 @@ mod tests {
             let mut x = seed;
             for r in 0..rows {
                 for c in 0..cols {
-                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    x = x
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
                     let u = ((x >> 33) as f64) / ((1u64 << 31) as f64) - 1.0;
                     m[(r, c)] = u;
                 }
@@ -1756,7 +1788,8 @@ mod tests {
                 v_all[(r, n1 + c)] = v2[(r, c)];
             }
         }
-        let batch = solve_alpha_edit_dual_low_rank(&k_all, &v_all, Some(&k_anc), n1 + n2, 1e-3, 1e-3)?;
+        let batch =
+            solve_alpha_edit_dual_low_rank(&k_all, &v_all, Some(&k_anc), n1 + n2, 1e-3, 1e-3)?;
         let dw_batch = batch.b.matmul(&batch.a)?;
 
         // Incremental Woodbury: update batch 1 -> save -> reload -> update batch 2
@@ -1788,7 +1821,10 @@ mod tests {
         let (mut model, _cfg, dir) = tiny_model(&dev, DType::F32)?;
         model.set_base_dir(dir.path().to_path_buf());
         let n_layers = model.num_layers();
-        assert!(n_layers >= 2, "tiny_model must have >= 2 layers for multi-layer test");
+        assert!(
+            n_layers >= 2,
+            "tiny_model must have >= 2 layers for multi-layer test"
+        );
 
         let prompt_ids = vec![1u32, 7, 13, 21];
         let anchor_ids = vec![2u32, 9, 14, 25];
@@ -1864,7 +1900,10 @@ mod tests {
             .abs()?
             .max_all()?
             .to_scalar::<f32>()?;
-        assert_eq!(base_diff, 0.0, "base SKU must stay bit-exact 0.0 while mounted");
+        assert_eq!(
+            base_diff, 0.0,
+            "base SKU must stay bit-exact 0.0 while mounted"
+        );
 
         // Exact rollback check
         assert!(model.unmount_compressed_delta_bundle("zen7-multilayer"));
@@ -1880,12 +1919,21 @@ mod tests {
     #[test]
     fn augment_neural_edit_prompt_views_is_deterministic_and_four_views() {
         let q = "What port does service-omega listen on?";
-        assert_eq!(augment_neural_edit_prompt_views(q, false), vec![q.to_string()]);
-        assert_eq!(augment_neural_edit_prompt_views("   ", true), vec!["   ".to_string()]);
+        assert_eq!(
+            augment_neural_edit_prompt_views(q, false),
+            vec![q.to_string()]
+        );
+        assert_eq!(
+            augment_neural_edit_prompt_views("   ", true),
+            vec!["   ".to_string()]
+        );
 
         let v1 = augment_neural_edit_prompt_views(q, true);
         let v2 = augment_neural_edit_prompt_views(q, true);
-        assert_eq!(v1, v2, "paraphrase augmentation must be strictly deterministic");
+        assert_eq!(
+            v1, v2,
+            "paraphrase augmentation must be strictly deterministic"
+        );
         assert_eq!(v1.len(), 4);
         assert_eq!(v1[0], q);
         assert_eq!(v1[1], format!("Answer directly: {q}"));
@@ -1904,8 +1952,24 @@ mod tests {
         model.set_base_dir(dir.path().to_path_buf());
 
         let vocab_entries: Vec<String> = [
-            "<unk>", "What", "port", "is", "omega", "?", "9888", "Answer", "directly", ":",
-            "Verify", "and", "state", "the", "exact", "answer", "concisely", ".",
+            "<unk>",
+            "What",
+            "port",
+            "is",
+            "omega",
+            "?",
+            "9888",
+            "Answer",
+            "directly",
+            ":",
+            "Verify",
+            "and",
+            "state",
+            "the",
+            "exact",
+            "answer",
+            "concisely",
+            ".",
         ]
         .iter()
         .enumerate()
