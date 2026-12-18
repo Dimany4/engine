@@ -230,6 +230,31 @@ impl Mixer {
                 }
             }
         }
+        #[cfg(feature = "cuda")]
+        if x.device().is_cuda()
+            && !x.track_op()
+            && pending
+                .as_ref()
+                .is_none_or(|p| !p.y.track_op() && !p.gate.track_op())
+            && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            if let (Some((down_w, None)), Some((up_w, None))) =
+                (self.down.unquant_weight_bias(), self.up.unquant_weight_bias())
+            {
+                let pend_ref = pending.as_ref().map(|p| (&p.y, &p.gate));
+                if let Some((u, _, updated_x)) = hanzo_quant::cuda_hc_fused_decode_unquant(
+                    &x,
+                    &self.norm.weight,
+                    self.norm.eps,
+                    &down_w,
+                    &up_w,
+                    false,
+                    pend_ref,
+                )? {
+                    return Ok((u, updated_x.unwrap_or(x)));
+                }
+            }
+        }
         let x = flush_pending(x, pending)?;
         let xn = self.norm(&x)?;
         Ok((self.mix(&xn)?, x))
@@ -459,6 +484,29 @@ impl Branch {
                 }
             }
         }
+        #[cfg(feature = "cuda")]
+        if x.device().is_cuda()
+            && !x.track_op()
+            && self.inject.is_none()
+            && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            if let (Some((down_w, None)), Some((up_w, None))) = (
+                self.mixer.down.unquant_weight_bias(),
+                self.mixer.up.unquant_weight_bias(),
+            ) {
+                if let Some((u, _, _)) = hanzo_quant::cuda_hc_fused_decode_unquant(
+                    x,
+                    &self.mixer.norm.weight,
+                    self.mixer.norm.eps,
+                    &down_w,
+                    &up_w,
+                    true,
+                    None,
+                )? {
+                    return Ok(u);
+                }
+            }
+        }
         let xn = self.mixer.norm(x)?;
         if self.inject.is_some() {
             self.mixer.mix(&xn)
@@ -469,7 +517,7 @@ impl Branch {
 
     /// Like [`Branch::apply`], but folds an incoming [`PendingWrite`] into this branch's
     /// fused norm+down kernel and returns this branch's own write-back as a [`PendingWrite`]
-    /// on Metal decode — eliminating `hc_combine` launches between consecutive branches.
+    /// on Metal/CUDA decode — eliminating `hc_combine` launches between consecutive branches.
     pub(crate) fn apply_deferred(
         &self,
         x: Tensor,
@@ -492,6 +540,43 @@ impl Branch {
                         self.mixer.norm.eps,
                         &down,
                         &up,
+                        true,
+                        pend_ref,
+                    )?
+                {
+                    let x_cur = updated_x.unwrap_or(x);
+                    let y = f(&u)?;
+                    return Ok((
+                        x_cur,
+                        Some(PendingWrite {
+                            y,
+                            gate: inj_gate,
+                        }),
+                    ));
+                }
+            }
+        }
+        #[cfg(feature = "cuda")]
+        if x.device().is_cuda()
+            && !x.track_op()
+            && pending
+                .as_ref()
+                .is_none_or(|p| !p.y.track_op() && !p.gate.track_op())
+            && self.inject.is_none()
+            && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            if let (Some((down_w, None)), Some((up_w, None))) = (
+                self.mixer.down.unquant_weight_bias(),
+                self.mixer.up.unquant_weight_bias(),
+            ) {
+                let pend_ref = pending.as_ref().map(|p| (&p.y, &p.gate));
+                if let Some((u, Some(inj_gate), updated_x)) =
+                    hanzo_quant::cuda_hc_fused_decode_unquant(
+                        &x,
+                        &self.mixer.norm.weight,
+                        self.mixer.norm.eps,
+                        &down_w,
+                        &up_w,
                         true,
                         pend_ref,
                     )?
@@ -533,6 +618,36 @@ impl Branch {
                     self.mixer.norm.eps,
                     &down,
                     &up,
+                    true,
+                    None,
+                )? {
+                    let y = f(&u)?;
+                    return flush_pending(
+                        x.clone(),
+                        Some(PendingWrite {
+                            y,
+                            gate: inj_gate,
+                        }),
+                    );
+                }
+            }
+        }
+        #[cfg(feature = "cuda")]
+        if x.device().is_cuda()
+            && !x.track_op()
+            && self.inject.is_none()
+            && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
+        {
+            if let (Some((down_w, None)), Some((up_w, None))) = (
+                self.mixer.down.unquant_weight_bias(),
+                self.mixer.up.unquant_weight_bias(),
+            ) {
+                if let Some((u, Some(inj_gate), _)) = hanzo_quant::cuda_hc_fused_decode_unquant(
+                    x,
+                    &self.mixer.norm.weight,
+                    self.mixer.norm.eps,
+                    &down_w,
+                    &up_w,
                     true,
                     None,
                 )? {
@@ -1137,6 +1252,153 @@ mod tests {
             &f64s(&split.apply(&x, block_fn)?)?,
         );
         assert!(app_err < 1e-6, "merged apply differs by {app_err:.2e}");
+        Ok(())
+    }
+
+    /// Fused CUDA Hyper-Connection mixer (`hc_ndn_unquant` + `hc_u2_unquant`) matches the f64
+    /// reference across BF16, F16, and F32 for chained `apply_deferred` + `mix_from_x_deferred`.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_fused_hc_apply_deferred_matches_reference() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let n = 4usize;
+        let h = 256usize;
+        let rank = 64usize;
+        let eps = 1e-6f32;
+        let mut rng = StdRng::seed_from_u64(0x4843_c0da);
+
+        let make_branch = |rng: &mut StdRng, dtype: DType| -> Result<(Branch, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
+            let norm_f = uniform(rng, n * h, 0.6, 1.2);
+            let down_f = uniform(rng, rank * n * h, -0.15, 0.15);
+            let inj_f = uniform(rng, n * n * h, -0.2, 0.2);
+            let up_f = uniform(rng, n * h * rank, -0.8, 0.8);
+            let mut di_f = Vec::with_capacity((rank + n) * n * h);
+            di_f.extend_from_slice(&down_f);
+            di_f.extend_from_slice(&inj_f);
+
+            let norm_t = Tensor::from_vec(norm_f.clone(), (n, h), &dev)?;
+            let di_t = Tensor::from_vec(di_f, (rank + n, n * h), &dev)?.to_dtype(dtype)?;
+            let up_t = Tensor::from_vec(up_f, (n * h, rank), &dev)?.to_dtype(dtype)?;
+
+            let di_exact = f64s(&di_t.to_device(&Device::Cpu)?)?;
+            let (down_exact, inj_exact) = di_exact.split_at(rank * n * h);
+            let up_exact = f64s(&up_t.to_device(&Device::Cpu)?)?;
+
+            let down_lin: Arc<dyn QuantMethod> = Arc::new(hanzo_quant::UnquantLinear::new(
+                hanzo_quant::QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(di_t, None)),
+            )?);
+            let up_lin: Arc<dyn QuantMethod> = Arc::new(hanzo_quant::UnquantLinear::new(
+                hanzo_quant::QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(up_t, None)),
+            )?);
+            let branch = Branch {
+                mixer: Mixer {
+                    norm: Norm::new(norm_t, eps)?,
+                    down: down_lin,
+                    up: up_lin,
+                    rank,
+                },
+                inject: None,
+            };
+            Ok((
+                branch,
+                widen(&norm_f),
+                down_exact.to_vec(),
+                inj_exact.to_vec(),
+                up_exact,
+            ))
+        };
+
+        let make_head = |rng: &mut StdRng, dtype: DType| -> Result<(Mixer, Vec<f64>, Vec<f64>, Vec<f64>)> {
+            let norm_f = uniform(rng, n * h, 0.6, 1.2);
+            let down_f = uniform(rng, rank * n * h, -0.15, 0.15);
+            let up_f = uniform(rng, n * h * rank, -0.8, 0.8);
+            let norm_t = Tensor::from_vec(norm_f.clone(), (n, h), &dev)?;
+            let down_t = Tensor::from_vec(down_f, (rank, n * h), &dev)?.to_dtype(dtype)?;
+            let up_t = Tensor::from_vec(up_f, (n * h, rank), &dev)?.to_dtype(dtype)?;
+            let down_exact = f64s(&down_t.to_device(&Device::Cpu)?)?;
+            let up_exact = f64s(&up_t.to_device(&Device::Cpu)?)?;
+            let down_lin: Arc<dyn QuantMethod> = Arc::new(hanzo_quant::UnquantLinear::new(
+                hanzo_quant::QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(down_t, None)),
+            )?);
+            let up_lin: Arc<dyn QuantMethod> = Arc::new(hanzo_quant::UnquantLinear::new(
+                hanzo_quant::QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(up_t, None)),
+            )?);
+            Ok((
+                Mixer {
+                    norm: Norm::new(norm_t, eps)?,
+                    down: down_lin,
+                    up: up_lin,
+                    rank,
+                },
+                widen(&norm_f),
+                down_exact,
+                up_exact,
+            ))
+        };
+
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let tol = match dtype {
+                DType::F32 => 1e-4,
+                DType::F16 => 5e-3,
+                DType::BF16 => 2.5e-2,
+                _ => unreachable!(),
+            };
+            let (b0, n0, d0, i0, u0) = make_branch(&mut rng, dtype)?;
+            let (b1, n1, d1, i1, u1) = make_branch(&mut rng, dtype)?;
+            let (head, nh, dh, uh) = make_head(&mut rng, dtype)?;
+
+            for batch in [1usize, 4] {
+                let x_raw = uniform(&mut rng, batch * n * h, -1.0, 1.0);
+                let x = Tensor::from_vec(x_raw, (batch, 1, n, h), &dev)?.to_dtype(dtype)?;
+                let x_exact = f64s(&x.to_device(&Device::Cpu)?)?;
+
+                // Chained deferred execution: Branch 0 -> Branch 1 -> Head mixer
+                let (x0, p0) = b0.apply_deferred(x.clone(), None, |u| u.affine(0.4, 0.0))?;
+                assert!(p0.is_some(), "CUDA fused apply_deferred must return PendingWrite");
+                let (x1, p1) = b1.apply_deferred(x0, p0, |u| u.affine(-0.3, 0.0))?;
+                assert!(p1.is_some(), "CUDA fused apply_deferred must return PendingWrite");
+                let (u_head, x_final) = head.mix_from_x_deferred(x1, p1)?;
+
+                let got_u = f64s(&u_head.to_device(&Device::Cpu)?)?;
+                let got_x = f64s(&x_final.to_device(&Device::Cpu)?)?;
+
+                let mut want_x = Vec::with_capacity(x_exact.len());
+                let mut want_u = Vec::with_capacity(batch * h);
+                for row in x_exact.chunks(n * h) {
+                    let xn0 = reference::norm(row, &n0, h, f64::from(eps));
+                    let y0: Vec<f64> = reference::mix(&xn0, &d0, &u0, h)
+                        .into_iter()
+                        .map(|v| v * 0.4)
+                        .collect();
+                    let r1 = reference::combine(row, &y0, &reference::linear(&i0, &xn0));
+
+                    let xn1 = reference::norm(&r1, &n1, h, f64::from(eps));
+                    let y1: Vec<f64> = reference::mix(&xn1, &d1, &u1, h)
+                        .into_iter()
+                        .map(|v| v * -0.3)
+                        .collect();
+                    let r2 = reference::combine(&r1, &y1, &reference::linear(&i1, &xn1));
+
+                    let xnh = reference::norm(&r2, &nh, h, f64::from(eps));
+                    let uh_row = reference::mix(&xnh, &dh, &uh, h);
+                    want_x.extend_from_slice(&r2);
+                    want_u.extend_from_slice(&uh_row);
+                }
+
+                let err_x = relative(&got_x, &want_x);
+                let err_u = relative(&got_u, &want_u);
+                assert!(
+                    err_x < tol,
+                    "CUDA fused HC x_final ({dtype:?}, B={batch}) rel_err={err_x:.3e} >= {tol}"
+                );
+                assert!(
+                    err_u < tol,
+                    "CUDA fused HC u_head ({dtype:?}, B={batch}) rel_err={err_u:.3e} >= {tol}"
+                );
+            }
+        }
         Ok(())
     }
 }

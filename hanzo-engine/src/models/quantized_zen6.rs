@@ -1885,7 +1885,14 @@ impl ModelWeights {
         for layer in &mut hybrid.caches {
             if let HybridLayerCache::Recurrent(pool) = layer {
                 for (&slot, &offset) in slots.iter().zip(seqlen_offsets.iter()) {
-                    pool.set_seqlen_offset(slot as usize, offset + 1);
+                    // Only advance pools that participated in this sequence's prefill/passes:
+                    // on looped Zen 7 (`num_loops = 3`), a `passes = 1` sequence leaves higher-pass
+                    // pools at offset 0. Advancing untouched higher-pass pools makes a subsequent
+                    // speculative `rewind_recurrent` try to rewind them and fail with
+                    // "the last forward kept no trail".
+                    if pool.get_seqlen_offset(slot as usize) > 0 {
+                        pool.set_seqlen_offset(slot as usize, offset + 1);
+                    }
                 }
             }
         }
@@ -2934,17 +2941,23 @@ impl ModelWeights {
         let resume = step.kv_layer;
         let tokens = (anchor.dim(0)? * anchor.dim(1)?) as u64;
         let top = rows.iter().copied().max().unwrap_or(1);
-        let halt_threshold = if recurrence::step_auto_halt() {
-            Some(recurrence::auto_halt_threshold())
+        let step_mode = recurrence::step_loop_mode();
+        let adaptive_gate = if recurrence::step_auto_halt() {
+            Some(match step_mode {
+                recurrence::LoopMode::Adaptive => recurrence::AdaptiveGateConfig::from_env(),
+                recurrence::LoopMode::Fixed => {
+                    recurrence::AdaptiveGateConfig::legacy_auto(recurrence::auto_halt_threshold())
+                }
+            })
         } else {
             None
         };
-        let (states, mut trace) = recurrence::run_observed(
+        let (states, mut trace) = recurrence::run_observed_adaptive(
             Some(&lp.mixer),
             u,
             top,
             anchor,
-            halt_threshold,
+            adaptive_gate,
             recurrence::step_observe(),
             |call, mut h| {
                 if call.first && call.pass > 0 {
@@ -3160,26 +3173,6 @@ impl ModelWeights {
             }
         };
 
-        let mask = CausalMasker.make_causal_mask(
-            input_ids,
-            match metadata.as_ref() {
-                Some(_) => &seqlen_offsets as &dyn PastKvLenCache,
-                None => &*hybrid_cache as &dyn PastKvLenCache,
-            },
-            self.dtype,
-            &CausalMaskConfig::gguf(),
-        )?;
-        let mask = crate::layers_masker::paged_chunk_mask(
-            mask,
-            metadata.as_ref().map(|(_, meta)| *meta),
-            input_ids,
-        )?;
-        let mask = if let Some(ref mapper) = self.mapper {
-            DeviceMappedMask::new(mask, &**mapper)?
-        } else {
-            DeviceMappedMask::from_single(mask)
-        };
-
         let rope_positions = metadata
             .as_ref()
             .and_then(|(_, meta)| meta.rope_positions.as_ref())
@@ -3263,6 +3256,37 @@ impl ModelWeights {
                 }
             })
             .transpose()?;
+
+        // When QSA handles attention in sparse mode (`batch.is_sparse()`), `qsa::forward_with_deltas`
+        // never reads `mask`, so skip materializing the O(seq * kv_len) `[4096, 16384]` causal mask.
+        let skip_causal_mask = batch.as_ref().is_some_and(qsa::Batch::is_sparse)
+            && self
+                .layers
+                .iter()
+                .all(|l| !matches!(l.mix, LayerImpl::FullAttention(_)) || l.index.is_some());
+        let mask = if skip_causal_mask {
+            crate::attention::AttentionMask::None
+        } else {
+            let mask = CausalMasker.make_causal_mask(
+                input_ids,
+                match metadata.as_ref() {
+                    Some(_) => &seqlen_offsets as &dyn PastKvLenCache,
+                    None => &*hybrid_cache as &dyn PastKvLenCache,
+                },
+                self.dtype,
+                &CausalMaskConfig::gguf(),
+            )?;
+            crate::layers_masker::paged_chunk_mask(
+                mask,
+                metadata.as_ref().map(|(_, meta)| *meta),
+                input_ids,
+            )?
+        };
+        let mask = if let Some(ref mapper) = self.mapper {
+            DeviceMappedMask::new(mask, &**mapper)?
+        } else {
+            DeviceMappedMask::from_single(mask)
+        };
         // The eager index caches follow the n-gram pool; the paged index entries follow the
         // attention layers' K/V.
         let side = self.cache_layers;
@@ -3483,6 +3507,8 @@ impl ModelWeights {
                             passes_requested: 1,
                             passes_executed: 1,
                             halted_early: false,
+                            adaptive_mode: recurrence::step_loop_mode()
+                                == recurrence::LoopMode::Adaptive,
                             halt_threshold: None,
                             trained_passes: self.looped.as_ref().map(|l| l.mixer.trained_passes()),
                             laps: vec![recurrence::LapStat {

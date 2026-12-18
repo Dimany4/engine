@@ -1459,9 +1459,13 @@ impl NormalPipeline {
         if !cuda_decode_graphs_enabled() || !self.model.supports_cuda_decode_graphs() {
             return Ok(None);
         }
+        let (batch, q_len) = input_ids.dims2()?;
         let effective_passes = self.model.effective_decode_passes(passes);
+        if crate::recurrence::step_auto_halt() && effective_passes > 1 {
+            return Ok(None);
+        }
         if self.model.has_speculative_proposer()
-            || (effective_passes <= 1 && self.draft_needs_target_hiddens())
+            || (batch == 1 && effective_passes <= 1 && self.draft_needs_target_hiddens())
         {
             return Ok(None);
         }
@@ -1485,7 +1489,6 @@ impl NormalPipeline {
         {
             return Ok(None);
         }
-        let (batch, q_len) = input_ids.dims2()?;
         if q_len != 1
             || seqlen_offsets.len() != batch
             || context_lens.len() != batch
@@ -1501,7 +1504,7 @@ impl NormalPipeline {
             return Ok(None);
         };
         if let Some(cfg) = qsa_cfg {
-            let is_packed_u32_kv = cache_config.cache_type.is_packed_u32()
+            let is_packed_u32_kv = cache_config.cache_type.is_packed_quant()
                 || kv_cache
                     .iter()
                     .any(|(k, _)| k.dtype() == hanzo_ml::DType::U32);
@@ -1742,7 +1745,10 @@ impl NormalPipeline {
         if !metal_decode_graphs_enabled() || !self.model.supports_metal_decode_graphs() {
             return Ok(None);
         }
-        if self.model.has_speculative_proposer() || self.draft_needs_target_hiddens() {
+        let (batch, q_len) = input_ids.dims2()?;
+        if self.model.has_speculative_proposer()
+            || (batch == 1 && self.draft_needs_target_hiddens())
+        {
             return Ok(None);
         }
         let Some((kv_cache, metadata)) = paged_attn_meta else {
@@ -1762,7 +1768,6 @@ impl NormalPipeline {
         {
             return Ok(None);
         }
-        let (batch, q_len) = input_ids.dims2()?;
         if q_len != 1
             || seqlen_offsets.len() != batch
             || context_lens.len() != batch

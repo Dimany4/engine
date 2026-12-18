@@ -1,4 +1,3 @@
-pub mod dflash2;
 pub mod ffi;
 pub mod gdn;
 pub mod moe;

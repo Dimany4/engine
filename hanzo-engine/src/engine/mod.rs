@@ -863,9 +863,7 @@ impl Engine {
                                         // still holds its pre-preemption recurrent state in its
                                         // pool slot; reset it cleanly before position-0 prefill.
                                         if let Some(slot_idx) = seq.recurrent_state_idx() {
-                                            if hybrid_cache.recurrent_offset(slot_idx).unwrap_or(0)
-                                                > 0
-                                            {
+                                            if hybrid_cache.recurrent_offset(slot_idx) != Some(0) {
                                                 if let Err(e) = hybrid_cache.reset_seq(slot_idx) {
                                                     tracing::warn!(
                                                         "Failed resetting recurrent state for re-prefilled sequence {}: {e}",
@@ -1011,9 +1009,7 @@ impl Engine {
                                             );
                                             seq.set_state(SequenceState::FinishedIgnored);
                                         } else if let Some(slot_idx) = seq.recurrent_state_idx() {
-                                            if hybrid_cache.recurrent_offset(slot_idx).unwrap_or(0)
-                                                > 0
-                                            {
+                                            if hybrid_cache.recurrent_offset(slot_idx) != Some(0) {
                                                 if let Err(e) = hybrid_cache.reset_seq(slot_idx) {
                                                     tracing::warn!(
                                                         "Failed resetting recurrent state for fallback sequence {}: {e}",

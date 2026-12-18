@@ -180,31 +180,43 @@ impl Engine {
             return;
         }
 
-        let req_reasoning_effort = match &request.messages {
+        let (req_reasoning_effort, req_thinking_disabled) = match &request.messages {
             RequestMessage::Chat {
-                reasoning_effort, ..
+                enable_thinking,
+                reasoning_effort,
+                ..
             }
             | RequestMessage::MultimodalChat {
-                reasoning_effort, ..
-            } => reasoning_effort.map(|e| e.as_str()),
-            _ => None,
+                enable_thinking,
+                reasoning_effort,
+                ..
+            } => (
+                reasoning_effort.map(|e| e.as_str()),
+                *enable_thinking == Some(false),
+            ),
+            _ => (None, false),
         };
         let (limits, trained_passes) = {
             let p = get_mut_arcmutex!(self.pipeline);
             (p.recurrence(), p.recurrence_trained_passes())
         };
-        let (passes, auto_passes) =
-            match resolve_passes(limits, trained_passes, request.passes, req_reasoning_effort) {
-                Ok(pair) => pair,
-                Err(refusal) => {
-                    request
-                        .response
-                        .send(Response::ValidationError(refusal.into()))
-                        .await
-                        .unwrap_or_else(|_| warn!("Receiver disconnected"));
-                    return;
-                }
-            };
+        let (passes, auto_passes, seq_loop_mode) = match resolve_passes_with_mode(
+            limits,
+            trained_passes,
+            request.passes,
+            req_reasoning_effort,
+            crate::recurrence::loop_mode(),
+        ) {
+            Ok(triple) => triple,
+            Err(refusal) => {
+                request
+                    .response
+                    .send(Response::ValidationError(refusal.into()))
+                    .await
+                    .unwrap_or_else(|_| warn!("Receiver disconnected"));
+                return;
+            }
+        };
         if auto_passes {
             crate::recurrence::LAP_METRICS.record_auto_request();
         }
@@ -577,24 +589,42 @@ impl Engine {
 
         // The tokens that close the think block when its budget runs out. Only
         // `<think>` templates have a budget; Harmony and Gemma channels are not closed early.
-        let thinking_close = match request.sampling_params.thinking_budget {
-            Some(_) => {
-                let pipeline = get_mut_arcmutex!(self.pipeline);
-                let think_tags = pipeline.get_chat_template().is_some_and(|template| {
-                    !template.is_harmony_format()
-                        && !template.uses_channel_tags()
-                        && template.uses_think_tags()
-                });
-                match pipeline.tokenizer() {
-                    Some(tokenizer) if think_tags => handle_seq_error!(
-                        crate::reasoning_parsers::tag_based::thinking_close(&tokenizer),
-                        request.response
+        // When `thinking_budget` is omitted on a thinking-enabled request with `max_len`, enforce
+        // the 85% think-budget guard so long derivations close `</think>` gracefully instead of
+        // burning 100% of `max_tokens` inside `<think>` and returning empty content.
+        let think_guard = crate::reasoning_parsers::tag_based::think_budget_guard_enabled();
+        let want_thinking_close = !req_thinking_disabled
+            && prefill.is_none()
+            && (request.sampling_params.thinking_budget.is_some()
+                || (think_guard && request.sampling_params.max_len.is_some()));
+        let thinking_close = if want_thinking_close {
+            let pipeline = get_mut_arcmutex!(self.pipeline);
+            let think_tags = pipeline.get_chat_template().is_some_and(|template| {
+                !template.is_harmony_format()
+                    && !template.uses_channel_tags()
+                    && template.uses_think_tags()
+            });
+            match pipeline.tokenizer() {
+                Some(tokenizer) if think_tags => handle_seq_error!(
+                    crate::reasoning_parsers::tag_based::thinking_close_for_max_len(
+                        &tokenizer,
+                        request.sampling_params.max_len,
                     ),
-                    _ => None,
-                }
+                    request.response
+                ),
+                _ => None,
             }
-            None => None,
+        } else {
+            None
         };
+        let effective_thinking_budget = thinking_close.as_ref().and_then(|close| {
+            crate::reasoning_parsers::tag_based::resolve_effective_thinking_budget(
+                request.sampling_params.thinking_budget,
+                request.sampling_params.max_len,
+                close.len(),
+                think_guard,
+            )
+        });
 
         // Add sequences
         for response_index in 0..request.sampling_params.n_choices {
@@ -807,6 +837,7 @@ impl Engine {
             seq.set_memory_snapshot(pinned_memory_snapshot);
             seq.set_passes(passes);
             seq.set_auto_passes(auto_passes);
+            seq.set_loop_mode(seq_loop_mode);
             seq.set_execution_admission(exec_backend, passes, auto_passes);
             seq.set_adapter_sku(active_adapter_sku.clone());
             // A prefix block holds the KV of the passes, SwitchLinear adapter, and
@@ -814,7 +845,9 @@ impl Engine {
             // and equal content-addressed delta bundles share prefix/KV/recurrent cache.
             let salt =
                 crate::memory::combine_cache_salt(request.cache_salt.clone(), memory_salt_tag);
-            let salt = if auto_passes {
+            let salt = if seq_loop_mode == crate::recurrence::LoopMode::Adaptive {
+                crate::memory::combine_cache_salt(salt, Some(format!("passes:adaptive:{passes}")))
+            } else if auto_passes {
                 crate::memory::combine_cache_salt(salt, Some(format!("passes:auto:{passes}")))
             } else if passes > 1 {
                 crate::memory::combine_cache_salt(salt, Some(format!("passes:{passes}")))
@@ -909,9 +942,7 @@ impl Engine {
                 passes,
                 attached_drafter.as_ref(),
             ));
-            if let (Some(budget), Some(close)) =
-                (request.sampling_params.thinking_budget, &thinking_close)
-            {
+            if let (Some(budget), Some(close)) = (effective_thinking_budget, &thinking_close) {
                 seq.set_thinking_budget(budget, close.clone());
             }
             if let Some(prefill) = &prefill {
@@ -1159,35 +1190,64 @@ fn should_force_serial_for_request(
 ) -> bool {
     explicit_serial
         || (passes > 1
-            && drafter.is_some_and(crate::speculative::SpeculativeAttachInfo::requires_hidden_capture))
+            && drafter
+                .is_some_and(crate::speculative::SpeculativeAttachInfo::requires_hidden_capture))
 }
 
+fn resolve_passes_with_mode(
+    limits: Option<crate::recurrence::Limits>,
+    trained_passes: Option<usize>,
+    request: Option<crate::recurrence::Passes>,
+    reasoning_effort: Option<&str>,
+    server_mode: crate::recurrence::LoopMode,
+) -> Result<(usize, bool, crate::recurrence::LoopMode), String> {
+    let allow_effort_loops = crate::recurrence::effort_loops_enabled();
+    match limits {
+        Some(l) => l.resolve_request_with_mode(
+            request,
+            reasoning_effort,
+            trained_passes,
+            allow_effort_loops,
+            server_mode,
+        ),
+        None => {
+            if matches!(
+                request,
+                Some(crate::recurrence::Passes::Auto | crate::recurrence::Passes::Adaptive)
+            ) {
+                return Err(
+                    "passes=\"auto\"/\"adaptive\" requires compatible loop weights; this model has no loop"
+                        .to_string(),
+                );
+            }
+            crate::recurrence::Limits { default: 1, max: 1 }
+                .resolve_request_with_mode(
+                    request,
+                    reasoning_effort,
+                    None,
+                    allow_effort_loops,
+                    crate::recurrence::LoopMode::Fixed,
+                )
+                .map_err(|e| format!("{e}; this model has no loop"))
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_passes(
     limits: Option<crate::recurrence::Limits>,
     trained_passes: Option<usize>,
     request: Option<crate::recurrence::Passes>,
     reasoning_effort: Option<&str>,
 ) -> Result<(usize, bool), String> {
-    let allow_effort_loops = crate::recurrence::effort_loops_enabled();
-    match limits {
-        Some(l) => l.resolve_request_with_policy(
-            request,
-            reasoning_effort,
-            trained_passes,
-            allow_effort_loops,
-        ),
-        None => {
-            if matches!(request, Some(crate::recurrence::Passes::Auto)) {
-                return Err(
-                    "passes=\"auto\" requires compatible loop weights; this model has no loop"
-                        .to_string(),
-                );
-            }
-            crate::recurrence::Limits { default: 1, max: 1 }
-                .resolve_request_with_policy(request, reasoning_effort, None, allow_effort_loops)
-                .map_err(|e| format!("{e}; this model has no loop"))
-        }
-    }
+    resolve_passes_with_mode(
+        limits,
+        trained_passes,
+        request,
+        reasoning_effort,
+        crate::recurrence::LoopMode::Fixed,
+    )
+    .map(|(n, auto, _)| (n, auto))
 }
 
 fn unreadable_input(

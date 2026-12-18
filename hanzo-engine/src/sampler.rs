@@ -1770,10 +1770,10 @@ impl Sampler {
                 multiple_sequences,
             )
         {
-            let logits = self.apply_device_sparse_penalties_if_needed(logits, context)?;
+            let penalized = self.apply_device_sparse_penalties_if_needed(logits.clone(), context)?;
             let packed = {
                 let mut cache = self.top1_cache.lock().unwrap();
-                crate::ops::cuda_top1_logits_f32_cached(&logits, &mut cache)?
+                crate::ops::cuda_top1_logits_f32_cached(&penalized, &mut cache)?
             };
             if packed[0].is_finite() {
                 return Ok(Logprobs {

@@ -1669,6 +1669,7 @@ async fn parse_openresponses_request(
         enable_thinking: None,
         truncate_sequence,
         passes: None,
+        loop_mode: None,
         adaptive_recurrence: None,
         execution_mode: None,
         reasoning_effort: None,

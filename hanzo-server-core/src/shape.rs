@@ -367,11 +367,16 @@ mod tests {
 
         let looped = Usage {
             loop_telemetry: Some(hanzo_engine::recurrence::LoopTelemetry {
+                loop_mode: Some("adaptive".to_string()),
                 passes_requested: 3,
                 auto: true,
                 passes_selected: 2,
                 passes_executed: 2,
+                avg_passes: Some(1.6),
+                max_passes_executed: Some(3),
+                early_exit_rate: Some(0.8),
                 halted_early: true,
+                exit_reason: Some("adaptive_converged".to_string()),
                 halt_threshold: Some(0.08),
                 halt_delta_rms: Some(0.042),
                 trained_passes: Some(3),
@@ -395,9 +400,14 @@ mod tests {
             ..usage_of(10, 0, 5)
         };
         let t_loop = timings(&looped);
+        assert_eq!(t_loop["loop"]["loop_mode"], "adaptive");
         assert_eq!(t_loop["loop"]["passes_requested"], 3);
         assert_eq!(t_loop["loop"]["passes_selected"], 2);
         assert_eq!(t_loop["loop"]["passes_executed"], 2);
+        assert_eq!(t_loop["loop"]["max_passes_executed"], 3);
+        assert_eq!(t_loop["loop"]["exit_reason"], "adaptive_converged");
+        assert!((t_loop["loop"]["avg_passes"].as_f64().unwrap() - 1.6).abs() < 1e-4);
+        assert!((t_loop["loop"]["early_exit_rate"].as_f64().unwrap() - 0.8).abs() < 1e-4);
         assert_eq!(t_loop["loop"]["halted_early"], true);
         assert_eq!(t_loop["loop"]["trained_passes"], 3);
         assert_eq!(t_loop["loop"]["laps"].as_array().unwrap().len(), 2);

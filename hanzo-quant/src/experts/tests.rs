@@ -992,3 +992,133 @@ fn nvfp4_forward() -> Result<()> {
     assert!(r.is_err(), "H % 128 != 0 accepted");
     Ok(())
 }
+
+/// Persistent fixed-address workspace in `Experts::forward` eliminates per-layer
+/// `cuMemAllocAsync`/`cuMemFreeAsync` inside CUDA decode graph capture, and stays
+/// valid across intervening large prefill forwards (zero use-after-free).
+#[test]
+fn nvfp4_forward_persistent_graph_workspace_zero_capture_allocs() -> Result<()> {
+    use float8::F8E4M3;
+    use hanzo_ml::cuda::cudarc::driver::sys;
+
+    let dev = device();
+    let e = 8usize;
+    let h = 128usize;
+    let inter = 128usize;
+    let k = 2usize;
+    let m = 4usize;
+
+    let mut rng = Rng::new(42);
+    let rand_u8 = |rng: &mut Rng, n: usize| -> Vec<u8> {
+        (0..n).map(|_| (rng.next() & 0xff) as u8).collect()
+    };
+    let rand_sf = |rng: &mut Rng, n: usize| -> Vec<F8E4M3> {
+        (0..n)
+            .map(|_| F8E4M3::from_f32(0.25 + 0.5 * rng.unit()))
+            .collect()
+    };
+    let w13 = Tensor::from_vec(rand_u8(&mut rng, e * 2 * inter * (h / 2)), (e, 2 * inter, h / 2), &dev)?;
+    let w13_sf = Tensor::from_vec(rand_sf(&mut rng, e * 2 * inter * (h / 16)), (e, 2 * inter, h / 16), &dev)?;
+    let w13_g = Tensor::from_vec(vec![0.05f32; e], e, &dev)?;
+    let w13_in = Tensor::from_vec(vec![0.5f32; e], e, &dev)?;
+    let w2 = Tensor::from_vec(rand_u8(&mut rng, e * h * (inter / 2)), (e, h, inter / 2), &dev)?;
+    let w2_sf = Tensor::from_vec(rand_sf(&mut rng, e * h * (inter / 16)), (e, h, inter / 16), &dev)?;
+    let w2_g = Tensor::from_vec(vec![0.05f32; e], e, &dev)?;
+    let w2_in = Tensor::from_vec(vec![0.5f32; e], e, &dev)?;
+
+    let ex = crate::experts::nvfp4::Experts::new(
+        &w13, &w13_sf, &w13_g, &w13_in, &w2, &w2_sf, &w2_g, &w2_in,
+    )?;
+
+    let x = Tensor::from_vec(
+        (0..m * h).map(|_| bf16::from_f32(rng.normal() * 0.25)).collect::<Vec<_>>(),
+        (m, h),
+        &dev,
+    )?;
+    let ids = Tensor::from_vec(
+        distinct(&mut rng, m, k, e).iter().map(|&v| v as i32).collect::<Vec<_>>(),
+        (m, k),
+        &dev,
+    )?;
+    let w = Tensor::from_vec(
+        (0..m * k).map(|_| rng.unit()).collect::<Vec<_>>(),
+        (m, k),
+        &dev,
+    )?;
+    let cd = cuda_dev(&dev);
+    let stream = cd.cuda_stream();
+
+    // Capture Experts::forward directly (without caller-managed workspace) across 4 layers.
+    let hits_before = crate::experts::nvfp4::persistent_graph_workspace_hits();
+    stream.synchronize().unwrap();
+    stream
+        .begin_capture(sys::CUstreamCaptureMode_enum::CU_STREAM_CAPTURE_MODE_RELAXED)
+        .unwrap();
+    let mut out_t = x.clone();
+    for _ in 0..4 {
+        out_t = ex.forward(&out_t, &ids, &w, None)?;
+    }
+    let graph = stream
+        .end_capture(
+            sys::CUgraphInstantiate_flags_enum::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+        )
+        .unwrap()
+        .expect("captured Experts::forward graph");
+    let hits_after = crate::experts::nvfp4::persistent_graph_workspace_hits();
+    assert_eq!(
+        hits_after - hits_before,
+        4,
+        "all 4 captured Experts::forward calls must reuse the persistent workspace"
+    );
+
+    // Interleave a non-capturing larger forward (simulating prefill workspace traffic)
+    // and verify the captured decode graph still replays bit-for-bit identically.
+    let big_m = 64usize;
+    let mut rng2 = Rng::new(777);
+    let big_x = Tensor::from_vec(
+        (0..big_m * h)
+            .map(|_| bf16::from_f32(rng2.normal() * 0.25))
+            .collect::<Vec<_>>(),
+        (big_m, h),
+        &dev,
+    )?;
+    let big_ids = Tensor::from_vec(
+        distinct(&mut rng2, big_m, k, e)
+            .iter()
+            .map(|&v| v as i32)
+            .collect::<Vec<_>>(),
+        (big_m, k),
+        &dev,
+    )?;
+    let big_w = Tensor::from_vec(
+        (0..big_m * k).map(|_| rng2.unit()).collect::<Vec<_>>(),
+        (big_m, k),
+        &dev,
+    )?;
+    let _ = ex.forward(&big_x, &big_ids, &big_w, None)?;
+
+    let x2: Vec<bf16> = (0..m * h).map(|_| bf16::from_f32(rng2.normal() * 0.25)).collect();
+    let ids2: Vec<i32> = distinct(&mut rng2, m, k, e)
+        .iter()
+        .map(|&v| v as i32)
+        .collect();
+    let w2_vals: Vec<f32> = (0..m * k).map(|_| rng2.unit()).collect();
+    write(&dev, &x, 0, &x2);
+    write(&dev, &ids, 0, &ids2);
+    write(&dev, &w, 0, &w2_vals);
+
+    graph.launch().unwrap();
+    stream.synchronize().unwrap();
+    let replay: Vec<u16> = host::<bf16>(&out_t).iter().map(|v| v.to_bits()).collect();
+
+    let mut eager_t = x.clone();
+    for _ in 0..4 {
+        eager_t = ex.forward(&eager_t, &ids, &w, None)?;
+    }
+    let eager: Vec<u16> = host::<bf16>(&eager_t).iter().map(|v| v.to_bits()).collect();
+    assert_eq!(
+        replay, eager,
+        "persistent-workspace graph replay must be bit-exact vs eager after intervening large forward"
+    );
+    Ok(())
+}

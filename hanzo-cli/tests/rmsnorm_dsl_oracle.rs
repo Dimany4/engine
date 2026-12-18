@@ -84,7 +84,7 @@ fn check(dev: &Device, rows: usize, cols: usize) -> (bool, f32) {
 
     // Oracle against the weight the kernel ACTUALLY holds, so the gate measures the kernel and never
     // the quantizer round-trip.
-    let alpha: Vec<f32> = to_f32(norm.weight()).iter().map(|w| w * 1.01).collect();
+    let alpha: Vec<f32> = to_f32(norm.weight());
     let (want_s, want_y) = hanzo_kernel::norm::add_rmsnorm_ref(&x_v, &r_v, &alpha, rows, cols, EPS);
 
     let (got_s, got_y) = norm.forward_of_sum(&x, &r).expect("forward_of_sum");

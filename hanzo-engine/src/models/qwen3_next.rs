@@ -362,9 +362,13 @@ impl FullAttention {
             y.reshape((b_sz, seq_len, ()))?
         };
 
-        // Apply output gate: y = y * sigmoid(gate)
-        let gate = hanzo_nn::ops::sigmoid(&gate.to_dtype(y.dtype())?)?;
-        y = y.broadcast_mul(&gate)?;
+        // Apply output gate: y = y * sigmoid(gate), routed through canonical DSL when available.
+        y = if let Some(out) = hanzo_ml::zen6::try_mul_sigmoid(&y, &gate)? {
+            out
+        } else {
+            let gate = hanzo_nn::ops::sigmoid(&gate.to_dtype(y.dtype())?)?;
+            y.broadcast_mul(&gate)?
+        };
 
         let res = self.o_proj.forward(&y)?;
         Ok(res)

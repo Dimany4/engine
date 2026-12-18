@@ -728,21 +728,6 @@ extern "C" {
         v_dim: i32,
         stream: i64,
     );
-    pub(crate) fn gated_delta_rule_recurrence_with_trail(
-        q: *const f32,
-        k: *const f32,
-        v: *const f32,
-        g: *const f32,
-        beta: *const f32,
-        state: *mut f32,
-        output: *mut f32,
-        trail_states: *mut f32,
-        bh: i32,
-        seq_len: i32,
-        k_dim: i32,
-        v_dim: i32,
-        stream: i64,
-    );
     // Chunked GDN recurrence for prefill (processes tokens in BT=64 chunks)
     pub(crate) fn chunked_gated_delta_rule_recurrence(
         q: *const f32,
@@ -806,19 +791,6 @@ extern "C" {
         qscale: f32,
         stream: i64,
     );
-    // Fused MoE expert-combine: out[t,:] = sum_e scores[t,e] * routed[t,e,:].
-    // Replaces the strided `broadcast_mul(scores).sum(topk)` (fast_sum_f32).
-    // dtype: 0=f32, 1=bf16 (routed/out); scores always f32; accum always f32.
-    pub(crate) fn moe_combine_f32(
-        routed: *const c_void, // [T, topk, N] contiguous
-        scores: *const f32,    // [T, topk] contiguous
-        out: *mut c_void,      // [T, N]
-        num_tokens: i32,
-        topk: i32,
-        n: i32,
-        dtype: i32,
-        stream: i64,
-    );
     pub(crate) fn causal_conv1d_update(
         x: *const c_void,
         weight: *const c_void,
@@ -852,111 +824,6 @@ extern "C" {
         total_elements: i32,
         num_heads: i32,
         dtype: i32,
-        stream: i64,
-    );
-    pub(crate) fn dflash2_block_conv_f16(
-        x: *const c_void,
-        dynamic: *const c_void,
-        base_kernel: *const c_void,
-        residual: *const c_void,
-        out: *mut c_void,
-        slots: i32,
-        hidden: i32,
-        kernel_size: i32,
-        group_size: i32,
-        half_idx: i32,
-        stream: i64,
-    );
-    pub(crate) fn dflash2_block_conv_bf16(
-        x: *const c_void,
-        dynamic: *const c_void,
-        base_kernel: *const c_void,
-        residual: *const c_void,
-        out: *mut c_void,
-        slots: i32,
-        hidden: i32,
-        kernel_size: i32,
-        group_size: i32,
-        half_idx: i32,
-        stream: i64,
-    );
-    pub(crate) fn dflash2_block_conv_f32(
-        x: *const c_void,
-        dynamic: *const c_void,
-        base_kernel: *const c_void,
-        residual: *const c_void,
-        out: *mut c_void,
-        slots: i32,
-        hidden: i32,
-        kernel_size: i32,
-        group_size: i32,
-        half_idx: i32,
-        stream: i64,
-    );
-    pub(crate) fn dflash2_topk_f16(
-        logits: *const c_void,
-        values_out: *mut f32,
-        indices_out: *mut u32,
-        nrows: i32,
-        ncols: i32,
-        k: i32,
-        stream: i64,
-    );
-    pub(crate) fn dflash2_topk_bf16(
-        logits: *const c_void,
-        values_out: *mut f32,
-        indices_out: *mut u32,
-        nrows: i32,
-        ncols: i32,
-        k: i32,
-        stream: i64,
-    );
-    pub(crate) fn dflash2_topk_f32(
-        logits: *const c_void,
-        values_out: *mut f32,
-        indices_out: *mut u32,
-        nrows: i32,
-        ncols: i32,
-        k: i32,
-        stream: i64,
-    );
-    pub(crate) fn dflash2_greedy_walk_f16(
-        topk_vals: *const f32,
-        topk_ids: *const u32,
-        gate_hidden: *const c_void,
-        pred_codebook: *const c_void,
-        succ_codebook: *const c_void,
-        out_tokens: *mut u32,
-        anchor_token: u32,
-        slots: i32,
-        top_k: i32,
-        rank: i32,
-        stream: i64,
-    );
-    pub(crate) fn dflash2_greedy_walk_bf16(
-        topk_vals: *const f32,
-        topk_ids: *const u32,
-        gate_hidden: *const c_void,
-        pred_codebook: *const c_void,
-        succ_codebook: *const c_void,
-        out_tokens: *mut u32,
-        anchor_token: u32,
-        slots: i32,
-        top_k: i32,
-        rank: i32,
-        stream: i64,
-    );
-    pub(crate) fn dflash2_greedy_walk_f32(
-        topk_vals: *const f32,
-        topk_ids: *const u32,
-        gate_hidden: *const c_void,
-        pred_codebook: *const c_void,
-        succ_codebook: *const c_void,
-        out_tokens: *mut u32,
-        anchor_token: u32,
-        slots: i32,
-        top_k: i32,
-        rank: i32,
         stream: i64,
     );
 

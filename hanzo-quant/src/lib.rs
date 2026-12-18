@@ -96,7 +96,7 @@ pub use dummy::{DummyLayer, DummyLayerInfo};
 pub use f8q8::F8Q8Linear;
 pub use fp8::FP8Linear;
 #[cfg(feature = "cuda")]
-pub use gemv::gemv;
+pub use gemv::{cuda_hc_fused_decode_unquant, gemv};
 pub use gemv::{should_use_gemv, GEMV_CONTROLLER};
 #[cfg(feature = "cuda")]
 pub use gguf::cuda::{

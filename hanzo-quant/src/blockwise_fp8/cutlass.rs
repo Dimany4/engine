@@ -191,7 +191,7 @@ fn require_target(dev: &CudaDevice) -> Result<CutlassSm12x> {
         hanzo_ml::Error::Msg(format!(
             "block-FP8 CUTLASS requires a compiled SM12x target ({}), got {}",
             compiled_arch_name(),
-            caps.sm_arch.as_str()
+            caps.arch.as_str()
         ))
     })
 }

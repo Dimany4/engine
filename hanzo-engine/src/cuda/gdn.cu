@@ -252,15 +252,6 @@ extern "C" void gated_delta_rule_recurrence(const float *q, const float *k,
       stream);
 }
 
-extern "C" void gated_delta_rule_recurrence_with_trail(
-    const float *q, const float *k, const float *v, const float *g,
-    const float *beta, float *state, float *output, float *trail_states, int bh,
-    int seq_len, int k_dim, int v_dim, int64_t stream) {
-  launch_gated_delta_rule_recurrence<true>(
-      q, k, v, g, beta, state, output, trail_states, bh, seq_len, k_dim, v_dim,
-      stream);
-}
-
 // ============================================================================
 // Kernel 1b: chunked_gated_delta_rule_recurrence (prefill)
 //

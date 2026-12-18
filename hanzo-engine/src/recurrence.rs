@@ -20,20 +20,187 @@ use hanzo_ml::{DType, Device, Result, Tensor, D};
 use serde::{Deserialize, Serialize};
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// Default relative L2 state shift (`||s_p - s_{p-1}|| / ||s_p||`) at or below which
-/// `passes="auto"` halts early on prefill. Overridable via `ENGINE_ZEN7_AUTO_HALT_DELTA_RMS`.
+/// `passes="auto"` / `loop_mode="adaptive"` halts early.
+/// Overridable via `ENGINE_ZEN7_LOOP_EPSILON` or `ENGINE_ZEN7_AUTO_HALT_DELTA_RMS`.
 pub const DEFAULT_AUTO_HALT_DELTA_RMS: f32 = 0.08;
 
-/// Active convergence threshold for `passes="auto"` early-exit halting.
-pub fn auto_halt_threshold() -> f32 {
-    std::env::var("ENGINE_ZEN7_AUTO_HALT_DELTA_RMS")
+/// Default convergence epsilon for `loop_mode=adaptive` (`ENGINE_ZEN7_LOOP_EPSILON`).
+pub const DEFAULT_ADAPTIVE_LOOP_EPSILON: f32 = DEFAULT_AUTO_HALT_DELTA_RMS;
+
+/// Execution mode for Zen 7's recurrent loop (`layers 12..28`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoopMode {
+    /// Fixed pass depth per request (`passes=1..=max` or prefill-only `passes="auto"`).
+    #[default]
+    Fixed,
+    /// Adaptive latent recurrence: gates passes `1..=max_passes` via on-device hidden-state
+    /// residual convergence (`||h_p - h_{p-1}|| / ||h_p||`) and/or logit entropy/margin so
+    /// easy/boilerplate tokens exit early at 1 pass (`exit_reason="adaptive_converged"`) while
+    /// hard reasoning tokens automatically run `2..=max_passes` passes.
+    Adaptive,
+}
+
+impl LoopMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Adaptive => "adaptive",
+        }
+    }
+}
+
+impl std::fmt::Display for LoopMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for LoopMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fixed" => Ok(Self::Fixed),
+            "adaptive" => Ok(Self::Adaptive),
+            other => Err(format!(
+                "`loop_mode` must be `fixed` or `adaptive`, got `{other}`"
+            )),
+        }
+    }
+}
+
+/// Process-wide loop mode configured via `--loop-mode` (`0` = unset, defer to env;
+/// `1` = `Fixed`; `2` = `Adaptive`).
+static SERVED_LOOP_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// Configure the process-wide loop mode (called by `--loop-mode fixed|adaptive`).
+pub fn set_loop_mode(mode: LoopMode) {
+    let encoded = match mode {
+        LoopMode::Fixed => 1,
+        LoopMode::Adaptive => 2,
+    };
+    SERVED_LOOP_MODE.store(encoded, Ordering::Relaxed);
+}
+
+/// Active loop mode: `--loop-mode` CLI flag takes precedence, then `ENGINE_ZEN7_LOOP_MODE`,
+/// defaulting to [`LoopMode::Fixed`].
+pub fn loop_mode() -> LoopMode {
+    match SERVED_LOOP_MODE.load(Ordering::Relaxed) {
+        1 => LoopMode::Fixed,
+        2 => LoopMode::Adaptive,
+        _ => std::env::var("ENGINE_ZEN7_LOOP_MODE")
+            .ok()
+            .and_then(|v| v.parse::<LoopMode>().ok())
+            .unwrap_or(LoopMode::Fixed),
+    }
+}
+
+fn parse_env_f32(name: &str) -> Option<f32> {
+    std::env::var(name)
         .ok()
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(DEFAULT_AUTO_HALT_DELTA_RMS)
+}
+
+/// Active convergence epsilon for `loop_mode=adaptive` (`ENGINE_ZEN7_LOOP_EPSILON`,
+/// falling back to `ENGINE_ZEN7_AUTO_HALT_DELTA_RMS`, then [`DEFAULT_ADAPTIVE_LOOP_EPSILON`]).
+pub fn adaptive_loop_epsilon() -> f32 {
+    parse_env_f32("ENGINE_ZEN7_LOOP_EPSILON")
+        .or_else(|| parse_env_f32("ENGINE_ZEN7_AUTO_HALT_DELTA_RMS"))
+        .unwrap_or(DEFAULT_ADAPTIVE_LOOP_EPSILON)
+}
+
+/// Active convergence threshold for `passes="auto"` early-exit halting.
+pub fn auto_halt_threshold() -> f32 {
+    adaptive_loop_epsilon()
+}
+
+/// Gate configuration for adaptive latent recurrence across passes `1..=max_passes`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdaptiveGateConfig {
+    /// Relative hidden-state residual threshold `||h_p - h_{p-1}||_2 / (||h_p||_2 + eps)`.
+    pub epsilon: f32,
+    /// When `true` (`LoopMode::Adaptive`), evaluate `||h_0 - anchor||_2 / (||h_0||_2 + eps)`
+    /// right after pass 0 so easy/boilerplate tokens exit early at 1 pass.
+    pub allow_pass0_exit: bool,
+    /// Optional top1-top2 logit margin threshold at or above which a token is high-confidence
+    /// enough to exit early (`ENGINE_ZEN7_LOOP_MARGIN`).
+    pub logit_margin_threshold: Option<f32>,
+    /// Optional softmax entropy threshold (nats) at or below which a token is high-confidence
+    /// enough to exit early (`ENGINE_ZEN7_LOOP_ENTROPY`).
+    pub logit_entropy_threshold: Option<f32>,
+}
+
+impl AdaptiveGateConfig {
+    /// Standard adaptive gate with pass-0 early exit enabled.
+    pub fn adaptive(epsilon: f32) -> Self {
+        Self {
+            epsilon,
+            allow_pass0_exit: true,
+            logit_margin_threshold: None,
+            logit_entropy_threshold: None,
+        }
+    }
+
+    /// Legacy `passes="auto"` gate (pass >= 1 convergence only, no pass-0 exit).
+    pub fn legacy_auto(epsilon: f32) -> Self {
+        Self {
+            epsilon,
+            allow_pass0_exit: false,
+            logit_margin_threshold: None,
+            logit_entropy_threshold: None,
+        }
+    }
+
+    /// Build an adaptive gate from process environment variables:
+    /// `ENGINE_ZEN7_LOOP_EPSILON` (or `ENGINE_ZEN7_AUTO_HALT_DELTA_RMS`),
+    /// optional `ENGINE_ZEN7_LOOP_MARGIN`, optional `ENGINE_ZEN7_LOOP_ENTROPY`.
+    pub fn from_env() -> Self {
+        Self {
+            epsilon: adaptive_loop_epsilon(),
+            allow_pass0_exit: true,
+            logit_margin_threshold: parse_env_f32("ENGINE_ZEN7_LOOP_MARGIN"),
+            logit_entropy_threshold: parse_env_f32("ENGINE_ZEN7_LOOP_ENTROPY"),
+        }
+    }
+
+    /// Decide whether the current 0-indexed `pass` (out of `total_passes`) should halt early.
+    pub fn should_exit_early(
+        &self,
+        pass: usize,
+        total_passes: usize,
+        delta_rms: Option<f32>,
+        logit_margin: Option<f32>,
+        logit_entropy: Option<f32>,
+    ) -> bool {
+        if pass + 1 >= total_passes {
+            return false;
+        }
+        if pass == 0 && !self.allow_pass0_exit {
+            return false;
+        }
+        if let Some(d) = delta_rms {
+            if d.is_finite() && d <= self.epsilon {
+                return true;
+            }
+        }
+        if let (Some(min_margin), Some(margin)) = (self.logit_margin_threshold, logit_margin) {
+            if margin.is_finite() && margin >= min_margin {
+                return true;
+            }
+        }
+        if let (Some(max_entropy), Some(entropy)) = (self.logit_entropy_threshold, logit_entropy) {
+            if entropy.is_finite() && entropy <= max_entropy {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Whether `reasoning_effort` implicitly selects a multi-pass loop count when explicit `passes`
@@ -103,16 +270,28 @@ pub struct LoopTelemetry {
     /// Execution backend that served the request (`"cuda"`, `"metal"`, `"rocm"`, `"vulkan"`, `"cpu"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
-    /// The most passes the request may run: the fixed count, or the Auto ceiling.
+    /// Active loop mode (`"fixed"` or `"adaptive"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_mode: Option<String>,
+    /// The most passes the request may run: the fixed count, or the Auto/Adaptive ceiling.
     pub passes_requested: usize,
-    /// Whether the request asked for `passes="auto"` (the requested mode).
+    /// Whether the request asked for `passes="auto"` / adaptive recurrence.
     pub auto: bool,
     /// The depth the sequence runs at after the last step: `passes_requested` for a fixed
-    /// request, what Auto settled on after a halt.
+    /// request, what Auto/Adaptive settled on after a halt.
     pub passes_selected: usize,
     /// Laps the last forward step executed.
     pub passes_executed: usize,
-    /// Whether `passes="auto"` halted before reaching `passes_requested`.
+    /// Mean passes executed per forward step across the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_passes: Option<f32>,
+    /// Maximum passes executed on any single forward step across the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_passes_executed: Option<usize>,
+    /// Fraction of observed forward steps that exited before `passes_requested` (`0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early_exit_rate: Option<f32>,
+    /// Whether `passes="auto"` or `loop_mode="adaptive"` halted before reaching `passes_requested`.
     pub halted_early: bool,
     /// Explicit reason the recurrent loop exited or settled at `passes_selected`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -120,7 +299,7 @@ pub struct LoopTelemetry {
     /// Convergence threshold used when `auto == true`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub halt_threshold: Option<f32>,
-    /// The `delta_rms` observed on the lap that triggered an Auto halt.
+    /// The `delta_rms` observed on the lap that triggered an Auto/Adaptive halt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub halt_delta_rms: Option<f32>,
     /// Number of trained passes in the attached loop checkpoint (e.g. `3`; passes above this are
@@ -129,6 +308,12 @@ pub struct LoopTelemetry {
     pub trained_passes: Option<usize>,
     /// Number of forward steps (prefill + decode) aggregated into `laps`.
     pub steps: usize,
+    /// Cumulative passes executed across all `steps` (used to compute `avg_passes`).
+    #[serde(skip)]
+    pub total_passes_executed: usize,
+    /// Count of forward steps that exited early (`passes_executed < passes_requested`).
+    #[serde(skip)]
+    pub early_exit_steps: usize,
     /// Aggregated per-lap metrics (pass 0..passes_executed).
     pub laps: Vec<LapStat>,
     /// Conservative selective `L=1 -> L=2` adaptive escalation record when invoked.
@@ -150,17 +335,60 @@ impl LoopTelemetry {
             self.auto = auto;
             self.halt_threshold = step.halt_threshold;
             self.trained_passes = step.trained_passes;
-        } else if self.trained_passes.is_none() {
-            self.trained_passes = step.trained_passes;
+            self.loop_mode = Some(
+                if step.adaptive_mode {
+                    LoopMode::Adaptive
+                } else {
+                    LoopMode::Fixed
+                }
+                .as_str()
+                .to_string(),
+            );
+        } else {
+            if self.trained_passes.is_none() {
+                self.trained_passes = step.trained_passes;
+            }
+            if step.adaptive_mode {
+                self.loop_mode = Some(LoopMode::Adaptive.as_str().to_string());
+            }
+            if self.halt_threshold.is_none() {
+                self.halt_threshold = step.halt_threshold;
+            }
         }
         self.passes_selected = selected;
         self.passes_executed = step.passes_executed;
         if step.halted_early && self.halt_delta_rms.is_none() {
             self.halt_delta_rms = step.laps.last().and_then(|l| l.delta_rms);
         }
+        let step_exited_early = step.halted_early
+            || (self.passes_requested > 1 && step.passes_executed < self.passes_requested);
         self.halted_early |= step.halted_early;
+
+        let prev_steps = self.steps as f32;
+        self.steps += 1;
+        let new_steps = self.steps as f32;
+
+        self.total_passes_executed = self
+            .total_passes_executed
+            .saturating_add(step.passes_executed);
+        if step_exited_early {
+            self.early_exit_steps = self.early_exit_steps.saturating_add(1);
+        }
+        self.max_passes_executed = Some(
+            self.max_passes_executed
+                .unwrap_or(0)
+                .max(step.passes_executed),
+        );
+        self.avg_passes = Some(self.total_passes_executed as f32 / new_steps);
+        self.early_exit_rate = Some(self.early_exit_steps as f32 / new_steps);
+
+        let is_adaptive = self.loop_mode.as_deref() == Some("adaptive") || step.adaptive_mode;
         self.exit_reason = Some(
-            if auto && self.halted_early {
+            if is_adaptive && (self.halted_early || self.early_exit_steps > 0) {
+                "adaptive_converged"
+            } else if is_adaptive {
+                "adaptive_max_passes"
+            } else if auto && self.halted_early {
                 "auto_converged_delta_rms"
             } else if auto {
                 "auto_cap_reached"
@@ -171,9 +399,6 @@ impl LoopTelemetry {
             }
             .to_string(),
         );
-        let prev_steps = self.steps as f32;
-        self.steps += 1;
-        let new_steps = self.steps as f32;
 
         for lap in &step.laps {
             if let Some(existing) = self.laps.iter_mut().find(|l| l.pass == lap.pass) {
@@ -204,6 +429,7 @@ pub struct StepLapTrace {
     pub passes_requested: usize,
     pub passes_executed: usize,
     pub halted_early: bool,
+    pub adaptive_mode: bool,
     pub halt_threshold: Option<f32>,
     pub trained_passes: Option<usize>,
     pub laps: Vec<LapStat>,
@@ -252,6 +478,7 @@ impl LapMetrics {
 
 thread_local! {
     static STEP_AUTO_HALT: Cell<bool> = const { Cell::new(false) };
+    static STEP_LOOP_MODE: Cell<LoopMode> = const { Cell::new(LoopMode::Fixed) };
     static STEP_OBSERVE: Cell<bool> = const { Cell::new(true) };
     static STEP_LAP_TRACE: RefCell<Option<StepLapTrace>> = const { RefCell::new(None) };
 }
@@ -287,15 +514,28 @@ pub(crate) fn step_observe() -> bool {
     STEP_OBSERVE.with(|c| c.get())
 }
 
-/// Configure whether the current forward step allows `passes="auto"` convergence early exit,
-/// clearing any stale trace from a prior step.
-pub(crate) fn begin_step_observation(allow_auto_halt: bool) {
+/// Configure whether the current forward step allows `passes="auto"` / `loop_mode="adaptive"`
+/// convergence early exit, clearing any stale trace from a prior step.
+pub(crate) fn begin_step_observation_with_mode(allow_auto_halt: bool, mode: LoopMode) {
     STEP_AUTO_HALT.with(|c| c.set(allow_auto_halt));
+    STEP_LOOP_MODE.with(|c| c.set(mode));
     STEP_OBSERVE.with(|c| c.set(true));
     STEP_LAP_TRACE.with(|t| *t.borrow_mut() = None);
 }
 
-/// Whether the current forward step may halt early under `passes="auto"`.
+/// Configure whether the current forward step allows `passes="auto"` convergence early exit,
+/// clearing any stale trace from a prior step.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn begin_step_observation(allow_auto_halt: bool) {
+    begin_step_observation_with_mode(allow_auto_halt, LoopMode::Fixed);
+}
+
+/// Active loop mode for the current forward step.
+pub(crate) fn step_loop_mode() -> LoopMode {
+    STEP_LOOP_MODE.with(|c| c.get())
+}
+
+/// Whether the current forward step may halt early under `passes="auto"` or `loop_mode="adaptive"`.
 pub(crate) fn step_auto_halt() -> bool {
     STEP_AUTO_HALT.with(|c| c.get())
 }
@@ -308,6 +548,7 @@ pub(crate) fn record_step_trace(trace: StepLapTrace) {
 /// Take the current forward step's lap trace (and reset auto-halt flag).
 pub(crate) fn take_step_trace() -> Option<StepLapTrace> {
     STEP_AUTO_HALT.with(|c| c.set(false));
+    STEP_LOOP_MODE.with(|c| c.set(LoopMode::Fixed));
     STEP_LAP_TRACE.with(|t| t.borrow_mut().take())
 }
 
@@ -371,8 +612,12 @@ pub const RMS_EPS: f64 = 1e-6;
 #[serde(try_from = "PassesRepr", into = "PassesRepr")]
 pub enum Passes {
     Count(usize),
-    /// A confidence probe picks the count per request. Not available yet.
+    /// Prefill convergence-gated pass selection (`passes="auto"`).
     Auto,
+    /// Adaptive residual/entropy-gated latent recurrence (`passes="adaptive"`), allowing
+    /// easy/boilerplate tokens to exit early at 1 pass while hard reasoning tokens run
+    /// `2..=max_passes`.
+    Adaptive,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -397,6 +642,7 @@ impl From<Passes> for PassesRepr {
         match p {
             Passes::Count(n) => Self::Count(n),
             Passes::Auto => Self::Word("auto".into()),
+            Passes::Adaptive => Self::Word("adaptive".into()),
         }
     }
 }
@@ -425,10 +671,11 @@ impl std::str::FromStr for Passes {
     fn from_str(s: &str) -> std::result::Result<Self, String> {
         match s.trim() {
             "auto" => Ok(Self::Auto),
+            "adaptive" => Ok(Self::Adaptive),
             n => n
                 .parse::<usize>()
                 .map(Self::Count)
-                .map_err(|_| format!("`passes` must be 1..=9 or `auto`, got `{s}`")),
+                .map_err(|_| format!("`passes` must be 1..=9, `auto`, or `adaptive`, got `{s}`")),
         }
     }
 }
@@ -442,12 +689,71 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// Resolve `(request, reasoning_effort)` with explicit trained-pass ceiling, opt-in effort
+    /// policy, and active server [`LoopMode`].
+    ///
+    /// Returns `(passes_budget, is_auto, effective_loop_mode)`.
+    pub fn resolve_request_with_mode(
+        &self,
+        request: Option<Passes>,
+        reasoning_effort: Option<&str>,
+        trained_passes: Option<usize>,
+        allow_effort_loops: bool,
+        server_mode: LoopMode,
+    ) -> std::result::Result<(usize, bool, LoopMode), String> {
+        match request {
+            Some(Passes::Adaptive) => Ok((
+                auto_max_passes(trained_passes.unwrap_or(self.max), self.max),
+                true,
+                LoopMode::Adaptive,
+            )),
+            Some(Passes::Auto) => Ok((
+                auto_max_passes(trained_passes.unwrap_or(self.max), self.max),
+                true,
+                server_mode,
+            )),
+            Some(Passes::Count(n)) if (1..=self.max).contains(&n) => {
+                Ok((n, false, LoopMode::Fixed))
+            }
+            Some(Passes::Count(n)) => Err(format!(
+                "passes={n} is outside 1..={}: this server holds cache for {} pass(es)",
+                self.max, self.max
+            )),
+            None => {
+                if server_mode == LoopMode::Adaptive && self.max > 1 {
+                    let cap = if allow_effort_loops {
+                        reasoning_effort
+                            .and_then(|e| Passes::from_reasoning_effort(e, self.max))
+                            .unwrap_or_else(|| {
+                                auto_max_passes(trained_passes.unwrap_or(self.max), self.max)
+                            })
+                    } else {
+                        auto_max_passes(trained_passes.unwrap_or(self.max), self.max)
+                    };
+                    if cap <= 1 {
+                        return Ok((1, false, LoopMode::Fixed));
+                    }
+                    return Ok((cap, true, LoopMode::Adaptive));
+                }
+                if allow_effort_loops && self.max > 1 {
+                    if let Some(implicit) =
+                        reasoning_effort.and_then(|e| Passes::from_reasoning_effort(e, self.max))
+                    {
+                        return Ok((implicit, false, LoopMode::Fixed));
+                    }
+                }
+                Ok((self.default, false, LoopMode::Fixed))
+            }
+        }
+    }
+
     /// Resolve `(request, reasoning_effort)` with explicit trained-pass ceiling and opt-in policy.
     ///
     /// Precedence:
-    /// 1. Explicit `passes` (`Some(Passes::Count(n))` or `Some(Passes::Auto)`) always overrides.
-    ///    `Passes::Auto` caps at `auto_max_passes(trained_passes, self.max)` so auto mode stays
-    ///    within the trained range (e.g. 1..=3) unless explicitly raised.
+    /// 1. Explicit `passes` (`Some(Passes::Count(n))`, `Some(Passes::Auto)`, or `Some(Passes::Adaptive)`)
+    ///    always overrides. `Passes::Auto` / `Passes::Adaptive` cap at
+    ///    `auto_max_passes(trained_passes, self.max)` so auto mode stays within the trained range
+    ///    (e.g. 1..=3) unless explicitly raised.
     /// 2. Otherwise, when `allow_effort_loops` is true (default ON; `ENGINE_ZEN7_EFFORT_LOOPS=0` opts out) and
     ///    `self.max > 1`, map `reasoning_effort` implicitly.
     /// 3. Otherwise, fall back to `self.default`.
@@ -458,27 +764,14 @@ impl Limits {
         trained_passes: Option<usize>,
         allow_effort_loops: bool,
     ) -> std::result::Result<(usize, bool), String> {
-        match request {
-            Some(Passes::Auto) => Ok((
-                auto_max_passes(trained_passes.unwrap_or(self.max), self.max),
-                true,
-            )),
-            Some(Passes::Count(n)) if (1..=self.max).contains(&n) => Ok((n, false)),
-            Some(Passes::Count(n)) => Err(format!(
-                "passes={n} is outside 1..={}: this server holds cache for {} pass(es)",
-                self.max, self.max
-            )),
-            None => {
-                if allow_effort_loops && self.max > 1 {
-                    if let Some(implicit) =
-                        reasoning_effort.and_then(|e| Passes::from_reasoning_effort(e, self.max))
-                    {
-                        return Ok((implicit, false));
-                    }
-                }
-                Ok((self.default, false))
-            }
-        }
+        self.resolve_request_with_mode(
+            request,
+            reasoning_effort,
+            trained_passes,
+            allow_effort_loops,
+            LoopMode::Fixed,
+        )
+        .map(|(n, auto, _)| (n, auto))
     }
 
     /// Resolve `(request, reasoning_effort)` using process env opt-in (`ENGINE_ZEN7_EFFORT_LOOPS`).
@@ -632,16 +925,95 @@ pub fn state_convergence(prev: &Tensor, curr: &Tensor) -> Result<(f32, f32)> {
     Ok((delta_rms, cosine_sim))
 }
 
-/// Runs the span for up to `passes` passes from `anchor`, collecting per-lap timing and state
-/// convergence (`delta_rms`, `cosine_sim`) and halting early when `halt_threshold` is met.
+/// Compute `(top1_top2_margin, shannon_entropy_nats)` over the last token's logits.
 ///
-/// With `passes == 1` only pass 0 runs and no convergence reduction is performed.
-pub fn run_observed(
+/// Used as a fast token-level confidence gate for adaptive latent recurrence: high margin / low
+/// entropy indicates an easy/boilerplate token that can exit early, while low margin / high
+/// entropy indicates an uncertain reasoning token that benefits from additional passes.
+pub fn logit_margin_entropy(logits: &Tensor) -> Result<(f32, f32)> {
+    let dims = logits.dims();
+    let vocab = *dims.last().ok_or_else(|| {
+        hanzo_ml::Error::msg("logit_margin_entropy requires at least 1 dimension")
+    })?;
+    if vocab == 0 {
+        hanzo_ml::bail!("logit_margin_entropy requires non-empty vocab dimension");
+    }
+    let last_row = match dims.len() {
+        1 => logits.to_dtype(DType::F32)?,
+        2 => logits
+            .narrow(0, dims[0] - 1, 1)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?,
+        3 => logits
+            .narrow(0, dims[0] - 1, 1)?
+            .narrow(1, dims[1] - 1, 1)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?,
+        _ => {
+            let flat = logits.reshape(((), vocab))?;
+            let rows = flat.dim(0)?;
+            flat.narrow(0, rows - 1, 1)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+        }
+    };
+    let vals = last_row.to_vec1::<f32>()?;
+    let mut top1 = f32::NEG_INFINITY;
+    let mut top2 = f32::NEG_INFINITY;
+    for &v in &vals {
+        if !v.is_finite() {
+            continue;
+        }
+        if v >= top1 {
+            top2 = top1;
+            top1 = v;
+        } else if v > top2 {
+            top2 = v;
+        }
+    }
+    let margin = if top1.is_finite() && top2.is_finite() {
+        (top1 - top2).max(0.0)
+    } else {
+        0.0
+    };
+    if !top1.is_finite() {
+        return Ok((0.0, 0.0));
+    }
+    let mut sum_exp = 0.0f64;
+    for &v in &vals {
+        if v.is_finite() {
+            sum_exp += ((v - top1) as f64).exp();
+        }
+    }
+    if sum_exp <= 0.0 || !sum_exp.is_finite() {
+        return Ok((margin, 0.0));
+    }
+    let log_z = sum_exp.ln();
+    let mut entropy = 0.0f64;
+    for &v in &vals {
+        if v.is_finite() {
+            let log_p = (v - top1) as f64 - log_z;
+            let p = log_p.exp();
+            if p > 0.0 {
+                entropy -= p * log_p;
+            }
+        }
+    }
+    Ok((margin, entropy.max(0.0) as f32))
+}
+
+/// Runs the span for up to `passes` passes from `anchor`, collecting per-lap timing and state
+/// convergence (`delta_rms`, `cosine_sim`) and halting early according to `gate`.
+///
+/// When `gate` has `allow_pass0_exit == true` (`LoopMode::Adaptive`), pass 0 compares its output
+/// `h_0` against `anchor` (`||h_0 - anchor|| / ||h_0||`); converged/easy tokens exit early after
+/// 1 pass, while non-converged reasoning tokens continue for `2..=passes` passes.
+pub fn run_observed_adaptive(
     mixer: Option<&dyn Mixer>,
     unroll: &Unroll,
     passes: usize,
     anchor: Tensor,
-    halt_threshold: Option<f32>,
+    gate: Option<AdaptiveGateConfig>,
     observe: bool,
     mut layer: impl FnMut(Call<'_>, Tensor) -> Result<Tensor>,
 ) -> Result<(Vec<Tensor>, StepLapTrace)> {
@@ -651,6 +1023,8 @@ pub fn run_observed(
     let mut states: Vec<Tensor> = Vec::with_capacity(passes);
     let mut laps: Vec<LapStat> = Vec::with_capacity(passes);
     let mut halted_early = false;
+    let adaptive_mode = gate.is_some_and(|g| g.allow_pass0_exit);
+    let halt_threshold = gate.map(|g| g.epsilon);
 
     for pass in 0..passes {
         let t0 = Instant::now();
@@ -685,7 +1059,14 @@ pub fn run_observed(
                 h,
             )?;
         }
-        let (delta_rms, cosine_sim) = if pass > 0 && (observe || halt_threshold.is_some()) {
+        let (delta_rms, cosine_sim) = if pass == 0 {
+            if adaptive_mode && passes > 1 {
+                let (d, c) = state_convergence(&anchor, &h)?;
+                (Some(d), Some(c))
+            } else {
+                (None, None)
+            }
+        } else if observe || gate.is_some() {
             let (d, c) = state_convergence(&states[pass - 1], &h)?;
             (Some(d), Some(c))
         } else {
@@ -701,13 +1082,11 @@ pub fn run_observed(
         states.push(h);
         LAP_METRICS.record_laps(1);
 
-        if pass > 0 {
-            if let (Some(thresh), Some(d)) = (halt_threshold, delta_rms) {
-                if d <= thresh && pass + 1 < passes {
-                    halted_early = true;
-                    LAP_METRICS.record_early_halt((passes - (pass + 1)) as u64);
-                    break;
-                }
+        if let Some(g) = gate {
+            if g.should_exit_early(pass, passes, delta_rms, None, None) {
+                halted_early = true;
+                LAP_METRICS.record_early_halt((passes - (pass + 1)) as u64);
+                break;
             }
         }
     }
@@ -716,11 +1095,29 @@ pub fn run_observed(
         passes_requested: passes,
         passes_executed: states.len(),
         halted_early,
+        adaptive_mode,
         halt_threshold,
         trained_passes: None,
         laps,
     };
     Ok((states, trace))
+}
+
+/// Runs the span for up to `passes` passes from `anchor`, collecting per-lap timing and state
+/// convergence (`delta_rms`, `cosine_sim`) and halting early when `halt_threshold` is met.
+///
+/// With `passes == 1` only pass 0 runs and no convergence reduction is performed.
+pub fn run_observed(
+    mixer: Option<&dyn Mixer>,
+    unroll: &Unroll,
+    passes: usize,
+    anchor: Tensor,
+    halt_threshold: Option<f32>,
+    observe: bool,
+    layer: impl FnMut(Call<'_>, Tensor) -> Result<Tensor>,
+) -> Result<(Vec<Tensor>, StepLapTrace)> {
+    let gate = halt_threshold.map(AdaptiveGateConfig::legacy_auto);
+    run_observed_adaptive(mixer, unroll, passes, anchor, gate, observe, layer)
 }
 
 /// Runs the span for `passes` passes from `anchor` and returns every pass's exit state.
@@ -1196,6 +1593,7 @@ mod tests {
             passes_requested: 9,
             passes_executed: 2,
             halted_early: true,
+            adaptive_mode: false,
             halt_threshold: Some(0.08),
             trained_passes: Some(3),
             laps: vec![
@@ -1218,6 +1616,7 @@ mod tests {
             passes_requested: 2,
             passes_executed: 2,
             halted_early: false,
+            adaptive_mode: false,
             halt_threshold: None,
             trained_passes: Some(3),
             laps: vec![
@@ -1268,5 +1667,213 @@ mod tests {
                 Ok((9, false))
             );
         }
+    }
+
+    #[test]
+    fn adaptive_early_exit_triggers_at_pass1_on_converged_hidden_states() {
+        struct PassThroughMixer;
+        impl Mixer for PassThroughMixer {
+            fn passes(&self) -> usize {
+                3
+            }
+            fn enter(&self, _anchor: &Tensor, prev: &Tensor, _p: usize) -> Result<Tensor> {
+                Ok(prev.clone())
+            }
+        }
+        let u = Unroll::new(4, 1, 3, 3).unwrap();
+        let anchor = t(&[1.0, 2.0, 3.0, 4.0], &[1, 1, 4]);
+        let gate = AdaptiveGateConfig::adaptive(0.08);
+
+        // Near-identity span (easy/boilerplate token): delta_0 == 0.0 <= 0.08 -> exits at 1 pass.
+        let (states, trace) = run_observed_adaptive(
+            Some(&PassThroughMixer),
+            &u,
+            3,
+            anchor,
+            Some(gate),
+            true,
+            |_call, h| Ok(h),
+        )
+        .unwrap();
+
+        assert_eq!(states.len(), 1);
+        assert!(trace.halted_early);
+        assert!(trace.adaptive_mode);
+        assert_eq!(trace.passes_requested, 3);
+        assert_eq!(trace.passes_executed, 1);
+        assert_eq!(trace.laps.len(), 1);
+        assert!(trace.laps[0].delta_rms.unwrap() < 1e-5);
+
+        let mut tel = LoopTelemetry::default();
+        tel.merge_step(&trace, 3, 1, true);
+        assert_eq!(tel.loop_mode.as_deref(), Some("adaptive"));
+        assert_eq!(tel.exit_reason.as_deref(), Some("adaptive_converged"));
+        assert_eq!(tel.passes_requested, 3);
+        assert_eq!(tel.passes_executed, 1);
+        assert_eq!(tel.max_passes_executed, Some(1));
+        assert!((tel.avg_passes.unwrap() - 1.0).abs() < 1e-5);
+        assert!((tel.early_exit_rate.unwrap() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn adaptive_deeper_passes_trigger_on_non_converged_states() {
+        struct PassThroughMixer;
+        impl Mixer for PassThroughMixer {
+            fn passes(&self) -> usize {
+                3
+            }
+            fn enter(&self, _anchor: &Tensor, prev: &Tensor, _p: usize) -> Result<Tensor> {
+                Ok(prev.clone())
+            }
+        }
+        let u = Unroll::new(4, 1, 3, 3).unwrap();
+        let anchor = t(&[1.0, 2.0, 3.0, 4.0], &[1, 1, 4]);
+        let gate = AdaptiveGateConfig::adaptive(0.08);
+
+        // Non-converged hard reasoning token: large residual shift on every pass -> runs all 3 passes.
+        let (states_hard, trace_hard) = run_observed_adaptive(
+            Some(&PassThroughMixer),
+            &u,
+            3,
+            anchor.clone(),
+            Some(gate),
+            true,
+            |call, h| &h + (call.pass as f64 + 1.0) * 2.0,
+        )
+        .unwrap();
+        assert_eq!(states_hard.len(), 3);
+        assert!(!trace_hard.halted_early);
+        assert!(trace_hard.adaptive_mode);
+        assert_eq!(trace_hard.passes_executed, 3);
+        assert!(trace_hard.laps[0].delta_rms.unwrap() > 0.08);
+        assert!(trace_hard.laps[1].delta_rms.unwrap() > 0.08);
+
+        let mut tel_hard = LoopTelemetry::default();
+        tel_hard.merge_step(&trace_hard, 3, 3, true);
+        assert_eq!(tel_hard.exit_reason.as_deref(), Some("adaptive_max_passes"));
+        assert!((tel_hard.avg_passes.unwrap() - 3.0).abs() < 1e-5);
+        assert!((tel_hard.early_exit_rate.unwrap() - 0.0).abs() < 1e-5);
+
+        // Pass 0 shifts strongly (delta_0 > 0.08), pass 1 converges (delta_1 == 0.0 <= 0.08) -> exits at 2 passes.
+        let (states_mid, trace_mid) = run_observed_adaptive(
+            Some(&PassThroughMixer),
+            &u,
+            3,
+            anchor,
+            Some(gate),
+            true,
+            |call, h| {
+                if call.pass == 0 {
+                    &h + 5.0
+                } else {
+                    Ok(h)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(states_mid.len(), 2);
+        assert!(trace_mid.halted_early);
+        assert_eq!(trace_mid.passes_executed, 2);
+        assert!(trace_mid.laps[0].delta_rms.unwrap() > 0.08);
+        assert!(trace_mid.laps[1].delta_rms.unwrap() < 1e-5);
+    }
+
+    #[test]
+    fn adaptive_loop_telemetry_reports_accurate_avg_passes_and_early_exit_rate() {
+        let mut tel = LoopTelemetry::default();
+        let mk_step = |executed: usize, halted: bool, delta: f32| StepLapTrace {
+            passes_requested: 3,
+            passes_executed: executed,
+            halted_early: halted,
+            adaptive_mode: true,
+            halt_threshold: Some(0.08),
+            trained_passes: Some(3),
+            laps: (0..executed)
+                .map(|p| LapStat {
+                    pass: p,
+                    delta_rms: Some(delta),
+                    cosine_sim: Some(0.99),
+                    duration_ms: 4.0,
+                })
+                .collect(),
+        };
+
+        // 4 steps with budget 3: [3, 2, 1, 1] -> avg = 7/4 = 1.75, max = 3, early_exit_rate = 3/4 = 0.75.
+        tel.merge_step(&mk_step(3, false, 0.25), 3, 3, true);
+        tel.merge_step(&mk_step(2, true, 0.04), 3, 2, true);
+        tel.merge_step(&mk_step(1, true, 0.01), 3, 1, true);
+        tel.merge_step(&mk_step(1, false, 0.01), 1, 1, true);
+
+        assert_eq!(tel.steps, 4);
+        assert_eq!(tel.passes_requested, 3);
+        assert_eq!(tel.max_passes_executed, Some(3));
+        assert_eq!(tel.passes_executed, 1);
+        assert!((tel.avg_passes.unwrap() - 1.75).abs() < 1e-5);
+        assert!((tel.early_exit_rate.unwrap() - 0.75).abs() < 1e-5);
+        assert_eq!(tel.exit_reason.as_deref(), Some("adaptive_converged"));
+        assert_eq!(tel.loop_mode.as_deref(), Some("adaptive"));
+    }
+
+    #[test]
+    fn logit_margin_entropy_gates_confident_vs_uncertain_tokens() {
+        let confident = t(&[12.0, 0.0, 0.0, 0.0], &[1, 1, 4]);
+        let (margin_hi, ent_lo) = logit_margin_entropy(&confident).unwrap();
+        assert!((margin_hi - 12.0).abs() < 1e-4);
+        assert!(ent_lo < 1e-3, "expected near-zero entropy, got {ent_lo}");
+
+        let uncertain = t(&[1.0, 1.0, 1.0, 1.0], &[1, 1, 4]);
+        let (margin_lo, ent_hi) = logit_margin_entropy(&uncertain).unwrap();
+        assert!(margin_lo < 1e-5);
+        assert!((ent_hi - (4.0f32).ln()).abs() < 1e-4);
+
+        let gate = AdaptiveGateConfig {
+            epsilon: 0.05,
+            allow_pass0_exit: true,
+            logit_margin_threshold: Some(4.0),
+            logit_entropy_threshold: Some(0.25),
+        };
+        assert!(gate.should_exit_early(0, 3, Some(0.30), Some(margin_hi), Some(ent_lo)));
+        assert!(!gate.should_exit_early(0, 3, Some(0.30), Some(margin_lo), Some(ent_hi)));
+    }
+
+    #[test]
+    fn loop_mode_parse_and_adaptive_limits_resolution() {
+        assert_eq!("fixed".parse(), Ok(LoopMode::Fixed));
+        assert_eq!("adaptive".parse(), Ok(LoopMode::Adaptive));
+        assert!("bogus".parse::<LoopMode>().is_err());
+        assert_eq!("adaptive".parse(), Ok(Passes::Adaptive));
+        assert_eq!(
+            serde_json::from_str::<Passes>("\"adaptive\"").unwrap(),
+            Passes::Adaptive
+        );
+
+        let lim3 = Limits { default: 1, max: 3 };
+        // Adaptive server mode with omitted `passes` activates adaptive 3-pass budget.
+        assert_eq!(
+            lim3.resolve_request_with_mode(None, None, Some(3), true, LoopMode::Adaptive),
+            Ok((3, true, LoopMode::Adaptive))
+        );
+        // Explicit `passes=1` overrides adaptive server mode back to fixed 1-pass.
+        assert_eq!(
+            lim3.resolve_request_with_mode(
+                Some(Passes::Count(1)),
+                None,
+                Some(3),
+                true,
+                LoopMode::Adaptive
+            ),
+            Ok((1, false, LoopMode::Fixed))
+        );
+        // Explicit `passes="adaptive"` activates adaptive even on a fixed-default server.
+        assert_eq!(
+            lim3.resolve_request_with_mode(
+                Some(Passes::Adaptive),
+                None,
+                Some(3),
+                false,
+                LoopMode::Fixed
+            ),
+            Ok((3, true, LoopMode::Adaptive))
+        );
     }
 }
