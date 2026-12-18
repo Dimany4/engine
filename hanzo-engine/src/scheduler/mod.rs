@@ -77,6 +77,19 @@ pub trait Scheduler: Send + Sync {
     /// Called before free_finished_sequence_groups to allow cleanup of hybrid cache slots.
     fn get_finished_recurrent_indices(&self) -> Vec<usize>;
 
+    /// Drain recurrent state pool indices released by preemptions since the last check.
+    fn take_preempted_recurrent_indices(&mut self) -> Vec<usize> {
+        Vec::new()
+    }
+
+    /// Cap maximum active sequences admitted concurrently to match bounded recurrent-state
+    /// pool capacity (`None` leaves `max_num_seqs` uncapped).
+    fn set_max_recurrent_slots(&mut self, _max_slots: Option<usize>) {}
+
+    /// Requeue newly admitted prefill sequences back into the waiting queue (freeing their
+    /// KV blocks) when runtime recurrent-state pool capacity cannot accommodate them yet.
+    fn requeue_prefill_ids(&mut self, _seq_ids: &[usize]) {}
+
     // PagedAttention metadata
     fn block_size(&self) -> Option<usize>;
     fn kv_cache_manager(&self) -> Option<Arc<Mutex<KVCacheManager>>>;

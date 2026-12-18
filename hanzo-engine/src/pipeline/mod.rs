@@ -180,8 +180,16 @@ pub(crate) struct PrefillChunk {
 pub(crate) type PrefillSpan = (usize, usize, Option<usize>);
 
 /// The next single prefill round for `spans`: at most one chunk per unfinished sequence
-/// (`max_chunk` None: the rest of it). A hybrid model's recurrent layers read no padding and take
-/// a forward as all-new or all-continuing, so there a round becomes one forward per
+/// (`max_chunk` None: the rest of it).
+///
+/// When `max_chunk` is a finite token budget (`< usize::MAX`), every returned forward is ALSO
+/// capped so its total padded tokens (`forward.len() * max_chunk_len_in_forward`) never exceed
+/// `max_chunk` (always admitting at least one sequence per forward). This prevents concurrent
+/// long prefills (e.g. 4x65k + 16 short prompts) from blowing up peak activation memory or
+/// exceeding CUDA's 32-bit element limit (`i32::MAX`) in intermediate FFN/MoE/attention tensors.
+///
+/// A hybrid model's recurrent layers read no padding and take a forward as all-new or
+/// all-continuing, so there a round becomes one or more uniform forwards per
 /// `(starts at token 0, chunk length)`.
 pub(crate) fn next_prefill_round(
     spans: &[PrefillSpan],
@@ -203,13 +211,35 @@ pub(crate) fn next_prefill_round(
     if round.is_empty() {
         return Vec::new();
     }
+    let token_budget = max_chunk.filter(|&budget| budget < usize::MAX);
     if !has_hybrid {
-        return vec![round];
+        let Some(budget) = token_budget else {
+            return vec![round];
+        };
+        let mut groups: Vec<(usize, Vec<PrefillChunk>)> = Vec::new();
+        for chunk in round {
+            let chunk_len = chunk.end - chunk.start;
+            if let Some((group_max, group)) = groups.iter_mut().find(|(g_max, g)| {
+                let new_max = (*g_max).max(chunk_len);
+                (g.len() + 1).saturating_mul(new_max) <= budget
+            }) {
+                *group_max = (*group_max).max(chunk_len);
+                group.push(chunk);
+            } else {
+                groups.push((chunk_len, vec![chunk]));
+            }
+        }
+        return groups.into_iter().map(|(_, g)| g).collect();
     }
     let key = |c: &PrefillChunk| (c.start == 0, c.end - c.start);
     let mut groups: Vec<Vec<PrefillChunk>> = Vec::new();
     for chunk in round {
-        match groups.iter_mut().find(|g| key(&g[0]) == key(&chunk)) {
+        let chunk_len = chunk.end - chunk.start;
+        match groups.iter_mut().find(|g| {
+            key(&g[0]) == key(&chunk)
+                && token_budget
+                    .is_none_or(|budget| (g.len() + 1).saturating_mul(chunk_len) <= budget)
+        }) {
             Some(group) => group.push(chunk),
             None => groups.push(vec![chunk]),
         }
@@ -1671,7 +1701,8 @@ pub trait Pipeline:
                 }
 
                 let start = Instant::now();
-                let logits_on_cpu = logits.len() > 1;
+                let logits_on_cpu = logits.len() > 1
+                    && !crate::pipeline::sampling::can_batch_sample_on_cuda(input_seqs, &logits);
                 let logits = logits
                     .into_iter()
                     .map(|l| {
@@ -2178,7 +2209,8 @@ pub trait Pipeline:
                 }
 
                 let start = Instant::now();
-                let logits_on_cpu = logits.len() > 1;
+                let logits_on_cpu = logits.len() > 1
+                    && !crate::pipeline::sampling::can_batch_sample_on_cuda(input_seqs, &logits);
                 let logits = logits
                     .into_iter()
                     .map(|l| {
@@ -2748,6 +2780,72 @@ mod tests {
                 let totals: Vec<usize> = spans.iter().map(|s| s.1).collect();
                 assert_eq!(next, totals, "{spans:?} {forwards:?}");
             }
+        }
+    }
+
+    #[test]
+    fn concurrent_65k_and_short_prefills_stay_within_token_budget_and_cuda_i32_limit() {
+        use super::{next_prefill_round, prefill_forwards, DEFAULT_PAGED_PREFILL_CHUNK_SIZE};
+
+        // Regression test for 4 x ~65k-token prompts + 16 short (128-token) prompts.
+        let mut spans: Vec<super::PrefillSpan> = Vec::with_capacity(20);
+        for _ in 0..4 {
+            spans.push((0, 65_536, None));
+        }
+        for _ in 0..16 {
+            spans.push((0, 128, None));
+        }
+
+        const ZEN7_VOCAB: usize = 248_320;
+        const ZEN7_HIDDEN: usize = 2_048;
+        const ZEN7_TOPK: usize = 8;
+
+        for has_hybrid in [true, false] {
+            let round = next_prefill_round(
+                &spans,
+                Some(DEFAULT_PAGED_PREFILL_CHUNK_SIZE),
+                32,
+                has_hybrid,
+            );
+            // Each forward's padded token count must stay <= 4096 (not 4*4096=16384 or 20*4096=81920).
+            for fwd in &round {
+                let max_len = fwd.iter().map(|c| c.end - c.start).max().unwrap_or(0);
+                let padded_tokens = fwd.len() * max_len;
+                assert!(
+                    padded_tokens <= DEFAULT_PAGED_PREFILL_CHUNK_SIZE,
+                    "has_hybrid={has_hybrid}: forward padded_tokens={padded_tokens} exceeded budget"
+                );
+                // Verify intermediate MoE activation tensor and per-seq lm_head logits stay far
+                // below CUDA's 32-bit element limit (`i32::MAX = 2,147,483,647`).
+                let moe_elems = padded_tokens * ZEN7_TOPK * ZEN7_HIDDEN;
+                let last_token_logits_elems = fwd.len() * ZEN7_VOCAB;
+                assert!(moe_elems <= i32::MAX as usize);
+                assert!(last_token_logits_elems <= i32::MAX as usize);
+            }
+            // The 16 short prompts (16 * 128 = 2048 <= 4096) still batch efficiently together.
+            assert!(
+                round.iter().any(|fwd| fwd.len() == 16),
+                "has_hybrid={has_hybrid}: 16 short 128-token prompts should pack into one forward"
+            );
+
+            // Full tiling must still cover every sequence completely.
+            let all_fwds = prefill_forwards(
+                &spans,
+                Some(DEFAULT_PAGED_PREFILL_CHUNK_SIZE),
+                32,
+                has_hybrid,
+            );
+            let mut progress = vec![0usize; spans.len()];
+            for fwd in &all_fwds {
+                let max_len = fwd.iter().map(|c| c.end - c.start).max().unwrap_or(0);
+                assert!(fwd.len() * max_len <= DEFAULT_PAGED_PREFILL_CHUNK_SIZE);
+                for c in fwd {
+                    assert_eq!(c.start, progress[c.seq]);
+                    progress[c.seq] = c.end;
+                }
+            }
+            let expected: Vec<usize> = spans.iter().map(|s| s.1).collect();
+            assert_eq!(progress, expected);
         }
     }
 

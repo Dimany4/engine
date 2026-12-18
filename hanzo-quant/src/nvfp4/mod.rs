@@ -354,6 +354,62 @@ fn dtype_tag(dt: DType) -> u8 {
     }
 }
 
+/// Resolve per-expert `w13` global weight scales (`[E]` shared or `[E, 2]` interleaved
+/// `[gw_0, uw_0, gw_1, uw_1, ...]`) into `(gate_scales, up_scale_ratio)`.
+///
+/// When all experts already have `uw[e] == gw[e]` (or input is `[E]`), returns `None` for
+/// `up_scale_ratio` so `act_kernel` takes the zero-overhead null-pointer fast path.
+/// Otherwise returns `Some(up_ratios)` where `up_ratios[e] = uw[e] / gw[e]`.
+#[cfg_attr(not(all(feature = "cuda", has_nvfp4_cutlass_kernels)), allow(dead_code))]
+pub(crate) fn resolve_w13_global_scales(
+    raw: &[f32],
+    experts: usize,
+) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
+    if raw.len() == experts {
+        for (e, &g) in raw.iter().enumerate() {
+            if !g.is_finite() || g == 0.0 {
+                hanzo_ml::bail!(
+                    "expert {e}: w13 weight_scale_2 must be finite and nonzero, got {g}"
+                );
+            }
+        }
+        return Ok((raw.to_vec(), None));
+    }
+    if raw.len() != 2 * experts {
+        hanzo_ml::bail!(
+            "w13 weight_scale_2: expected {experts} or {} elements, got {}",
+            2 * experts,
+            raw.len()
+        );
+    }
+    let mut gate_scales = Vec::with_capacity(experts);
+    let mut up_ratios = Vec::with_capacity(experts);
+    let mut any_mismatch = false;
+    for e in 0..experts {
+        let (gw, uw) = (raw[2 * e], raw[2 * e + 1]);
+        if !gw.is_finite() || gw == 0.0 || !uw.is_finite() || uw == 0.0 {
+            hanzo_ml::bail!(
+                "expert {e}: gate/up weight_scale_2 must be finite and nonzero, got gate={gw} up={uw}"
+            );
+        }
+        let ratio = if gw.to_bits() == uw.to_bits() {
+            1.0
+        } else {
+            any_mismatch = true;
+            let r = uw / gw;
+            if !r.is_finite() {
+                hanzo_ml::bail!(
+                    "expert {e}: gate/up weight_scale_2 ratio overflow ({uw} / {gw})"
+                );
+            }
+            r
+        };
+        gate_scales.push(gw);
+        up_ratios.push(ratio);
+    }
+    Ok((gate_scales, any_mismatch.then_some(up_ratios)))
+}
+
 /// Native Blackwell `sm_120a`/`sm_121a` CUTLASS block-scaled NVFP4 fused MoE experts
 /// (`kernels/moe/nvfp4.cu`), loaded directly from either ModelOpt or `compressed-tensors`
 /// checkpoints.
@@ -369,11 +425,12 @@ pub struct Nvfp4FusedExperts {
 
 impl Nvfp4FusedExperts {
     /// Attempt to load routed MoE experts (`{0..experts-1}.{gate_proj,up_proj,down_proj}`) into
-    /// the Blackwell `sm_121a` CUTLASS block-scaled fused MoE kernel (`kernels/moe/nvfp4.cu`).
+    /// the Blackwell `sm_120a`/`sm_121a` CUTLASS block-scaled fused MoE kernel (`kernels/moe/nvfp4.cu`).
     ///
-    /// Returns `Ok(None)` when the device is not `sm_121`, the binary lacks `sm_121a` CUTLASS
-    /// kernels, shapes/dtype are unsupported, or gate/up global scales differ on any expert —
-    /// allowing callers to fall back to stacked `NVFP4Layer::experts`.
+    /// Returns `Ok(None)` when the device is not `sm_12x`, the binary lacks `sm_12x` CUTLASS
+    /// kernels, or shapes/dtype/scales are unsupported — allowing callers to fall back to stacked
+    /// `NVFP4Layer::experts`. Independent gate/up `weight_scale_2` values per expert are supported
+    /// directly via per-expert `up_ratio[e] = uw[e] / gw[e]` in the fused SwiGLU activation stage.
     /// Load or reuse a content-addressed `Arc<Nvfp4FusedExperts>` bank across multiple models in
     /// the same unified process (`zen7`, `zen7-coder`, `zen7-cyber`). Returns `(bank, saved_bytes)`
     /// where `saved_bytes > 0` when an identical GPU bank was reused with zero new VRAM allocation.
@@ -411,8 +468,10 @@ impl Nvfp4FusedExperts {
             let wg_key = layout.weight_global_key();
             let ig_key = layout.input_global_key();
 
-            // Verify gate/up share identical global weight scale per expert (required by fused w13).
-            let mut g13 = Vec::with_capacity(experts);
+            // Collect per-expert gate/up global weight scales `[gw, uw]` and input scales.
+            // Independent gate/up global scales are handled inside `act_kernel` via
+            // `up_ratio[e] = uw[e] / gw[e]` without aborting fused CUTLASS MoE.
+            let mut g13 = Vec::with_capacity(2 * experts);
             let mut i13 = Vec::with_capacity(2 * experts);
             let mut g2 = Vec::with_capacity(experts);
             let mut i2 = Vec::with_capacity(experts);
@@ -427,13 +486,6 @@ impl Nvfp4FusedExperts {
                 let Some(uw) = read_global_multiplier(&up_vb, layout, wg_key)? else {
                     return Ok(None);
                 };
-                if gw.to_bits() != uw.to_bits() {
-                    tracing::warn!(
-                        "{}: expert {e} gate/up global scale mismatch ({gw} vs {uw}); falling back to 3-bank NVFP4 experts",
-                        vb.prefix()
-                    );
-                    return Ok(None);
-                }
                 let Some(dw) = read_global_multiplier(&down_vb, layout, wg_key)? else {
                     return Ok(None);
                 };
@@ -446,10 +498,23 @@ impl Nvfp4FusedExperts {
                 let Some(di) = read_global_multiplier(&down_vb, layout, ig_key)? else {
                     return Ok(None);
                 };
-                if !(gi > 0.0 && ui > 0.0 && di > 0.0) {
+                if !(gw.is_finite()
+                    && gw != 0.0
+                    && uw.is_finite()
+                    && uw != 0.0
+                    && (uw / gw).is_finite()
+                    && dw.is_finite()
+                    && gi.is_finite()
+                    && ui.is_finite()
+                    && di.is_finite()
+                    && gi > 0.0
+                    && ui > 0.0
+                    && di > 0.0)
+                {
                     return Ok(None);
                 }
                 g13.push(gw);
+                g13.push(uw);
                 i13.push(gi);
                 i13.push(ui);
                 g2.push(dw);
@@ -542,7 +607,7 @@ impl Nvfp4FusedExperts {
                     &Device::Cpu,
                 )?
                 .to_device(&dev)?;
-                let w13_global = Tensor::from_vec(g13, experts, &Device::Cpu)?;
+                let w13_global = Tensor::from_vec(g13, (experts, 2), &Device::Cpu)?;
                 let w13_input = Tensor::from_vec(i13, (experts, 2), &Device::Cpu)?;
                 let w2_global = Tensor::from_vec(g2, experts, &Device::Cpu)?;
                 let w2_input = Tensor::from_vec(i2, experts, &Device::Cpu)?;
@@ -1989,6 +2054,230 @@ mod tests {
                 "shared fused bank outputs must be bit-identical (m={m})"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_w13_global_scales_accepts_mismatched_and_computes_exact_up_ratio() -> Result<()> {
+        // Shared [E] layout -> fast-path None up_ratio.
+        let (gates, ratios) = resolve_w13_global_scales(&[0.25, 0.5, 0.125], 3)?;
+        assert_eq!(gates, vec![0.25, 0.5, 0.125]);
+        assert!(ratios.is_none());
+
+        // Interleaved [E, 2] where all experts match -> fast-path None up_ratio.
+        let (gates, ratios) =
+            resolve_w13_global_scales(&[0.25, 0.25, 0.5, 0.5, 0.125, 0.125], 3)?;
+        assert_eq!(gates, vec![0.25, 0.5, 0.125]);
+        assert!(ratios.is_none());
+
+        // Interleaved [E, 2] where even 1 expert differs -> exact up_ratio[e] = uw[e] / gw[e].
+        let raw = [0.12f32, 0.36, 0.25, 0.25, 0.08, 0.20, 0.40, 0.15];
+        let (gates, ratios) = resolve_w13_global_scales(&raw, 4)?;
+        assert_eq!(gates, vec![0.12, 0.25, 0.08, 0.40]);
+        let ratios = ratios.expect("mismatched experts must produce up_ratio");
+        let expected = [0.36f32 / 0.12, 1.0, 0.20 / 0.08, 0.15 / 0.40];
+        for (e, (&got, &want)) in ratios.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "expert {e}: up_ratio mismatch {got} vs {want}"
+            );
+        }
+
+        // Verify exact SwiGLU scale algebra:
+        // silu(gate_acc * gw) * ((up_acc * gw) * (uw / gw)) == silu(gate_acc * gw) * (up_acc * uw)
+        let silu = |x: f32| x / (1.0 + (-x).exp());
+        for (e, &ratio) in ratios.iter().enumerate() {
+            let gw = raw[2 * e];
+            let uw = raw[2 * e + 1];
+            for (g_acc, u_acc) in [(1.25f32, -0.75f32), (-2.1, 3.4), (0.5, 0.5)] {
+                let lhs = silu(g_acc * gw) * ((u_acc * gw) * ratio);
+                let rhs = silu(g_acc * gw) * (u_acc * uw);
+                assert!(
+                    (lhs - rhs).abs() < 1e-6,
+                    "expert {e}: scale algebra mismatch {lhs} vs {rhs}"
+                );
+            }
+        }
+
+        // Reject zero, NaN, Inf, and overflowed ratio.
+        assert!(resolve_w13_global_scales(&[0.0, 0.5], 1).is_err());
+        assert!(resolve_w13_global_scales(&[0.5, 0.0], 1).is_err());
+        assert!(resolve_w13_global_scales(&[f32::NAN, 0.5], 1).is_err());
+        assert!(resolve_w13_global_scales(&[0.5, f32::INFINITY], 1).is_err());
+        assert!(resolve_w13_global_scales(&[1e-38, 1e38], 1).is_err());
+        assert!(resolve_w13_global_scales(&[0.25, 0.25, 0.25], 2).is_err());
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
+    #[test]
+    fn fused_nvfp4_experts_mismatched_gate_up_scale_parity_and_cuda_graph() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let Device::Cuda(cuda_dev) = &dev else {
+            unreachable!()
+        };
+        if !cutlass::device_supported(cuda_dev) {
+            return Ok(());
+        }
+        let e = 4usize;
+        let h = 128usize;
+        let inter = 128usize;
+        // Independent ModelOpt gate vs up weight_scale_2 per expert (both non-power-of-2 and matched).
+        let gw = [0.12f32, 0.25, 0.08, 0.40];
+        let uw = [0.36f32, 0.10, 0.20, 0.40];
+        let dw = [0.18f32, 0.22, 0.15, 0.30];
+        let mut st = HashMap::new();
+        for i in 0..e {
+            for (proj, rows, cols, w_scale2) in [
+                ("gate_proj", inter, h, gw[i]),
+                ("up_proj", inter, h, uw[i]),
+                ("down_proj", h, inter, dw[i]),
+            ] {
+                let p = format!("experts.{i}.{proj}");
+                let q_vals: Vec<u8> = (0..rows * (cols / 2))
+                    .map(|j| ((j * 17 + i * 31 + rows + proj.len() * 13) % 256) as u8)
+                    .collect();
+                let s_vals: Vec<f32> = (0..rows * (cols / 16))
+                    .map(|j| 0.004 * ((j % 7) + 1) as f32)
+                    .collect();
+                st.insert(
+                    format!("{p}.weight"),
+                    Tensor::from_vec(q_vals, (rows, cols / 2), &Device::Cpu)?,
+                );
+                st.insert(
+                    format!("{p}.weight_scale"),
+                    Tensor::from_vec(s_vals, (rows, cols / 16), &Device::Cpu)?
+                        .to_dtype(DType::F8E4M3)?,
+                );
+                st.insert(
+                    format!("{p}.weight_scale_2"),
+                    Tensor::new(w_scale2, &Device::Cpu)?,
+                );
+                st.insert(
+                    format!("{p}.input_scale"),
+                    Tensor::new(0.25f32, &Device::Cpu)?,
+                );
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "hanzo-nvfp4-fused-up-ratio-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let f = dir.join("modelopt_mismatch.safetensors");
+        hanzo_ml::safetensors::save(&st, &f)?;
+        let vb = unsafe {
+            crate::ShardedSafeTensors::sharded(&[&f], DType::BF16, &dev, None, Arc::new(|_| true))?
+        };
+        let (fused, _) =
+            Nvfp4FusedExperts::try_load_shared(&vb.pp("experts"), e, h, inter, DType::BF16)?
+                .expect("Blackwell SM12x must accept mismatched gate/up weight_scale_2");
+
+        // Load exact 3-bank reference with independent gate/up/down scales.
+        let gate_bank =
+            NVFP4Layer::experts(vb.pp("experts"), "gate_proj", &[], e, inter, h, DType::BF16)?;
+        let up_bank =
+            NVFP4Layer::experts(vb.pp("experts"), "up_proj", &[], e, inter, h, DType::BF16)?;
+        let down_bank =
+            NVFP4Layer::experts(vb.pp("experts"), "down_proj", &[], e, h, inter, DType::BF16)?;
+
+        for m in [1usize, 8] {
+            let x_vals: Vec<f32> = (0..m * h)
+                .map(|j| (((j * 37) % 101) as f32 - 50.0) * 0.01)
+                .collect();
+            let x = Tensor::from_vec(x_vals, (m, h), &dev)?.to_dtype(DType::BF16)?;
+            let ids_vec: Vec<u32> = (0..m)
+                .flat_map(|r| [(r % e) as u32, ((r + 1) % e) as u32])
+                .collect();
+            let ids = Tensor::from_vec(ids_vec, (m, 2), &dev)?;
+            let weights = Tensor::from_vec(vec![0.65f32, 0.35f32].repeat(m), (m, 2), &dev)?;
+
+            let got = fused
+                .forward(&x, &ids, &weights, None)?
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            let g = gate_bank.gather_forward_raw(&x.unsqueeze(1)?, &ids)?;
+            let u = up_bank.gather_forward_raw(&x.unsqueeze(1)?, &ids)?;
+            let act = (hanzo_nn::ops::silu(&g.to_dtype(DType::F32)?)?
+                * u.to_dtype(DType::F32)?)?
+            .to_dtype(DType::BF16)?;
+            let y2 = down_bank.gather_forward_raw(&act, &ids)?;
+            let want = y2
+                .to_dtype(DType::F32)?
+                .broadcast_mul(&weights.unsqueeze(2)?)?
+                .sum(1)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            let max_abs = got
+                .iter()
+                .zip(want.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let dot: f64 = got
+                .iter()
+                .zip(want.iter())
+                .map(|(&a, &b)| a as f64 * b as f64)
+                .sum();
+            let na: f64 = got.iter().map(|&a| (a as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = want.iter().map(|&b| (b as f64).powi(2)).sum::<f64>().sqrt();
+            let cos = dot / (na * nb).max(1e-12);
+            assert!(
+                max_abs < 1e-3 && cos >= 0.9999,
+                "m={m}: mismatched gate/up parity failed: max_abs={max_abs}, cos={cos}"
+            );
+        }
+
+        // Verify CUDA graph capture and replay succeed cleanly with up_scale_ratio active.
+        let m = 4usize;
+        let x = Tensor::randn(0f32, 0.25f32, (m, h), &dev)?.to_dtype(DType::BF16)?;
+        let ids = Tensor::from_vec(vec![0u32, 1, 1, 2, 2, 3, 3, 0], (m, 2), &dev)?;
+        let weights = Tensor::from_vec(vec![0.6f32, 0.4].repeat(m), (m, 2), &dev)?;
+        let layout = fused.inner.layout(m, 2)?;
+        let ws = Tensor::zeros(layout.total, DType::U8, &dev)?;
+        let out = Tensor::zeros((m, h), DType::BF16, &dev)?;
+        let bound = fused.inner.bind(&x, &ids, &weights, None, &ws, &out)?;
+        let stream = cuda_dev.cuda_stream();
+        stream.synchronize().unwrap();
+        use hanzo_ml::cuda::cudarc::driver::sys;
+        stream
+            .begin_capture(sys::CUstreamCaptureMode_enum::CU_STREAM_CAPTURE_MODE_RELAXED)
+            .unwrap();
+        fused
+            .inner
+            .exec(
+                &bound,
+                crate::experts::nvfp4::Stage::Route,
+                crate::experts::nvfp4::Stage::Combine,
+            )?;
+        let graph = stream
+            .end_capture(
+                sys::CUgraphInstantiate_flags_enum::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            )
+            .unwrap()
+            .expect("captured mismatched-scale NVFP4 MoE graph");
+        graph.launch().unwrap();
+        stream.synchronize().unwrap();
+        let replay = out
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let eager = fused
+            .forward(&x, &ids, &weights, None)?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(replay, eager, "CUDA graph replay must match eager bit-for-bit");
+
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

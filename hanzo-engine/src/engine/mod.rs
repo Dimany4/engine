@@ -272,6 +272,7 @@ impl Engine {
             None => None,
         };
 
+        let max_num_seqs = config.max_seqs();
         let scheduler = config.into_scheduler();
 
         // Configure prefix caching on the scheduler based on the global no_prefix_cache flag
@@ -284,6 +285,58 @@ impl Engine {
         });
 
         let has_paged_attention = get_mut_arcmutex!(scheduler).kv_cache_manager().is_some();
+
+        // Bound hybrid recurrent-state pool capacity to available VRAM headroom + `max_num_seqs`
+        // so concurrent bursts queue cleanly in `scheduler.waiting` instead of OOM-failing during
+        // unbounded pool doubling.
+        if !no_kv_cache && has_paged_attention {
+            let env_override = crate::engine_env_var(
+                "ENGINE_RECURRENT_POOL_MAX_SLOTS",
+                "HANZO_RECURRENT_POOL_MAX_SLOTS",
+            )
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1);
+
+            let bounded_cap = {
+                let pipeline_guard = get_mut_arcmutex!(pipeline);
+                if pipeline_guard.has_hybrid_cache() {
+                    let device = pipeline_guard.device();
+                    let mut hybrid_cache = pipeline_guard.cache().hybrid();
+                    let per_slot = hybrid_cache.per_slot_recurrent_bytes();
+                    let current_slots = hybrid_cache.min_recurrent_capacity();
+                    let available_vram = if device.is_cpu() {
+                        usize::MAX
+                    } else {
+                        crate::MemoryUsage
+                            .query(&device)
+                            .map(|m| m.available())
+                            .unwrap_or(usize::MAX)
+                    };
+                    let cap = crate::kv_cache::compute_safe_recurrent_pool_cap(
+                        available_vram,
+                        per_slot,
+                        current_slots,
+                        max_num_seqs,
+                        env_override,
+                    );
+                    hybrid_cache.set_max_recurrent_slots(Some(cap));
+                    tracing::info!(
+                        max_recurrent_slots = cap,
+                        max_num_seqs,
+                        per_slot_mib = per_slot / (1024 * 1024),
+                        current_slots,
+                        "Configured bounded hybrid recurrent-state pool capacity"
+                    );
+                    Some(cap)
+                } else {
+                    None
+                }
+            };
+            if let Some(cap) = bounded_cap {
+                get_mut_arcmutex!(scheduler).set_max_recurrent_slots(Some(cap));
+            }
+        }
 
         // Build the prefix cacher, optionally attaching a disk-backed KV spill
         // store. Opt in via ENGINE_KV_SPILL_DIR (budget via ENGINE_KV_SPILL_BUDGET_MB,
@@ -668,8 +721,77 @@ impl Engine {
                     }
                 }
                 SchedulerOutput::PagedAttention { mut output } => {
+                    // Release any recurrent slots freed by preemptions during `schedule()`
+                    // immediately so newly admitted prompts can reuse them without growing.
+                    {
+                        let preempted_slots = scheduler.take_preempted_recurrent_indices();
+                        if !preempted_slots.is_empty() {
+                            let pipeline = get_mut_arcmutex!(self.pipeline);
+                            if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
+                                let mut hybrid_cache = pipeline.cache().hybrid();
+                                for idx in preempted_slots {
+                                    hybrid_cache.free_seq(idx);
+                                }
+                            }
+                        }
+                    }
+
                     if !output.scheduled.is_empty() {
                         let is_prompt = get_mut_arcmutex!(output.scheduled[0]).is_prompt();
+
+                        // Allocate hybrid recurrent-state slots on admission (never eagerly on
+                        // arrival). If the pool has hit its VRAM/capacity ceiling, cleanly requeue
+                        // overflow prompts back into `scheduler.waiting` instead of OOM-failing.
+                        if is_prompt {
+                            let has_hybrid = {
+                                let pipeline = get_mut_arcmutex!(self.pipeline);
+                                !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache()
+                            };
+                            if has_hybrid {
+                                let mut admitted = Vec::with_capacity(output.scheduled.len());
+                                let mut deferred_ids = Vec::new();
+                                let mut new_slot_cap = None;
+                                {
+                                    let pipeline = get_mut_arcmutex!(self.pipeline);
+                                    let mut hybrid_cache = pipeline.cache().hybrid();
+                                    for seq in output.scheduled.drain(..) {
+                                        let mut seq_guard = get_mut_arcmutex!(seq);
+                                        if seq_guard.recurrent_state_idx().is_none() {
+                                            if let Some(slot_idx) = hybrid_cache.allocate_seq() {
+                                                seq_guard.set_recurrent_state_idx(Some(slot_idx));
+                                                drop(seq_guard);
+                                                admitted.push(seq);
+                                            } else {
+                                                deferred_ids.push(*seq_guard.id());
+                                                new_slot_cap =
+                                                    Some(hybrid_cache.min_recurrent_capacity().max(1));
+                                                drop(seq_guard);
+                                            }
+                                        } else {
+                                            drop(seq_guard);
+                                            admitted.push(seq);
+                                        }
+                                    }
+                                }
+                                output.scheduled = admitted;
+                                if let Some(cap) = new_slot_cap {
+                                    scheduler.set_max_recurrent_slots(Some(cap));
+                                }
+                                if !deferred_ids.is_empty() {
+                                    tracing::warn!(
+                                        deferred = deferred_ids.len(),
+                                        cap = new_slot_cap.unwrap_or(0),
+                                        "Recurrent state pool at capacity; requeueing excess prompt(s) cleanly to waiting queue"
+                                    );
+                                    scheduler.requeue_prefill_ids(&deferred_ids);
+                                }
+                                if output.scheduled.is_empty() {
+                                    drop(scheduler);
+                                    continue 'lp;
+                                }
+                            }
+                        }
+
                         self.logger.beat(if is_prompt {
                             Phase::Prefill
                         } else {
@@ -1145,7 +1267,8 @@ impl Engine {
         {
             let pipeline = get_mut_arcmutex!(self.pipeline);
             if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
-                let recurrent_indices = scheduler.get_finished_recurrent_indices();
+                let mut recurrent_indices = scheduler.get_finished_recurrent_indices();
+                recurrent_indices.extend(scheduler.take_preempted_recurrent_indices());
                 if !recurrent_indices.is_empty() {
                     let mut hybrid_cache = pipeline.cache().hybrid();
                     for idx in recurrent_indices {

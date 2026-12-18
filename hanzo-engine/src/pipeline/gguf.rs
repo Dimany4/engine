@@ -1810,6 +1810,17 @@ impl GGUFPipeline {
             Model::Zen6(ref model) => model.qsa_config(),
             _ => None,
         };
+        if let Some(cfg) = qsa_cfg {
+            let is_packed_u32_kv = cache_config.cache_type.is_packed_u32()
+                || kv_cache
+                    .iter()
+                    .any(|(k, _)| k.dtype() == hanzo_ml::DType::U32);
+            if is_packed_u32_kv
+                && crate::models::qsa::decode_graph_needs_packed_kv_read(cfg, seqlen_offsets)
+            {
+                return Ok(None);
+            }
+        }
         let pool_gen = self.model.recurrent_pool_generation();
         let key = CudaDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
@@ -2353,6 +2364,17 @@ impl GGUFPipeline {
             Model::Zen6(ref model) => model.qsa_config(),
             _ => None,
         };
+        if let Some(cfg) = qsa_cfg {
+            let is_packed_u32_kv = cache_config.cache_type.is_packed_u32()
+                || kv_cache
+                    .iter()
+                    .any(|(k, _)| k.dtype() == hanzo_ml::DType::U32);
+            if is_packed_u32_kv
+                && crate::models::qsa::decode_graph_needs_packed_kv_read(cfg, seqlen_offsets)
+            {
+                return Ok(None);
+            }
+        }
         let pool_gen = self.model.recurrent_pool_generation();
         let key = RocmDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())

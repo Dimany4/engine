@@ -305,16 +305,19 @@ __device__ __forceinline__ float swiglu_bf16(float x, float u) {
 }
 
 /// act: one thread per (sorted row, 16-block of I). Gate is y1[:, :I], up is y1[:, I:].
+/// When `up_ratio != nullptr`, GEMM1 scaled both halves by `gw[e] * a13`, so multiplying
+/// the up half by `up_ratio[e] = uw[e] / gw[e]` recovers exact `silu(gate * gw) * (up * uw)`.
 __global__ void act_kernel(const __nv_bfloat16 *__restrict__ y1, const int32_t *__restrict__ ids,
                            const int32_t *__restrict__ src, const int32_t *__restrict__ offsets,
-                           const int32_t *__restrict__ group, long rows, int inter, float gs,
-                           uint8_t *a2, uint8_t *s2) {
+                           const int32_t *__restrict__ group, const float *__restrict__ up_ratio,
+                           long rows, int inter, float gs, uint8_t *a2, uint8_t *s2) {
   const int blocks = inter / VEC;
   const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= rows * blocks)
     return;
   const long r = idx / blocks;
   const int b = idx % blocks;
+  const int e = ids[src[r]];
   const __nv_bfloat16 *row = y1 + r * 2 * inter;
   const uint4 *gp = reinterpret_cast<const uint4 *>(row + b * VEC);
   const uint4 *up_ = reinterpret_cast<const uint4 *>(row + inter + b * VEC);
@@ -323,13 +326,19 @@ __global__ void act_kernel(const __nv_bfloat16 *__restrict__ y1, const int32_t *
   const __nv_bfloat16 *gv = reinterpret_cast<const __nv_bfloat16 *>(graw);
   const __nv_bfloat16 *uv = reinterpret_cast<const __nv_bfloat16 *>(uraw);
   float v[VEC];
+  if (up_ratio) {
+    const float ur = up_ratio[e];
 #pragma unroll
-  for (int j = 0; j < VEC; j++)
-    v[j] = swiglu_bf16(bf(gv[j]), bf(uv[j]));
+    for (int j = 0; j < VEC; j++)
+      v[j] = swiglu_bf16(bf(gv[j]), bf(uv[j]) * ur);
+  } else {
+#pragma unroll
+    for (int j = 0; j < VEC; j++)
+      v[j] = swiglu_bf16(bf(gv[j]), bf(uv[j]));
+  }
   uint2 codes;
   const uint8_t scale = quant16(v, gs, codes);
   reinterpret_cast<uint2 *>(a2 + r * (inter / 2))[b] = codes;
-  const int e = ids[src[r]];
   const long cols = sf_cols(inter);
   const long base = sf_base_row(offsets[e], group[e]) * cols;
   s2[base + sf_offset(r - offsets[e], b, cols)] = scale;
@@ -497,7 +506,7 @@ template <class G> int run(const hanzo_moe_nvfp4_launch &L, int first, int last)
     case HANZO_MOE_ACT: {
       const long threads = R * (s.i / VEC);
       act_kernel<<<(unsigned)((threads + 255) / 256), 256, 0, st>>>(
-          y1, L.ids, src, offsets, group, R, s.i, L.gs2, a2, s2);
+          y1, L.ids, src, offsets, group, L.up_ratio, R, s.i, L.gs2, a2, s2);
       rc = status(cudaGetLastError());
       break;
     }

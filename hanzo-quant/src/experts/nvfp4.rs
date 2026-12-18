@@ -22,6 +22,7 @@ struct Launch {
     w13: *const u8,
     w13_sf: *const u8,
     alpha1: *const f32,
+    up_ratio: *const f32,
     gs1: f32,
     w2: *const u8,
     w2_sf: *const u8,
@@ -105,6 +106,9 @@ pub struct Experts {
     w13: Tensor,
     w13_sf: Tensor,
     alpha1: Tensor,
+    /// Per-expert `uw[e] / gw[e]` when any expert has distinct gate/up `weight_scale_2`;
+    /// `None` when all experts match (fast-path null pointer in `act_kernel`).
+    up_scale_ratio: Option<Tensor>,
     gs1: f32,
     w2: Tensor,
     w2_sf: Tensor,
@@ -155,8 +159,9 @@ impl Experts {
     /// `[E]`. Scales are the checkpoint's linear E4M3 bytes.
     ///
     /// One activation scale per GEMM, the max `input_scale` over every expert;
-    /// `alpha = weight_scale_2 * max_input`, `gs = 1 / max_input`, both f32 RN. A gate/up
-    /// `weight_scale_2` mismatch is an error, not a warning.
+    /// `alpha1 = gate_weight_scale_2 * max_input`, `gs = 1 / max_input`, both f32 RN.
+    /// Independent gate/up `weight_scale_2` values per expert are supported via a
+    /// per-expert `up_scale_ratio[e] = uw[e] / gw[e]` applied to the up half in `act`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         w13: &Tensor,
@@ -194,22 +199,8 @@ impl Experts {
         if e > 1024 {
             hanzo_ml::bail!("at most 1024 experts, got {e}");
         }
-        let g13 = per_expert(w13_global, e, "w13 weight_scale_2")?;
-        let g13: Vec<f32> = if g13.len() == 2 * e {
-            let mut v = Vec::with_capacity(e);
-            for x in 0..e {
-                let (gate, upv) = (g13[2 * x], g13[2 * x + 1]);
-                if gate.to_bits() != upv.to_bits() {
-                    hanzo_ml::bail!(
-                        "expert {x}: gate weight_scale_2 {gate} != up weight_scale_2 {upv}"
-                    );
-                }
-                v.push(gate);
-            }
-            v
-        } else {
-            g13
-        };
+        let raw_g13 = per_expert(w13_global, e, "w13 weight_scale_2")?;
+        let (g13, up_ratios) = crate::nvfp4::resolve_w13_global_scales(&raw_g13, e)?;
         let g2 = per_expert(w2_global, e, "w2 weight_scale_2")?;
         if g2.len() != e {
             hanzo_ml::bail!("w2 weight_scale_2 must be [{e}]");
@@ -234,10 +225,15 @@ impl Experts {
         };
         let w13_sf = swizzle(&bytes(w13_scale)?, e * n13, hidden, target)?;
         let w2_sf = swizzle(&bytes(w2_scale)?, e * hidden, inter, target)?;
+        let up_scale_ratio = match up_ratios {
+            Some(ratios) => Some(Tensor::from_vec(ratios, e, device)?),
+            None => None,
+        };
         Ok(Self {
             w13: w13.contiguous()?,
             w13_sf,
             alpha1: Tensor::from_vec(alpha1, e, device)?,
+            up_scale_ratio,
             gs1: 1.0 / a13,
             w2: w2.contiguous()?,
             w2_sf,
@@ -379,6 +375,10 @@ impl Experts {
             }
             None => std::ptr::null(),
         };
+        let up_ratio = match &self.up_scale_ratio {
+            Some(t) => ffi::ptr(t)? as *const f32,
+            None => std::ptr::null(),
+        };
         Ok(Bound(Launch {
             shape,
             x: ffi::ptr(x)? as *const c_void,
@@ -388,6 +388,7 @@ impl Experts {
             w13: ffi::ptr(&self.w13)? as *const u8,
             w13_sf: ffi::ptr(&self.w13_sf)? as *const u8,
             alpha1: ffi::ptr(&self.alpha1)? as *const f32,
+            up_ratio,
             gs1: self.gs1,
             w2: ffi::ptr(&self.w2)? as *const u8,
             w2_sf: ffi::ptr(&self.w2_sf)? as *const u8,

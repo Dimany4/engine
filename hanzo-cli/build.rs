@@ -11,6 +11,75 @@
 // Only the modules the active feature set compiles are linked. MIOpen and
 // rocSOLVER are excluded: MIOpen is not in the Windows ROCm SDK (see the
 // `rocm-miopen` feature in hanzo-ml) and rocSOLVER is feature-gated off in rocm-rs.
+fn normalize_version_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if stripped.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        Some(stripped.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_semver_triple(v: &str) -> Option<(u64, u64, u64)> {
+    let core = v.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// The release version stamped into `--version`:
+/// 1. `HANZO_ENGINE_VERSION` env var (stripped of leading `v`), set by release workflows / Docker.
+/// 2. Exact git tag on `HEAD` (`git describe --tags --exact-match HEAD`).
+/// 3. Newest reachable `v*` git tag if strictly newer than `CARGO_PKG_VERSION`.
+/// 4. `CARGO_PKG_VERSION` fallback from `Cargo.toml`.
+fn version() -> String {
+    if let Ok(raw) = std::env::var("HANZO_ENGINE_VERSION") {
+        if let Some(v) = normalize_version_tag(&raw) {
+            return v;
+        }
+    }
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    if let Some(packed) = git(&["rev-parse", "--git-path", "packed-refs"]) {
+        if std::path::Path::new(&packed).exists() {
+            println!("cargo:rerun-if-changed={packed}");
+        }
+    }
+    if let Some(tags_dir) = git(&["rev-parse", "--git-path", "refs/tags"]) {
+        if std::path::Path::new(&tags_dir).exists() {
+            println!("cargo:rerun-if-changed={tags_dir}");
+        }
+    }
+    if let Some(exact) = git(&["describe", "--tags", "--exact-match", "HEAD"])
+        .and_then(|t| normalize_version_tag(&t))
+    {
+        return exact;
+    }
+    if let Some(latest) = git(&["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*"])
+        .and_then(|t| normalize_version_tag(&t))
+    {
+        let pkg_tuple = parse_semver_triple(&pkg_ver);
+        let tag_tuple = parse_semver_triple(&latest);
+        if tag_tuple > pkg_tuple {
+            return latest;
+        }
+    }
+    pkg_ver
+}
+
 /// The commit this binary is built from: `HANZO_ENGINE_COMMIT` when the build has no git
 /// checkout (images, source archives), else `git rev-parse`.
 fn commit() -> String {
@@ -260,6 +329,8 @@ fn emit_cuda_build_metadata() {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=HANZO_ENGINE_VERSION");
+    println!("cargo:rustc-env=HANZO_ENGINE_VERSION={}", version());
     println!("cargo:rerun-if-env-changed=HANZO_ENGINE_COMMIT");
     println!("cargo:rustc-env=HANZO_ENGINE_COMMIT={}", commit());
     println!(

@@ -458,6 +458,250 @@ impl Sampler {
         self.temperature
     }
 
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn top_k(&self) -> i64 {
+        self.top_k
+    }
+
+    fn has_no_penalties(&self) -> bool {
+        self.frequency_penalty
+            .is_none_or(|p| p.abs() <= f32::EPSILON)
+            && self
+                .presence_penalty
+                .is_none_or(|p| p.abs() <= f32::EPSILON)
+            && self
+                .repetition_penalty
+                .is_none_or(|p| (p - 1.0).abs() <= f32::EPSILON)
+            && self
+                .dry_params
+                .as_ref()
+                .is_none_or(|params| params.multiplier.abs() <= f32::EPSILON)
+    }
+
+    /// Whether this sequence can participate in batched CUDA greedy (argmax) sampling.
+    pub fn can_batch_sample_greedy_on_device(&self, return_logprobs: bool) -> bool {
+        !return_logprobs
+            && self.is_argmax()
+            && self.logits_processors.is_empty()
+            && self.has_no_penalties()
+    }
+
+    /// Whether this sequence can participate in batched CUDA top-k sampling.
+    pub fn can_batch_sample_topk_on_device(&self, return_logprobs: bool) -> bool {
+        const MAX_DEVICE_TOP_K: i64 = 128;
+
+        !return_logprobs
+            && self.temperature.is_some()
+            && self.top_k > 0
+            && self.top_k <= MAX_DEVICE_TOP_K
+            && self.logits_processors.is_empty()
+            && self.has_no_penalties()
+    }
+
+    /// Whether this sequence can participate in batched CUDA sampling (greedy OR top-k).
+    pub fn can_batch_sample_on_device(&self, return_logprobs: bool) -> bool {
+        self.can_batch_sample_greedy_on_device(return_logprobs)
+            || self.can_batch_sample_topk_on_device(return_logprobs)
+    }
+
+    /// Finish top-p / min-p filtering and multinomial draw on host from the `k <= 128`
+    /// top-k `(logit, token_id)` pairs returned by a device top-k kernel.
+    ///
+    /// Survivors are sorted by ascending `token_id` before constructing `WeightedIndex`
+    /// so the CDF order matches CPU `sample_top_kp_min_p` (which iterates `0..vocab`
+    /// with non-survivors zeroed out) for exact bitwise parity under identical RNG seeds.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn sample_from_topk_candidates(
+        &self,
+        top_values: &[f32],
+        top_indices: &[u32],
+        denom: f32,
+        global_max: f32,
+        temperature: f64,
+        rng: Arc<Mutex<Isaac64Rng>>,
+    ) -> Result<Logprobs> {
+        if denom <= 0.0 || !denom.is_finite() || !global_max.is_finite() {
+            hanzo_ml::bail!("invalid device top-k softmax normalizer");
+        }
+        let inv_temperature = (1.0 / temperature) as f32;
+        let mut probs: Vec<f32> = top_values
+            .iter()
+            .map(|value| ((*value * inv_temperature - global_max).exp()) / denom)
+            .collect();
+
+        if self.top_p > 0.0 && self.top_p < 1.0 {
+            let max_p = probs.first().copied().unwrap_or(0.0);
+            let mut cumsum = 0.0f32;
+            for prob in &mut probs {
+                if cumsum >= self.top_p as f32 {
+                    *prob = 0.0;
+                } else {
+                    cumsum += *prob;
+                }
+            }
+
+            if self.min_p > 0.0 && self.min_p < 1.0 {
+                let min_p_threshold = max_p * self.min_p as f32;
+                for prob in &mut probs {
+                    if min_p_threshold >= *prob {
+                        *prob = 0.0;
+                    }
+                }
+            }
+        }
+
+        let mut survivors: Vec<(u32, f32)> = top_indices
+            .iter()
+            .copied()
+            .zip(probs.iter().copied())
+            .filter(|(_, p)| p.is_finite() && *p > 0.0)
+            .collect();
+        if survivors.is_empty() {
+            return Err(Error::Msg(
+                "All sampling probabilities are zero after CUDA top-k filtering.".to_string(),
+            ));
+        }
+        // Sort survivors by ascending token_id so WeightedIndex CDF matches full-vocab CPU order.
+        survivors.sort_unstable_by_key(|(id, _)| *id);
+        let survivor_weights: Vec<f32> = survivors.iter().map(|(_, p)| *p).collect();
+
+        let distr = WeightedIndex::new(&survivor_weights).map_err(|e| {
+            Error::Msg(format!(
+                "Failed to construct CUDA top-k multinomial sampler: {e}"
+            ))
+        })?;
+
+        let mut mut_ref_rng = &mut *rng.lock().expect("could not lock rng mutex");
+        let selected = distr.sample(&mut mut_ref_rng);
+        let (next_token, prob) = survivors[selected];
+
+        Ok(Logprobs {
+            token: next_token,
+            logprob: prob.ln(),
+            top_logprobs: None,
+            bytes: None,
+        })
+    }
+
+    /// Batched GPU sampling across `B >= 1` eligible sequences on CUDA.
+    ///
+    /// `logits_2d` is a contiguous `[B, vocab]` CUDA tensor (`F32`, `BF16`, or `F16`).
+    /// Returns `Ok(None)` if any sequence produced non-finite top logits/normalizer so
+    /// the caller can fall back cleanly to the CPU path.
+    #[cfg(feature = "cuda")]
+    pub fn sample_batched_on_cuda(
+        samplers: &[&Sampler],
+        logits_2d: &Tensor,
+        rngs: &[Arc<Mutex<Isaac64Rng>>],
+    ) -> Result<Option<Vec<Logprobs>>> {
+        let batch = samplers.len();
+        if batch == 0 || rngs.len() != batch || !logits_2d.device().is_cuda() {
+            return Ok(None);
+        }
+        let (nrows, vocab) = logits_2d.dims2()?;
+        if nrows != batch || vocab == 0 {
+            return Ok(None);
+        }
+
+        // Fast path: all sequences are greedy (`temperature == None || top_k == 1`).
+        // One batched top-1 kernel + one `8 * B` byte D2H transfer.
+        if samplers.iter().all(|s| s.is_argmax()) {
+            let pairs = crate::ops::cuda_top1_batched_cached(logits_2d)?;
+            if pairs.iter().any(|(_, v)| !v.is_finite()) {
+                return Ok(None);
+            }
+            let out = pairs
+                .into_iter()
+                .map(|(token, _)| Logprobs {
+                    token,
+                    logprob: 0.0,
+                    top_logprobs: None,
+                    bytes: None,
+                })
+                .collect();
+            return Ok(Some(out));
+        }
+
+        // Top-k (or mixed greedy + top-k) batch: one batched top-k kernel with `k_max`.
+        let k_max = samplers
+            .iter()
+            .map(|s| if s.is_argmax() { 1 } else { s.top_k as usize })
+            .max()
+            .unwrap_or(1)
+            .min(vocab);
+        let nblocks = vocab.div_ceil(crate::ops::CUDA_BATCHED_TOPK_CHUNK_SIZE);
+        if nblocks * k_max > crate::ops::CUDA_BATCHED_TOPK_MAX_STAGE2_CANDIDATES {
+            return Ok(None);
+        }
+        let inv_temps: Vec<f32> = samplers
+            .iter()
+            .map(|s| {
+                if s.is_argmax() {
+                    1.0f32
+                } else {
+                    (1.0 / s.temperature.expect("topk requires temperature")) as f32
+                }
+            })
+            .collect();
+        let (packed, k) =
+            crate::ops::cuda_topk_batched_packed_cached(logits_2d, k_max, &inv_temps)?;
+        let stride = 2 * k + 2;
+        if packed.len() != batch * stride {
+            return Ok(None);
+        }
+
+        // Validate every row before drawing from RNGs so a fallback leaves RNG state untouched.
+        for row in 0..batch {
+            let base = row * stride;
+            let top0 = f32::from_bits(packed[base]);
+            if !top0.is_finite() {
+                return Ok(None);
+            }
+            if !samplers[row].is_argmax() {
+                let denom = f32::from_bits(packed[base + 2 * k]);
+                let gmax = f32::from_bits(packed[base + 2 * k + 1]);
+                if denom <= 0.0 || !denom.is_finite() || !gmax.is_finite() {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let mut results = Vec::with_capacity(batch);
+        let mut row_vals = Vec::with_capacity(k);
+        for row in 0..batch {
+            let base = row * stride;
+            if samplers[row].is_argmax() {
+                results.push(Logprobs {
+                    token: packed[base + k],
+                    logprob: 0.0,
+                    top_logprobs: None,
+                    bytes: None,
+                });
+            } else {
+                let k_seq = (samplers[row].top_k as usize).min(k);
+                row_vals.clear();
+                row_vals.extend(
+                    packed[base..base + k_seq]
+                        .iter()
+                        .map(|&bits| f32::from_bits(bits)),
+                );
+                let row_idxs = &packed[base + k..base + k + k_seq];
+                let denom = f32::from_bits(packed[base + 2 * k]);
+                let gmax = f32::from_bits(packed[base + 2 * k + 1]);
+                let temp = samplers[row].temperature.expect("topk requires temperature");
+                results.push(samplers[row].sample_from_topk_candidates(
+                    &row_vals,
+                    row_idxs,
+                    denom,
+                    gmax,
+                    temp,
+                    rngs[row].clone(),
+                )?);
+            }
+        }
+        Ok(Some(results))
+    }
+
     fn get_top_logprobs(&self, probs: &[f32]) -> Result<Vec<TopLogprob>> {
         let k = self.top_n_logprobs.min(probs.len());
         if k == 0 {
@@ -705,6 +949,24 @@ impl Sampler {
     }
 
     #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[cfg(feature = "cuda")]
+    fn can_sample_greedy_on_device(
+        &self,
+        return_logprobs: bool,
+        sample_speculative: bool,
+        multiple_sequences: bool,
+    ) -> bool {
+        !return_logprobs
+            && !sample_speculative
+            && !multiple_sequences
+            && self.temperature.is_none()
+            && self.logits_processors.is_empty()
+            && self
+                .dry_params
+                .as_ref()
+                .is_none_or(|params| params.multiplier.abs() <= f32::EPSILON)
+    }
+
     fn can_sample_topk_on_device(
         &self,
         return_logprobs: bool,
@@ -1502,6 +1764,29 @@ impl Sampler {
     ) -> Result<Logprobs> {
         #[cfg(feature = "cuda")]
         if logits.device().is_cuda()
+            && self.can_sample_greedy_on_device(
+                return_logprobs,
+                sample_speculative,
+                multiple_sequences,
+            )
+        {
+            let logits = self.apply_device_sparse_penalties_if_needed(logits, context)?;
+            let packed = {
+                let mut cache = self.top1_cache.lock().unwrap();
+                crate::ops::cuda_top1_logits_f32_cached(&logits, &mut cache)?
+            };
+            if packed[0].is_finite() {
+                return Ok(Logprobs {
+                    token: packed[1] as u32,
+                    logprob: 0.0,
+                    top_logprobs: None,
+                    bytes: None,
+                });
+            }
+        }
+
+        #[cfg(feature = "cuda")]
+        if logits.device().is_cuda()
             && self.can_sample_topk_on_device(
                 return_logprobs,
                 sample_speculative,
@@ -1966,5 +2251,339 @@ mod tests {
         let no_temp =
             Sampler::new(None, 0, None, None, None, None, None, -1, 1.0, 0.0, vec![]).unwrap();
         assert!(no_temp.is_argmax());
+    }
+
+    #[test]
+    fn batch_sampling_eligibility_predicates() {
+        use super::{LogitBias, Sampler};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let greedy =
+            Sampler::new(None, 0, None, None, None, None, None, -1, 1.0, 0.0, vec![]).unwrap();
+        assert!(greedy.can_batch_sample_greedy_on_device(false));
+        assert!(greedy.can_batch_sample_on_device(false));
+        assert!(!greedy.can_batch_sample_on_device(true));
+
+        let topk =
+            Sampler::new(Some(0.8), 0, None, None, None, None, None, 40, 0.9, 0.05, vec![])
+                .unwrap();
+        assert!(!topk.can_batch_sample_greedy_on_device(false));
+        assert!(topk.can_batch_sample_topk_on_device(false));
+        assert!(topk.can_batch_sample_on_device(false));
+        assert!(!topk.can_batch_sample_on_device(true));
+
+        // Penalties, custom logits processors, pure top-p (top_k <= 0), and top_k > 128 fall back to CPU.
+        let with_rep =
+            Sampler::new(None, 0, None, None, None, Some(1.1), None, -1, 1.0, 0.0, vec![]).unwrap();
+        assert!(!with_rep.can_batch_sample_on_device(false));
+
+        let with_bias = Sampler::new(
+            None,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            -1,
+            1.0,
+            0.0,
+            vec![Arc::new(LogitBias(HashMap::from([(0, 1.0)])))],
+        )
+        .unwrap();
+        assert!(!with_bias.can_batch_sample_on_device(false));
+
+        let pure_temp =
+            Sampler::new(Some(0.8), 0, None, None, None, None, None, 0, 0.9, 0.0, vec![]).unwrap();
+        assert!(!pure_temp.can_batch_sample_on_device(false));
+
+        let huge_topk =
+            Sampler::new(Some(0.8), 0, None, None, None, None, None, 256, 1.0, 0.0, vec![])
+                .unwrap();
+        assert!(!huge_topk.can_batch_sample_on_device(false));
+    }
+
+    #[test]
+    fn sample_from_topk_candidates_matches_cpu_reference_across_batches() {
+        use super::{partial_sort_top_k, Sampler};
+        use hanzo_ml::{Device, Tensor};
+        use rand::SeedableRng;
+        use rand_isaac::Isaac64Rng;
+        use std::sync::{Arc, Mutex};
+
+        let vocab = 4096usize;
+        for batch in [1usize, 4, 8, 24] {
+            for row in 0..batch {
+                let k = [8i64, 20, 40, 64][row % 4];
+                let temp = [0.6f64, 0.8, 1.0, 1.2][row % 4];
+                let top_p = [1.0f64, 0.9, 0.95, 0.85][row % 4];
+                let min_p = [0.0f64, 0.05, 0.0, 0.02][row % 4];
+                let sampler = Sampler::new(
+                    Some(temp),
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    k,
+                    top_p,
+                    min_p,
+                    vec![],
+                )
+                .unwrap();
+
+                // Deterministic synthetic logits with well-separated top-k values.
+                let mut logits_vec: Vec<f32> = (0..vocab)
+                    .map(|j| {
+                        let h = ((row * 131_542_391 + j * 2_654_435_761) & 0xFFFF) as f32;
+                        (h / 65535.0) * 10.0 - 5.0
+                    })
+                    .collect();
+                for t in 0..8usize {
+                    let idx = (row * 197 + t * 413) % vocab;
+                    logits_vec[idx] = 8.0 - (t as f32) * 0.35;
+                }
+
+                // Exact CPU reference.
+                let logits_cpu = Tensor::from_vec(logits_vec.clone(), vocab, &Device::Cpu).unwrap();
+                let seed = 10_000 + (batch as u64) * 100 + row as u64;
+                let cpu_rng = Arc::new(Mutex::new(Isaac64Rng::seed_from_u64(seed)));
+                let cpu_res = sampler
+                    .sample(logits_cpu, &[0], false, cpu_rng, false, true)
+                    .unwrap();
+
+                // Build exact top-k + softmax normalizer as produced by the device kernel.
+                let inv_temp = (1.0 / temp) as f32;
+                let global_max = logits_vec
+                    .iter()
+                    .map(|&v| v * inv_temp)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let denom: f32 = logits_vec
+                    .iter()
+                    .map(|&v| (v * inv_temp - global_max).exp())
+                    .sum();
+                let mut raw_copy = logits_vec.clone();
+                let top_pairs = partial_sort_top_k(&mut raw_copy, k as usize, false);
+                let top_vals: Vec<f32> = top_pairs.iter().map(|(_, v)| *v).collect();
+                let top_idxs: Vec<u32> = top_pairs.iter().map(|(i, _)| *i).collect();
+
+                let dev_rng = Arc::new(Mutex::new(Isaac64Rng::seed_from_u64(seed)));
+                let dev_res = sampler
+                    .sample_from_topk_candidates(&top_vals, &top_idxs, denom, global_max, temp, dev_rng)
+                    .unwrap();
+
+                assert_eq!(
+                    dev_res.token, cpu_res.token,
+                    "batch={batch} row={row}: top-k candidate draw diverged from CPU reference"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_batched_greedy_matches_cpu_exact_across_batch_sizes_and_vocab_248320() {
+        use super::Sampler;
+        use hanzo_ml::{DType, Device, Tensor};
+        use rand::SeedableRng;
+        use rand_isaac::Isaac64Rng;
+        use std::sync::{Arc, Mutex};
+
+        let Ok(dev) = Device::new_cuda(0) else {
+            return;
+        };
+        let vocab = 248_320usize;
+        let greedy =
+            Sampler::new(None, 0, None, None, None, None, None, -1, 1.0, 0.0, vec![]).unwrap();
+
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            for batch in [1usize, 4, 8, 24] {
+                let mut host_rows = Vec::with_capacity(batch * vocab);
+                let mut expected_tokens = Vec::with_capacity(batch);
+                for row in 0..batch {
+                    let mut v: Vec<f32> = (0..vocab)
+                        .map(|j| {
+                            let bits = ((row * 97_531 + j * 1_664_525 + 1_013_904_223) & 0x3FF) as f32;
+                            bits * 0.01 - 8.0
+                        })
+                        .collect();
+                    // Inject exact max ties at multiple chunks to prove lowest-ID tie-breaking.
+                    let peak_lo = (row * 9_973 + 17) % (vocab / 2);
+                    let peak_hi = peak_lo + 4096 + (row % 3) * 2048;
+                    if row % 3 == 0 {
+                        // Negative-only logits with tie
+                        for x in v.iter_mut() {
+                            *x -= 20.0;
+                        }
+                        v[peak_lo] = -1.5;
+                        v[peak_hi] = -1.5;
+                    } else if row % 3 == 1 {
+                        // NaNs mixed with finite tie
+                        v[0] = f32::NAN;
+                        v[peak_lo.saturating_sub(1)] = f32::NAN;
+                        v[peak_lo] = 12.5;
+                        v[peak_hi] = 12.5;
+                    } else {
+                        v[peak_lo] = 15.0;
+                    }
+                    let row_t = Tensor::from_vec(v, vocab, &Device::Cpu)
+                        .unwrap()
+                        .to_dtype(dtype)
+                        .unwrap()
+                        .to_dtype(DType::F32)
+                        .unwrap();
+                    let rng = Arc::new(Mutex::new(Isaac64Rng::seed_from_u64(0)));
+                    let cpu_tok = greedy
+                        .sample(row_t.clone(), &[0], false, rng, false, true)
+                        .unwrap()
+                        .token;
+                    expected_tokens.push(cpu_tok);
+                    host_rows.extend(row_t.to_vec1::<f32>().unwrap());
+                }
+
+                let gpu_logits = Tensor::from_vec(host_rows, (batch, vocab), &dev)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap();
+                let samplers: Vec<&Sampler> = vec![&greedy; batch];
+                let rngs: Vec<Arc<Mutex<Isaac64Rng>>> = (0..batch)
+                    .map(|i| Arc::new(Mutex::new(Isaac64Rng::seed_from_u64(i as u64))))
+                    .collect();
+                let gpu_out = Sampler::sample_batched_on_cuda(&samplers, &gpu_logits, &rngs)
+                    .unwrap()
+                    .expect("finite batched CUDA greedy must succeed");
+                let got_tokens: Vec<u32> = gpu_out.into_iter().map(|lp| lp.token).collect();
+                assert_eq!(
+                    got_tokens, expected_tokens,
+                    "CUDA batched greedy mismatch for dtype={dtype:?} batch={batch} vocab={vocab}"
+                );
+            }
+        }
+
+        // All-NaN row must return Ok(None) for safe CPU fallback.
+        let nan_logits = Tensor::from_vec(vec![f32::NAN; 2 * 1024], (2, 1024), &dev).unwrap();
+        let samplers = [&greedy, &greedy];
+        let rngs = vec![
+            Arc::new(Mutex::new(Isaac64Rng::seed_from_u64(0))),
+            Arc::new(Mutex::new(Isaac64Rng::seed_from_u64(1))),
+        ];
+        assert!(
+            Sampler::sample_batched_on_cuda(&samplers, &nan_logits, &rngs)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_batched_topk_matches_cpu_exact_across_batch_sizes_and_vocab_248320() {
+        use super::Sampler;
+        use hanzo_ml::{Device, Tensor};
+        use rand::SeedableRng;
+        use rand_isaac::Isaac64Rng;
+        use std::sync::{Arc, Mutex};
+
+        let Ok(dev) = Device::new_cuda(0) else {
+            return;
+        };
+        let vocab = 248_320usize;
+
+        for batch in [1usize, 4, 8, 24] {
+            let mut samplers_owned = Vec::with_capacity(batch);
+            let mut host_rows = Vec::with_capacity(batch * vocab);
+            let mut expected_tokens = Vec::with_capacity(batch);
+
+            for row in 0..batch {
+                // Mix greedy, top_k=1, and varied (temp, top_k, top_p, min_p) across the batch.
+                let sampler = match row % 4 {
+                    0 => Sampler::new(
+                        Some(0.8),
+                        0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        40,
+                        0.9,
+                        0.05,
+                        vec![],
+                    )
+                    .unwrap(),
+                    1 => Sampler::new(
+                        Some(1.0),
+                        0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        20,
+                        0.95,
+                        0.0,
+                        vec![],
+                    )
+                    .unwrap(),
+                    2 => Sampler::new(None, 0, None, None, None, None, None, -1, 1.0, 0.0, vec![])
+                        .unwrap(),
+                    _ => Sampler::new(
+                        Some(0.7),
+                        0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        64,
+                        1.0,
+                        0.0,
+                        vec![],
+                    )
+                    .unwrap(),
+                };
+
+                let mut v: Vec<f32> = (0..vocab)
+                    .map(|j| {
+                        let bits = ((row * 31_337 + j * 1_103_515_245 + 12_345) & 0x7FF) as f32;
+                        bits * 0.002 - 6.0
+                    })
+                    .collect();
+                // Place clear top-k peaks so softmax/CDF is well-conditioned across CPU & GPU.
+                for t in 0..16usize {
+                    let idx = (row * 17_389 + t * 11_113 + 53) % vocab;
+                    v[idx] = 10.0 - (t as f32) * 0.4;
+                }
+
+                let seed = 42_000 + (batch as u64) * 100 + row as u64;
+                let cpu_rng = Arc::new(Mutex::new(Isaac64Rng::seed_from_u64(seed)));
+                let cpu_row = Tensor::from_vec(v.clone(), vocab, &Device::Cpu).unwrap();
+                let cpu_tok = sampler
+                    .sample(cpu_row, &[0], false, cpu_rng, false, true)
+                    .unwrap()
+                    .token;
+                expected_tokens.push(cpu_tok);
+                host_rows.extend(v);
+                samplers_owned.push(sampler);
+            }
+
+            let gpu_logits = Tensor::from_vec(host_rows, (batch, vocab), &dev).unwrap();
+            let sampler_refs: Vec<&Sampler> = samplers_owned.iter().collect();
+            let gpu_rngs: Vec<Arc<Mutex<Isaac64Rng>>> = (0..batch)
+                .map(|row| {
+                    let seed = 42_000 + (batch as u64) * 100 + row as u64;
+                    Arc::new(Mutex::new(Isaac64Rng::seed_from_u64(seed)))
+                })
+                .collect();
+            let gpu_out = Sampler::sample_batched_on_cuda(&sampler_refs, &gpu_logits, &gpu_rngs)
+                .unwrap()
+                .expect("finite batched CUDA top-k must succeed");
+            let got_tokens: Vec<u32> = gpu_out.into_iter().map(|lp| lp.token).collect();
+            assert_eq!(
+                got_tokens, expected_tokens,
+                "CUDA batched top-k mismatch for batch={batch} vocab={vocab}"
+            );
+        }
     }
 }

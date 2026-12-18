@@ -5,11 +5,10 @@ use std::{
 };
 
 use byteorder::{LittleEndian, ReadBytesExt};
-use hanzo_ml::{quantized::GgmlDType, DType, Device, DeviceLocation, Result, Shape, Tensor, D};
+use hanzo_ml::{quantized::GgmlDType, DType, Device, DeviceLocation, Result, Tensor};
 use hanzo_nn::Linear;
 
 use crate::{
-    cublaslt::{maybe_init_cublas_lt_wrapper, CUBLASLT_CONTROLLER},
     generate_isq, generate_isq_imatrix,
     hqq::{HqqAxis, HqqBits, HqqConfig, HqqLayer, ISQ_HQQ_DEFAULT_OPT_STEPS, ISQ_HQQ_GROUP_SIZE},
     utils::{deserialize_tensor, serialize_tensor, version_is_compatible, UQFF_VERSION},
@@ -65,129 +64,76 @@ impl QuantMethod for UnquantLinear {
             a
         };
 
-        // Batch matrix multiplication
-        maybe_init_cublas_lt_wrapper(a.device().clone());
-
-        // Try custom GEMV for single-token decode (batch_size=1)
+        // Try custom GEMV for small-batch decode (batch_size <= MAX_GEMV_BATCH_SIZE)
         #[cfg(feature = "cuda")]
         if !a.track_op() && !self.w.track_op() && crate::gemv::should_use_gemv(a, &self.w) {
             return crate::gemv::gemv(a, &self.w, self.b.as_ref());
         }
 
-        let w = match *a.dims() {
-            [b1, b2, _, _] => self.w.broadcast_left((b1, b2))?,
-            [bsize, _, _] => self.w.broadcast_left(bsize)?,
-            _ => self.w.clone(),
-        };
-
         if let Some(stats) = &self.stats {
             stats.process(a)?;
         }
 
-        if let Some(b) = self.b.as_ref() {
-            let mut tgt_shape = a.dims().to_vec();
-            tgt_shape[a.dims().len() - 1] = w.dim(D::Minus2)?;
-            let b = b.broadcast_as(Shape::from_dims(&tgt_shape))?;
+        // Flatten leading batch/sequence dimensions of `a` into a single 2D `[M, K]` GEMM against
+        // `self.w [N, K]` instead of calling `self.w.broadcast_left(bsize)`.
+        //
+        // Broadcasting `self.w` by `bsize` both:
+        // 1. Overflows CUDA's 32-bit element limit (`i32::MAX`) on large projections like
+        //    `lm_head [248320, 2048]` whenever `bsize >= 5` (e.g. `10 * 248320 * 2048 =
+        //    5,085,593,600 > 2,147,483,647`), and
+        // 2. Forces degenerate B-way strided batched GEMMs instead of one coalesced 2D GEMM.
+        let (a_mat, out_dims): (Tensor, Option<Vec<usize>>) =
+            if self.w.rank() == 2 && a.rank() >= 3 {
+                let dims = a.dims();
+                let k = dims[dims.len() - 1];
+                let m: usize = dims[..dims.len() - 1].iter().product();
+                let out_features = self.w.dim(0)?;
+                let mut out_dims = dims.to_vec();
+                out_dims[dims.len() - 1] = out_features;
+                if m == 0 {
+                    return Tensor::zeros(out_dims, a.dtype(), a.device());
+                }
+                let a_2d = a.contiguous()?.reshape((m, k))?;
+                (a_2d, Some(out_dims))
+            } else {
+                (a.clone(), None)
+            };
 
-            match a.device().location() {
-                DeviceLocation::Cuda { .. } => {
-                    // Try to use cublaslt, otherwise fallback to gemm
-                    if !a.track_op() && !w.track_op() && !b.track_op() {
-                        if let (Device::Cuda(_), Some(cublaslt)) =
-                            (a.device(), CUBLASLT_CONTROLLER.get_for_device(a.device()))
-                        {
-                            return cublaslt
-                                .batch_matmul(
-                                    a,
-                                    &w,
-                                    Some(&b.t()?.contiguous()?),
-                                    None,
-                                    Some(1.0),
-                                    None,
-                                    None,
-                                )?
-                                .t();
-                        }
-                    }
-                    let matmul_result = a.matmul(&w.t()?)?;
-                    matmul_result.broadcast_add(&b)
+        let y = match a_mat.device().location() {
+            DeviceLocation::Cpu => {
+                #[cfg(feature = "accelerate")]
+                {
+                    let original_dtype = a_mat.dtype();
+                    let a_f32 = a_mat.to_dtype(DType::F32)?;
+                    let w_f32 = self.w.t()?.to_dtype(DType::F32)?;
+                    let res = a_f32.matmul(&w_f32)?;
+                    let res = match self.b.as_ref() {
+                        Some(b) => res.broadcast_add(&b.to_dtype(DType::F32)?)?,
+                        None => res,
+                    };
+                    res.to_dtype(original_dtype)?
                 }
-                DeviceLocation::Metal { .. } => {
-                    let matmul_result = a.matmul(&w.t()?)?;
-                    matmul_result.broadcast_add(&b)
-                }
-                #[cfg(feature = "rocm")]
-                DeviceLocation::Rocm { .. } => {
-                    let matmul_result = a.matmul(&w.t()?)?;
-                    matmul_result.broadcast_add(&b)
-                }
-                #[cfg(feature = "vulkan")]
-                DeviceLocation::Vulkan { .. } => {
-                    let matmul_result = a.matmul(&w.t()?)?;
-                    matmul_result.broadcast_add(&b)
-                }
-                #[cfg(feature = "wgpu")]
-                DeviceLocation::Wgpu { .. } => {
-                    let matmul_result = a.matmul(&w.t()?)?;
-                    matmul_result.broadcast_add(&b)
-                }
-                DeviceLocation::Cpu => {
-                    #[cfg(feature = "accelerate")]
-                    {
-                        let original_dtype = a.dtype();
-                        let a_f32 = a.to_dtype(DType::F32)?;
-                        let w_f32 = w.t()?.to_dtype(DType::F32)?;
-                        let b_f32 = b.to_dtype(DType::F32)?;
-                        let matmul_result = a_f32.matmul(&w_f32)?;
-                        matmul_result
-                            .broadcast_add(&b_f32)?
-                            .to_dtype(original_dtype)
-                    }
-                    #[cfg(not(feature = "accelerate"))]
-                    {
-                        let matmul_result = a.matmul(&w.t()?)?;
-                        matmul_result.broadcast_add(&b)
+                #[cfg(not(feature = "accelerate"))]
+                {
+                    let res = a_mat.matmul(&self.w.t()?)?;
+                    match self.b.as_ref() {
+                        Some(b) => res.broadcast_add(b)?,
+                        None => res,
                     }
                 }
             }
-        } else {
-            match a.device().location() {
-                DeviceLocation::Cuda { .. } => {
-                    if !a.track_op() && !w.track_op() {
-                        if let (Device::Cuda(_), Some(cublaslt)) =
-                            (a.device(), CUBLASLT_CONTROLLER.get_for_device(a.device()))
-                        {
-                            // cuBLAS batch_matmul requires 3D tensors, fall back to regular matmul for 2D.
-                            if a.rank() >= 3 && w.rank() >= 3 {
-                                return cublaslt
-                                    .batch_matmul(a, &w, None, None, None, None, None)?
-                                    .t();
-                            }
-                        }
-                    }
-                    a.matmul(&w.t()?)
-                }
-                DeviceLocation::Metal { .. } => a.matmul(&w.t()?),
-                #[cfg(feature = "rocm")]
-                DeviceLocation::Rocm { .. } => a.matmul(&w.t()?),
-                #[cfg(feature = "vulkan")]
-                DeviceLocation::Vulkan { .. } => a.matmul(&w.t()?),
-                #[cfg(feature = "wgpu")]
-                DeviceLocation::Wgpu { .. } => a.matmul(&w.t()?),
-                DeviceLocation::Cpu => {
-                    #[cfg(feature = "accelerate")]
-                    {
-                        let original_dtype = a.dtype();
-                        a.to_dtype(DType::F32)?
-                            .matmul(&w.t()?.to_dtype(DType::F32)?)?
-                            .to_dtype(original_dtype)
-                    }
-                    #[cfg(not(feature = "accelerate"))]
-                    {
-                        a.matmul(&w.t()?)
-                    }
+            _ => {
+                let res = a_mat.matmul(&self.w.t()?)?;
+                match self.b.as_ref() {
+                    Some(b) => res.broadcast_add(b)?,
+                    None => res,
                 }
             }
+        };
+
+        match out_dims {
+            Some(dims) => y.reshape(dims),
+            None => Ok(y),
         }
     }
 
@@ -682,6 +628,66 @@ mod tests {
                 .to_vec1::<f32>()?,
             &[8., 18.]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn forward_flattens_3d_and_4d_batches_without_broadcasting_weight() -> Result<()> {
+        let device = Device::Cpu;
+        // Weight [4, 3] with and without bias [4], tested on 3D [10, 1, 3] (mirrors B=10 lm_head
+        // decode that previously overflowed i32::MAX via w.broadcast_left(10)), non-contiguous
+        // 3D, and 4D [2, 5, 2, 3].
+        let w = Tensor::from_vec(
+            vec![1f32, 2., 3., 4., 5., 6., -1., 0., 1., 2., -2., 0.5],
+            (4, 3),
+            &device,
+        )?;
+        let b = Tensor::from_vec(vec![0.5f32, -1.0, 2.0, 0.25], (4,), &device)?;
+
+        let lin_no_bias =
+            UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(w.clone(), None)))?;
+        let lin_bias = UnquantLinear::new(QuantMethodConfig::Unquantized(Linear::new(
+            w.clone(),
+            Some(b.clone()),
+        )))?;
+
+        // 3D [10, 1, 3]
+        let x3_vals: Vec<f32> = (0..30).map(|i| (i as f32) * 0.25 - 1.5).collect();
+        let x3 = Tensor::from_vec(x3_vals.clone(), (10, 1, 3), &device)?;
+        let y3_nb = lin_no_bias.forward(&x3)?;
+        let y3_b = lin_bias.forward(&x3)?;
+        assert_eq!(y3_nb.dims(), &[10, 1, 4]);
+        assert_eq!(y3_b.dims(), &[10, 1, 4]);
+
+        let ref_2d = Tensor::from_vec(x3_vals, (10, 3), &device)?.matmul(&w.t()?)?;
+        let ref_nb = ref_2d.reshape((10, 1, 4))?.flatten_all()?.to_vec1::<f32>()?;
+        let ref_b = ref_2d
+            .broadcast_add(&b)?
+            .reshape((10, 1, 4))?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(y3_nb.flatten_all()?.to_vec1::<f32>()?, ref_nb);
+        assert_eq!(y3_b.flatten_all()?.to_vec1::<f32>()?, ref_b);
+
+        // Non-contiguous 3D input (transposed [1, 10, 3] -> [10, 1, 3])
+        let x3_nc = x3.reshape((1, 10, 3))?.transpose(0, 1)?;
+        assert_eq!(
+            lin_bias.forward(&x3_nc)?.flatten_all()?.to_vec1::<f32>()?,
+            ref_b
+        );
+
+        // 4D [2, 5, 2, 3]
+        let x4_vals: Vec<f32> = (0..60).map(|i| (i as f32) * 0.1 - 2.0).collect();
+        let x4 = Tensor::from_vec(x4_vals.clone(), (2, 5, 2, 3), &device)?;
+        let y4 = lin_bias.forward(&x4)?;
+        assert_eq!(y4.dims(), &[2, 5, 2, 4]);
+        let ref_4 = Tensor::from_vec(x4_vals, (20, 3), &device)?
+            .matmul(&w.t()?)?
+            .broadcast_add(&b)?
+            .reshape((2, 5, 2, 4))?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(y4.flatten_all()?.to_vec1::<f32>()?, ref_4);
         Ok(())
     }
 }

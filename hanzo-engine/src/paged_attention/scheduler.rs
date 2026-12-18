@@ -147,6 +147,11 @@ pub struct PagedAttentionScheduler {
     last_scheduled: Option<(ScheduledPhase, bool)>,
     /// Whether `record_step_duration()` has already settled `last_scheduled`.
     last_step_recorded: bool,
+    /// Optional cap on concurrently active sequences matching bounded hybrid recurrent-state
+    /// pool capacity (`None` uses `config.max_num_seqs` directly).
+    max_recurrent_slots: Option<usize>,
+    /// Recurrent state pool slots released by preemptions since the last drain.
+    preempted_recurrent_indices: Vec<usize>,
 }
 
 impl PagedAttentionScheduler {
@@ -173,6 +178,45 @@ impl PagedAttentionScheduler {
             contended: false,
             last_scheduled: None,
             last_step_recorded: false,
+            max_recurrent_slots: None,
+            preempted_recurrent_indices: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn effective_max_num_seqs(&self) -> usize {
+        self.config
+            .max_num_seqs
+            .min(self.max_recurrent_slots.unwrap_or(usize::MAX))
+            .max(1)
+    }
+
+    pub fn set_max_recurrent_slots(&mut self, max_slots: Option<usize>) {
+        self.max_recurrent_slots = max_slots.map(|n| n.max(1));
+    }
+
+    pub fn take_preempted_recurrent_indices(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.preempted_recurrent_indices)
+    }
+
+    pub fn requeue_prefill_ids(&mut self, seq_ids: &[usize]) {
+        if seq_ids.is_empty() {
+            return;
+        }
+        let mut to_requeue = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.prefilling.len());
+        while let Some(seq) = self.prefilling.pop_front() {
+            let seq_id = *get_mut_arcmutex!(seq).id();
+            if seq_ids.contains(&seq_id) {
+                to_requeue.push(seq);
+            } else {
+                remaining.push_back(seq);
+            }
+        }
+        self.prefilling = remaining;
+        // Push in reverse so `_preempt`'s `push_front` preserves original FIFO order in `waiting`.
+        for seq in to_requeue.into_iter().rev() {
+            self._preempt(seq, true);
         }
     }
 
@@ -430,9 +474,10 @@ impl PagedAttentionScheduler {
             .running
             .iter()
             .any(|seq| get_mut_arcmutex!(seq).is_completion());
+        let effective_max_seqs = self.effective_max_num_seqs();
         let active_total = self.running.len() + self.prefilling.len();
         let has_prefill_work = !self.prefilling.is_empty()
-            || (!self.waiting.is_empty() && active_total < self.config.max_num_seqs);
+            || (!self.waiting.is_empty() && active_total < effective_max_seqs);
         let contended = has_active_decode && has_prefill_work;
         let first_contended = contended && !self.contended;
         if !contended || first_contended {
@@ -470,7 +515,7 @@ impl PagedAttentionScheduler {
             let mut scheduled: VecDeque<Arc<Mutex<Sequence>>> = VecDeque::new();
             let mut for_waiting_again: VecDeque<Arc<Mutex<Sequence>>> = VecDeque::new();
             while !self.waiting.is_empty() {
-                if self.running.len() + self.prefilling.len() >= self.config.max_num_seqs {
+                if self.running.len() + self.prefilling.len() >= effective_max_seqs {
                     break;
                 }
 
@@ -846,6 +891,10 @@ impl PagedAttentionScheduler {
             seq_guard.set_prefix_cache_len(0);
             seq_guard.reset_prefill_progress();
             seq_guard.clear_staged_speculative_tokens();
+            if let Some(slot) = seq_guard.recurrent_state_idx() {
+                seq_guard.set_recurrent_state_idx(None);
+                self.preempted_recurrent_indices.push(slot);
+            }
             (HashInputs::of(&seq_guard), written)
         };
         let seq_id = inputs.id;
@@ -925,6 +974,15 @@ impl Scheduler for PagedAttentionScheduler {
             .filter(|seq| get_mut_arcmutex!(seq).is_finished_paged_attn())
             .filter_map(|seq| get_mut_arcmutex!(seq).recurrent_state_idx())
             .collect()
+    }
+    fn take_preempted_recurrent_indices(&mut self) -> Vec<usize> {
+        self.take_preempted_recurrent_indices()
+    }
+    fn set_max_recurrent_slots(&mut self, max_slots: Option<usize>) {
+        self.set_max_recurrent_slots(max_slots)
+    }
+    fn requeue_prefill_ids(&mut self, seq_ids: &[usize]) {
+        self.requeue_prefill_ids(seq_ids)
     }
     fn kv_cache_manager(&self) -> Option<Arc<tokio::sync::Mutex<KVCacheManager>>> {
         Some(self.kv_cache_manager.clone())
@@ -1807,5 +1865,109 @@ mod continuous_batching_tests {
             get_mut_arcmutex!(out.scheduled[0]).prefill_chunk_offset(),
             3 * BLOCK_SIZE
         );
+    }
+
+    #[test]
+    fn bounded_recurrent_slot_admission_queues_excess_20_requests_cleanly() {
+        // Part 1: 20 concurrent uniform requests with max_num_seqs=32 but bounded recurrent
+        // pool capacity of 6 slots: only 6 are admitted at a time, 14 wait cleanly in `waiting`,
+        // runtime `requeue_prefill_ids` returns overflowed prompts to `waiting` freeing their KV
+        // blocks, and all 20 finish cleanly as slots recycle.
+        let mut sched = scheduler(32, 4096);
+        sched.set_max_recurrent_slots(Some(6));
+        let (tx, _rx) = channel::<Response>(1);
+        let log = logger();
+
+        for id in 0..20usize {
+            sched.add_seq(waiting_seq(id, 2 * BLOCK_SIZE, &tx));
+        }
+        assert_eq!(sched.waiting_len(), 20);
+
+        // First schedule admits exactly 6 sequences; 14 stay queued in `waiting`.
+        let out = sched.schedule(&log);
+        assert_eq!(out.scheduled.len(), 6);
+        assert_eq!(sched.waiting_len(), 14);
+        assert_eq!(sched.running_len(), 6);
+
+        // Simulate runtime pool pressure capping at 4 slots: requeue seqs 4 & 5 back to waiting.
+        sched.set_max_recurrent_slots(Some(4));
+        sched.requeue_prefill_ids(&[4, 5]);
+        assert_eq!(sched.running_len(), 4);
+        assert_eq!(sched.waiting_len(), 16);
+        {
+            let kv = get_mut_arcmutex!(sched.kv_cache_manager);
+            assert!(!kv.has_request(4));
+            assert!(!kv.has_request(5));
+        }
+
+        // Complete the initial 4, then drain the remaining 16 in waves of at most 4.
+        let mut completed = 0usize;
+        for seq in out.scheduled.iter().take(4) {
+            let mut g = get_mut_arcmutex!(seq);
+            let len = g.prompt_tokens();
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(len);
+            g.set_state(SequenceState::Done(StopReason::Eos));
+            completed += 1;
+        }
+        sched.free_finished_sequence_groups();
+
+        while completed < 20 {
+            let wave = sched.schedule(&log);
+            assert!(!wave.scheduled.is_empty());
+            assert!(
+                wave.scheduled.len() <= 4,
+                "active batch must respect updated recurrent slot cap (4), got {}",
+                wave.scheduled.len()
+            );
+            for seq in &wave.scheduled {
+                let mut g = get_mut_arcmutex!(seq);
+                let len = g.prompt_tokens();
+                g.set_prefill_started(true);
+                g.set_prefill_chunk_offset(len);
+                g.set_state(SequenceState::Done(StopReason::Eos));
+                completed += 1;
+            }
+            sched.free_finished_sequence_groups();
+        }
+        assert_eq!(completed, 20);
+        assert_eq!(sched.waiting_len(), 0);
+        assert_eq!(sched.running_len(), 0);
+        {
+            let kv = get_mut_arcmutex!(sched.kv_cache_manager);
+            assert_eq!(kv.num_free_blocks(), kv.num_usable_blocks());
+        }
+
+        // Part 2: Mixed 4 long + 16 short prompts under bounded recurrent slot cap (6) never
+        // exceed cap and drain all 20 requests with 0 drops and 0 leaked KV blocks.
+        let mut mixed = scheduler(32, 4096);
+        mixed.set_max_recurrent_slots(Some(6));
+        for id in 100..104usize {
+            mixed.add_seq(waiting_seq(id, 64 * BLOCK_SIZE, &tx));
+        }
+        for id in 104..120usize {
+            mixed.add_seq(waiting_seq(id, 2 * BLOCK_SIZE, &tx));
+        }
+        let mut mixed_done = 0usize;
+        while mixed_done < 20 {
+            let wave = mixed.schedule(&log);
+            assert!(!wave.scheduled.is_empty());
+            assert!(wave.scheduled.len() <= 6);
+            assert!(mixed.running_len() <= 6);
+            for seq in &wave.scheduled {
+                let mut g = get_mut_arcmutex!(seq);
+                let len = g.prompt_tokens();
+                g.set_prefill_started(true);
+                g.set_prefill_chunk_offset(len);
+                g.set_state(SequenceState::Done(StopReason::Eos));
+                mixed_done += 1;
+            }
+            mixed.free_finished_sequence_groups();
+        }
+        assert_eq!(mixed_done, 20);
+        assert_eq!(mixed.waiting_len(), 0);
+        assert_eq!(mixed.running_len(), 0);
+        let kv = get_mut_arcmutex!(mixed.kv_cache_manager);
+        assert_eq!(kv.num_free_blocks(), kv.num_usable_blocks());
     }
 }

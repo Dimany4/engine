@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use hanzo_ml::{IndexOp, Result, Tensor};
+use hanzo_ml::{Result, Tensor};
 
 /// Replicate source KV-cache blocks into destination block indices in place on the device.
 pub fn copy_blocks(

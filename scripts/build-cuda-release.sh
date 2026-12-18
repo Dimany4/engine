@@ -229,6 +229,7 @@ if [[ "$MODE" == "universal" ]]; then
   HANZO_CUDA_FATBIN=1 \
   HANZO_CUDA_ARCHS="${HANZO_CUDA_ARCHS}" \
   CUDA_COMPUTE_CAP=80 \
+  HANZO_ENGINE_VERSION="${HANZO_ENGINE_VERSION:-${UPLOAD_TAG:-}}" \
     cargo build --release \
       --target-dir "${target_dir}" \
       --package hanzo-cli \
@@ -269,6 +270,7 @@ else
   target_dir="target-cuda-sm${SINGLE_CAP}"
   echo "==> Building single-SM ${asset_id} (CUDA_COMPUTE_CAP=${SINGLE_CAP}, features=${FEATURES})"
   CUDA_COMPUTE_CAP="${SINGLE_CAP}" \
+  HANZO_ENGINE_VERSION="${HANZO_ENGINE_VERSION:-${UPLOAD_TAG:-}}" \
     cargo build --release \
       --target-dir "${target_dir}" \
       --package hanzo-cli \
