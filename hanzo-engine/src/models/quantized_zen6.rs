@@ -1885,7 +1885,14 @@ impl ModelWeights {
         for layer in &mut hybrid.caches {
             if let HybridLayerCache::Recurrent(pool) = layer {
                 for (&slot, &offset) in slots.iter().zip(seqlen_offsets.iter()) {
-                    pool.set_seqlen_offset(slot as usize, offset + 1);
+                    // Only advance pools that participated in this sequence's prefill/passes:
+                    // on looped Zen 7 (`num_loops = 3`), a `passes = 1` sequence leaves higher-pass
+                    // pools at offset 0. Advancing untouched higher-pass pools makes a subsequent
+                    // speculative `rewind_recurrent` try to rewind them and fail with
+                    // "the last forward kept no trail".
+                    if pool.get_seqlen_offset(slot as usize) > 0 {
+                        pool.set_seqlen_offset(slot as usize, offset + 1);
+                    }
                 }
             }
         }
