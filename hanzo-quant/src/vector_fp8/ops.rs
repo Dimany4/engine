@@ -104,7 +104,7 @@ impl CustomOp2 for Fp8VectorDequantize {
 
         use crate::{utils::slice_ptr, vector_fp8::ffi};
 
-        if !ffi::HAVE_VECTOR_DEQUANT_KERNELS {
+        if !crate::dispatch::CompiledKernelSet::current().vector_fp8 {
             hanzo_ml::bail!("Do not have vector FP8 dequant kernels.");
         }
 
@@ -344,7 +344,7 @@ pub fn fp8_vector_quantize(input: &Tensor) -> Result<(Tensor, Tensor)> {
         use crate::{utils::slice_ptr, vector_fp8::ffi};
 
         if matches!(input.device(), Device::Cuda(_)) {
-            if !ffi::HAVE_VECTOR_QUANT_KERNELS {
+            if !crate::dispatch::CompiledKernelSet::current().vector_fp8 {
                 hanzo_ml::bail!("Do not have vector FP8 quant kernels.");
             }
 

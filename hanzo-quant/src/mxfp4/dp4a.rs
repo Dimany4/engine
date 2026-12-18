@@ -127,9 +127,6 @@ pub(crate) fn matmul_i8_reference(x: &Tensor, blocks: &Tensor, scales: &Tensor) 
     Tensor::from_vec(out, (m, n), &Device::Cpu)
 }
 
-/// Opt-in env flag to exercise the int8 path's CPU reference (`MXFP4_DP4A=1`). Off by default.
-const ENV_MXFP4_DP4A: &str = "MXFP4_DP4A";
-
 /// MXFP4 matmul via the int8/dp4a path. SCAFFOLD: no GPU dp4a kernel is wired yet. By default returns
 /// `Ok(None)` so the caller uses the f32 dequant fallback. With `MXFP4_DP4A=1` it runs the CPU
 /// int8 reference (`matmul_i8_reference`) so the unpack+quantize+dp4a numerics are exercised on real
@@ -141,7 +138,7 @@ pub(crate) fn mxfp4_matmul_dp4a(
     scales: &Tensor,
     bias: Option<&Tensor>,
 ) -> Result<Option<Tensor>> {
-    if !std::env::var(ENV_MXFP4_DP4A).is_ok_and(|v| v == "1") {
+    if !crate::dispatch::DispatchOverrides::from_env().mxfp4_dp4a_cpu_ref {
         // TODO(deepseek-fp4): wire CUDA dp4a (reuse hanzo-ml matmul_q8_dp4a_gpu) + Vulkan
         // mul_mat_q8_dp4a. Until then, signal "no fast path" so forward_dequantize runs.
         return Ok(None);

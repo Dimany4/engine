@@ -122,7 +122,7 @@ impl CustomOp2 for Fp8BlockwiseDequantize {
 
         use crate::{blockwise_fp8::ffi, utils::slice_ptr};
 
-        if !ffi::HAVE_BLOCKWISE_DEQUANT_KERNELS {
+        if !crate::dispatch::CompiledKernelSet::current().blockwise_fp8_simt {
             hanzo_ml::bail!("Do not have blockwise FP8 dequant kernels.");
         }
 
@@ -471,7 +471,7 @@ impl CustomOp1 for Fp8BlockwiseQuantize {
 
         use crate::{blockwise_fp8::ffi, utils::slice_ptr};
 
-        if !ffi::HAVE_BLOCKWISE_QUANT_KERNELS {
+        if !crate::dispatch::CompiledKernelSet::current().blockwise_fp8_simt {
             hanzo_ml::bail!("Do not have blockwise FP8 quant kernels.");
         }
 
@@ -602,7 +602,7 @@ pub fn fp8_blockwise_quantize(
             hanzo_ml::bail!("FP8 blockwise quantization only supported on CUDA for now");
         }
 
-        if !ffi::HAVE_BLOCKWISE_QUANT_KERNELS {
+        if !crate::dispatch::CompiledKernelSet::current().blockwise_fp8_simt {
             hanzo_ml::bail!("Do not have blockwise FP8 quant kernels.");
         }
 
@@ -760,70 +760,16 @@ pub fn fp8_blockwise_matmul(
     w8a8_matmul(&qa, &sa, weight, scales, weight_block_size, input.dtype())
 }
 
-/// Environment variable to force the scalar SIMT block-FP8 GEMM even when
-/// CUTLASS `sm_120a`/`sm_121a` Tensor Core kernels are compiled and supported.
 #[cfg(feature = "cuda")]
-pub const ENV_DISABLE_CUTLASS_FP8: &str = "HANZO_DISABLE_CUTLASS_FP8";
-
-/// Minimum batch/row count `M` to dispatch the CUTLASS `sm_12x` block-FP8 kernel.
-///
-/// Measured on DGX Spark GB10 (`sm_121a`): at `M = 1`, `w8a8_warp` streams weights once at
-/// memory-bandwidth ceiling (~228 GB/s, 7–8% faster than CUTLASS `SwapAb` on large projections);
-/// at `M >= 2`, `w8a8_warp` re-reads weights per row while CUTLASS reuses weight tiles across
-/// rows, delivering up to 2.0x at `M = 2`, 3.7x at `M = 4`, 8.0x at `M = 8`, 14.9x at `M = 16`,
-/// 33x at `M = 64`, 65x at `M = 256`, and >110x at `M >= 512`.
-#[cfg(has_blockwise_fp8_cutlass_kernels)]
-const CUTLASS_MIN_ROWS: usize = 2;
-
-#[cfg(has_blockwise_fp8_cutlass_kernels)]
-fn cutlass_fp8_disabled() -> bool {
-    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DISABLED.get_or_init(|| {
-        matches!(
-            std::env::var(ENV_DISABLE_CUTLASS_FP8).as_deref(),
-            Ok("1" | "true" | "TRUE")
-        )
-    })
-}
-
-#[cfg(has_blockwise_fp8_cutlass_kernels)]
-fn log_cutlass_fp8_audit_once(dev: &hanzo_ml::CudaDevice) {
-    use crate::blockwise_fp8::cutlass;
-
-    static AUDITED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    AUDITED.get_or_init(|| {
-        let compiled = cutlass::compiled_arch_name();
-        if cutlass_fp8_disabled() {
-            tracing::info!(
-                "Block-FP8 CUTLASS ({compiled}) disabled via {ENV_DISABLE_CUTLASS_FP8}=1; using SIMT kernel"
-            );
-            return;
-        }
-        let Ok((major, minor)) = cutlass::compute_cap(dev) else {
-            return;
-        };
-        if cutlass::device_supported(dev) {
-            tracing::info!(
-                "Block-FP8 CUTLASS Tensor Core active: runtime sm_{major}{minor} matches compiled {compiled} (min_rows={CUTLASS_MIN_ROWS})"
-            );
-        } else if major == 12 && (minor == 0 || minor == 1) {
-            tracing::warn!(
-                "Block-FP8 CUTLASS SM mismatch: runtime sm_{major}{minor} does not match compiled {compiled} (family-specific cubins require exact SM match). Rebuild with `CUDA_COMPUTE_CAP={major}{minor}` for Tensor Core block-FP8; falling back to SIMT."
-            );
-        } else {
-            tracing::info!(
-                "Block-FP8 on sm_{major}{minor}: using SIMT block-FP8 kernel (compiled CUTLASS targets {compiled})"
-            );
-        }
-    });
-}
+pub use crate::dispatch::ENV_DISABLE_CUTLASS_FP8;
 
 /// The W8A8 GEMM over already-quantized activations `qa` [M, K] F8E4M3, `sa` [M, K/128] f32.
 ///
-/// On Blackwell `sm_120a`/`sm_121a` (when compiled with CUTLASS block-FP8 kernels, `out_dtype ==
-/// BF16`, `N` and `K` multiples of 128, aligned operands, and `HANZO_DISABLE_CUTLASS_FP8` unset),
-/// dispatches to the CUTLASS Tensor Core block-FP8 GEMM; otherwise falls back to the scalar SIMT
-/// kernel (`w8a8_warp` / `w8a8_tiled`).
+/// Dispatches via [`crate::dispatch::select_plan`] for [`crate::dispatch::QuantOp::BlockFp8Dense`]:
+/// on Blackwell `sm_120a`/`sm_121a` (`M >= 2`, `out_dtype == BF16`, `N`/`K` multiples of 128,
+/// aligned operands, and `HANZO_DISABLE_CUTLASS_FP8` unset), launches CUTLASS Tensor Core
+/// block-FP8; otherwise runs the scalar SIMT kernel (`w8a8_warp` at `M == 1` / `M <= 16`,
+/// `w8a8_tiled` for `M > 16`).
 #[cfg(feature = "cuda")]
 pub fn w8a8_matmul(
     qa: &Tensor,
@@ -834,6 +780,10 @@ pub fn w8a8_matmul(
     out_dtype: DType,
 ) -> Result<Tensor> {
     use hanzo_ml::Device;
+
+    use crate::dispatch::{
+        gpu_caps, log_audit_once, select_plan, DispatchOverrides, GemmShape, KernelPlan, QuantOp,
+    };
 
     check_w8a8_blocks(weight_block_size)?;
     let Device::Cuda(dev) = qa.device() else {
@@ -861,16 +811,19 @@ pub fn w8a8_matmul(
         scales.contiguous()?,
     );
 
+    log_audit_once(dev, QuantOp::BlockFp8Dense);
+    let plan = select_plan(
+        gpu_caps(dev),
+        QuantOp::BlockFp8Dense,
+        GemmShape::new(m, n, k),
+        DispatchOverrides::from_env(),
+    );
+
     #[cfg(has_blockwise_fp8_cutlass_kernels)]
-    {
+    if let KernelPlan::CutlassBlockFp8 { tile, .. } = plan {
         use crate::blockwise_fp8::cutlass;
 
-        log_cutlass_fp8_audit_once(dev);
         if out_dtype == DType::BF16
-            && m >= CUTLASS_MIN_ROWS
-            && !cutlass_fp8_disabled()
-            && cutlass::device_supported(dev)
-            && cutlass::shape_supported(n, k)
             && sa.dtype() == DType::F32
             && scales.dtype() == DType::F32
             && sa.dims2()? == (m, k / cutlass::BLOCK)
@@ -880,11 +833,18 @@ pub fn w8a8_matmul(
             && scales.device().same_device(qa.device())
             && cutlass::operands_aligned(&qa, &sa, &weight, &scales)?
         {
-            return cutlass::matmul(&qa, &sa, &weight, &scales);
+            return cutlass::matmul_tile(&qa, &sa, &weight, &scales, tile);
         }
     }
 
-    w8a8_matmul_simt(&qa, &sa, &weight, &scales, weight_block_size, out_dtype)
+    match plan {
+        KernelPlan::CutlassBlockFp8 { .. }
+        | KernelPlan::BlockFp8SimtWarp
+        | KernelPlan::BlockFp8SimtTiled => {
+            w8a8_matmul_simt(&qa, &sa, &weight, &scales, weight_block_size, out_dtype)
+        }
+        _ => hanzo_ml::bail!("Do not have blockwise FP8 GEMM kernels."),
+    }
 }
 
 /// Scalar SIMT W8A8 block-FP8 GEMM (`w8a8_warp` for M <= 16, `w8a8_tiled` for M > 16).
@@ -902,7 +862,7 @@ pub(crate) fn w8a8_matmul_simt(
 
     use crate::{blockwise_fp8::ffi, utils::slice_ptr};
 
-    if !ffi::HAVE_BLOCKWISE_GEMM_KERNELS {
+    if !crate::dispatch::CompiledKernelSet::current().blockwise_fp8_simt {
         hanzo_ml::bail!("Do not have blockwise FP8 GEMM kernels.");
     }
     let Device::Cuda(dev) = qa.device() else {
@@ -991,7 +951,7 @@ pub fn fp8_indexed_moe_gemm(
     use crate::quantize::{fp8, Fp8Mode};
     use crate::{blockwise_fp8::ffi, utils::slice_ptr};
 
-    if !ffi::HAVE_BLOCKWISE_GEMM_KERNELS {
+    if !crate::dispatch::CompiledKernelSet::current().blockwise_fp8_simt {
         hanzo_ml::bail!("Do not have blockwise FP8 GEMM kernels.");
     }
     check_w8a8_blocks(weight_block_size)?;

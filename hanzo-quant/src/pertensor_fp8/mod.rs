@@ -10,7 +10,8 @@ mod ops;
 
 #[cfg(feature = "cuda")]
 use crate::{
-    cublaslt::{maybe_init_cublas_lt_wrapper, supports_f8, CublasLtWrapper, CUBLASLT_CONTROLLER},
+    cublaslt::{maybe_init_cublas_lt_wrapper, CublasLtWrapper, CUBLASLT_CONTROLLER},
+    dispatch::{gpu_caps_for_device, select_plan, DispatchOverrides, GemmShape, KernelPlan, QuantOp},
     fp8::QuantizationResult,
 };
 use crate::{
@@ -22,10 +23,6 @@ use crate::{
     IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedConfig, QuantizedSerde,
     QuantizedSerdeType, Shard, ShardedVarBuilder, UnquantLinear,
 };
-
-/// FP8 tensor cores read both matrices 16 elements at a time.
-#[cfg(feature = "cuda")]
-const GEMM_GRANULE: usize = 16;
 
 #[derive(Debug)]
 enum Weight {
@@ -70,12 +67,21 @@ fn packed_weight(
     bias: Option<&Tensor>,
     dtype: DType,
 ) -> Result<Option<Weight>> {
-    if !supports_f8(weight.device())
-        || dtype != DType::BF16
-        || bias.is_some_and(|b| b.dtype() != DType::BF16)
-        || weight.rank() != 2
-        || weight.dims().iter().any(|d| d % GEMM_GRANULE != 0)
+    let Some(caps) = gpu_caps_for_device(weight.device()) else {
+        return Ok(None);
+    };
+    if dtype != DType::BF16 || bias.is_some_and(|b| b.dtype() != DType::BF16) || weight.rank() != 2
     {
+        return Ok(None);
+    }
+    let (n, k) = weight.dims2()?;
+    let plan = select_plan(
+        caps,
+        QuantOp::ScalarFp8,
+        GemmShape::new(1, n, k),
+        DispatchOverrides::from_env(),
+    );
+    if plan != KernelPlan::CublasLtFp8 {
         return Ok(None);
     }
     maybe_init_cublas_lt_wrapper(weight.device().clone());

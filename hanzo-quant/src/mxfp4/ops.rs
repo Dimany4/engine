@@ -2,6 +2,7 @@ use half::{bf16, f16};
 use hanzo_ml::{CudaStorage, Device, IndexOp, Result, Shape, Storage, Tensor};
 
 use super::ffi;
+use crate::dispatch::{gpu_caps, select_plan, DispatchOverrides, GemmShape, KernelPlan, QuantOp};
 use crate::utils::slice_ptr;
 
 /// Perform MXFP4 matmul: output = input @ weight.T + bias
@@ -19,25 +20,9 @@ pub fn mxfp4_matmul(
     scale: &Tensor,
     bias: Option<&Tensor>,
 ) -> Result<Tensor> {
-    if !ffi::HAVE_MXFP4_GEMM_KERNELS {
-        hanzo_ml::bail!("MXFP4 GEMM kernels not available");
-    }
-
-    let input = if input.is_contiguous() {
-        input.clone()
-    } else {
-        input.contiguous()?
-    };
-    let weight = if weight.is_contiguous() {
-        weight.clone()
-    } else {
-        weight.contiguous()?
-    };
-    let scale = if scale.is_contiguous() {
-        scale.clone()
-    } else {
-        scale.contiguous()?
-    };
+    let input = input.contiguous()?;
+    let weight = weight.contiguous()?;
+    let scale = scale.contiguous()?;
 
     let input_dims = input.dims();
     let weight_dims = weight.dims();
@@ -64,6 +49,17 @@ pub fn mxfp4_matmul(
         _ => hanzo_ml::bail!("Expected CUDA device"),
     };
 
+    let use_wmma = match select_plan(
+        gpu_caps(dev),
+        QuantOp::Mxfp4Dense,
+        GemmShape::new(m, n, k),
+        DispatchOverrides::from_env(),
+    ) {
+        KernelPlan::Mxfp4Wmma => true,
+        KernelPlan::Mxfp4SimtLut => false,
+        _ => hanzo_ml::bail!("MXFP4 GEMM kernels not available"),
+    };
+
     let input_l = input.layout();
     let weight_l = weight.layout();
     let scale_l = scale.layout();
@@ -83,131 +79,61 @@ pub fn mxfp4_matmul(
 
     let (weight_ptr, _weight_guard) = slice_ptr(weight_s, weight_l.start_offset());
     let (scale_ptr, _scale_guard) = slice_ptr(scale_s, scale_l.start_offset());
-
     let has_bias = bias.is_some();
 
+    macro_rules! launch {
+        ($ty:ty, $wmma:ident, $plain:ident) => {{
+            let output = dev.alloc_zeros::<$ty>(m * n)?;
+            let input_s = match &*input_storage {
+                Storage::Cuda(cuda_storage) => cuda_storage.as_cuda_slice::<$ty>()?,
+                _ => hanzo_ml::bail!("Expected CUDA storage for input"),
+            };
+            let (input_ptr, _input_guard) = slice_ptr(input_s, input_l.start_offset());
+            let (output_ptr, _output_guard) = slice_ptr(&output, 0);
+
+            let bias_ptr = match bias {
+                Some(b) => {
+                    let b_l = b.layout();
+                    let b_storage = b.storage_and_layout().0;
+                    let b_s = match &*b_storage {
+                        Storage::Cuda(cuda_storage) => cuda_storage.as_cuda_slice::<$ty>()?,
+                        _ => hanzo_ml::bail!("Expected CUDA storage for bias"),
+                    };
+                    let (ptr, _guard) = slice_ptr(b_s, b_l.start_offset());
+                    ptr as *const $ty
+                }
+                None => std::ptr::null(),
+            };
+
+            unsafe {
+                let launcher = if use_wmma { ffi::$wmma } else { ffi::$plain };
+                launcher(
+                    input_ptr as *const $ty,
+                    weight_ptr as *const u8,
+                    scale_ptr as *const u8,
+                    bias_ptr,
+                    output_ptr as *mut $ty,
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                    has_bias,
+                    dev.cuda_stream().cu_stream(),
+                );
+            }
+
+            drop(_output_guard);
+            let output_storage = CudaStorage::wrap_cuda_slice(output, dev.clone());
+            Ok(Tensor::from((
+                Storage::Cuda(output_storage),
+                Shape::from((m, n)),
+            )))
+        }};
+    }
+
     match input.dtype() {
-        hanzo_ml::DType::F16 => {
-            let output = dev.alloc_zeros::<f16>(m * n)?;
-
-            let input_s = match &*input_storage {
-                Storage::Cuda(cuda_storage) => cuda_storage.as_cuda_slice::<f16>()?,
-                _ => hanzo_ml::bail!("Expected CUDA storage for input"),
-            };
-            let (input_ptr, _input_guard) = slice_ptr(input_s, input_l.start_offset());
-            let (output_ptr, _output_guard) = slice_ptr(&output, 0);
-
-            let bias_ptr = if has_bias {
-                let b = bias.unwrap();
-                let b_l = b.layout();
-                let b_storage = b.storage_and_layout().0;
-                let b_s = match &*b_storage {
-                    Storage::Cuda(cuda_storage) => cuda_storage.as_cuda_slice::<f16>()?,
-                    _ => hanzo_ml::bail!("Expected CUDA storage for bias"),
-                };
-                let (ptr, _guard) = slice_ptr(b_s, b_l.start_offset());
-                ptr as *const f16
-            } else {
-                std::ptr::null()
-            };
-
-            unsafe {
-                if ffi::HAVE_MXFP4_WMMA_KERNELS {
-                    ffi::launch_mxfp4_matmul_wmma_f16(
-                        input_ptr as *const f16,
-                        weight_ptr as *const u8,
-                        scale_ptr as *const u8,
-                        bias_ptr,
-                        output_ptr as *mut f16,
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        has_bias,
-                        dev.cuda_stream().cu_stream(),
-                    );
-                } else {
-                    ffi::launch_mxfp4_matmul_f16(
-                        input_ptr as *const f16,
-                        weight_ptr as *const u8,
-                        scale_ptr as *const u8,
-                        bias_ptr,
-                        output_ptr as *mut f16,
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        has_bias,
-                        dev.cuda_stream().cu_stream(),
-                    );
-                }
-            }
-
-            drop(_output_guard);
-            let output_storage = CudaStorage::wrap_cuda_slice(output, dev.clone());
-            Ok(Tensor::from((
-                Storage::Cuda(output_storage),
-                Shape::from((m, n)),
-            )))
-        }
+        hanzo_ml::DType::F16 => launch!(f16, launch_mxfp4_matmul_wmma_f16, launch_mxfp4_matmul_f16),
         hanzo_ml::DType::BF16 => {
-            let output = dev.alloc_zeros::<bf16>(m * n)?;
-
-            let input_s = match &*input_storage {
-                Storage::Cuda(cuda_storage) => cuda_storage.as_cuda_slice::<bf16>()?,
-                _ => hanzo_ml::bail!("Expected CUDA storage for input"),
-            };
-            let (input_ptr, _input_guard) = slice_ptr(input_s, input_l.start_offset());
-            let (output_ptr, _output_guard) = slice_ptr(&output, 0);
-
-            let bias_ptr = if has_bias {
-                let b = bias.unwrap();
-                let b_l = b.layout();
-                let b_storage = b.storage_and_layout().0;
-                let b_s = match &*b_storage {
-                    Storage::Cuda(cuda_storage) => cuda_storage.as_cuda_slice::<bf16>()?,
-                    _ => hanzo_ml::bail!("Expected CUDA storage for bias"),
-                };
-                let (ptr, _guard) = slice_ptr(b_s, b_l.start_offset());
-                ptr as *const bf16
-            } else {
-                std::ptr::null()
-            };
-
-            unsafe {
-                if ffi::HAVE_MXFP4_WMMA_KERNELS {
-                    ffi::launch_mxfp4_matmul_wmma_bf16(
-                        input_ptr as *const bf16,
-                        weight_ptr as *const u8,
-                        scale_ptr as *const u8,
-                        bias_ptr,
-                        output_ptr as *mut bf16,
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        has_bias,
-                        dev.cuda_stream().cu_stream(),
-                    );
-                } else {
-                    ffi::launch_mxfp4_matmul_bf16(
-                        input_ptr as *const bf16,
-                        weight_ptr as *const u8,
-                        scale_ptr as *const u8,
-                        bias_ptr,
-                        output_ptr as *mut bf16,
-                        m as i32,
-                        n as i32,
-                        k as i32,
-                        has_bias,
-                        dev.cuda_stream().cu_stream(),
-                    );
-                }
-            }
-
-            drop(_output_guard);
-            let output_storage = CudaStorage::wrap_cuda_slice(output, dev.clone());
-            Ok(Tensor::from((
-                Storage::Cuda(output_storage),
-                Shape::from((m, n)),
-            )))
+            launch!(bf16, launch_mxfp4_matmul_wmma_bf16, launch_mxfp4_matmul_bf16)
         }
         _ => hanzo_ml::bail!("Unsupported dtype for MXFP4 matmul: {:?}", input.dtype()),
     }
@@ -317,30 +243,10 @@ pub fn mxfp4_indexed_moe_gemm(
     bias: Option<&Tensor>,
     indices: &Tensor,
 ) -> Result<Tensor> {
-    if !ffi::HAVE_MXFP4_GEMM_KERNELS {
-        hanzo_ml::bail!("MXFP4 GEMM kernels not available");
-    }
-
-    let input = if input.is_contiguous() {
-        input.clone()
-    } else {
-        input.contiguous()?
-    };
-    let weight = if weight.is_contiguous() {
-        weight.clone()
-    } else {
-        weight.contiguous()?
-    };
-    let scale = if scale.is_contiguous() {
-        scale.clone()
-    } else {
-        scale.contiguous()?
-    };
-    let indices = if indices.is_contiguous() {
-        indices.clone()
-    } else {
-        indices.contiguous()?
-    };
+    let input = input.contiguous()?;
+    let weight = weight.contiguous()?;
+    let scale = scale.contiguous()?;
+    let indices = indices.contiguous()?;
 
     let input_dims = input.dims();
     let weight_dims = weight.dims();
@@ -364,17 +270,29 @@ pub fn mxfp4_indexed_moe_gemm(
         );
     }
 
+    let dev = match input.device() {
+        Device::Cuda(dev) => dev,
+        _ => hanzo_ml::bail!("Expected CUDA device"),
+    };
+
+    let use_wmma = match select_plan(
+        gpu_caps(dev),
+        QuantOp::Mxfp4Dense,
+        GemmShape::new(num_tokens * topk, n, k),
+        DispatchOverrides::from_env(),
+    ) {
+        KernelPlan::Mxfp4Wmma => true,
+        KernelPlan::Mxfp4SimtLut => false,
+        _ => hanzo_ml::bail!("MXFP4 GEMM kernels not available"),
+    };
+
     // Check if the fused CUDA kernel's shared memory requirement fits on this device.
     // The fused kernel stores a token list (num_tokens * topk * sizeof(int)) in shared memory
     // plus the kernel's own tile buffers:
     //   WMMA: A_sh(64*32*2) + B_sh(64*32*2) + alignment_pad + C_sh(64*64*4) = 24576 bytes
     //   Plain: s_input(64*33*4) + s_weight(64*33*4) + counter(4) = 17428 bytes
     let token_list_bytes = num_tokens * topk * 4;
-    let base_smem: usize = if ffi::HAVE_MXFP4_WMMA_KERNELS {
-        24576
-    } else {
-        17428
-    };
+    let base_smem: usize = if use_wmma { 24576 } else { 17428 };
     let needed_smem = token_list_bytes + base_smem;
     let max_smem = unsafe { ffi::mxfp4_get_max_smem_optin() } as usize;
     let use_fused = num_tokens > 1 && needed_smem <= max_smem;
@@ -396,11 +314,6 @@ pub fn mxfp4_indexed_moe_gemm(
             input_has_topk_dim,
         );
     }
-
-    let dev = match input.device() {
-        Device::Cuda(dev) => dev,
-        _ => hanzo_ml::bail!("Expected CUDA device"),
-    };
 
     let input_l = input.layout();
     let weight_l = weight.layout();
@@ -428,184 +341,81 @@ pub fn mxfp4_indexed_moe_gemm(
     let (weight_ptr, _weight_guard) = slice_ptr(weight_s, weight_l.start_offset());
     let (scale_ptr, _scale_guard) = slice_ptr(scale_s, scale_l.start_offset());
     let (indices_ptr, _indices_guard) = slice_ptr(indices_s, indices_l.start_offset());
-
     let has_bias = bias.is_some();
 
+    macro_rules! launch_moe {
+        ($ty:ty, $fused_wmma:ident, $fused_plain:ident, $indexed:ident) => {{
+            let output = dev.alloc_zeros::<$ty>(num_tokens * topk * n)?;
+            let input_s = match &*input_storage {
+                Storage::Cuda(cuda_storage) => cuda_storage.as_cuda_slice::<$ty>()?,
+                _ => hanzo_ml::bail!("Expected CUDA storage for input"),
+            };
+            let (input_ptr, _input_guard) = slice_ptr(input_s, input_l.start_offset());
+            let (output_ptr, _output_guard) = slice_ptr(&output, 0);
+
+            let bias_ptr = match bias {
+                Some(b) => {
+                    let b_storage = b.storage_and_layout().0;
+                    let b_s = match &*b_storage {
+                        Storage::Cuda(cuda_storage) => cuda_storage.as_cuda_slice::<$ty>()?,
+                        _ => hanzo_ml::bail!("Expected CUDA storage for bias"),
+                    };
+                    let (ptr, _guard) = slice_ptr(b_s, 0);
+                    ptr as *const $ty
+                }
+                None => std::ptr::null(),
+            };
+
+            unsafe {
+                let launcher = if use_fused {
+                    if use_wmma {
+                        ffi::$fused_wmma
+                    } else {
+                        ffi::$fused_plain
+                    }
+                } else {
+                    ffi::$indexed
+                };
+                launcher(
+                    input_ptr as *const $ty,
+                    weight_ptr as *const u8,
+                    scale_ptr as *const u8,
+                    bias_ptr,
+                    indices_ptr as *const u32,
+                    output_ptr as *mut $ty,
+                    num_tokens as i32,
+                    topk as i32,
+                    num_experts as i32,
+                    n as i32,
+                    k as i32,
+                    has_bias,
+                    input_has_topk_dim,
+                    dev.cuda_stream().cu_stream(),
+                );
+            }
+            drop(_output_guard);
+
+            let output_storage = CudaStorage::wrap_cuda_slice(output, dev.clone());
+            Ok(Tensor::from((
+                Storage::Cuda(output_storage),
+                Shape::from((num_tokens, topk, n)),
+            )))
+        }};
+    }
+
     match input.dtype() {
-        hanzo_ml::DType::F16 => {
-            let output = dev.alloc_zeros::<f16>(num_tokens * topk * n)?;
-
-            let input_s = match &*input_storage {
-                Storage::Cuda(cuda_storage) => cuda_storage.as_cuda_slice::<f16>()?,
-                _ => hanzo_ml::bail!("Expected CUDA storage for input"),
-            };
-            let (input_ptr, _input_guard) = slice_ptr(input_s, input_l.start_offset());
-            let (output_ptr, _output_guard) = slice_ptr(&output, 0);
-
-            let bias_ptr = if has_bias {
-                let b = bias.unwrap();
-                let b_storage = b.storage_and_layout().0;
-                let b_s = match &*b_storage {
-                    Storage::Cuda(cuda_storage) => cuda_storage.as_cuda_slice::<f16>()?,
-                    _ => hanzo_ml::bail!("Expected CUDA storage for bias"),
-                };
-                let (ptr, _guard) = slice_ptr(b_s, 0);
-                ptr as *const f16
-            } else {
-                std::ptr::null()
-            };
-
-            unsafe {
-                if use_fused {
-                    if ffi::HAVE_MXFP4_WMMA_KERNELS {
-                        ffi::launch_mxfp4_moe_grouped_gemm_wmma_f16(
-                            input_ptr as *const f16,
-                            weight_ptr as *const u8,
-                            scale_ptr as *const u8,
-                            bias_ptr,
-                            indices_ptr as *const u32,
-                            output_ptr as *mut f16,
-                            num_tokens as i32,
-                            topk as i32,
-                            num_experts as i32,
-                            n as i32,
-                            k as i32,
-                            has_bias,
-                            input_has_topk_dim,
-                            dev.cuda_stream().cu_stream(),
-                        );
-                    } else {
-                        ffi::launch_mxfp4_moe_grouped_gemm_f16(
-                            input_ptr as *const f16,
-                            weight_ptr as *const u8,
-                            scale_ptr as *const u8,
-                            bias_ptr,
-                            indices_ptr as *const u32,
-                            output_ptr as *mut f16,
-                            num_tokens as i32,
-                            topk as i32,
-                            num_experts as i32,
-                            n as i32,
-                            k as i32,
-                            has_bias,
-                            input_has_topk_dim,
-                            dev.cuda_stream().cu_stream(),
-                        );
-                    }
-                } else {
-                    ffi::launch_mxfp4_indexed_moe_gemm_f16(
-                        input_ptr as *const f16,
-                        weight_ptr as *const u8,
-                        scale_ptr as *const u8,
-                        bias_ptr,
-                        indices_ptr as *const u32,
-                        output_ptr as *mut f16,
-                        num_tokens as i32,
-                        topk as i32,
-                        num_experts as i32,
-                        n as i32,
-                        k as i32,
-                        has_bias,
-                        input_has_topk_dim,
-                        dev.cuda_stream().cu_stream(),
-                    );
-                }
-            }
-            drop(_output_guard);
-
-            let output_storage = CudaStorage::wrap_cuda_slice(output, dev.clone());
-            Ok(Tensor::from((
-                Storage::Cuda(output_storage),
-                Shape::from((num_tokens, topk, n)),
-            )))
-        }
-        hanzo_ml::DType::BF16 => {
-            let output = dev.alloc_zeros::<bf16>(num_tokens * topk * n)?;
-
-            let input_s = match &*input_storage {
-                Storage::Cuda(cuda_storage) => cuda_storage.as_cuda_slice::<bf16>()?,
-                _ => hanzo_ml::bail!("Expected CUDA storage for input"),
-            };
-            let (input_ptr, _input_guard) = slice_ptr(input_s, input_l.start_offset());
-            let (output_ptr, _output_guard) = slice_ptr(&output, 0);
-
-            let bias_ptr = if has_bias {
-                let b = bias.unwrap();
-                let b_storage = b.storage_and_layout().0;
-                let b_s = match &*b_storage {
-                    Storage::Cuda(cuda_storage) => cuda_storage.as_cuda_slice::<bf16>()?,
-                    _ => hanzo_ml::bail!("Expected CUDA storage for bias"),
-                };
-                let (ptr, _guard) = slice_ptr(b_s, 0);
-                ptr as *const bf16
-            } else {
-                std::ptr::null()
-            };
-
-            unsafe {
-                if use_fused {
-                    if ffi::HAVE_MXFP4_WMMA_KERNELS {
-                        ffi::launch_mxfp4_moe_grouped_gemm_wmma_bf16(
-                            input_ptr as *const bf16,
-                            weight_ptr as *const u8,
-                            scale_ptr as *const u8,
-                            bias_ptr,
-                            indices_ptr as *const u32,
-                            output_ptr as *mut bf16,
-                            num_tokens as i32,
-                            topk as i32,
-                            num_experts as i32,
-                            n as i32,
-                            k as i32,
-                            has_bias,
-                            input_has_topk_dim,
-                            dev.cuda_stream().cu_stream(),
-                        );
-                    } else {
-                        ffi::launch_mxfp4_moe_grouped_gemm_bf16(
-                            input_ptr as *const bf16,
-                            weight_ptr as *const u8,
-                            scale_ptr as *const u8,
-                            bias_ptr,
-                            indices_ptr as *const u32,
-                            output_ptr as *mut bf16,
-                            num_tokens as i32,
-                            topk as i32,
-                            num_experts as i32,
-                            n as i32,
-                            k as i32,
-                            has_bias,
-                            input_has_topk_dim,
-                            dev.cuda_stream().cu_stream(),
-                        );
-                    }
-                } else {
-                    ffi::launch_mxfp4_indexed_moe_gemm_bf16(
-                        input_ptr as *const bf16,
-                        weight_ptr as *const u8,
-                        scale_ptr as *const u8,
-                        bias_ptr,
-                        indices_ptr as *const u32,
-                        output_ptr as *mut bf16,
-                        num_tokens as i32,
-                        topk as i32,
-                        num_experts as i32,
-                        n as i32,
-                        k as i32,
-                        has_bias,
-                        input_has_topk_dim,
-                        dev.cuda_stream().cu_stream(),
-                    );
-                }
-            }
-            drop(_output_guard);
-
-            let output_storage = CudaStorage::wrap_cuda_slice(output, dev.clone());
-            Ok(Tensor::from((
-                Storage::Cuda(output_storage),
-                Shape::from((num_tokens, topk, n)),
-            )))
-        }
+        hanzo_ml::DType::F16 => launch_moe!(
+            f16,
+            launch_mxfp4_moe_grouped_gemm_wmma_f16,
+            launch_mxfp4_moe_grouped_gemm_f16,
+            launch_mxfp4_indexed_moe_gemm_f16
+        ),
+        hanzo_ml::DType::BF16 => launch_moe!(
+            bf16,
+            launch_mxfp4_moe_grouped_gemm_wmma_bf16,
+            launch_mxfp4_moe_grouped_gemm_bf16,
+            launch_mxfp4_indexed_moe_gemm_bf16
+        ),
         _ => hanzo_ml::bail!(
             "Unsupported dtype for MXFP4 indexed MoE GEMM: {:?}",
             input.dtype()

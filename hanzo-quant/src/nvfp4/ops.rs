@@ -11,6 +11,11 @@ use hanzo_ml::{CudaStorage, Shape, Storage};
 #[cfg(feature = "cuda")]
 use super::ffi;
 #[cfg(feature = "cuda")]
+use crate::dispatch::{
+    gpu_caps, select_plan, DispatchOverrides, GemmShape, KernelPlan, QuantOp,
+    NVFP4_MOE_VECMAT_MAX_ROWS,
+};
+#[cfg(feature = "cuda")]
 use crate::utils::slice_ptr;
 
 pub const NVFP4_BLOCK_SIZE: usize = 16;
@@ -119,10 +124,6 @@ pub fn nvfp4_matmul(
     global: f32,
     bias: Option<&Tensor>,
 ) -> Result<Tensor> {
-    if !ffi::HAVE_NVFP4_GEMM_KERNELS {
-        hanzo_ml::bail!("NVFP4 GEMM kernels not available");
-    }
-
     let input = input.contiguous()?;
     let weight = weight.contiguous()?;
     let scale = scale.contiguous()?;
@@ -150,6 +151,21 @@ pub fn nvfp4_matmul(
     let dev = match input.device() {
         Device::Cuda(dev) => dev.clone(),
         _ => hanzo_ml::bail!("Expected CUDA device"),
+    };
+
+    let plan = select_plan(
+        gpu_caps(&dev),
+        QuantOp::Nvfp4Dense,
+        GemmShape::new(m, n, k),
+        DispatchOverrides {
+            disable_cutlass_nvfp4: true,
+            ..DispatchOverrides::from_env()
+        },
+    );
+    let use_wmma = match plan {
+        KernelPlan::Nvfp4Wmma => true,
+        KernelPlan::Nvfp4SimtLut => false,
+        _ => hanzo_ml::bail!("NVFP4 GEMM kernels not available"),
     };
 
     let input_l = input.layout();
@@ -224,7 +240,7 @@ pub fn nvfp4_matmul(
     }
 
     // The WMMA kernel falls back to the same vecmat path for M <= 4, so decode is unaffected.
-    match (input.dtype(), ffi::HAVE_NVFP4_WMMA_KERNELS) {
+    match (input.dtype(), use_wmma) {
         (DType::F16, true) => launch!(f16, launch_nvfp4_matmul_wmma_f16),
         (DType::F16, false) => launch!(f16, launch_nvfp4_matmul_f16),
         (DType::BF16, true) => launch!(bf16, launch_nvfp4_matmul_wmma_bf16),
@@ -310,7 +326,16 @@ pub fn nvfp4_moe_gemm(
     let (id_slice, id_off) = (id.as_cuda_slice::<u32>()?, ids.layout().start_offset());
     let (id_p, _g6) = slice_ptr(id_slice, id_off);
     let stream = dev.cuda_stream().cu_stream();
-    let grouped = work > VECMAT_ROWS;
+    let moe_plan = select_plan(
+        gpu_caps(dev),
+        QuantOp::Nvfp4Moe,
+        GemmShape::new(work, n, k),
+        DispatchOverrides {
+            disable_cutlass_nvfp4: true,
+            ..DispatchOverrides::from_env()
+        },
+    );
+    let grouped = matches!(moe_plan, KernelPlan::Nvfp4MoeGroupedWmma);
     let routing = if grouped {
         if id_off != 0 {
             hanzo_ml::bail!("NVFP4 MoE GEMM wants its expert ids at offset 0");
@@ -398,7 +423,7 @@ pub fn nvfp4_moe_gemm(
 
 /// Above this many (token, slot) rows the grouped WMMA kernel runs; at or below, the vecmat.
 #[cfg(feature = "cuda")]
-pub const VECMAT_ROWS: usize = 64;
+pub const VECMAT_ROWS: usize = NVFP4_MOE_VECMAT_MAX_ROWS;
 
 /// The CPU W4A4 reference: codes times scales, exactly, then an f32 dot per (token, slot) and
 /// alpha; [T, topk, N] in `out_dtype`.

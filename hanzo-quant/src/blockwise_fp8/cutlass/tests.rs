@@ -9,10 +9,12 @@ fn sm12x_dev() -> Result<(Device, CudaDevice)> {
         unreachable!()
     };
     if !device_supported(&cuda) {
+        let caps = crate::dispatch::gpu_caps(&cuda);
         hanzo_ml::bail!(
-            "these tests need a {} device, got {:?}",
+            "these tests need a {} device, got ({}, {})",
             compiled_arch_name(),
-            compute_cap(&cuda)?
+            caps.major,
+            caps.minor,
         );
     }
     Ok((device, cuda))

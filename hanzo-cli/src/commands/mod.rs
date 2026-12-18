@@ -31,5 +31,5 @@ pub use quantize::run_quantize;
 pub use run::run_interactive;
 pub use serve::run_server;
 pub use train::{run_train, TrainRunConfig};
-pub use tune::run_tune;
+pub use tune::{run_tune, run_tune_sweep, TuneSweepArgs};
 pub use zen::run_zen;

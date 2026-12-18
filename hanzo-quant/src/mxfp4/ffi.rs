@@ -1,8 +1,5 @@
 use half::{bf16, f16};
 
-pub(crate) const HAVE_MXFP4_GEMM_KERNELS: bool = cfg!(has_mxfp4_kernels);
-pub(crate) const HAVE_MXFP4_WMMA_KERNELS: bool = cfg!(has_mxfp4_wmma_kernels);
-
 extern "C" {
     pub(crate) fn launch_mxfp4_matmul_f16(
         input: *const f16,

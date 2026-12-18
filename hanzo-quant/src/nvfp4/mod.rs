@@ -13,6 +13,11 @@ pub mod cutlass;
 pub(crate) mod ffi;
 pub mod ops;
 
+#[cfg(feature = "cuda")]
+use crate::dispatch::{
+    gpu_caps, log_audit_once, select_plan, CompiledKernelSet, DispatchOverrides, GemmShape,
+    KernelPlan, QuantOp,
+};
 use crate::{
     utils::{serialize_tensor, UQFF_VERSION},
     IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedSerde, QuantizedSerdeType,
@@ -24,10 +29,6 @@ pub use ops::{nvfp4_dequantize, FP4_E2M1_LUT, NVFP4_BLOCK_SIZE};
 /// A packed row is read by the kernel two blocks at a time, one uint4 per load.
 #[cfg(feature = "cuda")]
 const KERNEL_K_GRANULE: usize = NVFP4_BLOCK_SIZE * 2;
-
-/// At or below this many rows the matvec kernel wins, so decode stays on it.
-#[cfg(feature = "cuda")]
-const DECODE_ROWS: usize = 4;
 
 #[derive(Debug)]
 enum Weight {
@@ -173,73 +174,9 @@ fn log_nvfp4_backend_once(kind: &'static str, backend: &'static str, layout: Opt
     }
 }
 
-#[cfg(feature = "cuda")]
-fn cuda_sm_cap(dev: &hanzo_ml::CudaDevice) -> Option<(i32, i32)> {
-    use hanzo_ml::cuda::cudarc::driver::sys::CUdevice_attribute as Attr;
-    let stream = dev.cuda_stream();
-    let ctx = stream.context();
-    let major = ctx
-        .attribute(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
-        .ok()?;
-    let minor = ctx
-        .attribute(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
-        .ok()?;
-    Some((major, minor))
-}
-
-#[cfg(feature = "cuda")]
-fn log_cuda_sm_audit_once(dev: &hanzo_ml::CudaDevice) {
-    static AUDITED: OnceLock<()> = OnceLock::new();
-    let Some((major, minor)) = cuda_sm_cap(dev) else {
-        return;
-    };
-    AUDITED.get_or_init(|| {
-        #[cfg(has_nvfp4_cutlass_kernels)]
-        {
-            let compiled = cutlass::compiled_arch_name();
-            if cutlass::device_supported(dev) {
-                tracing::info!(
-                    "NVFP4 Blackwell CUTLASS active: runtime sm_{major}{minor} matches compiled {compiled} (block-scaled FP4 tensor cores)"
-                );
-            } else if major == 12 && (minor == 0 || minor == 1) {
-                tracing::warn!(
-                    "NVFP4 SM mismatch: runtime sm_{major}{minor} does not match compiled {compiled} (family-specific cubins require exact SM match). Rebuild with `CUDA_COMPUTE_CAP={major}{minor}` for native CUTLASS FP4 tensor cores; falling back to CUDA WMMA/vecmat."
-                );
-            } else if major == 10 && minor == 0 {
-                tracing::warn!(
-                    "NVFP4 on sm_100 (B200/GB200): compiled CUTLASS kernels target {compiled} (`cutlass::arch::Sm120`), not SM100 UMMA (`cutlass::arch::Sm100`); using CUDA WMMA/vecmat NVFP4 kernels."
-                );
-            } else {
-                tracing::info!(
-                    "NVFP4 on sm_{major}{minor}: using CUDA WMMA/vecmat NVFP4 kernels (compiled CUTLASS targets {compiled})"
-                );
-            }
-        }
-        #[cfg(not(has_nvfp4_cutlass_kernels))]
-        {
-            if major == 12 && (minor == 0 || minor == 1) {
-                tracing::warn!(
-                    "Blackwell sm_{major}{minor} detected, but this binary was compiled without `has_nvfp4_cutlass_kernels` (sm_{major}{minor}a CUTLASS block-scaled NVFP4 GEMM & fused MoE). Rebuild on Linux with CUDA >= {} and `CUDA_COMPUTE_CAP={major}{minor}` for native FP4 tensor-core execution; using CUDA WMMA/vecmat fallback.",
-                    if minor == 1 { "13.0" } else { "12.8" }
-                );
-            } else if major == 10 && minor == 0 {
-                tracing::warn!(
-                    "Blackwell sm_100 (B200/GB200) detected: SM100 UMMA (`cutlass::arch::Sm100`) block-scaled NVFP4 collectives are not yet compiled; using CUDA WMMA/vecmat NVFP4 kernels."
-                );
-            } else {
-                tracing::info!(
-                    "NVFP4 on sm_{major}{minor}: using CUDA WMMA/vecmat NVFP4 kernels"
-                );
-            }
-        }
-    });
-}
-
-/// Native Blackwell `sm_121a` CUTLASS block-scaled NVFP4 fused MoE experts (`kernels/moe/nvfp4.cu`),
-/// loaded directly from either ModelOpt or `compressed-tensors` checkpoints.
-#[derive(Debug)]
 /// Minimal zero-dependency SHA-256 (FIPS 180-4) used to content-address GPU NVFP4 expert banks
 /// across multi-model slots (e.g. `zen7`, `zen7-coder`, `zen7-cyber`) without adding crate deps.
+#[derive(Debug)]
 struct Sha256Mini {
     state: [u32; 8],
     buf: [u8; 64],
@@ -417,9 +354,15 @@ fn dtype_tag(dt: DType) -> u8 {
     }
 }
 
+/// Native Blackwell `sm_120a`/`sm_121a` CUTLASS block-scaled NVFP4 fused MoE experts
+/// (`kernels/moe/nvfp4.cu`), loaded directly from either ModelOpt or `compressed-tensors`
+/// checkpoints.
+#[derive(Debug)]
 pub struct Nvfp4FusedExperts {
     #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
     inner: crate::experts::nvfp4::Experts,
+    #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
+    backend: &'static str,
     #[cfg(not(all(feature = "cuda", has_nvfp4_cutlass_kernels)))]
     _uninhabited: std::convert::Infallible,
 }
@@ -446,16 +389,21 @@ impl Nvfp4FusedExperts {
             let Device::Cuda(cuda_dev) = vb.device() else {
                 return Ok(None);
             };
-            log_cuda_sm_audit_once(cuda_dev);
-            if !cutlass::device_supported(cuda_dev)
+            log_audit_once(cuda_dev, QuantOp::Nvfp4Moe);
+            let plan = select_plan(
+                gpu_caps(cuda_dev),
+                QuantOp::Nvfp4Moe,
+                GemmShape::new(1, inter, hidden),
+                DispatchOverrides::from_env(),
+            );
+            if !matches!(plan, KernelPlan::CutlassNvfp4Moe { .. })
                 || dtype != DType::BF16
-                || hidden % 128 != 0
-                || inter % 128 != 0
                 || experts == 0
                 || experts > 1024
             {
                 return Ok(None);
             }
+            let backend = plan.backend_name();
             let host = vb.clone().set_device(Device::Cpu);
             let dev = vb.device().clone();
             let layout = Nvfp4Layout::detect(&host.pp(0).pp("gate_proj"));
@@ -609,12 +557,8 @@ impl Nvfp4FusedExperts {
                     &w2_global,
                     &w2_input,
                 )?;
-                let backend = match cutlass::compiled_arch_name() {
-                    "sm_120a" => "fused_moe_nvfp4_cutlass_sm120a",
-                    _ => "fused_moe_nvfp4_cutlass_sm121a",
-                };
                 log_nvfp4_backend_once("moe", backend, Some(layout));
-                Ok(Self { inner })
+                Ok(Self { inner, backend })
             })?;
             if hit {
                 tracing::debug!(
@@ -631,7 +575,7 @@ impl Nvfp4FusedExperts {
             let _ = (experts, hidden, inter, dtype);
             #[cfg(feature = "cuda")]
             if let Device::Cuda(cuda_dev) = vb.device() {
-                log_cuda_sm_audit_once(cuda_dev);
+                log_audit_once(cuda_dev, QuantOp::Nvfp4Moe);
             }
             let _ = vb;
             Ok(None)
@@ -651,10 +595,7 @@ impl Nvfp4FusedExperts {
     pub fn backend_name(&self) -> &'static str {
         #[cfg(all(feature = "cuda", has_nvfp4_cutlass_kernels))]
         {
-            match cutlass::compiled_arch_name() {
-                "sm_120a" => "fused_moe_nvfp4_cutlass_sm120a",
-                _ => "fused_moe_nvfp4_cutlass_sm121a",
-            }
+            self.backend
         }
         #[cfg(not(all(feature = "cuda", has_nvfp4_cutlass_kernels)))]
         {
@@ -739,9 +680,14 @@ fn blockscaled_weights(
     };
     let n = weight.dims()[0];
     let k = weight.dims()[1] * 2;
+    let plan = select_plan(
+        gpu_caps(dev),
+        QuantOp::Nvfp4Dense,
+        GemmShape::new(1, n, k),
+        DispatchOverrides::from_env(),
+    );
     if !matches!(dtype, DType::BF16 | DType::F16)
-        || !cutlass::device_supported(dev)
-        || !cutlass::shape_supported(n, k)
+        || !matches!(plan, KernelPlan::CutlassNvfp4 { .. })
     {
         return Ok(None);
     }
@@ -770,49 +716,47 @@ impl QuantMethod for NVFP4Layer {
                 // Dequantizing at load inflates a 15 GB checkpoint past what the box holds, and
                 // decode then reads bf16 bytes it never needed, so CUDA keeps the weights packed.
                 #[cfg(feature = "cuda")]
-                if matches!(weight.device(), Device::Cuda(_))
-                    && ffi::HAVE_NVFP4_GEMM_KERNELS
-                    && weight.rank() == 2
-                    && (weight.dims()[1] * 2) % KERNEL_K_GRANULE == 0
-                {
-                    let global = global_scale(weight_scale_2.as_ref())?;
-                    let activation = match input_scale.as_ref() {
-                        Some(s) => {
-                            Some(s.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?[0])
-                        }
-                        None => None,
-                    };
-                    let w4a4_alpha = match activation {
-                        Some(s) => Some(Tensor::new(&[s * global], weight.device())?),
-                        None => None,
-                    };
-                    #[cfg(has_nvfp4_cutlass_kernels)]
-                    let blockscaled = blockscaled_weights(
-                        &weight,
-                        &weight_scale,
-                        global,
-                        input_scale.as_ref(),
-                        dequant_dtype,
-                    )?;
-                    #[cfg(feature = "cuda")]
-                    if let Device::Cuda(cuda_dev) = weight.device() {
-                        log_cuda_sm_audit_once(cuda_dev);
-                    }
-                    let layer = Self {
-                        weight: Weight::Packed {
-                            q: weight,
-                            scale: weight_scale,
+                if let Device::Cuda(cuda_dev) = weight.device() {
+                    if CompiledKernelSet::current().nvfp4_lut
+                        && weight.rank() == 2
+                        && (weight.dims()[1] * 2) % KERNEL_K_GRANULE == 0
+                    {
+                        log_audit_once(cuda_dev, QuantOp::Nvfp4Dense);
+                        let global = global_scale(weight_scale_2.as_ref())?;
+                        let activation = match input_scale.as_ref() {
+                            Some(s) => {
+                                Some(s.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?[0])
+                            }
+                            None => None,
+                        };
+                        let w4a4_alpha = match activation {
+                            Some(s) => Some(Tensor::new(&[s * global], weight.device())?),
+                            None => None,
+                        };
+                        #[cfg(has_nvfp4_cutlass_kernels)]
+                        let blockscaled = blockscaled_weights(
+                            &weight,
+                            &weight_scale,
                             global,
-                            dtype: dequant_dtype,
-                            input_scale: activation,
-                            w4a4_alpha,
-                            #[cfg(has_nvfp4_cutlass_kernels)]
-                            blockscaled,
-                        },
-                        bias,
-                    };
-                    log_nvfp4_backend_once("linear", layer.active_backend_name(), None);
-                    return Ok(layer);
+                            input_scale.as_ref(),
+                            dequant_dtype,
+                        )?;
+                        let layer = Self {
+                            weight: Weight::Packed {
+                                q: weight,
+                                scale: weight_scale,
+                                global,
+                                dtype: dequant_dtype,
+                                input_scale: activation,
+                                w4a4_alpha,
+                                #[cfg(has_nvfp4_cutlass_kernels)]
+                                blockscaled,
+                            },
+                            bias,
+                        };
+                        log_nvfp4_backend_once("linear", layer.active_backend_name(), None);
+                        return Ok(layer);
+                    }
                 }
 
                 let dense = ops::nvfp4_dequantize(
@@ -890,7 +834,7 @@ impl QuantMethod for NVFP4Layer {
 
                 let out = match input_scale {
                     Some(input_scale) => self.w4a4(&x_2d, q, scale, *global, *input_scale)?,
-                    None => self.matmul(&x_2d, q, scale, *global)?,
+                    None => ops::nvfp4_matmul(&x_2d, q, scale, *global, self.bias.as_ref())?,
                 };
 
                 if dims.len() > 2 {
@@ -1017,53 +961,48 @@ impl NVFP4Layer {
             }
             #[cfg(feature = "cuda")]
             Weight::Packed {
+                q,
                 input_scale,
                 #[cfg(has_nvfp4_cutlass_kernels)]
                 blockscaled,
                 ..
             } => {
+                let Device::Cuda(dev) = q.device() else {
+                    return "dequant_dense_fallback";
+                };
+                let (n, half_k) = q.dims2().unwrap_or((0, 0));
+                let k = half_k * 2;
                 #[cfg(has_nvfp4_cutlass_kernels)]
                 if blockscaled.is_some() {
-                    return match cutlass::compiled_arch_name() {
-                        "sm_120a" => "cutlass_sm120a_blockscaled_w4a4",
-                        _ => "cutlass_sm121a_blockscaled_w4a4",
-                    };
+                    return select_plan(
+                        gpu_caps(dev),
+                        QuantOp::Nvfp4Dense,
+                        GemmShape::new(1, n, k),
+                        DispatchOverrides::from_env(),
+                    )
+                    .backend_name();
                 }
                 if input_scale.is_some() {
                     "cuda_nvfp4_w4a4_wmma_vecmat"
-                } else if ffi::HAVE_NVFP4_WMMA_KERNELS {
-                    "cuda_nvfp4_wmma"
                 } else {
-                    "cuda_nvfp4_lut"
+                    select_plan(
+                        gpu_caps(dev),
+                        QuantOp::Nvfp4Dense,
+                        GemmShape::new(1, n, k),
+                        DispatchOverrides {
+                            disable_cutlass_nvfp4: true,
+                            ..DispatchOverrides::from_env()
+                        },
+                    )
+                    .backend_name()
                 }
             }
         }
     }
 
-    /// Block-scaled tensor cores where the checkpoint and device allow it, the
-    /// dequantizing kernel otherwise. Decode stays on the matvec path.
-    #[cfg(feature = "cuda")]
-    fn matmul(&self, x: &Tensor, q: &Tensor, scale: &Tensor, global: f32) -> Result<Tensor> {
-        #[cfg(has_nvfp4_cutlass_kernels)]
-        if let Weight::Packed {
-            blockscaled: Some(blockscaled),
-            ..
-        } = &self.weight
-        {
-            if x.dim(0)? > DECODE_ROWS {
-                let out = cutlass::matmul(x, q, blockscaled)?;
-                return match &self.bias {
-                    Some(bias) => out.broadcast_add(bias),
-                    None => Ok(out),
-                };
-            }
-        }
-        ops::nvfp4_matmul(x, q, scale, global, self.bias.as_ref())
-    }
-
     /// W4A4 for a dense layer with an activation scale: the served quantizer, then the block-
-    /// scaled tensor cores above decode sizes where they exist, else the scaled-domain kernels
-    /// with the layer as a bank of one.
+    /// scaled tensor cores where they exist, else the scaled-domain kernels with the layer as
+    /// a bank of one.
     #[cfg(feature = "cuda")]
     fn w4a4(
         &self,

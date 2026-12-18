@@ -62,7 +62,7 @@ impl CustomOp1 for Fp8ToDtype {
 
         use crate::utils::slice_ptr;
 
-        if !super::ffi::HAVE_SCALAR_FP8_KERNELS {
+        if !crate::dispatch::CompiledKernelSet::current().scalar_fp8 {
             hanzo_ml::bail!("Do not have scalar FP8 kernels.");
         }
 
@@ -234,7 +234,7 @@ impl CustomOp1 for DtypeToFp8 {
 
         use crate::utils::slice_ptr;
 
-        if !super::ffi::HAVE_SCALAR_FP8_KERNELS {
+        if !crate::dispatch::CompiledKernelSet::current().scalar_fp8 {
             hanzo_ml::bail!("Do not have scalar FP8 kernels.");
         }
 

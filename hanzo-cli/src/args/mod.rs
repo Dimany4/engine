@@ -173,6 +173,10 @@ pub enum Command {
         /// Emit a TOML config file with the recommended settings
         #[arg(long)]
         emit_config: Option<PathBuf>,
+
+        /// Declarative live serving sweep options (matrix, TOML spec, dry-run, multi-GPU)
+        #[command(flatten)]
+        sweep: crate::commands::TuneSweepArgs,
     },
 
     /// Check a served model against written behaviour cases

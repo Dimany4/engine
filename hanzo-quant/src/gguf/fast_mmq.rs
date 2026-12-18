@@ -239,28 +239,9 @@ fn get_device_info(dev: &CudaDevice) -> DeviceInfo {
     if let Some(info) = guard.get(&key) {
         return *info;
     }
+    let caps = crate::dispatch::gpu_caps(dev);
+    let nsm = crate::dispatch::sm_count(dev).unwrap_or(1);
     let cu_device = dev.cuda_stream().context().cu_device();
-    let major = unsafe {
-        result::device::get_attribute(
-            cu_device,
-            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
-        )
-    }
-    .unwrap_or(8);
-    let minor = unsafe {
-        result::device::get_attribute(
-            cu_device,
-            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
-        )
-    }
-    .unwrap_or(0);
-    let nsm = unsafe {
-        result::device::get_attribute(
-            cu_device,
-            sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
-        )
-    }
-    .unwrap_or(1);
     let smpbo = unsafe {
         result::device::get_attribute(
             cu_device,
@@ -276,7 +257,7 @@ fn get_device_info(dev: &CudaDevice) -> DeviceInfo {
     }
     .unwrap_or(32);
     let info = DeviceInfo {
-        cc: major * 100 + minor * 10,
+        cc: (caps.major * 100 + caps.minor * 10) as i32,
         nsm,
         smpbo: smpbo as i64,
         warp_size,

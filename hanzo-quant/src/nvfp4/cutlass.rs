@@ -13,36 +13,25 @@ use half::{bf16, f16};
 use hanzo_ml::cuda::cudarc::driver::CudaSlice;
 use hanzo_ml::{CudaDevice, CudaStorage, DType, Device, Result, Shape, Storage, Tensor};
 
+use crate::dispatch::{CompiledKernelSet, Nvfp4CutlassTile};
 use crate::utils::slice_ptr;
 
 /// The block-scaled collective reads K in groups this wide.
 const K_GRANULE: usize = 64;
 /// Column alignment the collective requires of N.
 const N_GRANULE: usize = 32;
-/// The Blackwell consumer/workstation/Spark part that carries the block-scaled MMA
-/// (`sm_120a` for RTX 5090 / RTX PRO 6000 Blackwell; `sm_121a` for DGX Spark GB10).
-const SM_MAJOR: i32 = 12;
-#[cfg(nvfp4_cutlass_sm = "120")]
-const SM_MINOR: i32 = 0;
-#[cfg(not(nvfp4_cutlass_sm = "120"))]
-const SM_MINOR: i32 = 1;
 
 /// The family-specific SM architecture this CUTLASS library was compiled for (`sm_120a` or `sm_121a`).
 pub fn compiled_arch_name() -> &'static str {
-    if SM_MINOR == 0 {
-        "sm_120a"
-    } else {
-        "sm_121a"
-    }
+    CompiledKernelSet::current()
+        .compiled_nvfp4_cutlass_label()
+        .unwrap_or("none")
 }
 
 const DTYPE_BF16: i32 = 0;
 const DTYPE_F16: i32 = 1;
 const KERNEL_PREFILL: i32 = 0;
 const KERNEL_DECODE_DP32: i32 = 1;
-/// Decode tile (`128x32x256`, weight-first persistent) wins up to M = 32; larger batches switch to
-/// the `128x128x128` cooperative prefill tile.
-const DECODE_DP32_MAX_ROWS: usize = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -147,22 +136,11 @@ fn dtype_code(dtype: DType) -> Result<i32> {
     }
 }
 
-fn compute_cap(dev: &CudaDevice) -> Result<(i32, i32)> {
-    use hanzo_ml::cuda::cudarc::driver::sys::CUdevice_attribute as Attr;
-    let stream = dev.cuda_stream();
-    let ctx = stream.context();
-    let major = ctx
-        .attribute(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
-        .map_err(hanzo_ml::Error::wrap)?;
-    let minor = ctx
-        .attribute(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
-        .map_err(hanzo_ml::Error::wrap)?;
-    Ok((major, minor))
-}
-
-/// Whether this device carries the block-scaled MMA.
+/// Whether this device carries the compiled block-scaled MMA cubin.
 pub fn device_supported(dev: &CudaDevice) -> bool {
-    matches!(compute_cap(dev), Ok((SM_MAJOR, SM_MINOR)))
+    crate::dispatch::gpu_caps(dev)
+        .matching_nvfp4_cutlass()
+        .is_some()
 }
 
 /// Whether a GEMM of this shape meets the collective's alignment.
@@ -286,10 +264,9 @@ pub fn matmul(input: &Tensor, weight: &Tensor, weights: &Weights) -> Result<Tens
     }
     let n = weights.n;
 
-    let kernel = if m <= DECODE_DP32_MAX_ROWS {
-        KERNEL_DECODE_DP32
-    } else {
-        KERNEL_PREFILL
+    let kernel = match Nvfp4CutlassTile::for_rows(m) {
+        Nvfp4CutlassTile::DecodeDp32 => KERNEL_DECODE_DP32,
+        Nvfp4CutlassTile::Prefill => KERNEL_PREFILL,
     };
     let context = context_for(&dev, weights.dtype, kernel)?;
     let cu_stream = dev.cuda_stream().cu_stream() as *mut c_void;

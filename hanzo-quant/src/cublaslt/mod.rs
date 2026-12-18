@@ -77,23 +77,10 @@ mod tests;
 pub use api::{fused_batch_matmul, fused_batch_matmul_f8, CublasLt};
 
 /// Whether this device carries the FP8 tensor cores `batch_matmul_f8` runs on. Ada is
-/// the first, at compute capability 8.9.
+/// the first, at compute capability 8.9. Cached per device ordinal in [`crate::dispatch`].
 #[cfg(feature = "cuda")]
 pub fn supports_f8(device: &Device) -> bool {
-    use hanzo_ml::cuda::cudarc::driver::sys::CUdevice_attribute as Attr;
-
-    let Device::Cuda(dev) = device else {
-        return false;
-    };
-    let stream = dev.cuda_stream();
-    let ctx = stream.context();
-    let (Ok(major), Ok(minor)) = (
-        ctx.attribute(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR),
-        ctx.attribute(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR),
-    ) else {
-        return false;
-    };
-    (major, minor) >= (8, 9)
+    crate::dispatch::gpu_caps_for_device(device).is_some_and(|c| c.has_fp8_tc)
 }
 
 pub fn maybe_init_cublas_lt_wrapper(device: Device) {
@@ -174,7 +161,7 @@ impl CublasLtWrapper {
                 Activation::Gelu => matmul::Activation::Gelu,
                 _ => unreachable!("Unsupported activation in cublaslt matmul"),
             });
-            let mut result = fused_batch_matmul_f8(
+            fused_batch_matmul_f8(
                 a,
                 b,
                 dequant_a_scale,
@@ -186,12 +173,7 @@ impl CublasLtWrapper {
                 bias,
                 inner_act,
                 self.cublaslt.clone(),
-            )?;
-
-            if Some(Activation::Swiglu) == act {
-                result = hanzo_nn::ops::swiglu(&result)?;
-            }
-            Ok(result)
+            )
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -230,7 +212,7 @@ impl CublasLtWrapper {
                 Activation::Gelu => matmul::Activation::Gelu,
                 _ => unreachable!("Unsupported activation in cublaslt matmul"),
             });
-            let mut result = fused_batch_matmul(
+            fused_batch_matmul(
                 a,
                 b,
                 out,
@@ -239,12 +221,7 @@ impl CublasLtWrapper {
                 bias,
                 inner_act,
                 self.cublaslt.clone(),
-            )?;
-
-            if Some(Activation::Swiglu) == act {
-                result = hanzo_nn::ops::swiglu(&result)?;
-            }
-            Ok(result)
+            )
         }
         #[cfg(not(feature = "cuda"))]
         {
