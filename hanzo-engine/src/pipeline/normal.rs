@@ -1431,6 +1431,16 @@ impl crate::speculative::driver::SpeculativePipelineExt for NormalPipeline {
     }
 }
 
+#[cfg(any(feature = "cuda", feature = "metal"))]
+impl NormalPipeline {
+    fn draft_needs_target_hiddens(&self) -> bool {
+        self.draft_proposer
+            .as_ref()
+            .is_some_and(|p| p.needs_target_hiddens())
+            && !self.model.is_speculative_capture_paused()
+    }
+}
+
 #[cfg(feature = "cuda")]
 impl NormalPipeline {
     #[allow(clippy::too_many_arguments)]
@@ -1449,13 +1459,26 @@ impl NormalPipeline {
         if !cuda_decode_graphs_enabled() || !self.model.supports_cuda_decode_graphs() {
             return Ok(None);
         }
-        if self.model.has_speculative_proposer() || crate::attention::LsaConfig::global().is_some()
+        let effective_passes = self.model.effective_decode_passes(passes);
+        if self.model.has_speculative_proposer()
+            || (effective_passes <= 1 && self.draft_needs_target_hiddens())
         {
             return Ok(None);
         }
         let Some((kv_cache, metadata)) = paged_attn_meta else {
             return Ok(None);
         };
+        let qsa_cfg = self.model.qsa_decode_graph_config();
+        let max_kv_len = metadata
+            .max_context_len
+            .unwrap_or_else(|| seqlen_offsets.iter().copied().max().unwrap_or(0) + 1);
+        if qsa_cfg.is_none() {
+            if let Some(ref lsa_cfg) = crate::attention::LsaConfig::global() {
+                if lsa_cfg.active_for_seq_len(max_kv_len) {
+                    return Ok(None);
+                }
+            }
+        }
         if metadata.is_first_prompt_chunk
             || metadata.disable_cuda_graphs
             || metadata.num_cached_tokens.is_some()
@@ -1484,8 +1507,6 @@ impl NormalPipeline {
         } else {
             None
         };
-        let effective_passes = self.model.effective_decode_passes(passes);
-        let qsa_cfg = self.model.qsa_decode_graph_config();
         let pool_gen = self.model.recurrent_pool_generation();
         let key = CudaDecodeGraphKey::new(input_ids, metadata, cache_config.block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
@@ -1710,13 +1731,20 @@ impl NormalPipeline {
         if !metal_decode_graphs_enabled() || !self.model.supports_metal_decode_graphs() {
             return Ok(None);
         }
-        if self.model.has_speculative_proposer() || crate::attention::LsaConfig::global().is_some()
-        {
+        if self.model.has_speculative_proposer() || self.draft_needs_target_hiddens() {
             return Ok(None);
         }
         let Some((kv_cache, metadata)) = paged_attn_meta else {
             return Ok(None);
         };
+        let max_kv_len = metadata
+            .max_context_len
+            .unwrap_or_else(|| seqlen_offsets.iter().copied().max().unwrap_or(0) + 1);
+        if let Some(ref lsa_cfg) = crate::attention::LsaConfig::global() {
+            if lsa_cfg.active_for_seq_len(max_kv_len) {
+                return Ok(None);
+            }
+        }
         if metadata.is_first_prompt_chunk
             || metadata.disable_cuda_graphs
             || metadata.num_cached_tokens.is_some()
@@ -2036,7 +2064,13 @@ impl Pipeline for NormalPipeline {
         }
     }
     fn note_forward_sequences(&self, seq_ids: &[usize]) {
+        let paused = !seq_ids.is_empty()
+            && self.draft_proposer.as_ref().is_some_and(|p| {
+                seq_ids.len() > crate::speculative::guard::LATENCY_BATCH_MAX
+                    || seq_ids.iter().all(|id| p.is_paused_for_seq(Some(*id)))
+            });
         self.model.note_speculative_forward(seq_ids);
+        self.model.set_speculative_capture_paused(paused);
     }
 
     fn attach_speculative(

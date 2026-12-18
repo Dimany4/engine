@@ -15,7 +15,7 @@ mod ffi;
 
 #[cfg(feature = "cuda")]
 use hanzo_ml::{
-    cuda::cudarc::driver::{DevicePtr, DevicePtrMut},
+    cuda::cudarc::driver::DevicePtrMut,
     CudaDevice, CudaStorage, DType, Result, Shape, Storage, Tensor,
 };
 
@@ -30,6 +30,18 @@ use std::sync::LazyLock;
 
 /// Maximum batch size supported by the GEMV kernel
 pub const MAX_GEMV_BATCH_SIZE: usize = 8;
+
+#[cfg(feature = "cuda")]
+fn runtime_max_gemv_batch() -> usize {
+    static MAX_BATCH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_BATCH.get_or_init(|| {
+        std::env::var("HANZO_GEMV_MAX_BATCH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|v| v.min(MAX_GEMV_BATCH_SIZE))
+            .unwrap_or(MAX_GEMV_BATCH_SIZE)
+    })
+}
 
 /// Controller for enabling/disabling custom GEMV kernel.
 pub struct GemvController {
@@ -72,13 +84,13 @@ pub fn should_use_gemv(x: &Tensor, w: &Tensor) -> bool {
         return false;
     };
 
-    // Check batch size (1-8 supported)
+    // Check batch size (1..=runtime_max_gemv_batch() supported)
     let x_dims = x.dims();
     let batch_size: usize = x_dims[..x_dims.len().saturating_sub(1)]
         .iter()
         .product::<usize>()
         .max(1);
-    if batch_size > MAX_GEMV_BATCH_SIZE {
+    if batch_size > runtime_max_gemv_batch() {
         return false;
     }
 
@@ -99,9 +111,16 @@ pub fn should_use_gemv(x: &Tensor, w: &Tensor) -> bool {
         return false;
     }
 
-    // Check that K dimensions match
-    let w_k = w.dim(w.rank() - 1).unwrap_or(0);
+    // Check that K dimensions match and small-M multi-row GEMMs defer to cuBLAS Tensor Cores
+    // (on GB10 sm_121a, M=260 K=8192 at B=7..8 is >2x faster on cuBLAS due to low block count).
+    let (w_m, w_k) = match w.dims() {
+        [m, wk] => (*m, *wk),
+        _ => return false,
+    };
     if k != w_k {
+        return false;
+    }
+    if batch_size > 2 && w_m < 1024 {
         return false;
     }
 
@@ -394,4 +413,87 @@ pub fn gemv(
     _bias: Option<&hanzo_ml::Tensor>,
 ) -> hanzo_ml::Result<hanzo_ml::Tensor> {
     hanzo_ml::bail!("GEMV requires CUDA feature");
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+    use hanzo_ml::{DType, Device, Tensor};
+
+    #[test]
+    fn gemv_u4_bf16_f16_f32_matches_matmul_and_bench() -> Result<()> {
+        let Ok(dev) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let shapes = [
+            (4usize, 8192usize),
+            (64, 2048),
+            (260, 8192),
+            (1024, 2048),
+            (12288, 2048),
+        ];
+        for &(m, k) in &shapes {
+            for &b in &[1usize, 4, 7, 8] {
+                for &dt in &[DType::BF16, DType::F16, DType::F32] {
+                    let x = Tensor::randn(0f32, 0.5, (b, k), &dev)?.to_dtype(dt)?;
+                    let w = Tensor::randn(0f32, 0.25, (m, k), &dev)?.to_dtype(dt)?;
+                    let bias = Tensor::randn(0f32, 0.1, (m,), &dev)?.to_dtype(dt)?;
+
+                    let got = gemv(&x, &w, Some(&bias))?.to_dtype(DType::F32)?;
+                    let ref_y = x
+                        .to_dtype(DType::F32)?
+                        .matmul(&w.to_dtype(DType::F32)?.t()?)?
+                        .broadcast_add(&bias.to_dtype(DType::F32)?)?;
+                    let diff = (got - ref_y)?
+                        .abs()?
+                        .flatten_all()?
+                        .max(0)?
+                        .to_scalar::<f32>()?;
+                    let tol = match dt {
+                        DType::BF16 => 0.35,
+                        DType::F16 => 0.08,
+                        DType::F32 => 1e-3,
+                        _ => 0.1,
+                    };
+                    assert!(
+                        diff < tol,
+                        "gemv mismatch dt={dt:?} b={b} m={m} k={k}: max_abs_diff={diff} >= {tol}"
+                    );
+                }
+            }
+        }
+        // Quick GB10 bandwidth comparison: gemv_u4 vs cuBLAS matmul on Zen 7 shapes
+        for &(m, k) in &[(12288usize, 2048usize), (248320, 2048), (260, 8192)] {
+            let w = Tensor::randn(0f32, 0.1, (m, k), &dev)?.to_dtype(DType::BF16)?;
+            let wt = w.t()?;
+            for &b in &[1usize, 4, 7, 8] {
+                let x = Tensor::randn(0f32, 0.1, (b, k), &dev)?.to_dtype(DType::BF16)?;
+                let _ = gemv(&x, &w, None)?;
+                let _ = x.matmul(&wt)?;
+                dev.synchronize()?;
+
+                let iters = 20;
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let _ = gemv(&x, &w, None)?;
+                }
+                dev.synchronize()?;
+                let gemv_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+                let t1 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let _ = x.matmul(&wt)?;
+                }
+                dev.synchronize()?;
+                let cublas_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                let bytes = (m * k * 2) as f64;
+                eprintln!(
+                    "[GEMV_BENCH BF16 M={m:6} K={k:4} B={b}] gemv_u4={gemv_us:7.1}us ({:5.1} GB/s) vs cublas={cublas_us:7.1}us ({:5.1} GB/s)",
+                    bytes / gemv_us / 1e3,
+                    bytes / cublas_us / 1e3,
+                );
+            }
+        }
+        Ok(())
+    }
 }
