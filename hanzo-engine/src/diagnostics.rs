@@ -5,9 +5,9 @@ use hf_hub::{api::sync::ApiBuilder, Cache};
 use serde::{Deserialize, Serialize};
 use sysinfo::{Disks, System};
 
-#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "rocm", feature = "vulkan"))]
 use crate::MemoryUsage;
-#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "rocm", feature = "vulkan"))]
 use hanzo_ml::Device;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +193,44 @@ fn collect_devices(sys: &System) -> Vec<DeviceInfo> {
                     unified_memory: Some(true),        // Apple Silicon always uses unified memory
                 });
             }
+        }
+    }
+
+    #[cfg(feature = "rocm")]
+    {
+        let mut ord = 0;
+        while let Ok(dev) = Device::new_rocm(ord) {
+            let info = crate::rocm_device_info(&dev);
+            let mem = MemoryUsage.query(&dev).ok();
+            let total = mem
+                .map(|m| m.total() as u64)
+                .or_else(|| info.as_ref().map(|i| i.vram_bytes));
+            let avail = mem
+                .map(|m| m.available() as u64)
+                .or_else(|| info.as_ref().and_then(|i| i.available_vram_bytes));
+            let unified = info
+                .as_ref()
+                .map(|i| i.is_unified_memory())
+                .unwrap_or_else(|| crate::utils::normal::is_integrated_gpu(&dev));
+            devices.push(DeviceInfo {
+                kind: "rocm".to_string(),
+                ordinal: Some(ord),
+                name: info.as_ref().map(|i| {
+                    format!(
+                        "{} ({} [{}])",
+                        i.name,
+                        i.short_gcn_arch(),
+                        i.arch.family_name()
+                    )
+                }),
+                total_memory_bytes: total,
+                available_memory_bytes: avail,
+                compute_capability: None,
+                flash_attn_compatible: None,
+                flash_attn_v3_compatible: None,
+                unified_memory: Some(unified),
+            });
+            ord += 1;
         }
     }
 

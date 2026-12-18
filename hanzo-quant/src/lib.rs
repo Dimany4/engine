@@ -49,6 +49,7 @@ mod pending_layer;
 mod pertensor_fp8;
 pub mod quantize;
 pub mod resident_registry;
+pub mod rocm_dispatch;
 pub mod rotary;
 pub mod safetensors;
 mod scalar_fp8;
@@ -129,6 +130,10 @@ pub use nvfp4::{NVFP4Layer, Nvfp4FusedExperts, Nvfp4Layout};
 pub use pending_layer::PendingIsqLayer;
 pub use pertensor_fp8::PerTensorFP8Linear;
 pub use resident_registry::{RegistryStats, ResidentRegistry};
+pub use rocm_dispatch::{
+    select_rocm_plan, select_rocm_plan_current, RocmArch, RocmCompiledKernels, RocmGpuCaps,
+    RocmKernelPlan, RocmQuantOp,
+};
 pub use unquantized::UnquantLinear;
 pub use utils::flash_attn_sinks_metal;
 pub use utils::flash_attn_sinks_varlen_metal;

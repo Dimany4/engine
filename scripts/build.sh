@@ -28,7 +28,9 @@
 #   HANZO_NO_CUDNN=1      Disable auto-enabling cudnn
 #   HANZO_NO_VULKAN=1     Disable Vulkan fallback detection
 #   ROCM_PATH             ROCm root (default: /opt/rocm)
-#   ROCM_GFX_ARCH         Explicit AMD GPU target (e.g. gfx1151)
+#   ROCM_GFX_ARCH         Explicit AMD GPU target (e.g. gfx942, gfx950, gfx1151)
+#   HANZO_ROCM_ARCHS      Explicit multi-arch HIP fatbin list (e.g. gfx90a;gfx942;gfx950;gfx1100;gfx1151;gfx1201)
+#   AMDGPU_TARGETS        Standard ROCm multi-arch target override (honored when HANZO_ROCM_ARCHS is unset)
 
 set -euo pipefail
 
@@ -44,7 +46,7 @@ USER_FEATURES="${HANZO_FEATURES:-}"
 EXTRA_CARGO_ARGS=()
 
 usage() {
-    sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -250,27 +252,142 @@ detect_nccl() {
         "/usr/local/lib64"
 }
 
-detect_rocm_arch() {
+detect_rocm_archs() {
     local rocm_root="${ROCM_PATH:-/opt/rocm}"
-    local arch=""
+    local archs=""
     if command -v offload-arch >/dev/null 2>&1; then
-        arch="$(offload-arch 2>/dev/null | head -n 1 || true)"
+        archs="$(offload-arch 2>/dev/null | grep -oE 'gfx[0-9][0-9a-f]{2,3}\b' | sort -u | tr '\n' ';' | sed 's/;$//' || true)"
     fi
-    if [ -z "$arch" ]; then
+    if [ -z "$archs" ]; then
         local bin
         for bin in rocminfo "${rocm_root}/bin/rocminfo"; do
             if command -v "$bin" >/dev/null 2>&1 || [ -x "$bin" ]; then
-                arch="$("$bin" 2>/dev/null | grep -oE 'gfx[0-9a-f]+' | head -n 1 || true)"
-                [ -n "$arch" ] && break
+                archs="$("$bin" 2>/dev/null | grep -oE 'gfx[0-9][0-9a-f]{2,3}\b' | sort -u | tr '\n' ';' | sed 's/;$//' || true)"
+                [ -n "$archs" ] && break
             fi
         done
     fi
-    printf '%s' "$arch"
+    if [ -z "$archs" ] && [ -d "/sys/class/kfd/kfd/topology/nodes" ]; then
+        local prop simd ver major minor step gfx found=""
+        for prop in /sys/class/kfd/kfd/topology/nodes/*/properties; do
+            [ -r "$prop" ] || continue
+            simd="$(awk '$1 == "simd_count" { print $2; exit }' "$prop" 2>/dev/null || echo 0)"
+            [ "${simd:-0}" -gt 0 ] 2>/dev/null || continue
+            ver="$(awk '$1 == "gfx_target_version" { print $2; exit }' "$prop" 2>/dev/null || echo 0)"
+            if [ "${ver:-0}" -gt 0 ] 2>/dev/null; then
+                major=$((ver / 10000))
+                minor=$(((ver / 100) % 100))
+                step=$((ver % 100))
+                gfx="$(printf 'gfx%d%x%x' "$major" "$minor" "$step")"
+                case ";${found};" in
+                    *";${gfx};"*) ;;
+                    *) found="${found:+${found};}${gfx}" ;;
+                esac
+            fi
+        done
+        archs="$found"
+    fi
+    printf '%s' "$archs"
+}
+
+detect_rocm_arch() {
+    local all
+    all="$(detect_rocm_archs)"
+    printf '%s' "${all%%;*}"
 }
 
 detect_hipcc() {
     local rocm_root="${ROCM_PATH:-/opt/rocm}"
     command -v hipcc >/dev/null 2>&1 || [ -x "${rocm_root}/bin/hipcc" ]
+}
+
+# Filter a semicolon-separated AMD target list against the installed hipcc so older ROCm 6.x
+# toolchains automatically drop unrecognized targets (e.g. gfx950) instead of failing the build.
+probe_hipcc_rocm_archs() {
+    local requested="$1"
+    local rocm_root="${ROCM_PATH:-/opt/rocm}"
+    local hipcc_bin="hipcc"
+    if [ -x "${rocm_root}/bin/hipcc" ]; then
+        hipcc_bin="${rocm_root}/bin/hipcc"
+    elif ! command -v hipcc >/dev/null 2>&1; then
+        printf '%s' "$requested"
+        return 0
+    fi
+
+    local tmp_src tmp_obj
+    tmp_src="$(mktemp /tmp/hanzo-rocm-probe-XXXXXX.hip.cpp 2>/dev/null || true)"
+    tmp_obj="$(mktemp /tmp/hanzo-rocm-probe-XXXXXX.o 2>/dev/null || true)"
+    if [ -z "$tmp_src" ] || [ -z "$tmp_obj" ]; then
+        rm -f "$tmp_src" "$tmp_obj" 2>/dev/null || true
+        printf '%s' "$requested"
+        return 0
+    fi
+    printf '#include <hip/hip_runtime.h>\n__global__ void _hanzo_probe() {}\n' > "$tmp_src"
+
+    local archs=()
+    local tok
+    IFS=';, ' read -ra _raw_rocm <<< "$requested"
+    for tok in "${_raw_rocm[@]}"; do
+        [ -n "$tok" ] && archs+=("$tok")
+    done
+
+    local all_args=()
+    for tok in "${archs[@]}"; do
+        all_args+=("--offload-arch=${tok}")
+    done
+
+    local supported=""
+    if [ "${#all_args[@]}" -gt 0 ] && "$hipcc_bin" --cuda-device-only -c "${all_args[@]}" "$tmp_src" -o "$tmp_obj" >/dev/null 2>&1; then
+        supported="$(IFS=';'; printf '%s' "${archs[*]}")"
+    else
+        for tok in "${archs[@]}"; do
+            if "$hipcc_bin" --cuda-device-only -c "--offload-arch=${tok}" "$tmp_src" -o "$tmp_obj" >/dev/null 2>&1; then
+                supported="${supported:+${supported};}${tok}"
+            fi
+        done
+    fi
+
+    rm -f "$tmp_src" "$tmp_obj" 2>/dev/null || true
+    printf '%s' "${supported:-$requested}"
+}
+
+configure_rocm_env() {
+    export ROCM_PATH="${ROCM_PATH:-/opt/rocm}"
+    local detected_archs="${1:-}"
+    local explicit_multi="${HANZO_ROCM_ARCHS:-${AMDGPU_TARGETS:-}}"
+    if [ -n "$explicit_multi" ]; then
+        local probed
+        probed="$(probe_hipcc_rocm_archs "$explicit_multi")"
+        export HANZO_ROCM_ARCHS="$probed"
+        export ROCM_GFX_ARCH="${ROCM_GFX_ARCH:-${probed%%;*}}"
+        EXPORTED_ENV+=("ROCM_PATH=${ROCM_PATH}" "HANZO_ROCM_ARCHS=${HANZO_ROCM_ARCHS}" "ROCM_GFX_ARCH=${ROCM_GFX_ARCH}")
+        GPU_SUMMARY="amd-rocm(${HANZO_ROCM_ARCHS})"
+    elif [ -n "${ROCM_GFX_ARCH:-}" ]; then
+        export ROCM_GFX_ARCH
+        EXPORTED_ENV+=("ROCM_PATH=${ROCM_PATH}" "ROCM_GFX_ARCH=${ROCM_GFX_ARCH}")
+        GPU_SUMMARY="amd-rocm(${ROCM_GFX_ARCH})"
+    elif [ -n "$detected_archs" ]; then
+        if [[ "$detected_archs" == *";"* ]]; then
+            local probed
+            probed="$(probe_hipcc_rocm_archs "$detected_archs")"
+            export HANZO_ROCM_ARCHS="$probed"
+            export ROCM_GFX_ARCH="${probed%%;*}"
+            EXPORTED_ENV+=("ROCM_PATH=${ROCM_PATH}" "HANZO_ROCM_ARCHS=${HANZO_ROCM_ARCHS}" "ROCM_GFX_ARCH=${ROCM_GFX_ARCH}")
+            GPU_SUMMARY="amd-rocm(${HANZO_ROCM_ARCHS})"
+        else
+            export ROCM_GFX_ARCH="$detected_archs"
+            EXPORTED_ENV+=("ROCM_PATH=${ROCM_PATH}" "ROCM_GFX_ARCH=${ROCM_GFX_ARCH}")
+            GPU_SUMMARY="amd-rocm(${ROCM_GFX_ARCH})"
+        fi
+    else
+        local defaults="gfx90a;gfx942;gfx950;gfx1100;gfx1151;gfx1201"
+        local probed
+        probed="$(probe_hipcc_rocm_archs "$defaults")"
+        export HANZO_ROCM_ARCHS="$probed"
+        export ROCM_GFX_ARCH="${probed%%;*}"
+        EXPORTED_ENV+=("ROCM_PATH=${ROCM_PATH}" "HANZO_ROCM_ARCHS=${HANZO_ROCM_ARCHS}" "ROCM_GFX_ARCH=${ROCM_GFX_ARCH}")
+        GPU_SUMMARY="amd-rocm(${HANZO_ROCM_ARCHS})"
+    fi
 }
 
 detect_vulkan_hw() {
@@ -469,6 +586,10 @@ if [ -n "$USER_FEATURES" ]; then
             configure_nvidia_env
             FEATURES="$USER_FEATURES"
             ;;
+        *,rocm,*)
+            configure_rocm_env "$(detect_rocm_archs)"
+            FEATURES="$USER_FEATURES"
+            ;;
     esac
 else
     case "$OS" in
@@ -496,12 +617,9 @@ else
             if [ "$HAS_NVIDIA" = "1" ]; then
                 configure_nvidia_env
             else
-                ROCM_ARCH="$(detect_rocm_arch)"
-                if [ -n "$ROCM_ARCH" ] && detect_hipcc; then
-                    export ROCM_PATH="${ROCM_PATH:-/opt/rocm}"
-                    export ROCM_GFX_ARCH="${ROCM_GFX_ARCH:-$ROCM_ARCH}"
-                    EXPORTED_ENV+=("ROCM_PATH=${ROCM_PATH}" "ROCM_GFX_ARCH=${ROCM_GFX_ARCH}")
-                    GPU_SUMMARY="amd-rocm(${ROCM_GFX_ARCH})"
+                ROCM_ARCHS="$(detect_rocm_archs)"
+                if [ -n "$ROCM_ARCHS" ] && detect_hipcc; then
+                    configure_rocm_env "$ROCM_ARCHS"
                     FEATURES="rocm"
                 elif detect_vulkan_hw; then
                     GPU_SUMMARY="vulkan"

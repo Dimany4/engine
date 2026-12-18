@@ -1765,11 +1765,12 @@ impl ModelWeights {
     ///   branch rather than baking the offset-0 zero-init path),
     /// - for `batch == 1`: covers 100% of steady-state decode steps when QSA is configured,
     ///   including group-closing boundaries and long-context sparse QSA (`offset + 1 > width`),
-    /// - for `batch > 1` (CUDA): covers 100% of dense-window decode steps (`all(offset + 1 <= width)`),
-    ///   including arbitrary per-sequence group-closing phases, via fixed-address batched QSA
-    ///   control buffers and pool-indexed in-place GDN/PLE kernels. Batched long-context sparse
-    ///   steps (`any(offset + 1 > width)`) stay eager (with zero-sync `qsa::Batch::new` +
-    ///   in-place GDN) until a batched multi-phase sparse QSA kernel is added.
+    /// - for `batch > 1` (CUDA): covers 100% of steady-state decode steps across ALL context
+    ///   lengths (`1..262k+`), including dense batches, sparse batches, mixed dense+sparse
+    ///   batches, arbitrary per-sequence group-closing phases, and slot permutations via
+    ///   `DecodeGraphMode::{DenseBatched, SparseBatched}`, fused batched paged QSA sparse CUDA
+    ///   kernels, and pool-indexed in-place GDN/PLE kernels.
+    /// - for `batch > 1` (ROCm): covers 100% of dense-window decode steps (`all(offset + 1 <= width)`).
     /// - no attached MTP head, default adapter/delta, or contextual/low-rank memory overlay.
     #[allow(dead_code)]
     pub(crate) fn can_use_decode_graph(&self, seqlen_offsets: &[usize]) -> bool {
@@ -1786,23 +1787,22 @@ impl ModelWeights {
             }
             #[cfg(any(feature = "cuda", feature = "rocm"))]
             {
-                let supported_dev = {
-                    #[cfg(feature = "cuda")]
-                    let c = self.device.is_cuda();
-                    #[cfg(not(feature = "cuda"))]
-                    let c = false;
-                    #[cfg(feature = "rocm")]
-                    let r = self.device.is_rocm();
-                    #[cfg(not(feature = "rocm"))]
-                    let r = false;
-                    c || r
-                };
-                if !supported_dev {
+                #[cfg(feature = "cuda")]
+                let is_cuda = self.device.is_cuda();
+                #[cfg(not(feature = "cuda"))]
+                let is_cuda = false;
+                #[cfg(feature = "rocm")]
+                let is_rocm = self.device.is_rocm();
+                #[cfg(not(feature = "rocm"))]
+                let is_rocm = false;
+                if !is_cuda && !is_rocm {
                     return false;
                 }
-                if let Some(cfg) = self.qsa {
-                    if seqlen_offsets.iter().any(|&o| o + 1 > cfg.width()) {
-                        return false;
+                if is_rocm {
+                    if let Some(cfg) = self.qsa {
+                        if seqlen_offsets.iter().any(|&o| o + 1 > cfg.width()) {
+                            return false;
+                        }
                     }
                 }
             }
@@ -3216,7 +3216,7 @@ impl ModelWeights {
                             } else {
                                 None
                             };
-                            qsa::Batch::decode_batched_dense_graph_with_meta(
+                            qsa::Batch::decode_batched_graph_with_meta(
                                 cfg,
                                 seqlen_offsets,
                                 qsa_meta,
@@ -9054,6 +9054,872 @@ pub(crate) mod tests {
             replays + BENCH_STEPS,
             eager_us / graph_us
         );
+        Ok(())
+    }
+
+    /// End-to-end CUDA qualification & microbench for long-context batched (`B > 1`) QSA sparse
+    /// decode graphs:
+    /// 1. `B = 4` mixed dense+sparse context lengths `[128, 2048, 8192, 16384]` + mid-run slot
+    ///    permutation `[2, 0, 3, 1]`: verifies `0` graph bailouts, `captures == 1`, exact greedy
+    ///    token parity and near-zero `max_logit_diff` vs the legacy serial per-sequence reference.
+    /// 2. `B = 8` long-context `16k..32k` (`head_dim = 256`, `heads = 16`, `kv_heads = 2`,
+    ///    `idx_heads = 4`, `idx_dim = 128`, `top_k = 2048`, `ratio = 4`): verifies parity +
+    ///    measures exact speedup of batched GPU kernel + batched CUDA decode graph vs legacy
+    ///    serial `for b in 0..B` eager decode.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn zen7_batched_sparse_cuda_decode_graph_mixed_lengths_parity_and_speed() -> Result<()> {
+        use crate::pipeline::cuda_graph::{
+            capture_cuda_graph_with_output, CudaDecodeGraphKey, CudaDecodeGraphMetadataBuffers,
+        };
+        use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
+        use hanzo_ml::{Var, D};
+
+        let Ok(dev) = Device::new_cuda_with_stream(0) else {
+            return Ok(());
+        };
+        if let Device::Cuda(cuda) = &dev {
+            unsafe { cuda.disable_event_tracking() };
+        }
+        let Device::Cuda(cuda_dev) = &dev else {
+            unreachable!();
+        };
+        let loc = dev.location();
+
+        const S_VOCAB: usize = 32;
+        const S_HIDDEN: usize = 64;
+        const S_STREAMS: usize = 2;
+        const S_RANK: usize = 8;
+        const S_HEADS: usize = 16;
+        const S_KV_HEADS: usize = 2;
+        const S_HEAD_DIM: usize = 256;
+        const S_GDN_V_HEADS: usize = 2;
+        const S_GDN_DIM: usize = 128;
+        const S_EXPERTS: usize = 4;
+        const S_FFN: usize = 64;
+        const S_INDEX_HEADS: usize = 4;
+        const S_INDEX_DIM: usize = 128;
+        const S_TOP_K: usize = 2048;
+        const S_RATIO: usize = 4;
+        const S_LAYERS: usize = 4;
+        const BLOCK_SIZE: usize = 16;
+        const CONTEXT_LEN: usize = 65536;
+
+        let build_gguf = |seed: u64| -> Result<Vec<u8>> {
+            use gguf_file::Value::{Array, F32, I32, U32, U64};
+            let i32s = |v: &[i32]| Array(v.iter().map(|&x| I32(x)).collect());
+            let u64s = |v: &[u64]| Array(v.iter().map(|&x| U64(x)).collect());
+            let n = |x: usize| U32(x as u32);
+            let ratios: Vec<i32> = (0..S_LAYERS)
+                .map(|i| if i % 4 == 3 { S_RATIO as i32 } else { 0 })
+                .collect();
+            let md: HashMap<String, gguf_file::Value> = [
+                ("attention.head_count", n(S_HEADS)),
+                ("attention.head_count_kv", n(S_KV_HEADS)),
+                ("attention.key_length", n(S_HEAD_DIM)),
+                ("attention.value_length", n(S_HEAD_DIM)),
+                ("attention.layer_norm_rms_epsilon", F32(1e-6)),
+                ("attention.indexer.head_count", n(S_INDEX_HEADS)),
+                ("attention.indexer.key_length", n(S_INDEX_DIM)),
+                ("attention.indexer.top_k", n(S_TOP_K)),
+                ("attention.compress_ratios", i32s(&ratios)),
+                ("block_count", n(S_LAYERS)),
+                ("context_length", n(CONTEXT_LEN)),
+                ("embedding_length", n(S_HIDDEN)),
+                ("expert_count", n(S_EXPERTS)),
+                ("expert_feed_forward_length", n(S_FFN)),
+                ("expert_shared_feed_forward_length", n(S_FFN)),
+                ("expert_used_count", n(2)),
+                ("full_attention_interval", n(4)),
+                ("hyper_connection.count", n(S_STREAMS)),
+                ("ple.layers", i32s(&[1])),
+                ("ple.ngram_size", n(MULT.len())),
+                ("ple.heads_per_ngram", n(2)),
+                ("ple.eos_token_id", U32(EOS)),
+                ("ple.layer_multipliers", u64s(&MULT)),
+                ("ple.head_offsets", u64s(&OFFSET)),
+                ("ple.head_vocab_sizes", u64s(&SIZE)),
+                ("rope.dimension_count", n(64)),
+                ("rope.dimension_sections", i32s(&[16, 8, 8, 0])),
+                ("rope.freq_base", F32(10_000.0)),
+                ("ssm.conv_kernel", n(CONV)),
+                ("ssm.group_count", n(1)),
+                ("ssm.inner_size", n(S_GDN_V_HEADS * S_GDN_DIM)),
+                ("ssm.state_size", n(S_GDN_DIM)),
+                ("ssm.time_step_rank", n(S_GDN_V_HEADS)),
+            ]
+            .into_iter()
+            .map(|(k, v)| (format!("{ARCH}.{k}"), v))
+            .collect();
+
+            let mut rng = StdRng::seed_from_u64(seed);
+            let width = S_STREAMS * S_HIDDEN;
+            let embed_w = SIZE.len() * ROW;
+            let table_rows = (OFFSET[3] + SIZE[3]) as usize;
+            let mut specs: Vec<(String, Vec<usize>, GgmlDType, f32)> = vec![
+                ("token_embd.weight".into(), vec![S_VOCAB, S_HIDDEN], GgmlDType::F32, 0.0),
+                ("output.weight".into(), vec![S_VOCAB, S_HIDDEN], GgmlDType::F32, 0.0),
+                ("output_hc_norm.weight".into(), vec![width], GgmlDType::F32, 1.0),
+                ("output_hc_down.weight".into(), vec![S_RANK, width], GgmlDType::F32, 0.0),
+                ("output_hc_up.weight".into(), vec![width, S_RANK], GgmlDType::F32, 0.0),
+                ("per_layer_token_embd.weight".into(), vec![table_rows, ROW], GgmlDType::F32, 0.0),
+            ];
+            for i in 0..S_LAYERS {
+                let b = |name: &str| format!("blk.{i}.{name}");
+                for p in ["hc_attn", "hc_ffn"] {
+                    specs.push((b(&format!("{p}_norm.weight")), vec![width], GgmlDType::F32, 1.0));
+                    specs.push((b(&format!("{p}_down.weight")), vec![S_RANK, width], GgmlDType::F32, 0.0));
+                    specs.push((b(&format!("{p}_up.weight")), vec![width, S_RANK], GgmlDType::F32, 0.0));
+                    specs.push((b(&format!("{p}_inject.weight")), vec![S_STREAMS, width], GgmlDType::F32, 0.0));
+                }
+                if i == 1 {
+                    specs.push((b("ple_key.weight"), vec![width, embed_w], GgmlDType::F32, 0.0));
+                    specs.push((b("ple_value.weight"), vec![S_HIDDEN, embed_w], GgmlDType::F32, 0.0));
+                    specs.push((b("ple_norm_query.weight"), vec![width], GgmlDType::F32, 1.0));
+                    specs.push((b("ple_norm_key.weight"), vec![width], GgmlDType::F32, 1.0));
+                    specs.push((b("ple_norm_conv.weight"), vec![width], GgmlDType::F32, 1.0));
+                    specs.push((b("ple_conv1d.weight"), vec![width, CONV], GgmlDType::F32, 0.0));
+                }
+                if i % 4 == 3 {
+                    specs.push((b("attn_q.weight"), vec![2 * S_HEADS * S_HEAD_DIM, S_HIDDEN], GgmlDType::F32, 0.0));
+                    specs.push((b("attn_k.weight"), vec![S_KV_HEADS * S_HEAD_DIM, S_HIDDEN], GgmlDType::F32, 0.0));
+                    specs.push((b("attn_v.weight"), vec![S_KV_HEADS * S_HEAD_DIM, S_HIDDEN], GgmlDType::F32, 0.0));
+                    specs.push((b("attn_output.weight"), vec![S_HIDDEN, S_HEADS * S_HEAD_DIM], GgmlDType::F32, 0.0));
+                    specs.push((b("attn_q_norm.weight"), vec![S_HEAD_DIM], GgmlDType::F32, 1.0));
+                    specs.push((b("attn_k_norm.weight"), vec![S_HEAD_DIM], GgmlDType::F32, 1.0));
+                    specs.push((b("indexer.q_proj.weight"), vec![S_INDEX_HEADS * S_INDEX_DIM, S_HIDDEN], GgmlDType::F32, 0.0));
+                    specs.push((b("indexer.k_proj.weight"), vec![S_INDEX_DIM, S_HIDDEN], GgmlDType::F32, 0.0));
+                    specs.push((b("indexer.q_norm.weight"), vec![S_INDEX_DIM], GgmlDType::F32, 1.0));
+                    specs.push((b("indexer.k_norm.weight"), vec![S_INDEX_DIM], GgmlDType::F32, 1.0));
+                } else {
+                    let qkv = 2 * S_GDN_DIM + S_GDN_V_HEADS * S_GDN_DIM;
+                    specs.push((b("attn_qkv.weight"), vec![qkv, S_HIDDEN], GgmlDType::F32, 0.0));
+                    specs.push((b("attn_gate.weight"), vec![S_GDN_V_HEADS * S_GDN_DIM, S_HIDDEN], GgmlDType::F32, 0.0));
+                    specs.push((b("ssm_beta.weight"), vec![S_GDN_V_HEADS, S_HIDDEN], GgmlDType::F32, 0.0));
+                    specs.push((b("ssm_alpha.weight"), vec![S_GDN_V_HEADS, S_HIDDEN], GgmlDType::F32, 0.0));
+                    specs.push((b("ssm_conv1d.weight"), vec![CONV, qkv], GgmlDType::F32, 0.0));
+                    specs.push((b("ssm_dt.bias"), vec![S_GDN_V_HEADS], GgmlDType::F32, 0.0));
+                    specs.push((b("ssm_a"), vec![S_GDN_V_HEADS], GgmlDType::F32, -0.5));
+                    specs.push((b("ssm_norm.weight"), vec![S_GDN_DIM], GgmlDType::F32, 1.0));
+                    specs.push((b("ssm_out.weight"), vec![S_HIDDEN, S_GDN_V_HEADS * S_GDN_DIM], GgmlDType::F32, 0.0));
+                }
+                specs.push((b("ffn_gate_inp.weight"), vec![S_EXPERTS, S_HIDDEN], GgmlDType::F32, 0.0));
+                specs.push((b("ffn_gate_exps.weight"), vec![S_EXPERTS, S_FFN, S_HIDDEN], GgmlDType::Q8_0, 0.0));
+                specs.push((b("ffn_up_exps.weight"), vec![S_EXPERTS, S_FFN, S_HIDDEN], GgmlDType::Q8_0, 0.0));
+                specs.push((b("ffn_down_exps.weight"), vec![S_EXPERTS, S_HIDDEN, S_FFN], GgmlDType::Q8_0, 0.0));
+                specs.push((b("ffn_gate_shexp.weight"), vec![S_FFN, S_HIDDEN], GgmlDType::F32, 0.0));
+                specs.push((b("ffn_up_shexp.weight"), vec![S_FFN, S_HIDDEN], GgmlDType::F32, 0.0));
+                specs.push((b("ffn_down_shexp.weight"), vec![S_HIDDEN, S_FFN], GgmlDType::F32, 0.0));
+                specs.push((b("ffn_gate_inp_shexp.weight"), vec![1, S_HIDDEN], GgmlDType::F32, 0.0));
+            }
+            let quantized: Vec<(String, QTensor)> = specs
+                .into_iter()
+                .map(|(name, shape, dt, shift)| {
+                    let count: usize = shape.iter().product();
+                    let data: Vec<f32> = (0..count)
+                        .map(|_| shift + rng.random_range(-0.12f32..0.12))
+                        .collect();
+                    let t = Tensor::from_vec(data, shape, &Device::Cpu)?;
+                    Ok((name, QTensor::quantize(&t, dt)?))
+                })
+                .collect::<Result<_>>()?;
+            let arch = gguf_file::Value::String(ARCH.into());
+            let mut kv: Vec<(&str, &gguf_file::Value)> = vec![("general.architecture", &arch)];
+            kv.extend(md.iter().map(|(k, v)| (k.as_str(), v)));
+            let named: Vec<(&str, &QTensor)> =
+                quantized.iter().map(|(n, t)| (n.as_str(), t)).collect();
+            let mut file = Cursor::new(Vec::new());
+            gguf_file::write(&mut file, &kv, &named)?;
+            Ok(file.into_inner())
+        };
+
+        let bytes = build_gguf(0x50a2_b008)?;
+        let x = 16 / DType::BF16.size_in_bytes();
+
+        let load_model_only = |batch: usize| -> Result<(ModelWeights, Vec<u32>)> {
+            let mut file = Cursor::new(bytes.clone());
+            let mut readers = [&mut file];
+            let ct = Content::from_readers(&mut readers)?;
+            let model = ModelWeights::from_gguf(
+                ct,
+                &dev,
+                Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                AttentionImplementation::PagedAttention,
+                DType::BF16,
+            )?;
+            let mut slots = Vec::with_capacity(batch);
+            {
+                let mut cache = model.cache.hybrid();
+                for _ in 0..batch {
+                    slots.push(cache.allocate_seq().expect("recurrent slot") as u32);
+                }
+            }
+            Ok((model, slots))
+        };
+
+        let make_seeded_kv = |num_blocks: usize| -> Result<Vec<(Tensor, Tensor)>> {
+            let k_main = Tensor::randn(
+                0.0f32,
+                0.15,
+                (num_blocks, S_KV_HEADS, S_HEAD_DIM / x, BLOCK_SIZE, x),
+                &dev,
+            )?
+            .to_dtype(DType::BF16)?;
+            let v_main = Tensor::randn(
+                0.0f32,
+                0.15,
+                (num_blocks, S_KV_HEADS, S_HEAD_DIM, BLOCK_SIZE),
+                &dev,
+            )?
+            .to_dtype(DType::BF16)?;
+            let k_idx = Tensor::randn(
+                0.0f32,
+                0.15,
+                (num_blocks, 1, S_INDEX_DIM / x, BLOCK_SIZE, x),
+                &dev,
+            )?
+            .to_dtype(DType::BF16)?;
+            let v_idx = Tensor::randn(
+                0.0f32,
+                0.15,
+                (num_blocks, 1, S_INDEX_DIM, BLOCK_SIZE),
+                &dev,
+            )?
+            .to_dtype(DType::BF16)?;
+            Ok(vec![(k_main, v_main), (k_idx, v_idx)])
+        };
+        let clone_kv = |kv: &[(Tensor, Tensor)]| -> Result<Vec<(Tensor, Tensor)>> {
+            kv.iter()
+                .map(|(k, v)| Ok((k.copy()?, v.copy()?)))
+                .collect()
+        };
+
+        struct BatchedGraphEntry {
+            key: CudaDecodeGraphKey,
+            graph: crate::pipeline::cuda_graph::CudaGraphHandle,
+            input_ids: Var,
+            ngram_embed: Var,
+            meta_buffers: CudaDecodeGraphMetadataBuffers,
+            _meta: PagedAttentionInputMetadata,
+            logits: Tensor,
+        }
+
+        // === Part 1: B = 4 mixed dense+sparse [128, 2048, 8192, 16384] + mid-run slot permutation ===
+        {
+            const BATCH: usize = 4;
+            let start_offsets = [127usize, 2047, 8191, 16383]; // ctx_lens = [128, 2048, 8192, 16384]
+            let table_stride = 1040usize; // > 16384/16 + 16 steps
+            let per_seq_blocks: Vec<usize> = start_offsets
+                .iter()
+                .map(|&o| (o + 32).div_ceil(BLOCK_SIZE))
+                .collect();
+            let total_blocks: usize = per_seq_blocks.iter().sum::<usize>() + 4;
+            let mut seq_block_tables: Vec<Vec<u32>> = Vec::with_capacity(BATCH);
+            let mut next_blk = 0u32;
+            for &cnt in &per_seq_blocks {
+                let mut row = vec![0u32; table_stride];
+                for i in 0..cnt {
+                    row[i] = next_blk;
+                    next_blk += 1;
+                }
+                seq_block_tables.push(row);
+            }
+
+            let base_kv = make_seeded_kv(total_blocks)?;
+            let serial_kv = clone_kv(&base_kv)?;
+            let graph_kv = base_kv;
+            let (serial_model, slots_base) = load_model_only(BATCH)?;
+            let (graph_model, slots_graph) = load_model_only(BATCH)?;
+            assert_eq!(slots_base, slots_graph);
+            let qsa_cfg = graph_model.qsa_config().expect("QSA config");
+
+            // Warm GDN/PLE recurrent states identically with a 4-token prefill per sequence.
+            let mut rng = StdRng::seed_from_u64(0x4128_16384);
+            let mut histories: Vec<Vec<u32>> = (0..BATCH)
+                .map(|_| (0..4).map(|_| rng.random_range(1..S_VOCAB as u32)).collect())
+                .collect();
+            let mut next_toks = vec![1u32; BATCH];
+            for s in 0..BATCH {
+                let p_toks = &histories[s];
+                let slot_vals: Vec<i64> = (0..p_toks.len())
+                    .map(|p| (seq_block_tables[s][0] as usize * BLOCK_SIZE + p) as i64)
+                    .collect();
+                let mut meta = PagedAttentionInputMetadata::dummy(&dev)?;
+                meta.block_size = Some(BLOCK_SIZE);
+                meta.is_first_prompt_chunk = true;
+                meta.slot_mappings =
+                    HashMap::from([(loc, Tensor::from_vec(slot_vals, (1, p_toks.len()), &dev)?)]);
+                meta.block_tables = Some(HashMap::from([(
+                    loc,
+                    Tensor::from_vec(seq_block_tables[s].clone(), (1, table_stride), &dev)?,
+                )]));
+                meta.block_tables_cpu = Some(Arc::new(vec![seq_block_tables[s].clone()]));
+                meta.full_block_tables_cpu = meta.block_tables_cpu.clone();
+                meta.slot_real_lens_cpu = Some(vec![p_toks.len()]);
+                meta.context_lens = Some(HashMap::from([(
+                    loc,
+                    Tensor::from_vec(vec![p_toks.len() as u32], 1, &dev)?,
+                )]));
+                meta.max_context_len = Some(table_stride * BLOCK_SIZE);
+                meta.paged_context_lens_cpu = Some(vec![p_toks.len()]);
+                let ids = Tensor::from_vec(p_toks.clone(), (1, p_toks.len()), &dev)?;
+                for (m, kv) in [(&serial_model, &serial_kv), (&graph_model, &graph_kv)] {
+                    let mut hc = m.cache.hybrid();
+                    hc.set_state_indices(Some(Tensor::new(&[slots_base[s]], &dev)?));
+                    hc.set_state_indices_host(Some(vec![slots_base[s]]));
+                    drop(hc);
+                    let out = m.forward(
+                        &ids,
+                        &[vec![]],
+                        &[0],
+                        vec![(p_toks.len() - 1, 1)],
+                        Some((kv.clone(), &meta)),
+                    )?;
+                    if std::ptr::eq(m, &serial_model) {
+                        next_toks[s] = out.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?[0];
+                    }
+                }
+            }
+            dev.synchronize()?;
+
+            let mut offsets = start_offsets.to_vec();
+            let mut entries: Vec<BatchedGraphEntry> = Vec::new();
+            let mut captures = 0usize;
+            let mut replays = 0usize;
+            let mut bailouts = 0usize;
+            let mut max_logit_diff = 0.0f32;
+
+            for step_idx in 0..16usize {
+                let order: [usize; BATCH] = if step_idx < 8 {
+                    [0, 1, 2, 3]
+                } else {
+                    [2, 0, 3, 1]
+                };
+                let active_slots: Vec<u32> = order.iter().map(|&s| slots_base[s]).collect();
+                let active_offsets: Vec<usize> = order.iter().map(|&s| offsets[s]).collect();
+                let active_toks: Vec<u32> = order.iter().map(|&s| next_toks[s]).collect();
+                let active_priors: Vec<Vec<u32>> = order
+                    .iter()
+                    .map(|&s| {
+                        let h = &histories[s];
+                        h[h.len().saturating_sub(MULT.len() - 1)..].to_vec()
+                    })
+                    .collect();
+
+                let mut slot_map_vals = Vec::with_capacity(BATCH);
+                let mut bt_flat = Vec::with_capacity(BATCH * table_stride);
+                let mut bt_cpu = Vec::with_capacity(BATCH);
+                let mut ctx_lens_u32 = Vec::with_capacity(BATCH);
+                let mut ctx_lens_usize = Vec::with_capacity(BATCH);
+                for (&s, &pos) in order.iter().zip(&active_offsets) {
+                    let blks = &seq_block_tables[s];
+                    let phys_slot = blks[pos / BLOCK_SIZE] as usize * BLOCK_SIZE + pos % BLOCK_SIZE;
+                    slot_map_vals.push(phys_slot as i64);
+                    bt_flat.extend_from_slice(blks);
+                    bt_cpu.push(blks.clone());
+                    ctx_lens_u32.push((pos + 1) as u32);
+                    ctx_lens_usize.push(pos + 1);
+                }
+                let mut meta = PagedAttentionInputMetadata::dummy(&dev)?;
+                meta.block_size = Some(BLOCK_SIZE);
+                meta.is_first_prompt_chunk = false;
+                meta.slot_mappings =
+                    HashMap::from([(loc, Tensor::from_vec(slot_map_vals, (BATCH, 1), &dev)?)]);
+                meta.block_tables = Some(HashMap::from([(
+                    loc,
+                    Tensor::from_vec(bt_flat, (BATCH, table_stride), &dev)?,
+                )]));
+                meta.block_tables_cpu = Some(Arc::new(bt_cpu));
+                meta.full_block_tables_cpu = meta.block_tables_cpu.clone();
+                meta.slot_real_lens_cpu = Some(vec![1; BATCH]);
+                meta.block_table_signature = Some(vec![step_idx as u64 + 1]);
+                meta.context_lens = Some(HashMap::from([(
+                    loc,
+                    Tensor::from_vec(ctx_lens_u32, (BATCH,), &dev)?,
+                )]));
+                meta.max_context_len = Some(table_stride * BLOCK_SIZE);
+                meta.paged_context_lens_cpu = Some(ctx_lens_usize);
+                meta.decode_tokens_cpu = Some(active_toks.clone());
+
+                let ids = Tensor::from_vec(active_toks.clone(), (BATCH, 1), &dev)?;
+                let slots_t = Tensor::from_vec(active_slots.clone(), (BATCH,), &dev)?;
+                for m in [&serial_model, &graph_model] {
+                    let mut hc = m.cache.hybrid();
+                    hc.set_state_indices(Some(slots_t.clone()));
+                    hc.set_state_indices_host(Some(active_slots.clone()));
+                }
+                if !graph_model.can_use_decode_graph(&active_offsets) {
+                    bailouts += 1;
+                }
+                assert!(
+                    graph_model.can_use_decode_graph(&active_offsets),
+                    "step {step_idx}: batched mixed sparse decode must be graph-eligible"
+                );
+                let active_rec_idx = graph_model
+                    .active_recurrent_state_indices()
+                    .expect("B>1 active_recurrent_state_indices");
+
+                // True legacy serial per-sequence reference step.
+                let serial_logits =
+                    crate::cuda::qsa::with_qsa_cuda_batched_decode_disabled(|| {
+                        serial_model.forward(
+                            &ids,
+                            &active_priors,
+                            &active_offsets,
+                            vec![(0, 1); BATCH],
+                            Some((serial_kv.clone(), &meta)),
+                        )
+                    })?;
+
+                // Batched sparse CUDA decode graph step.
+                let key = CudaDecodeGraphKey::new(&ids, &meta, BLOCK_SIZE)?
+                    .with_recurrent_slot(graph_model.active_recurrent_slot())
+                    .with_recurrent_pool_gen(graph_model.recurrent_pool_generation())
+                    .with_qsa_mode(Some(qsa_cfg), &active_offsets, &meta, BLOCK_SIZE);
+                let embed = graph_model.compute_decode_ngram_embed_pinned_with_host(
+                    &active_priors,
+                    &ids,
+                    meta.decode_tokens_cpu.as_deref(),
+                    None,
+                    &crate::memory::RequestMemoryScope::all(),
+                )?;
+                let graph_logits = if let Some(idx) = entries.iter().position(|e| e.key == key) {
+                    let entry = &mut entries[idx];
+                    entry.input_ids.set(&ids)?;
+                    entry.ngram_embed.set(&embed)?;
+                    entry.meta_buffers.copy_from_with_recurrent(
+                        &meta,
+                        &active_offsets,
+                        Some(&active_rec_idx),
+                    )?;
+                    entry.graph.launch()?;
+                    graph_model.advance_hybrid_seqlen_offset(&active_offsets);
+                    replays += 1;
+                    entry.logits.clone()
+                } else {
+                    let (meta_buffers, rebound_meta) =
+                        CudaDecodeGraphMetadataBuffers::new_with_qsa_and_recurrent(
+                            &meta,
+                            &active_offsets,
+                            BLOCK_SIZE,
+                            Some(qsa_cfg),
+                            Some(&active_rec_idx),
+                        )?;
+                    let _htod = cuda_dev.enable_cuda_graph_htod_cache();
+                    let warmup = graph_model.forward_decode_graph(
+                        &ids,
+                        &embed,
+                        &active_offsets,
+                        vec![(0, 1); BATCH],
+                        Some((graph_kv.clone(), &rebound_meta)),
+                    )?;
+                    dev.synchronize()?;
+                    let input_var = Var::from_tensor(&ids)?;
+                    let embed_var = Var::from_tensor(&embed)?;
+                    let g_ids = input_var.as_detached_tensor();
+                    let g_embed = embed_var.as_detached_tensor();
+                    let (graph, logits) = capture_cuda_graph_with_output(&dev, &warmup, || {
+                        graph_model.forward_decode_graph(
+                            &g_ids,
+                            &g_embed,
+                            &active_offsets,
+                            vec![(0, 1); BATCH],
+                            Some((graph_kv.clone(), &rebound_meta)),
+                        )
+                    })?;
+                    entries.push(BatchedGraphEntry {
+                        key,
+                        graph,
+                        input_ids: input_var,
+                        ngram_embed: embed_var,
+                        meta_buffers,
+                        _meta: rebound_meta,
+                        logits,
+                    });
+                    captures += 1;
+                    warmup
+                };
+                dev.synchronize()?;
+
+                let sv = serial_logits
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let gv = graph_logits
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let md = sv
+                    .iter()
+                    .zip(&gv)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                max_logit_diff = max_logit_diff.max(md);
+                let s_arg = serial_logits
+                    .argmax(D::Minus1)?
+                    .flatten_all()?
+                    .to_vec1::<u32>()?;
+                let g_arg = graph_logits
+                    .argmax(D::Minus1)?
+                    .flatten_all()?
+                    .to_vec1::<u32>()?;
+                assert_eq!(
+                    g_arg, s_arg,
+                    "B=4 mixed sparse graph token mismatch step={step_idx} order={order:?} max_diff={md}"
+                );
+                assert!(
+                    md < 2e-2,
+                    "B=4 mixed sparse graph logit divergence step={step_idx}: max_diff={md}"
+                );
+
+                for (row, &s) in order.iter().enumerate() {
+                    histories[s].push(next_toks[s]);
+                    offsets[s] += 1;
+                    next_toks[s] = s_arg[row];
+                }
+            }
+            assert_eq!(bailouts, 0, "expected 0 graph bailouts");
+            assert_eq!(
+                captures, 1,
+                "expected ONE captured batched sparse graph across all 16 mixed steps + slot permutation, got {captures}"
+            );
+            assert_eq!(replays, 15);
+            eprintln!(
+                "[Zen7 Batched Sparse B=4 Mixed [128,2048,8192,16384]] bailouts={bailouts} captures={captures} replays={replays} max_logit_diff={max_logit_diff:.6}"
+            );
+        }
+
+        // === Part 2: B = 8 at 16k..32k parity + microbench (serial eager vs batched kernel vs graph) ===
+        {
+            const BATCH: usize = 8;
+            const BENCH_STEPS: usize = 24;
+            let start_offsets = [
+                16383usize, 18431, 20479, 22527, 24575, 26623, 28671, 32767,
+            ];
+            let table_stride = 2064usize; // > (32768 + 64) / 16
+            // Share a 2064-block pool with per-sequence rotated logical->physical mapping
+            // so total test VRAM stays modest (~450 MiB) while every sequence sees a unique
+            // 16k..32k physical page table!
+            let total_blocks = table_stride;
+            let seq_block_tables: Vec<Vec<u32>> = (0..BATCH)
+                .map(|s| {
+                    let shift = s * 257;
+                    (0..table_stride)
+                        .map(|i| ((i + shift) % total_blocks) as u32)
+                        .collect()
+                })
+                .collect();
+
+            let base_kv = make_seeded_kv(total_blocks)?;
+            let serial_kv = clone_kv(&base_kv)?;
+            let batched_kv = clone_kv(&base_kv)?;
+            let graph_kv = base_kv;
+            let (serial_model, slots_base) = load_model_only(BATCH)?;
+            let (batched_model, _) = load_model_only(BATCH)?;
+            let (graph_model, _) = load_model_only(BATCH)?;
+            let qsa_cfg = graph_model.qsa_config().expect("QSA config");
+
+            let slots_t = Tensor::from_vec(slots_base.clone(), (BATCH,), &dev)?;
+            for m in [&serial_model, &batched_model, &graph_model] {
+                let mut hc = m.cache.hybrid();
+                hc.set_state_indices(Some(slots_t.clone()));
+                hc.set_state_indices_host(Some(slots_base.clone()));
+            }
+
+            let mut rng = StdRng::seed_from_u64(0x8816_32768);
+            let mut histories: Vec<Vec<u32>> = (0..BATCH)
+                .map(|_| (0..4).map(|_| rng.random_range(1..S_VOCAB as u32)).collect())
+                .collect();
+            let mut next_toks: Vec<u32> = (0..BATCH)
+                .map(|_| rng.random_range(1..S_VOCAB as u32))
+                .collect();
+            // Warm GDN/PLE recurrent states identically with a 4-token prefill per sequence
+            // so `hybrid.seqlen_offset >= 1` before steady-state decode graph capture.
+            for s in 0..BATCH {
+                let p_toks = &histories[s];
+                let slot_vals: Vec<i64> = (0..p_toks.len())
+                    .map(|p| (seq_block_tables[s][0] as usize * BLOCK_SIZE + p) as i64)
+                    .collect();
+                let mut meta = PagedAttentionInputMetadata::dummy(&dev)?;
+                meta.block_size = Some(BLOCK_SIZE);
+                meta.is_first_prompt_chunk = true;
+                meta.slot_mappings =
+                    HashMap::from([(loc, Tensor::from_vec(slot_vals, (1, p_toks.len()), &dev)?)]);
+                meta.block_tables = Some(HashMap::from([(
+                    loc,
+                    Tensor::from_vec(seq_block_tables[s].clone(), (1, table_stride), &dev)?,
+                )]));
+                meta.block_tables_cpu = Some(Arc::new(vec![seq_block_tables[s].clone()]));
+                meta.full_block_tables_cpu = meta.block_tables_cpu.clone();
+                meta.slot_real_lens_cpu = Some(vec![p_toks.len()]);
+                meta.context_lens = Some(HashMap::from([(
+                    loc,
+                    Tensor::from_vec(vec![p_toks.len() as u32], 1, &dev)?,
+                )]));
+                meta.max_context_len = Some(table_stride * BLOCK_SIZE);
+                meta.paged_context_lens_cpu = Some(vec![p_toks.len()]);
+                let ids = Tensor::from_vec(p_toks.clone(), (1, p_toks.len()), &dev)?;
+                for (m, kv) in [
+                    (&serial_model, &serial_kv),
+                    (&batched_model, &batched_kv),
+                    (&graph_model, &graph_kv),
+                ] {
+                    let mut hc = m.cache.hybrid();
+                    hc.set_state_indices(Some(Tensor::new(&[slots_base[s]], &dev)?));
+                    hc.set_state_indices_host(Some(vec![slots_base[s]]));
+                    drop(hc);
+                    let _ = m.forward(
+                        &ids,
+                        &[vec![]],
+                        &[0],
+                        vec![(p_toks.len() - 1, 1)],
+                        Some((kv.clone(), &meta)),
+                    )?;
+                }
+            }
+            for m in [&serial_model, &batched_model, &graph_model] {
+                let mut hc = m.cache.hybrid();
+                hc.set_state_indices(Some(slots_t.clone()));
+                hc.set_state_indices_host(Some(slots_base.clone()));
+            }
+            dev.synchronize()?;
+            let mut offsets = start_offsets.to_vec();
+
+            // Pre-build 4 warmup/parity steps + BENCH_STEPS timed steps.
+            let total_steps = 4 + BENCH_STEPS;
+            let mut step_priors = Vec::with_capacity(total_steps);
+            let mut step_ids = Vec::with_capacity(total_steps);
+            let mut step_metas = Vec::with_capacity(total_steps);
+            let mut step_offsets = Vec::with_capacity(total_steps);
+            for step_idx in 0..total_steps {
+                let active_offsets = offsets.clone();
+                let active_toks = next_toks.clone();
+                let active_priors: Vec<Vec<u32>> = histories
+                    .iter()
+                    .map(|h| h[h.len().saturating_sub(MULT.len() - 1)..].to_vec())
+                    .collect();
+                let mut slot_vals = Vec::with_capacity(BATCH);
+                let mut bt_flat = Vec::with_capacity(BATCH * table_stride);
+                let mut bt_cpu = Vec::with_capacity(BATCH);
+                let mut ctx_u32 = Vec::with_capacity(BATCH);
+                let mut ctx_usize = Vec::with_capacity(BATCH);
+                for (s, &pos) in active_offsets.iter().enumerate() {
+                    let blks = &seq_block_tables[s];
+                    slot_vals.push(
+                        (blks[pos / BLOCK_SIZE] as usize * BLOCK_SIZE + pos % BLOCK_SIZE) as i64,
+                    );
+                    bt_flat.extend_from_slice(blks);
+                    bt_cpu.push(blks.clone());
+                    ctx_u32.push((pos + 1) as u32);
+                    ctx_usize.push(pos + 1);
+                }
+                let mut meta = PagedAttentionInputMetadata::dummy(&dev)?;
+                meta.block_size = Some(BLOCK_SIZE);
+                meta.is_first_prompt_chunk = false;
+                meta.slot_mappings =
+                    HashMap::from([(loc, Tensor::from_vec(slot_vals, (BATCH, 1), &dev)?)]);
+                meta.block_tables = Some(HashMap::from([(
+                    loc,
+                    Tensor::from_vec(bt_flat, (BATCH, table_stride), &dev)?,
+                )]));
+                meta.block_tables_cpu = Some(Arc::new(bt_cpu));
+                meta.full_block_tables_cpu = meta.block_tables_cpu.clone();
+                meta.slot_real_lens_cpu = Some(vec![1; BATCH]);
+                meta.block_table_signature = Some(vec![1]);
+                meta.context_lens = Some(HashMap::from([(
+                    loc,
+                    Tensor::from_vec(ctx_u32, (BATCH,), &dev)?,
+                )]));
+                meta.max_context_len = Some(table_stride * BLOCK_SIZE);
+                meta.paged_context_lens_cpu = Some(ctx_usize);
+                meta.decode_tokens_cpu = Some(active_toks.clone());
+                step_priors.push(active_priors);
+                step_ids.push(Tensor::from_vec(active_toks, (BATCH, 1), &dev)?);
+                step_metas.push(meta);
+                step_offsets.push(active_offsets);
+                for s in 0..BATCH {
+                    histories[s].push(next_toks[s]);
+                    offsets[s] += 1;
+                    next_toks[s] =
+                        ((next_toks[s] as usize + step_idx + s + 1) % (S_VOCAB - 1) + 1) as u32;
+                }
+            }
+
+            // Capture ONE batched sparse graph on step 0.
+            assert!(graph_model.can_use_decode_graph(&step_offsets[0]));
+            let active_rec_idx = graph_model
+                .active_recurrent_state_indices()
+                .expect("B=8 active_recurrent_state_indices");
+            let key0 = CudaDecodeGraphKey::new(&step_ids[0], &step_metas[0], BLOCK_SIZE)?
+                .with_recurrent_slot(graph_model.active_recurrent_slot())
+                .with_recurrent_pool_gen(graph_model.recurrent_pool_generation())
+                .with_qsa_mode(Some(qsa_cfg), &step_offsets[0], &step_metas[0], BLOCK_SIZE);
+            let (mut meta_buffers, rebound_meta) =
+                CudaDecodeGraphMetadataBuffers::new_with_qsa_and_recurrent(
+                    &step_metas[0],
+                    &step_offsets[0],
+                    BLOCK_SIZE,
+                    Some(qsa_cfg),
+                    Some(&active_rec_idx),
+                )?;
+            let embed0 = graph_model.compute_decode_ngram_embed_pinned_with_host(
+                &step_priors[0],
+                &step_ids[0],
+                step_metas[0].decode_tokens_cpu.as_deref(),
+                None,
+                &crate::memory::RequestMemoryScope::all(),
+            )?;
+            let (graph, graph_out_t, input_var, embed_var, warmup_graph_logits) = {
+                let _htod = cuda_dev.enable_cuda_graph_htod_cache();
+                let warmup = graph_model.forward_decode_graph(
+                    &step_ids[0],
+                    &embed0,
+                    &step_offsets[0],
+                    vec![(0, 1); BATCH],
+                    Some((graph_kv.clone(), &rebound_meta)),
+                )?;
+                dev.synchronize()?;
+                let input_var = Var::from_tensor(&step_ids[0])?;
+                let embed_var = Var::from_tensor(&embed0)?;
+                let g_ids = input_var.as_detached_tensor();
+                let g_embed = embed_var.as_detached_tensor();
+                let (graph, logits) = capture_cuda_graph_with_output(&dev, &warmup, || {
+                    graph_model.forward_decode_graph(
+                        &g_ids,
+                        &g_embed,
+                        &step_offsets[0],
+                        vec![(0, 1); BATCH],
+                        Some((graph_kv.clone(), &rebound_meta)),
+                    )
+                })?;
+                (graph, logits, input_var, embed_var, warmup)
+            };
+            let _keep_rebound = rebound_meta;
+
+            // Verify parity across steps 0..4 (covering all 4 QSA phases mod 4!).
+            let mut max_diff_b8 = 0.0f32;
+            for i in 0..4usize {
+                assert!(graph_model.can_use_decode_graph(&step_offsets[i]));
+                let key_i = CudaDecodeGraphKey::new(&step_ids[i], &step_metas[i], BLOCK_SIZE)?
+                    .with_recurrent_slot(graph_model.active_recurrent_slot())
+                    .with_recurrent_pool_gen(graph_model.recurrent_pool_generation())
+                    .with_qsa_mode(Some(qsa_cfg), &step_offsets[i], &step_metas[i], BLOCK_SIZE);
+                assert_eq!(key_i, key0, "B=8 sparse graph key must stay constant at step {i}");
+
+                let serial_out =
+                    crate::cuda::qsa::with_qsa_cuda_batched_decode_disabled(|| {
+                        serial_model.forward(
+                            &step_ids[i],
+                            &step_priors[i],
+                            &step_offsets[i],
+                            vec![(0, 1); BATCH],
+                            Some((serial_kv.clone(), &step_metas[i])),
+                        )
+                    })?;
+                let batched_out = batched_model.forward(
+                    &step_ids[i],
+                    &step_priors[i],
+                    &step_offsets[i],
+                    vec![(0, 1); BATCH],
+                    Some((batched_kv.clone(), &step_metas[i])),
+                )?;
+                let graph_out = if i == 0 {
+                    warmup_graph_logits.clone()
+                } else {
+                    let embed = graph_model.compute_decode_ngram_embed_pinned_with_host(
+                        &step_priors[i],
+                        &step_ids[i],
+                        step_metas[i].decode_tokens_cpu.as_deref(),
+                        None,
+                        &crate::memory::RequestMemoryScope::all(),
+                    )?;
+                    input_var.set(&step_ids[i])?;
+                    embed_var.set(&embed)?;
+                    meta_buffers.copy_from_with_recurrent(
+                        &step_metas[i],
+                        &step_offsets[i],
+                        Some(&active_rec_idx),
+                    )?;
+                    graph.launch()?;
+                    graph_model.advance_hybrid_seqlen_offset(&step_offsets[i]);
+                    graph_out_t.clone()
+                };
+                dev.synchronize()?;
+
+                let sv = serial_out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                let bv = batched_out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                let gv = graph_out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                let md_b = sv.iter().zip(&bv).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let md_g = sv.iter().zip(&gv).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                max_diff_b8 = max_diff_b8.max(md_b).max(md_g);
+                assert!(md_b < 2e-2, "B=8 batched eager diff step {i}: {md_b}");
+                assert!(md_g < 2e-2, "B=8 batched graph diff step {i}: {md_g}");
+            }
+
+            // Timed microbench over BENCH_STEPS steady-state steps at B=8, ctx=16k..32k.
+            dev.synchronize()?;
+            let t_serial = std::time::Instant::now();
+            crate::cuda::qsa::with_qsa_cuda_batched_decode_disabled(|| -> Result<()> {
+                for i in 4..total_steps {
+                    let _ = serial_model.forward(
+                        &step_ids[i],
+                        &step_priors[i],
+                        &step_offsets[i],
+                        vec![(0, 1); BATCH],
+                        Some((serial_kv.clone(), &step_metas[i])),
+                    )?;
+                }
+                Ok(())
+            })?;
+            dev.synchronize()?;
+            let serial_ms = t_serial.elapsed().as_secs_f64() * 1e3 / BENCH_STEPS as f64;
+
+            dev.synchronize()?;
+            let t_batched = std::time::Instant::now();
+            for i in 4..total_steps {
+                let _ = batched_model.forward(
+                    &step_ids[i],
+                    &step_priors[i],
+                    &step_offsets[i],
+                    vec![(0, 1); BATCH],
+                    Some((batched_kv.clone(), &step_metas[i])),
+                )?;
+            }
+            dev.synchronize()?;
+            let batched_ms = t_batched.elapsed().as_secs_f64() * 1e3 / BENCH_STEPS as f64;
+
+            dev.synchronize()?;
+            let t_graph = std::time::Instant::now();
+            for i in 4..total_steps {
+                let embed = graph_model.compute_decode_ngram_embed_pinned_with_host(
+                    &step_priors[i],
+                    &step_ids[i],
+                    step_metas[i].decode_tokens_cpu.as_deref(),
+                    None,
+                    &crate::memory::RequestMemoryScope::all(),
+                )?;
+                input_var.set(&step_ids[i])?;
+                embed_var.set(&embed)?;
+                meta_buffers.copy_from_with_recurrent(
+                    &step_metas[i],
+                    &step_offsets[i],
+                    Some(&active_rec_idx),
+                )?;
+                graph.launch()?;
+                graph_model.advance_hybrid_seqlen_offset(&step_offsets[i]);
+            }
+            dev.synchronize()?;
+            let graph_ms = t_graph.elapsed().as_secs_f64() * 1e3 / BENCH_STEPS as f64;
+
+            eprintln!(
+                "[Zen7 Batched Sparse B=8 ctx=16k..32k] max_logit_diff={max_diff_b8:.6} | serial_eager={serial_ms:.3}ms/step | batched_eager={batched_ms:.3}ms/step ({:.2}x) | batched_graph={graph_ms:.3}ms/step ({:.2}x vs serial)",
+                serial_ms / batched_ms,
+                serial_ms / graph_ms
+            );
+        }
+
         Ok(())
     }
 

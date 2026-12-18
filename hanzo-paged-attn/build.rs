@@ -351,8 +351,9 @@ fn main() -> Result<(), String> {
 }
 
 // ROCm/HIP backend: compile the v1 decode + reshape_and_cache HIP kernels with
-// hipcc --offload-arch=$ROCM_GFX_ARCH and archive them into a static lib that
-// the Rust linker pulls in. Mirrors hanzo-engine/build.rs's sort.hip.cpp path.
+// multi-arch Instinct + Radeon `--offload-arch` flags (honoring HANZO_ROCM_ARCHS,
+// AMDGPU_TARGETS, or ROCM_GFX_ARCH, with dynamic hipcc probing) and archive them
+// into a static lib that the Rust linker pulls in.
 #[cfg(feature = "rocm")]
 fn main() -> Result<()> {
     use std::path::PathBuf;
@@ -364,6 +365,9 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/rocm/reshape_and_cache.hip.cpp");
     println!("cargo:rerun-if-changed=src/rocm/kv_quant.hip.cpp");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
+    println!("cargo:rerun-if-env-changed=HIP_PATH");
+    println!("cargo:rerun-if-env-changed=HANZO_ROCM_ARCHS");
+    println!("cargo:rerun-if-env-changed=AMDGPU_TARGETS");
     println!("cargo:rerun-if-env-changed=ROCM_GFX_ARCH");
 
     let build_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
@@ -382,17 +386,13 @@ fn main() -> Result<()> {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "hipcc".to_string())
     };
-    let gfx = std::env::var("ROCM_GFX_ARCH").unwrap_or_else(|_| "gfx1151".to_string());
-    let gfx_arches: Vec<&str> = gfx
-        .split([',', ';'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let gfx_arches = if gfx_arches.is_empty() {
-        vec!["gfx1151"]
-    } else {
-        gfx_arches
-    };
+    let rocm_archs = resolve_rocm_archs(&hipcc, &build_dir);
+    if rocm_archs.len() > 1 {
+        println!(
+            "cargo:warning=hanzo-paged-attn: building multi-arch ROCm HIP fatbin for {}",
+            rocm_archs.join(";")
+        );
+    }
 
     let is_windows = std::env::var("CARGO_CFG_TARGET_OS")
         .map(|s| s == "windows")
@@ -409,7 +409,7 @@ fn main() -> Result<()> {
         if !is_windows {
             cmd.arg("-fPIC");
         }
-        for arch in &gfx_arches {
+        for arch in &rocm_archs {
             cmd.arg(format!("--offload-arch={arch}"));
         }
         let status = cmd
@@ -481,6 +481,114 @@ fn main() -> Result<()> {
         println!("cargo:rustc-link-lib=dylib=stdc++");
     }
     Ok(())
+}
+
+/// Default multi-arch AMD Instinct (CDNA2/3/4) + Radeon (RDNA3/3.5/4) HIP offload targets.
+#[cfg(feature = "rocm")]
+const DEFAULT_ROCM_ARCHS: &[&str] = &[
+    "gfx90a", "gfx942", "gfx950", "gfx1100", "gfx1151", "gfx1201",
+];
+
+#[cfg(feature = "rocm")]
+fn parse_rocm_arch_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in raw.split(|c: char| c == ';' || c == ',' || c.is_whitespace()) {
+        let t = tok.trim();
+        if !t.is_empty() && !out.iter().any(|existing: &String| existing == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// Probe `hipcc` to keep only `--offload-arch` targets recognized by the installed ROCm toolchain
+/// (automatically dropping e.g. `gfx950` on older ROCm 6.x so builds never fail).
+#[cfg(feature = "rocm")]
+fn filter_supported_rocm_archs(
+    hipcc: &str,
+    build_dir: &std::path::Path,
+    candidates: &[String],
+) -> Vec<String> {
+    use std::process::{Command, Stdio};
+
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let probe_src = build_dir.join("_hanzo_pa_rocm_probe.hip.cpp");
+    let probe_obj = build_dir.join("_hanzo_pa_rocm_probe.o");
+    if std::fs::write(
+        &probe_src,
+        "#include <hip/hip_runtime.h>\n__global__ void _hanzo_probe() {}\n",
+    )
+    .is_err()
+    {
+        return candidates.to_vec();
+    }
+
+    let run_probe = |archs: &[String]| -> bool {
+        let mut cmd = Command::new(hipcc);
+        cmd.args(["--cuda-device-only", "-c"]);
+        for a in archs {
+            cmd.arg(format!("--offload-arch={a}"));
+        }
+        cmd.arg(&probe_src)
+            .arg("-o")
+            .arg(&probe_obj)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.status().map(|s| s.success()).unwrap_or(false)
+    };
+
+    let supported = if run_probe(candidates) {
+        candidates.to_vec()
+    } else {
+        let mut kept = Vec::with_capacity(candidates.len());
+        for arch in candidates {
+            if run_probe(std::slice::from_ref(arch)) {
+                kept.push(arch.clone());
+            } else {
+                println!(
+                    "cargo:warning=hanzo-paged-attn: installed hipcc does not support --offload-arch={arch}; skipping"
+                );
+            }
+        }
+        kept
+    };
+
+    let _ = std::fs::remove_file(&probe_src);
+    let _ = std::fs::remove_file(&probe_obj);
+    supported
+}
+
+#[cfg(feature = "rocm")]
+fn resolve_rocm_archs(hipcc: &str, build_dir: &std::path::Path) -> Vec<String> {
+    for env_key in ["HANZO_ROCM_ARCHS", "AMDGPU_TARGETS"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            let parsed = parse_rocm_arch_list(&raw);
+            if !parsed.is_empty() {
+                let probed = filter_supported_rocm_archs(hipcc, build_dir, &parsed);
+                return if probed.is_empty() { parsed } else { probed };
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("ROCM_GFX_ARCH") {
+        let parsed = parse_rocm_arch_list(&raw);
+        if parsed.len() == 1 {
+            return parsed;
+        }
+        if parsed.len() > 1 {
+            let probed = filter_supported_rocm_archs(hipcc, build_dir, &parsed);
+            return if probed.is_empty() { parsed } else { probed };
+        }
+    }
+
+    let defaults: Vec<String> = DEFAULT_ROCM_ARCHS.iter().map(|s| (*s).to_string()).collect();
+    let probed = filter_supported_rocm_archs(hipcc, build_dir, &defaults);
+    if !probed.is_empty() {
+        return probed;
+    }
+    vec!["gfx1151".to_string()]
 }
 
 #[cfg(not(any(

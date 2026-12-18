@@ -345,13 +345,15 @@ pub struct AdmissionSnapshot {
 }
 
 /// Returns `true` when `device` shares host physical RAM (unified memory).
-/// Note: `is_integrated_gpu` already distinguishes unified Vulkan iGPUs/APUs (e.g. Intel Core Ultra
-/// Xe2/Xe3, AMD Radeon 8060S) from discrete Vulkan cards (Intel Arc B580 / Arc Pro B50 / B60).
+/// Note: `is_integrated_gpu` distinguishes unified ROCm APUs (MI300A, Strix Halo gfx1151) from
+/// discrete Instinct HBM cards (MI210/MI250X/MI300X/MI325X/MI350X/MI355X), and distinguishes
+/// unified Vulkan iGPUs/APUs (Intel Core Ultra Xe2/Xe3, AMD Radeon 8060S) from discrete Vulkan
+/// cards (Intel Arc B580 / Arc Pro B50 / B60).
 pub fn is_unified_memory_device(device: &Device) -> bool {
     if crate::utils::normal::is_integrated_gpu(device) {
         return true;
     }
-    // `is_integrated_gpu` distinguishes unified Vulkan/ROCm APUs from discrete VRAM GPUs.
+    // `is_integrated_gpu` distinguishes unified Vulkan/ROCm APUs from discrete HBM/VRAM GPUs.
     #[cfg(feature = "metal")]
     if device.is_metal() {
         return true;

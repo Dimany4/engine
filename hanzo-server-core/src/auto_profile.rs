@@ -4,9 +4,11 @@
 use std::path::{Path, PathBuf};
 
 use hanzo_engine::{
-    LsaConfig, PagedCacheType, PrefixMode, PrefixStats, SparseKvTierConfig, VulkanDeviceInfo,
+    LsaConfig, PagedCacheType, PrefixMode, PrefixStats, RocmDeviceInfo, SparseKvTierConfig,
+    VulkanDeviceInfo,
 };
 use hanzo_ml::Device;
+use hanzo_quant::rocm_dispatch::RocmCompiledKernels;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
@@ -81,6 +83,49 @@ impl VulkanHardwareSummary {
     }
 }
 
+/// AMD ROCm / Instinct hardware capability summary attached to [`AutoHardwareProfile`] on ROCm devices.
+///
+/// Explicitly separates hardware capability readiness (`fp8_mfma_ready`, `mxfp4_mfma_ready`,
+/// `bf16_mfma_ready`) from compiled HIP kernel availability (`fp8_kernel_compiled`,
+/// `mxfp4_kernel_compiled`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RocmHardwareSummary {
+    pub device_name: String,
+    pub gcn_arch: String,
+    pub arch_family: String,
+    pub unified_memory: bool,
+    pub vram_mib: u64,
+    pub wavefront_size: u32,
+    pub recommended_max_context_len: usize,
+    pub fp8_mfma_ready: bool,
+    pub mxfp4_mfma_ready: bool,
+    pub bf16_mfma_ready: bool,
+    /// `true` only when a native ROCm FP8 MFMA or rocBLASLt FP8 kernel is compiled into this binary.
+    pub fp8_kernel_compiled: bool,
+    /// `true` only when a native CDNA4 MXFP4 MFMA kernel is compiled into this binary.
+    pub mxfp4_kernel_compiled: bool,
+}
+
+impl RocmHardwareSummary {
+    pub fn from_device_info(info: &RocmDeviceInfo) -> Self {
+        let compiled = RocmCompiledKernels::current();
+        Self {
+            device_name: info.name.clone(),
+            gcn_arch: info.short_gcn_arch().to_string(),
+            arch_family: info.arch.family_name().to_string(),
+            unified_memory: info.is_unified_memory(),
+            vram_mib: info.vram_mib(),
+            wavefront_size: info.wavefront_size,
+            recommended_max_context_len: info.recommended_max_context_len(),
+            fp8_mfma_ready: info.fp8_mfma_ready,
+            mxfp4_mfma_ready: info.mxfp4_mfma_ready,
+            bf16_mfma_ready: info.bf16_mfma_ready,
+            fp8_kernel_compiled: compiled.hip_fp8_mfma || compiled.hip_rocblaslt_fp8,
+            mxfp4_kernel_compiled: compiled.hip_mxfp4_mfma,
+        }
+    }
+}
+
 /// Active Latent Sparse Attention (Paged-LSA) summary for `/health` and startup logs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LsaProfile {
@@ -120,6 +165,8 @@ pub struct AutoHardwareProfile {
     pub effort_loops: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vulkan: Option<VulkanHardwareSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rocm: Option<RocmHardwareSummary>,
 }
 
 /// Default long-context LSA activation threshold (tokens) when auto-enabled.
@@ -378,6 +425,11 @@ pub fn speculative_encoding_summary(
 impl AutoHardwareProfile {
     /// Detect the optimal hardware profile for a concrete runtime [`Device`].
     pub fn detect_for_device(device: &Device) -> Self {
+        if device.is_rocm() {
+            if let Some(info) = hanzo_engine::rocm_device_info(device) {
+                return Self::for_rocm_device(&info);
+            }
+        }
         if device.is_vulkan() {
             if let Some(info) = hanzo_engine::vulkan_device_info(device) {
                 return Self::for_vulkan_device(&info);
@@ -426,6 +478,36 @@ impl AutoHardwareProfile {
             qsa_sparse_prefill: true,
             effort_loops,
             vulkan: Some(VulkanHardwareSummary::from_device_info(info)),
+            rocm: None,
+        }
+    }
+
+    /// Build a tuned AMD ROCm / Instinct hardware profile from probed device identity and
+    /// architecture capabilities (covers Instinct CDNA4 MI355X/MI350X `gfx950`, CDNA3
+    /// MI325X/MI300X/MI300A `gfx942`, CDNA2 MI250X/MI210 `gfx90a`, RDNA4 `gfx120x`,
+    /// Strix Halo RDNA3.5 `gfx115x`, and RDNA3 `gfx110x`).
+    pub fn for_rocm_device(info: &RocmDeviceInfo) -> Self {
+        let lsa = active_lsa_profile();
+        let dflash_auto_discover = !dflash_env_disabled();
+        let effort_loops = hanzo_engine::recurrence::effort_loops_enabled();
+        let sparse_cfg = SparseKvTierConfig::for_backend("rocm", None, false);
+        let sparse_kv_tier = SparseKvTierProfile::from_config(&sparse_cfg);
+
+        Self {
+            profile_name: info.recommended_profile_name().to_string(),
+            backend: "rocm".to_string(),
+            kv_cache_dtype: info.recommended_kv_cache_dtype().to_string(),
+            paged_attn_default: info.paged_attn_default(),
+            recommended_max_seqs: info.recommended_max_seqs(),
+            lsa,
+            sparse_kv_tier,
+            dflash_auto_discover,
+            decode_graphs: true,
+            chunked_wy_gdn: true,
+            qsa_sparse_prefill: true,
+            effort_loops,
+            vulkan: None,
+            rocm: Some(RocmHardwareSummary::from_device_info(info)),
         }
     }
 
@@ -480,6 +562,7 @@ impl AutoHardwareProfile {
                     qsa_sparse_prefill: true,
                     effort_loops,
                     vulkan: None,
+                    rocm: None,
                 }
             }
             "metal" if is_ios => Self {
@@ -496,6 +579,7 @@ impl AutoHardwareProfile {
                 qsa_sparse_prefill: true,
                 effort_loops,
                 vulkan: None,
+                rocm: None,
             },
             "metal" => Self {
                 profile_name: "apple-silicon-metal".to_string(),
@@ -511,6 +595,7 @@ impl AutoHardwareProfile {
                 qsa_sparse_prefill: true,
                 effort_loops,
                 vulkan: None,
+                rocm: None,
             },
             "rocm" => Self {
                 profile_name: "amd-strix-halo-rocm".to_string(),
@@ -526,6 +611,7 @@ impl AutoHardwareProfile {
                 qsa_sparse_prefill: true,
                 effort_loops,
                 vulkan: None,
+                rocm: None,
             },
             "vulkan" => Self {
                 profile_name: "intel-arc-xe2-vulkan".to_string(),
@@ -541,6 +627,7 @@ impl AutoHardwareProfile {
                 qsa_sparse_prefill: true,
                 effort_loops,
                 vulkan: None,
+                rocm: None,
             },
             _ => Self {
                 profile_name: "cpu-portable".to_string(),
@@ -556,6 +643,7 @@ impl AutoHardwareProfile {
                 qsa_sparse_prefill: false,
                 effort_loops,
                 vulkan: None,
+                rocm: None,
             },
         }
     }
@@ -623,6 +711,37 @@ impl AutoHardwareProfile {
 
     /// Log a concise one-line startup banner summarizing all active zero-env-var optimizations.
     pub fn log_startup(&self) {
+        if let Some(rocm) = &self.rocm {
+            info!(
+                "AutoHardwareProfile [{}] backend={} arch={}({}) vram_mib={} unified={} wave={} \
+                 fp8_mfma_ready={} mxfp4_mfma_ready={} kv_cache={} max_ctx={} paged_attn_default={} \
+                 max_seqs={} lsa={}(min_seq={},k={},p={}) dflash_auto={} graphs={} chunked_wy={} \
+                 qsa_sparse={} effort_loops={}",
+                self.profile_name,
+                self.backend,
+                rocm.gcn_arch,
+                rocm.arch_family,
+                rocm.vram_mib,
+                rocm.unified_memory,
+                rocm.wavefront_size,
+                rocm.fp8_mfma_ready,
+                rocm.mxfp4_mfma_ready,
+                self.kv_cache_dtype,
+                rocm.recommended_max_context_len,
+                self.paged_attn_default,
+                self.recommended_max_seqs,
+                self.lsa.enabled,
+                self.lsa.min_seq_len,
+                self.lsa.top_k,
+                self.lsa.top_p,
+                self.dflash_auto_discover,
+                self.decode_graphs,
+                self.chunked_wy_gdn,
+                self.qsa_sparse_prefill,
+                self.effort_loops,
+            );
+            return;
+        }
         if let Some(vk) = &self.vulkan {
             info!(
                 "AutoHardwareProfile [{}] backend={} arch={} vram_mib={} unified={} sg={} coopmat={} \
@@ -1031,5 +1150,161 @@ mod tests {
         assert_eq!(amd_apu.profile_name, "amd-radeon-apu-vulkan");
         assert!(!amd_apu.paged_attn_default);
         assert_eq!(amd_apu.recommended_max_seqs, 8);
+    }
+
+    #[test]
+    fn rocm_auto_profile_covers_instinct_cdna2_3_4_and_rdna_generations() {
+        use hanzo_engine::classify_rocm_device;
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let mi355x = AutoHardwareProfile::for_rocm_device(&classify_rocm_device(
+            0,
+            "AMD Instinct MI355X",
+            "gfx950",
+            288 * GIB,
+            None,
+            Some(64),
+            Some(false),
+            Some(0x75a0),
+            Some(256),
+            None,
+        ));
+        assert_eq!(mi355x.profile_name, "amd-instinct-mi355x-rocm");
+        assert_eq!(mi355x.backend, "rocm");
+        assert_eq!(mi355x.kv_cache_dtype, "F8E4M3");
+        assert!(mi355x.paged_attn_default);
+        assert_eq!(mi355x.recommended_max_seqs, 128);
+        assert!(mi355x.decode_graphs);
+        let mi355x_r = mi355x.rocm.as_ref().expect("rocm summary");
+        assert_eq!(mi355x_r.gcn_arch, "gfx950");
+        assert_eq!(mi355x_r.arch_family, "CDNA4");
+        assert!(!mi355x_r.unified_memory);
+        assert_eq!(mi355x_r.wavefront_size, 64);
+        assert_eq!(mi355x_r.recommended_max_context_len, 262_144);
+        assert!(mi355x_r.fp8_mfma_ready);
+        assert!(mi355x_r.mxfp4_mfma_ready);
+        assert!(mi355x_r.bf16_mfma_ready);
+        assert!(!mi355x_r.fp8_kernel_compiled);
+        assert!(!mi355x_r.mxfp4_kernel_compiled);
+
+        let mi325x = AutoHardwareProfile::for_rocm_device(&classify_rocm_device(
+            0,
+            "AMD Instinct MI325X",
+            "gfx942:sramecc+:xnack-",
+            256 * GIB,
+            None,
+            Some(64),
+            Some(false),
+            Some(0x74a5),
+            Some(304),
+            None,
+        ));
+        assert_eq!(mi325x.profile_name, "amd-instinct-mi325x-rocm");
+        assert_eq!(mi325x.kv_cache_dtype, "F8E4M3");
+        assert_eq!(mi325x.recommended_max_seqs, 96);
+        assert_eq!(mi325x.rocm.as_ref().unwrap().recommended_max_context_len, 262_144);
+        assert!(!mi325x.rocm.as_ref().unwrap().unified_memory);
+
+        let mi300x = AutoHardwareProfile::for_rocm_device(&classify_rocm_device(
+            0,
+            "AMD Instinct MI300X",
+            "gfx942:sramecc+:xnack-",
+            192 * GIB,
+            None,
+            Some(64),
+            Some(false),
+            Some(0x74a1),
+            Some(304),
+            None,
+        ));
+        assert_eq!(mi300x.profile_name, "amd-instinct-mi300x-rocm");
+        assert_eq!(mi300x.kv_cache_dtype, "F8E4M3");
+        assert_eq!(mi300x.recommended_max_seqs, 64);
+        assert_eq!(mi300x.rocm.as_ref().unwrap().recommended_max_context_len, 262_144);
+        assert!(!mi300x.rocm.as_ref().unwrap().unified_memory);
+
+        let mi300a = AutoHardwareProfile::for_rocm_device(&classify_rocm_device(
+            0,
+            "AMD Instinct MI300A",
+            "gfx942",
+            128 * GIB,
+            None,
+            Some(64),
+            Some(true),
+            Some(0x74a0),
+            Some(228),
+            None,
+        ));
+        assert_eq!(mi300a.profile_name, "amd-instinct-mi300a-rocm");
+        assert_eq!(mi300a.recommended_max_seqs, 32);
+        assert!(mi300a.rocm.as_ref().unwrap().unified_memory);
+
+        let mi250x = AutoHardwareProfile::for_rocm_device(&classify_rocm_device(
+            0,
+            "AMD Instinct MI250X",
+            "gfx90a",
+            64 * GIB,
+            None,
+            Some(64),
+            Some(false),
+            Some(0x7408),
+            Some(110),
+            None,
+        ));
+        assert_eq!(mi250x.profile_name, "amd-instinct-cdna2-rocm");
+        assert_eq!(mi250x.kv_cache_dtype, "Auto");
+        assert_eq!(mi250x.recommended_max_seqs, 32);
+        assert!(!mi250x.rocm.as_ref().unwrap().unified_memory);
+        assert!(mi250x.rocm.as_ref().unwrap().bf16_mfma_ready);
+        assert!(!mi250x.rocm.as_ref().unwrap().fp8_mfma_ready);
+
+        let rdna4 = AutoHardwareProfile::for_rocm_device(&classify_rocm_device(
+            0,
+            "AMD Radeon RX 9070 XT",
+            "gfx1201",
+            16 * GIB,
+            None,
+            Some(32),
+            Some(false),
+            Some(0x7550),
+            Some(64),
+            None,
+        ));
+        assert_eq!(rdna4.profile_name, "amd-radeon-rdna4-rocm");
+        assert!(!rdna4.rocm.as_ref().unwrap().unified_memory);
+        assert_eq!(rdna4.rocm.as_ref().unwrap().wavefront_size, 32);
+        assert!(rdna4.rocm.as_ref().unwrap().fp8_mfma_ready);
+
+        let halo = AutoHardwareProfile::for_rocm_device(&classify_rocm_device(
+            0,
+            "AMD Radeon 8060S Graphics",
+            "gfx1151",
+            128 * GIB,
+            None,
+            Some(32),
+            Some(true),
+            Some(0x1586),
+            Some(40),
+            None,
+        ));
+        assert_eq!(halo.profile_name, "amd-strix-halo-rocm");
+        assert!(halo.rocm.as_ref().unwrap().unified_memory);
+        assert_eq!(halo.rocm.as_ref().unwrap().wavefront_size, 32);
+
+        let rdna3 = AutoHardwareProfile::for_rocm_device(&classify_rocm_device(
+            0,
+            "AMD Radeon RX 7900 XTX",
+            "gfx1100",
+            24 * GIB,
+            None,
+            Some(32),
+            Some(false),
+            Some(0x744c),
+            Some(96),
+            None,
+        ));
+        assert_eq!(rdna3.profile_name, "amd-radeon-rdna3-rocm");
+        assert!(!rdna3.rocm.as_ref().unwrap().unified_memory);
+        assert_eq!(rdna3.rocm.as_ref().unwrap().wavefront_size, 32);
     }
 }

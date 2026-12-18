@@ -53,7 +53,6 @@ pub mod poi_graph;
 pub mod poi_transcript;
 pub mod recurrence;
 pub mod resident_registry;
-#[cfg(feature = "rocm")]
 pub(crate) mod rocm;
 mod video_input;
 mod vulkan;
@@ -503,6 +502,10 @@ pub use utils::memory_usage::MemoryUsage;
 pub use utils::normal::{
     cuda_device_compute_cap, cuda_device_selection_info, log_selected_cuda_device,
     CudaDeviceSelectionInfo, ModelDType, TryIntoDType,
+};
+pub use rocm::device_info::{
+    classify_rocm_device, log_selected_rocm_device, parse_kfd_topology, parse_rocm_smi_output,
+    query_rocm_device_info, rocm_device_info, KfdNodeInfo, RocmDeviceInfo, RocmSmiEntry,
 };
 pub use utils::{paged_attn_default, paged_attn_supported, using_flash_attn};
 pub use vulkan::device_info::{
