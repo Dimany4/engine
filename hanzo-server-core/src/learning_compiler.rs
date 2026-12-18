@@ -111,6 +111,11 @@ pub(crate) struct Tier2FitArtifacts {
     pub solver_used: String,
     pub kept_protected_dims: usize,
     pub rank: usize,
+    pub optimization_steps: usize,
+    pub target_final_ce: Option<f64>,
+    pub target_min_margin: Option<f32>,
+    pub applied_token_accuracy: Option<f64>,
+    pub applied_min_margin: Option<f32>,
 }
 
 /// Deterministic trigram extraction used for Tier 1 direct sparse PLE memory row updates.

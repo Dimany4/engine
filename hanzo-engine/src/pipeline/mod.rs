@@ -1490,6 +1490,15 @@ pub trait Pipeline:
         anyhow::bail!("This pipeline does not support in-process Tier 2 AlphaEdit compilation")
     }
 
+    /// Evaluates a compiled Tier 2 `CompressedDeltaBundle` directly on this pipeline's resident
+    /// model weights without disturbing active serving state.
+    fn evaluate_tier2_delta(
+        &self,
+        _spec: &crate::models::zen7_tier2::Tier2DeltaEvalSpec,
+    ) -> anyhow::Result<crate::models::zen7_tier2::Tier2DeltaEvalReport> {
+        anyhow::bail!("This pipeline does not support in-process Tier 2 delta evaluation")
+    }
+
     /// Returns the domain-separated cryptographic cache-salt tag (`delta_bundle:<sha256>`) for
     /// `sku` (falling back to the pipeline's default compressed delta bundle, if any).
     fn compressed_delta_cache_tag(&self, _sku: Option<&str>) -> Option<String> {

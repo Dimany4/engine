@@ -1897,7 +1897,16 @@ impl Pipeline for NormalPipeline {
         &self,
         spec: &crate::models::zen7_tier2::InProcessTier2CompileSpec,
     ) -> anyhow::Result<crate::models::zen7_tier2::Tier2AlphaEditReport> {
-        self.model.compile_tier2_alphaedit(&self.tokenizer, spec)
+        self.model
+            .compile_tier2_alphaedit(&self.tokenizer, Some(self.chat_template.as_ref()), spec)
+    }
+
+    fn evaluate_tier2_delta(
+        &self,
+        spec: &crate::models::zen7_tier2::Tier2DeltaEvalSpec,
+    ) -> anyhow::Result<crate::models::zen7_tier2::Tier2DeltaEvalReport> {
+        self.model
+            .evaluate_tier2_delta(&self.tokenizer, Some(self.chat_template.as_ref()), spec)
     }
 
     fn compressed_delta_cache_tag(&self, sku: Option<&str>) -> Option<String> {

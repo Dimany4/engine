@@ -183,11 +183,20 @@ pub fn authorized_project(headers: &HeaderMap) -> Option<String> {
     };
 
     if principal_authenticated {
-        let allowlist = authorized_projects_allowlist(headers)?;
-        return allowlist
-            .iter()
-            .any(|p| p == &requested)
-            .then_some(requested);
+        if let Some(allowlist) = authorized_projects_allowlist(headers) {
+            return allowlist
+                .iter()
+                .any(|p| p == &requested)
+                .then_some(requested);
+        }
+        // In explicit single-user local mode (gateway auth unset, no org header), allow an
+        // authenticated local admin to route `x-project-id` / `x-hanzo-eval-probe` without
+        // requiring a gateway-injected `x-hanzo-authorized-projects` header — matching
+        // `authorize_project_scope` in `learning.rs`.
+        if !gateway_configured && is_local_single_user_mode() && org(headers).is_none() {
+            return Some(requested);
+        }
+        return None;
     }
 
     // Strictly separate single-user local mode (never active when hosted gateway auth is set,
@@ -600,6 +609,25 @@ mod tests {
         h_local_with_org.insert(ORG_HEADER, "org-a".parse().unwrap());
         assert_eq!(authorized_project(&h_local_with_org), None);
 
+        // Local single-user mode with an authenticated admin header (required for eval_probe)
+        // must ALSO authorize x-project-id without requiring x-hanzo-authorized-projects.
+        std::env::set_var("HANZO_MEMORY_ADMIN_TOKEN", "local-admin-secret");
+        let mut h_local_admin = h_local.clone();
+        h_local_admin.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer local-admin-secret".parse().unwrap(),
+        );
+        h_local_admin.insert(EVAL_PROBE_HEADER, "probe-1".parse().unwrap());
+        assert_eq!(
+            authorized_project(&h_local_admin).as_deref(),
+            Some("my-local-repo")
+        );
+        // If an explicit allowlist IS sent in local admin mode, it is still enforced.
+        let mut h_local_admin_mismatch = h_local_admin.clone();
+        h_local_admin_mismatch.insert(AUTHORIZED_PROJECTS_HEADER, "other-repo".parse().unwrap());
+        assert_eq!(authorized_project(&h_local_admin_mismatch), None);
+
+        std::env::remove_var("HANZO_MEMORY_ADMIN_TOKEN");
         std::env::remove_var("ENGINE_ALLOW_LOCAL_PROJECT_HEADER");
     }
 }

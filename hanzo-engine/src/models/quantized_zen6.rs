@@ -3693,10 +3693,30 @@ impl crate::pipeline::NormalModel for ModelWeights {
     fn compile_tier2_alphaedit(
         &self,
         tokenizer: &tokenizers::Tokenizer,
+        chat_template: Option<&crate::pipeline::chat_template::ChatTemplate>,
         spec: &crate::models::zen7_tier2::InProcessTier2CompileSpec,
     ) -> anyhow::Result<crate::models::zen7_tier2::Tier2AlphaEditReport> {
-        crate::models::zen7_tier2::compile_tier2_in_process(self, tokenizer, spec)
-            .map_err(|e| anyhow::anyhow!("in-process Tier 2 AlphaEdit compile failed: {e}"))
+        crate::models::zen7_tier2::compile_tier2_in_process_with_template(
+            self,
+            tokenizer,
+            chat_template,
+            spec,
+        )
+        .map_err(|e| anyhow::anyhow!("in-process Tier 2 AlphaEdit compile failed: {e}"))
+    }
+    fn evaluate_tier2_delta(
+        &self,
+        tokenizer: &tokenizers::Tokenizer,
+        chat_template: Option<&crate::pipeline::chat_template::ChatTemplate>,
+        spec: &crate::models::zen7_tier2::Tier2DeltaEvalSpec,
+    ) -> anyhow::Result<crate::models::zen7_tier2::Tier2DeltaEvalReport> {
+        crate::models::zen7_tier2::evaluate_tier2_delta_in_process(
+            self,
+            tokenizer,
+            chat_template,
+            spec,
+        )
+        .map_err(|e| anyhow::anyhow!("in-process Tier 2 delta evaluation failed: {e}"))
     }
     fn has_default_compressed_delta_bundle(&self) -> bool {
         ModelWeights::has_default_compressed_delta_bundle(self)

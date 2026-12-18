@@ -1256,6 +1256,12 @@ pub async fn chatcompletions(
 
     let requested_model_id = if oairequest.model == "default" {
         None
+    } else if !crate::tenant::is_internal_project_delta_sku(&oairequest.model) {
+        Some(
+            state
+                .resolve_model_alias(&oairequest.model)
+                .unwrap_or_else(|| oairequest.model.clone()),
+        )
     } else {
         Some(oairequest.model.clone())
     };
