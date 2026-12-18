@@ -380,6 +380,16 @@ fn main() -> Result<()> {
             .unwrap_or_else(|| "hipcc".to_string())
     };
     let gfx = std::env::var("ROCM_GFX_ARCH").unwrap_or_else(|_| "gfx1151".to_string());
+    let gfx_arches: Vec<&str> = gfx
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let gfx_arches = if gfx_arches.is_empty() {
+        vec!["gfx1151"]
+    } else {
+        gfx_arches
+    };
 
     let is_windows = std::env::var("CARGO_CFG_TARGET_OS")
         .map(|s| s == "windows")
@@ -396,8 +406,10 @@ fn main() -> Result<()> {
         if !is_windows {
             cmd.arg("-fPIC");
         }
+        for arch in &gfx_arches {
+            cmd.arg(format!("--offload-arch={arch}"));
+        }
         let status = cmd
-            .arg(format!("--offload-arch={gfx}"))
             .arg(format!("src/rocm/{src}.hip.cpp"))
             .arg("-o")
             .arg(&obj)

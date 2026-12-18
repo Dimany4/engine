@@ -107,6 +107,25 @@ __device__ __forceinline__ float subwarp32_sum(float v) {
     return v;
 }
 
+// Software OCP FP8 E4M3FN decoder (bias=7, no Inf, NaN=0x7F/0xFF).
+__device__ __forceinline__ float qsa_fp8_e4m3_to_f32(uint8_t v) {
+    const uint32_t s = (v >> 7) & 1u;
+    const uint32_t exp = (v >> 3) & 0xFu;
+    const uint32_t man = v & 0x7u;
+    if (exp == 0u) {
+        if (man == 0u) {
+            return s ? -0.0f : 0.0f;
+        }
+        const float val = static_cast<float>(man) * (1.0f / 512.0f);
+        return s ? -val : val;
+    }
+    if (exp == 0xFu && man == 0x7u) {
+        return NAN;
+    }
+    const float val = ldexpf(1.0f + static_cast<float>(man) * 0.125f, static_cast<int>(exp) - 7);
+    return s ? -val : val;
+}
+
 // Fill the next tile of up to TILE_TOKS logical token IDs for query position `pos`.
 // - Dense mode (`top_groups == nullptr`): streams `0..=pos` directly.
 // - Sparse mode (`top_groups != nullptr`): streams `top_groups[q_idx] * ratio + (0..ratio)`
@@ -155,23 +174,32 @@ __device__ __forceinline__ uint32_t next_token_tile(
 //   1 = Paged Standard: K `[num_blocks, kv_heads, chunks, block_size, x]` (chunks*x == 256)
 //                       V `[num_blocks, kv_heads, 256, block_size]`
 //   2 = Paged HND:      K & V `[num_blocks, kv_heads, block_size, 256]`
+//   3 = Paged Standard FP8 (F8E4M3 bytes with optional scalar/per-head F32 scales)
 template <typename T, int KV_MODE>
 __global__ void qsa_sparse_prefill_hd256_kernel(
     const T *__restrict__ q,
-    const T *__restrict__ k,
-    const T *__restrict__ v,
+    const void *__restrict__ k_void,
+    const void *__restrict__ v_void,
+    const float *__restrict__ k_scale,
+    const float *__restrict__ v_scale,
+    uint32_t k_scale_per_head,
+    uint32_t v_scale_per_head,
     const uint32_t *__restrict__ top_groups,
     const uint32_t *__restrict__ block_table,
     T *__restrict__ out,
     uint32_t sparse_n,
     uint32_t kv_heads,
     uint32_t kv_stride,   // Eager: kv_stride; Paged: block_size
-    uint32_t k_x,         // Paged Standard: x (usually 8 for bf16/f16); unused otherwise
+    uint32_t k_x,         // Paged Standard: x (8 for bf16/f16, 16 for fp8); unused otherwise
     uint32_t blocks,
     uint32_t ratio,
     uint32_t pos_start,
     uint32_t fold,
     float scale) {
+    const T *__restrict__ k = reinterpret_cast<const T *>(k_void);
+    const T *__restrict__ v = reinterpret_cast<const T *>(v_void);
+    const uint8_t *__restrict__ k_u8 = reinterpret_cast<const uint8_t *>(k_void);
+    const uint8_t *__restrict__ v_u8 = reinterpret_cast<const uint8_t *>(v_void);
     __shared__ alignas(16) T k_sh[TILE_TOKS][HD_PAD];
     __shared__ alignas(16) T v_sh[TILE_TOKS][HD_PAD];
     __shared__ uint32_t tok_ids[TILE_TOKS];
@@ -280,6 +308,33 @@ __global__ void qsa_sparse_prefill_hd256_kernel(
                     reinterpret_cast<const uint4 *>(k + row_off)[v_off];
                 reinterpret_cast<uint4 *>(&v_sh[t][0])[v_off] =
                     reinterpret_cast<const uint4 *>(v + row_off)[v_off];
+            }
+        } else if constexpr (KV_MODE == 3) {
+            // Paged Standard FP8 (F8E4M3): dequantize into LDS `k_sh`/`v_sh` as `T` so the
+            // online-softmax FMA loop stays 100% shared with zero extra LDS footprint.
+            const float ks = (k_scale != nullptr)
+                                 ? k_scale[k_scale_per_head ? kv_head : 0u]
+                                 : 1.0f;
+            const float vs = (v_scale != nullptr)
+                                 ? v_scale[v_scale_per_head ? kv_head : 0u]
+                                 : 1.0f;
+            const uint32_t chunks = HD / k_x;
+            const uint32_t total_elems = count * HD;
+            for (uint32_t idx = tid; idx < total_elems; idx += n_threads) {
+                const uint32_t t = idx >> 8;
+                const uint32_t d = idx & 255u;
+                const uint32_t c = d / k_x;
+                const uint32_t xi = d % k_x;
+                const uint64_t k_off =
+                    ((((uint64_t)sh_phys_blk[t] * kv_heads + kv_head) * chunks + c) * kv_stride +
+                     sh_blk_off[t]) *
+                        k_x +
+                    xi;
+                const uint64_t v_off =
+                    (((uint64_t)sh_phys_blk[t] * kv_heads + kv_head) * HD + d) * kv_stride +
+                    sh_blk_off[t];
+                k_sh[t][d] = TypeTraits<T>::from_f32(qsa_fp8_e4m3_to_f32(k_u8[k_off]) * ks);
+                v_sh[t][d] = TypeTraits<T>::from_f32(qsa_fp8_e4m3_to_f32(v_u8[v_off]) * vs);
             }
         } else {
             // Paged Standard:
@@ -411,6 +466,10 @@ inline int launch_qsa_sparse_prefill_hd256(
     const void *q,
     const void *k,
     const void *v,
+    const float *k_scale,
+    const float *v_scale,
+    uint32_t k_scale_per_head,
+    uint32_t v_scale_per_head,
     const uint32_t *top_groups,
     const uint32_t *block_table,
     void *out,
@@ -437,8 +496,12 @@ inline int launch_qsa_sparse_prefill_hd256(
         0,
         hip_stream,
         reinterpret_cast<const T *>(q),
-        reinterpret_cast<const T *>(k),
-        reinterpret_cast<const T *>(v),
+        k,
+        v,
+        k_scale,
+        v_scale,
+        k_scale_per_head,
+        v_scale_per_head,
         top_groups,
         block_table,
         reinterpret_cast<T *>(out),
@@ -452,6 +515,82 @@ inline int launch_qsa_sparse_prefill_hd256(
         fold,
         scale);
     return static_cast<int>(hipGetLastError());
+}
+
+// Single-launch batched gather of prior raw index keys `[B, num_prior, dim]` from a 1-head paged
+// index V cache (Standard Value `[blocks, 1, dim, block_size]` or HND `[blocks, 1, block_size, dim]`,
+// supporting F16/BF16/F32/F8E4M3). Rows with `close_mask[b] == 0.0f` write exact zeros without
+// touching the cache, keeping batched dense QSA group-closing 100% hipGraph-capturable.
+__device__ __forceinline__ float qsa_idx_load_f32(
+    const void *cache, size_t idx, int cache_dtype, float fp8_scale) {
+    if (cache_dtype == 0) {
+        return __half2float(static_cast<const __half *>(cache)[idx]);
+    } else if (cache_dtype == 1) {
+        return __bfloat162float(static_cast<const __hip_bfloat16 *>(cache)[idx]);
+    } else if (cache_dtype == 2) {
+        return static_cast<const float *>(cache)[idx];
+    } else {
+        return qsa_fp8_e4m3_to_f32(static_cast<const uint8_t *>(cache)[idx]) * fp8_scale;
+    }
+}
+
+__device__ __forceinline__ void qsa_idx_store_f32(
+    void *out, size_t idx, int out_dtype, float val) {
+    if (out_dtype == 0) {
+        static_cast<__half *>(out)[idx] = __float2half(val);
+    } else if (out_dtype == 1) {
+        static_cast<__hip_bfloat16 *>(out)[idx] = __float2bfloat16(val);
+    } else {
+        static_cast<float *>(out)[idx] = val;
+    }
+}
+
+__global__ void qsa_gather_batched_index_values_rocm_kernel(
+    const void *__restrict__ v_cache,
+    const float *__restrict__ v_scale,
+    const uint32_t *__restrict__ block_tables,
+    const uint32_t *__restrict__ prior_tokens,
+    const float *__restrict__ close_mask,
+    void *__restrict__ out,
+    uint32_t batch_size,
+    uint32_t num_prior,
+    uint32_t dim,
+    uint32_t block_size,
+    uint32_t table_stride,
+    int cache_layout,
+    int cache_dtype,
+    int out_dtype) {
+    const uint32_t b = blockIdx.x;
+    const uint32_t p = blockIdx.y;
+    if (b >= batch_size || p >= num_prior) {
+        return;
+    }
+    const bool active = close_mask[b] != 0.0f;
+    uint32_t blk = 0u;
+    uint32_t off = 0u;
+    bool in_bounds = false;
+    if (active) {
+        const uint32_t tok = prior_tokens[(size_t)b * num_prior + p];
+        const uint32_t log_blk = tok / block_size;
+        off = tok % block_size;
+        if (log_blk < table_stride) {
+            blk = block_tables[(size_t)b * table_stride + log_blk];
+            in_bounds = true;
+        }
+    }
+    const float fp8_scale = (cache_dtype == 3 && v_scale != nullptr) ? v_scale[0] : 1.0f;
+    for (uint32_t d = threadIdx.x; d < dim; d += blockDim.x) {
+        float val = 0.0f;
+        if (in_bounds) {
+            const size_t src_idx =
+                (cache_layout == 0)
+                    ? (((size_t)blk * (size_t)dim + (size_t)d) * (size_t)block_size + (size_t)off)
+                    : (((size_t)blk * (size_t)block_size + (size_t)off) * (size_t)dim + (size_t)d);
+            val = qsa_idx_load_f32(v_cache, src_idx, cache_dtype, fp8_scale);
+        }
+        const size_t dst_idx = ((size_t)b * num_prior + p) * dim + d;
+        qsa_idx_store_f32(out, dst_idx, out_dtype, val);
+    }
 }
 
 } // namespace
@@ -472,8 +611,8 @@ extern "C" int qsa_sparse_prefill_eager_bf16_hd256(
     float scale,
     int64_t stream) {
     return launch_qsa_sparse_prefill_hd256<__hip_bfloat16, 0>(
-        q, k, v, top_groups, nullptr, out, sparse_n, kv_heads, kv_stride, 0u,
-        blocks, ratio, pos_start, fold, scale, stream);
+        q, k, v, nullptr, nullptr, 0u, 0u, top_groups, nullptr, out, sparse_n, kv_heads, kv_stride,
+        0u, blocks, ratio, pos_start, fold, scale, stream);
 }
 
 extern "C" int qsa_sparse_prefill_eager_f16_hd256(
@@ -492,8 +631,8 @@ extern "C" int qsa_sparse_prefill_eager_f16_hd256(
     float scale,
     int64_t stream) {
     return launch_qsa_sparse_prefill_hd256<__half, 0>(
-        q, k, v, top_groups, nullptr, out, sparse_n, kv_heads, kv_stride, 0u,
-        blocks, ratio, pos_start, fold, scale, stream);
+        q, k, v, nullptr, nullptr, 0u, 0u, top_groups, nullptr, out, sparse_n, kv_heads, kv_stride,
+        0u, blocks, ratio, pos_start, fold, scale, stream);
 }
 
 extern "C" int qsa_sparse_prefill_paged_bf16_hd256(
@@ -516,12 +655,12 @@ extern "C" int qsa_sparse_prefill_paged_bf16_hd256(
     int64_t stream) {
     if (is_hnd != 0u) {
         return launch_qsa_sparse_prefill_hd256<__hip_bfloat16, 2>(
-            q, k, v, top_groups, block_table, out, sparse_n, kv_heads, block_size, k_x,
-            blocks, ratio, pos_start, fold, scale, stream);
+            q, k, v, nullptr, nullptr, 0u, 0u, top_groups, block_table, out, sparse_n, kv_heads,
+            block_size, k_x, blocks, ratio, pos_start, fold, scale, stream);
     }
     return launch_qsa_sparse_prefill_hd256<__hip_bfloat16, 1>(
-        q, k, v, top_groups, block_table, out, sparse_n, kv_heads, block_size, k_x,
-        blocks, ratio, pos_start, fold, scale, stream);
+        q, k, v, nullptr, nullptr, 0u, 0u, top_groups, block_table, out, sparse_n, kv_heads,
+        block_size, k_x, blocks, ratio, pos_start, fold, scale, stream);
 }
 
 extern "C" int qsa_sparse_prefill_paged_f16_hd256(
@@ -544,10 +683,110 @@ extern "C" int qsa_sparse_prefill_paged_f16_hd256(
     int64_t stream) {
     if (is_hnd != 0u) {
         return launch_qsa_sparse_prefill_hd256<__half, 2>(
-            q, k, v, top_groups, block_table, out, sparse_n, kv_heads, block_size, k_x,
-            blocks, ratio, pos_start, fold, scale, stream);
+            q, k, v, nullptr, nullptr, 0u, 0u, top_groups, block_table, out, sparse_n, kv_heads,
+            block_size, k_x, blocks, ratio, pos_start, fold, scale, stream);
     }
     return launch_qsa_sparse_prefill_hd256<__half, 1>(
-        q, k, v, top_groups, block_table, out, sparse_n, kv_heads, block_size, k_x,
-        blocks, ratio, pos_start, fold, scale, stream);
+        q, k, v, nullptr, nullptr, 0u, 0u, top_groups, block_table, out, sparse_n, kv_heads,
+        block_size, k_x, blocks, ratio, pos_start, fold, scale, stream);
+}
+
+extern "C" int qsa_sparse_prefill_paged_fp8_bf16_hd256(
+    const void *q,
+    const void *k,
+    const void *v,
+    const float *k_scale,
+    const float *v_scale,
+    uint32_t k_scale_per_head,
+    uint32_t v_scale_per_head,
+    const uint32_t *top_groups,
+    const uint32_t *block_table,
+    void *out,
+    uint32_t sparse_n,
+    uint32_t kv_heads,
+    uint32_t block_size,
+    uint32_t k_x,
+    uint32_t blocks,
+    uint32_t ratio,
+    uint32_t pos_start,
+    uint32_t fold,
+    float scale,
+    int64_t stream) {
+    return launch_qsa_sparse_prefill_hd256<__hip_bfloat16, 3>(
+        q, k, v, k_scale, v_scale, k_scale_per_head, v_scale_per_head, top_groups, block_table,
+        out, sparse_n, kv_heads, block_size, k_x, blocks, ratio, pos_start, fold, scale, stream);
+}
+
+extern "C" int qsa_sparse_prefill_paged_fp8_f16_hd256(
+    const void *q,
+    const void *k,
+    const void *v,
+    const float *k_scale,
+    const float *v_scale,
+    uint32_t k_scale_per_head,
+    uint32_t v_scale_per_head,
+    const uint32_t *top_groups,
+    const uint32_t *block_table,
+    void *out,
+    uint32_t sparse_n,
+    uint32_t kv_heads,
+    uint32_t block_size,
+    uint32_t k_x,
+    uint32_t blocks,
+    uint32_t ratio,
+    uint32_t pos_start,
+    uint32_t fold,
+    float scale,
+    int64_t stream) {
+    return launch_qsa_sparse_prefill_hd256<__half, 3>(
+        q, k, v, k_scale, v_scale, k_scale_per_head, v_scale_per_head, top_groups, block_table,
+        out, sparse_n, kv_heads, block_size, k_x, blocks, ratio, pos_start, fold, scale, stream);
+}
+
+extern "C" int qsa_gather_batched_index_values_rocm_hip(
+    const void *v_cache,
+    const float *v_scale,
+    const uint32_t *block_tables,
+    const uint32_t *prior_tokens,
+    const float *close_mask,
+    void *out,
+    uint32_t batch_size,
+    uint32_t num_prior,
+    uint32_t dim,
+    uint32_t block_size,
+    uint32_t table_stride,
+    int cache_layout,
+    int cache_dtype,
+    int out_dtype,
+    int64_t stream) {
+    if (batch_size == 0u || num_prior == 0u || dim == 0u) {
+        return static_cast<int>(hipSuccess);
+    }
+    uint32_t threads = dim < 256u ? ((dim + 31u) & ~31u) : 256u;
+    if (threads < 32u) {
+        threads = 32u;
+    }
+    dim3 grid(batch_size, num_prior, 1u);
+    dim3 block(threads, 1u, 1u);
+    hipLaunchKernelGGL(
+        qsa_gather_batched_index_values_rocm_kernel,
+        grid,
+        block,
+        0,
+        reinterpret_cast<hipStream_t>(stream),
+        v_cache,
+        v_scale,
+        block_tables,
+        prior_tokens,
+        close_mask,
+        out,
+        batch_size,
+        num_prior,
+        dim,
+        block_size,
+        table_stride,
+        cache_layout,
+        cache_dtype,
+        out_dtype);
+    return static_cast<int>(hipGetLastError());
 }

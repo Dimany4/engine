@@ -34,6 +34,7 @@
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
+#include <type_traits>
 
 // RDNA3 / RDNA3.5 wavefronts are 32 lanes wide (warpSize == 32). We hardcode
 // 32 rather than relying on the runtime `warpSize` so the reduction unrolls
@@ -55,6 +56,35 @@ template <> __device__ __forceinline__ float to_float<__half>(__half v) {
 template <>
 __device__ __forceinline__ float to_float<__hip_bfloat16>(__hip_bfloat16 v) {
   return __bfloat162float(v);
+}
+
+// Software OCP FP8 E4M3FN decoder (bias=7, no Inf, NaN=0x7F/0xFF).
+__device__ __forceinline__ float fp8_e4m3_to_float(uint8_t v) {
+  const uint32_t s = (v >> 7) & 1u;
+  const uint32_t exp = (v >> 3) & 0xFu;
+  const uint32_t man = v & 0x7u;
+  if (exp == 0u) {
+    if (man == 0u) {
+      return s ? -0.0f : 0.0f;
+    }
+    const float val = static_cast<float>(man) * (1.0f / 512.0f); // man * 2^-9
+    return s ? -val : val;
+  }
+  if (exp == 0xFu && man == 0x7u) {
+    return NAN;
+  }
+  const float val = ldexpf(1.0f + static_cast<float>(man) * 0.125f, static_cast<int>(exp) - 7);
+  return s ? -val : val;
+}
+
+template <typename cache_t>
+__device__ __forceinline__ float cache_to_float(cache_t v, float scale) {
+  if constexpr (std::is_same_v<cache_t, uint8_t>) {
+    return fp8_e4m3_to_float(v) * scale;
+  } else {
+    (void)scale;
+    return to_float(v);
+  }
 }
 
 template <typename T> __device__ __forceinline__ T from_float(float v);
@@ -121,16 +151,17 @@ __device__ __forceinline__ float block_reduce_sum(float val, float *red) {
 //   block_table: [num_seqs, max_num_blocks_per_seq]
 //   context_lens:[num_seqs]   (DEVICE-side; read inside the kernel)
 //   out:         [num_seqs, num_heads, head_size]
-template <typename scalar_t, int NUM_THREADS>
+template <typename scalar_t, typename cache_t, int NUM_THREADS>
 __global__ void paged_attention_v1_kernel(
     scalar_t *__restrict__ out, const scalar_t *__restrict__ q,
-    const scalar_t *__restrict__ k_cache, const scalar_t *__restrict__ v_cache,
+    const cache_t *__restrict__ k_cache, const cache_t *__restrict__ v_cache,
     const int num_kv_heads, const float scale, const float softcapping,
     const int *__restrict__ block_tables,
     const int *__restrict__ context_lens, const int max_num_blocks_per_seq,
     const float *__restrict__ alibi_slopes, const int q_stride,
     const int kv_block_stride, const int kv_head_stride, const int head_size,
-    const int block_size, const int x,
+    const int block_size, const int x, const float *__restrict__ k_scale,
+    const float *__restrict__ v_scale,
     const float *__restrict__ sinks // [num_heads] or nullptr
 ) {
   const int head_idx = blockIdx.x;
@@ -146,6 +177,8 @@ __global__ void paged_attention_v1_kernel(
   const int kv_head_idx = head_idx / num_queries_per_kv;
   const float alibi_slope =
       (alibi_slopes == nullptr) ? 0.f : alibi_slopes[head_idx];
+  const float ks = (std::is_same_v<cache_t, uint8_t> && k_scale != nullptr) ? k_scale[0] : 1.0f;
+  const float vs = (std::is_same_v<cache_t, uint8_t> && v_scale != nullptr) ? v_scale[0] : 1.0f;
 
   // Dynamic shared memory: logits[ padded_context_len ] (one float per token).
   extern __shared__ float smem[];
@@ -169,16 +202,16 @@ __global__ void paged_attention_v1_kernel(
     const int64_t phys_block = (int64_t)block_table[t / block_size];
     const int block_offset = t % block_size;
     // K element address inside the [.., head_size/x, block_size, x] tile.
-    const scalar_t *k_base = k_cache + phys_block * kv_block_stride +
-                             kv_head_idx * kv_head_stride;
+    const cache_t *k_base = k_cache + phys_block * kv_block_stride +
+                            kv_head_idx * kv_head_stride;
     float qk = 0.f;
 #pragma unroll 4
     for (int d = 0; d < head_size; d++) {
       const int x_idx = d / x;
       const int x_off = d % x;
-      const scalar_t kv =
+      const cache_t kv =
           k_base[x_idx * block_size * x + block_offset * x + x_off];
-      qk += q_shared[d] * to_float(kv);
+      qk += q_shared[d] * cache_to_float(kv, ks);
     }
     if (softcapping != 1.0f) {
       qk = fast_tanh(qk / softcapping) * softcapping;
@@ -223,17 +256,17 @@ __global__ void paged_attention_v1_kernel(
     for (int t = 0; t < context_len; t++) {
       const int64_t phys_block = (int64_t)block_table[t / block_size];
       const int block_offset = t % block_size;
-      const scalar_t *v_base = v_cache + phys_block * kv_block_stride +
-                               kv_head_idx * kv_head_stride;
+      const cache_t *v_base = v_cache + phys_block * kv_block_stride +
+                              kv_head_idx * kv_head_stride;
       // value_cache row-major within block: [head_size, block_size].
-      const scalar_t vv = v_base[d * block_size + block_offset];
-      acc += logits[t] * to_float(vv);
+      const cache_t vv = v_base[d * block_size + block_offset];
+      acc += logits[t] * cache_to_float(vv, vs);
     }
     out_ptr[d] = from_float<scalar_t>(acc * inv_sum);
   }
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename cache_t>
 hipError_t launch_v1(void *out, void *query, void *key_cache, void *value_cache,
                void *alibi_slopes, int num_kv_heads, float scale,
                float softcapping, const int *block_tables,
@@ -241,6 +274,7 @@ hipError_t launch_v1(void *out, void *query, void *key_cache, void *value_cache,
                int num_seqs, int num_heads, int head_size,
                int max_num_blocks_per_seq, int q_stride, int kv_block_stride,
                int kv_head_stride, int x, hipStream_t stream,
+               const float *k_scale, const float *v_scale,
                const float *sinks) {
   constexpr int NUM_THREADS = 128;
   // Shared logits buffer sized to the padded max context length, exactly like
@@ -252,15 +286,16 @@ hipError_t launch_v1(void *out, void *query, void *key_cache, void *value_cache,
   dim3 grid((unsigned)num_heads, (unsigned)num_seqs, 1u);
   dim3 block((unsigned)NUM_THREADS);
 
-  paged_attention_v1_kernel<scalar_t, NUM_THREADS>
+  paged_attention_v1_kernel<scalar_t, cache_t, NUM_THREADS>
       <<<grid, block, shared_mem, stream>>>(
           reinterpret_cast<scalar_t *>(out),
           reinterpret_cast<const scalar_t *>(query),
-          reinterpret_cast<const scalar_t *>(key_cache),
-          reinterpret_cast<const scalar_t *>(value_cache), num_kv_heads, scale,
+          reinterpret_cast<const cache_t *>(key_cache),
+          reinterpret_cast<const cache_t *>(value_cache), num_kv_heads, scale,
           softcapping, block_tables, context_lens, max_num_blocks_per_seq,
           reinterpret_cast<const float *>(alibi_slopes), q_stride,
-          kv_block_stride, kv_head_stride, head_size, block_size, x, sinks);
+          kv_block_stride, kv_head_stride, head_size, block_size, x, k_scale,
+          v_scale, sinks);
   // A launch the device refuses (too much LDS, a bad grid) returns here and
   // nowhere else. Left unread, the output buffer is never written and the fault
   // surfaces in whatever kernel runs next, under that kernel's name.
@@ -279,19 +314,20 @@ constexpr int PARTITION_SIZE = 512;
 // over tokens t in [partition_idx * PARTITION_SIZE, min(.., context_len)). The
 // reduce kernel rescales them to a common max. Sinks are applied there, once,
 // never per partition.
-template <typename scalar_t, int NUM_THREADS>
+template <typename scalar_t, typename cache_t, int NUM_THREADS>
 __global__ void paged_attention_v2_kernel(
     float *__restrict__ exp_sums,   // [num_seqs, num_heads, max_num_partitions]
     float *__restrict__ max_logits, // [num_seqs, num_heads, max_num_partitions]
     float *__restrict__ tmp_out, // [num_seqs, num_heads, max_num_partitions, head_size]
-    const scalar_t *__restrict__ q, const scalar_t *__restrict__ k_cache,
-    const scalar_t *__restrict__ v_cache, const int num_kv_heads,
+    const scalar_t *__restrict__ q, const cache_t *__restrict__ k_cache,
+    const cache_t *__restrict__ v_cache, const int num_kv_heads,
     const float scale, const float softcapping,
     const int *__restrict__ block_tables,
     const int *__restrict__ context_lens, const int max_num_blocks_per_seq,
     const float *__restrict__ alibi_slopes, const int q_stride,
     const int kv_block_stride, const int kv_head_stride, const int head_size,
-    const int block_size, const int x) {
+    const int block_size, const int x, const float *__restrict__ k_scale,
+    const float *__restrict__ v_scale) {
   const int head_idx = blockIdx.x;
   const int seq_idx = blockIdx.y;
   const int partition_idx = blockIdx.z;
@@ -313,6 +349,8 @@ __global__ void paged_attention_v2_kernel(
   const int kv_head_idx = head_idx / num_queries_per_kv;
   const float alibi_slope =
       (alibi_slopes == nullptr) ? 0.f : alibi_slopes[head_idx];
+  const float ks = (std::is_same_v<cache_t, uint8_t> && k_scale != nullptr) ? k_scale[0] : 1.0f;
+  const float vs = (std::is_same_v<cache_t, uint8_t> && v_scale != nullptr) ? v_scale[0] : 1.0f;
 
   __shared__ float logits[PARTITION_SIZE];
   __shared__ float red[NUM_THREADS / WARP_SIZE];
@@ -331,16 +369,16 @@ __global__ void paged_attention_v2_kernel(
   for (int t = start + tid; t < end; t += NUM_THREADS) {
     const int64_t phys_block = (int64_t)block_table[t / block_size];
     const int block_offset = t % block_size;
-    const scalar_t *k_base = k_cache + phys_block * kv_block_stride +
-                             kv_head_idx * kv_head_stride;
+    const cache_t *k_base = k_cache + phys_block * kv_block_stride +
+                            kv_head_idx * kv_head_stride;
     float qk = 0.f;
 #pragma unroll 4
     for (int d = 0; d < head_size; d++) {
       const int x_idx = d / x;
       const int x_off = d % x;
-      const scalar_t kv =
+      const cache_t kv =
           k_base[x_idx * block_size * x + block_offset * x + x_off];
-      qk += q_shared[d] * to_float(kv);
+      qk += q_shared[d] * cache_to_float(kv, ks);
     }
     if (softcapping != 1.0f) {
       qk = fast_tanh(qk / softcapping) * softcapping;
@@ -373,10 +411,10 @@ __global__ void paged_attention_v2_kernel(
     for (int t = start; t < end; t++) {
       const int64_t phys_block = (int64_t)block_table[t / block_size];
       const int block_offset = t % block_size;
-      const scalar_t *v_base = v_cache + phys_block * kv_block_stride +
-                               kv_head_idx * kv_head_stride;
-      const scalar_t vv = v_base[d * block_size + block_offset];
-      acc += logits[t - start] * to_float(vv);
+      const cache_t *v_base = v_cache + phys_block * kv_block_stride +
+                              kv_head_idx * kv_head_stride;
+      const cache_t vv = v_base[d * block_size + block_offset];
+      acc += logits[t - start] * cache_to_float(vv, vs);
     }
     out_ptr[d] = acc;
   }
@@ -438,7 +476,7 @@ __global__ void paged_attention_v2_reduce_kernel(
   }
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename cache_t>
 hipError_t launch_v2(void *out, void *exp_sums, void *max_logits, void *tmp_out,
                      void *query, void *key_cache, void *value_cache,
                      void *alibi_slopes, int num_kv_heads, float scale,
@@ -447,7 +485,8 @@ hipError_t launch_v2(void *out, void *exp_sums, void *max_logits, void *tmp_out,
                      int max_context_len, int num_seqs, int num_heads,
                      int head_size, int max_num_blocks_per_seq, int q_stride,
                      int kv_block_stride, int kv_head_stride, int x,
-                     hipStream_t stream, const float *sinks) {
+                     hipStream_t stream, const float *k_scale,
+                     const float *v_scale, const float *sinks) {
   constexpr int NUM_THREADS = 128;
   const int max_num_partitions = DIVIDE_ROUND_UP(max_context_len, PARTITION_SIZE);
   if (max_num_partitions == 0) {
@@ -456,15 +495,15 @@ hipError_t launch_v2(void *out, void *exp_sums, void *max_logits, void *tmp_out,
   dim3 block((unsigned)NUM_THREADS);
 
   dim3 grid((unsigned)num_heads, (unsigned)num_seqs, (unsigned)max_num_partitions);
-  paged_attention_v2_kernel<scalar_t, NUM_THREADS><<<grid, block, 0, stream>>>(
+  paged_attention_v2_kernel<scalar_t, cache_t, NUM_THREADS><<<grid, block, 0, stream>>>(
       reinterpret_cast<float *>(exp_sums), reinterpret_cast<float *>(max_logits),
       reinterpret_cast<float *>(tmp_out),
       reinterpret_cast<const scalar_t *>(query),
-      reinterpret_cast<const scalar_t *>(key_cache),
-      reinterpret_cast<const scalar_t *>(value_cache), num_kv_heads, scale,
+      reinterpret_cast<const cache_t *>(key_cache),
+      reinterpret_cast<const cache_t *>(value_cache), num_kv_heads, scale,
       softcapping, block_tables, context_lens, max_num_blocks_per_seq,
       reinterpret_cast<const float *>(alibi_slopes), q_stride, kv_block_stride,
-      kv_head_stride, head_size, block_size, x);
+      kv_head_stride, head_size, block_size, x, k_scale, v_scale);
   const hipError_t err = hipGetLastError();
   if (err != hipSuccess) {
     return err;
@@ -483,11 +522,6 @@ hipError_t launch_v2(void *out, void *exp_sums, void *max_logits, void *tmp_out,
 
 } // namespace hanzo_rocm_pa
 
-// The extern "C" signatures mirror src/cuda/ffi.rs exactly (same argument order
-// and types) so the Rust FFI is a verbatim mirror. `cache_dtype`, `k_scale`,
-// `v_scale` are accepted for signature parity; only the non-FP8 path (0/1/2) is
-// implemented in stage 1.
-
 extern "C" int32_t paged_attention_v1_f16(
     void *out, void *query, void *key_cache, void *value_cache,
     void *alibi_slopes, int32_t num_kv_heads, float scale, float softcapping,
@@ -497,18 +531,21 @@ extern "C" int32_t paged_attention_v1_f16(
     int32_t kv_block_stride, int32_t kv_head_stride, int64_t stream,
     uint32_t cache_dtype, const float *k_scale, const float *v_scale,
     const float *sinks) {
-  (void)k_scale;
-  (void)v_scale;
   if (cache_dtype == 3) {
-    // FP8 KV cache deferred for stage 1; refused Rust-side before this.
-    return (int32_t)hipErrorInvalidValue;
+    return (int32_t)hanzo_rocm_pa::launch_v1<__half, uint8_t>(
+        out, query, key_cache, value_cache, alibi_slopes, num_kv_heads, scale,
+        softcapping, block_tables, context_lens, block_size, max_context_len,
+        num_seqs, num_heads, head_size, max_num_blocks_per_seq, q_stride,
+        kv_block_stride, kv_head_stride, 16, (hipStream_t)stream, k_scale,
+        v_scale, sinks);
   }
-  const int x = 16 / (int)sizeof(__half); // matches CUDA: x == 16/sizeof(cache_t)
-  return (int32_t)hanzo_rocm_pa::launch_v1<__half>(
+  const int x = 16 / (int)sizeof(__half);
+  return (int32_t)hanzo_rocm_pa::launch_v1<__half, __half>(
       out, query, key_cache, value_cache, alibi_slopes, num_kv_heads, scale,
       softcapping, block_tables, context_lens, block_size, max_context_len,
       num_seqs, num_heads, head_size, max_num_blocks_per_seq, q_stride,
-      kv_block_stride, kv_head_stride, x, (hipStream_t)stream, sinks);
+      kv_block_stride, kv_head_stride, x, (hipStream_t)stream, nullptr,
+      nullptr, sinks);
 }
 
 extern "C" int32_t paged_attention_v1_bf16(
@@ -520,17 +557,21 @@ extern "C" int32_t paged_attention_v1_bf16(
     int32_t kv_block_stride, int32_t kv_head_stride, int64_t stream,
     uint32_t cache_dtype, const float *k_scale, const float *v_scale,
     const float *sinks) {
-  (void)k_scale;
-  (void)v_scale;
   if (cache_dtype == 3) {
-    return (int32_t)hipErrorInvalidValue;
+    return (int32_t)hanzo_rocm_pa::launch_v1<__hip_bfloat16, uint8_t>(
+        out, query, key_cache, value_cache, alibi_slopes, num_kv_heads, scale,
+        softcapping, block_tables, context_lens, block_size, max_context_len,
+        num_seqs, num_heads, head_size, max_num_blocks_per_seq, q_stride,
+        kv_block_stride, kv_head_stride, 16, (hipStream_t)stream, k_scale,
+        v_scale, sinks);
   }
   const int x = 16 / (int)sizeof(__hip_bfloat16);
-  return (int32_t)hanzo_rocm_pa::launch_v1<__hip_bfloat16>(
+  return (int32_t)hanzo_rocm_pa::launch_v1<__hip_bfloat16, __hip_bfloat16>(
       out, query, key_cache, value_cache, alibi_slopes, num_kv_heads, scale,
       softcapping, block_tables, context_lens, block_size, max_context_len,
       num_seqs, num_heads, head_size, max_num_blocks_per_seq, q_stride,
-      kv_block_stride, kv_head_stride, x, (hipStream_t)stream, sinks);
+      kv_block_stride, kv_head_stride, x, (hipStream_t)stream, nullptr,
+      nullptr, sinks);
 }
 
 // Whether v1's LDS -- padded_max_context_len floats of logits plus the kernel's
@@ -554,7 +595,7 @@ extern "C" int32_t paged_attention_v1_fits(int32_t max_context_len,
     hipFuncAttributes attr;
     if (hipFuncGetAttributes(
             &attr, reinterpret_cast<const void *>(
-                       &hanzo_rocm_pa::paged_attention_v1_kernel<__half, 128>)) !=
+                       &hanzo_rocm_pa::paged_attention_v1_kernel<__half, __half, 128>)) !=
         hipSuccess) {
       return (size_t)-1;
     }
@@ -577,17 +618,23 @@ extern "C" int32_t paged_attention_v1_fits(int32_t max_context_len,
       int32_t max_context_len, int32_t num_seqs, int32_t num_heads,             \
       int32_t head_size, int32_t max_num_blocks_per_seq, int32_t q_stride,      \
       int32_t kv_block_stride, int32_t kv_head_stride, int64_t stream,          \
-      uint32_t cache_dtype, const float *sinks) {                               \
+      uint32_t cache_dtype, const float *k_scale, const float *v_scale,         \
+      const float *sinks) {                                                     \
     if (cache_dtype == 3) {                                                     \
-      return (int32_t)hipErrorInvalidValue;                                     \
+      return (int32_t)hanzo_rocm_pa::launch_v2<SCALAR, uint8_t>(                \
+          out, exp_sums, max_logits, tmp_out, query, key_cache, value_cache,    \
+          alibi_slopes, num_kv_heads, scale, softcapping, block_tables,         \
+          context_lens, block_size, max_context_len, num_seqs, num_heads,       \
+          head_size, max_num_blocks_per_seq, q_stride, kv_block_stride,         \
+          kv_head_stride, 16, (hipStream_t)stream, k_scale, v_scale, sinks);    \
     }                                                                           \
     const int x = 16 / (int)sizeof(SCALAR);                                     \
-    return (int32_t)hanzo_rocm_pa::launch_v2<SCALAR>(                           \
+    return (int32_t)hanzo_rocm_pa::launch_v2<SCALAR, SCALAR>(                   \
         out, exp_sums, max_logits, tmp_out, query, key_cache, value_cache,      \
         alibi_slopes, num_kv_heads, scale, softcapping, block_tables,           \
         context_lens, block_size, max_context_len, num_seqs, num_heads,         \
         head_size, max_num_blocks_per_seq, q_stride, kv_block_stride,           \
-        kv_head_stride, x, (hipStream_t)stream, sinks);                         \
+        kv_head_stride, x, (hipStream_t)stream, nullptr, nullptr, sinks);       \
   }
 
 HANZO_PA_V2(paged_attention_v2_f16, __half)

@@ -34,6 +34,16 @@ extern "C" {
         v_scale: *const f32,
     );
 
+    pub fn kv_scale_update_rocm(
+        k: *const c_void,
+        v: *const c_void,
+        k_scale: *mut f32,
+        v_scale: *mut f32,
+        num_elements: i64,
+        dtype: u32,
+        stream: i64,
+    );
+
     pub fn paged_attention_v1_f16(
         out: *const c_void,
         query: *const c_void,
@@ -117,6 +127,8 @@ extern "C" {
         kv_head_stride: c_int,
         stream: i64,
         cache_dtype: u32,
+        k_scale: *const f32,
+        v_scale: *const f32,
         sinks: *const f32,
     ) -> c_int;
 
@@ -145,6 +157,8 @@ extern "C" {
         kv_head_stride: c_int,
         stream: i64,
         cache_dtype: u32,
+        k_scale: *const f32,
+        v_scale: *const f32,
         sinks: *const f32,
     ) -> c_int;
 }

@@ -122,7 +122,18 @@ impl PhysicalMemory {
     #[cfg(target_os = "linux")]
     fn read_linux_proc_meminfo(path: &str) -> anyhow::Result<Self> {
         let content = fs::read_to_string(path)?;
-        Self::parse_linux_meminfo(&content)
+        let mut phys = Self::parse_linux_meminfo(&content)?;
+        // On Linux AMD APUs (e.g. Strix Halo gfx1151), cap live total/available headroom by DRM
+        // GTT+VRAM counters when kernel TTM limits are tighter than physical RAM so KV admission
+        // never triggers AMDGPU page faults under multi-user (c=10) load.
+        #[cfg(any(feature = "rocm", feature = "vulkan"))]
+        if let Some(drm) = crate::utils::memory_usage::read_linux_drm_gpu_memory() {
+            if drm.gtt_total > 0 && drm.vram_total <= phys.total_bytes / 2 {
+                phys.total_bytes = phys.total_bytes.min(drm.total_pool());
+                phys.available_bytes = phys.available_bytes.min(drm.total_free());
+            }
+        }
+        Ok(phys)
     }
 
     #[cfg(target_os = "macos")]
@@ -336,10 +347,6 @@ pub struct AdmissionSnapshot {
 /// Returns `true` when `device` shares host physical RAM (unified memory).
 pub fn is_unified_memory_device(device: &Device) -> bool {
     if crate::utils::normal::is_integrated_gpu(device) {
-        return true;
-    }
-    #[cfg(feature = "rocm")]
-    if device.is_rocm() {
         return true;
     }
     #[cfg(feature = "vulkan")]
@@ -957,6 +964,9 @@ impl AdmissionController {
 
         // Invariant 2: Live physical RAM headroom MUST cover incremental unmaterialized bytes plus
         // the strict infrastructure reserve floor (swap is NEVER treated as capacity).
+        // On Linux AMD APUs (e.g. Strix Halo gfx1151), also cap live headroom by DRM GTT+VRAM free
+        // space when kernel TTM GTT limits are tighter than physical RAM so KV admission never
+        // triggers AMDGPU page faults under multi-user (c=10) load.
         // Aggregate reservations per PID before subtracting live RSS so multiple same-PID leases
         // never double-subtract the process's RSS.
         let mut reserved_by_pid: HashMap<u32, usize> = HashMap::new();

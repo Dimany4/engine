@@ -408,6 +408,20 @@ impl RecurrentStatePool {
                 values,
             );
         }
+        #[cfg(feature = "rocm")]
+        if self.conv_state.device().is_rocm()
+            && matches!(
+                self.conv_state.dtype(),
+                DType::F16 | DType::BF16 | DType::F32
+            )
+            && self.conv_state.is_contiguous()
+        {
+            return crate::rocm::gdn::scatter_rows_indexed_rocm(
+                &mut self.conv_state,
+                device_slots,
+                values,
+            );
+        }
         let _ = device_slots;
         self.scatter_conv_state(host_slots, values)
     }
@@ -430,6 +444,20 @@ impl RecurrentStatePool {
             && self.recurrent_state.is_contiguous()
         {
             return crate::cuda::gdn::scatter_rows_indexed_cuda(
+                &mut self.recurrent_state,
+                device_slots,
+                values,
+            );
+        }
+        #[cfg(feature = "rocm")]
+        if self.recurrent_state.device().is_rocm()
+            && matches!(
+                self.recurrent_state.dtype(),
+                DType::F16 | DType::BF16 | DType::F32
+            )
+            && self.recurrent_state.is_contiguous()
+        {
+            return crate::rocm::gdn::scatter_rows_indexed_rocm(
                 &mut self.recurrent_state,
                 device_slots,
                 values,

@@ -64,7 +64,23 @@ struct PagedAttention {
     context_lens: Tensor,
     alibi_slopes: Option<Tensor>,
     max_context_len: usize,
+    k_scale: Option<Tensor>,
+    v_scale: Option<Tensor>,
     sinks: Option<Tensor>,
+}
+
+fn scale_ptr_rocm(scale: Option<&Tensor>) -> Result<*const f32> {
+    let Some(t) = scale else {
+        return Ok(std::ptr::null());
+    };
+    if t.dtype() != DType::F32 {
+        hanzo_ml::bail!("ROCm FP8 KV scale must be F32, got {:?}", t.dtype());
+    }
+    let (s, l) = t.storage_and_layout();
+    let Storage::Rocm(rs) = &*s else {
+        hanzo_ml::bail!("ROCm FP8 KV scale must be a ROCm tensor");
+    };
+    Ok(slice_ptr_at(&rs.slice, l.start_offset()) as *const f32)
 }
 
 impl PagedAttention {
@@ -74,11 +90,9 @@ impl PagedAttention {
             DType::F16 => 0u32,
             DType::BF16 => 1,
             DType::F32 => 2,
+            DType::F8E4M3 => 3,
             dtype => hanzo_ml::bail!("cache dtype {dtype:?} is not supported on rocm"),
         };
-        if cache_dtype == 3 {
-            hanzo_ml::bail!("FP8 KV cache is not supported on the rocm backend (stage 1)");
-        }
 
         let dev = q.device().clone();
         let out_shape = q_l.shape().clone();
@@ -137,6 +151,17 @@ impl PagedAttention {
                 _ => hanzo_ml::bail!("alibi_slopes must be a rocm tensor"),
             };
             slice_ptr_at(&alibi_s.slice, alibi_s_l.start_offset())
+        } else {
+            std::ptr::null()
+        };
+
+        let k_scale_ptr = if cache_dtype == 3 {
+            scale_ptr_rocm(self.k_scale.as_ref())?
+        } else {
+            std::ptr::null()
+        };
+        let v_scale_ptr = if cache_dtype == 3 {
+            scale_ptr_rocm(self.v_scale.as_ref())?
         } else {
             std::ptr::null()
         };
@@ -234,8 +259,8 @@ impl PagedAttention {
                         kv_head_stride as c_int,
                         stream_raw,
                         cache_dtype,
-                        std::ptr::null(),
-                        std::ptr::null(),
+                        k_scale_ptr,
+                        v_scale_ptr,
                         sinks_ptr,
                     )
                 };
@@ -273,6 +298,8 @@ impl PagedAttention {
                     bt_ptr,
                     cl_ptr,
                     alibi_s_ptr,
+                    k_scale_ptr,
+                    v_scale_ptr,
                     sinks_ptr,
                     num_kv_heads,
                     block_size,
@@ -354,6 +381,8 @@ impl PagedAttention {
                         a.kv_head_stride as c_int,
                         a.stream_raw,
                         a.cache_dtype,
+                        a.k_scale_ptr,
+                        a.v_scale_ptr,
                         a.sinks_ptr,
                     )
                 };
@@ -381,6 +410,8 @@ struct V2 {
     bt_ptr: *const c_int,
     cl_ptr: *const c_int,
     alibi_s_ptr: *const std::ffi::c_void,
+    k_scale_ptr: *const f32,
+    v_scale_ptr: *const f32,
     sinks_ptr: *const f32,
     num_kv_heads: usize,
     block_size: usize,
@@ -428,15 +459,6 @@ pub fn paged_attention(
     softcapping: f32,
     sinks: Option<&Tensor>,
 ) -> Result<Tensor> {
-    // `k_scale`/`v_scale` are intentionally ignored on ROCm. The PagedAttention
-    // layer always supplies a default identity (1.0) scale, even for a non-FP8
-    // (f16/bf16/f32) cache. Real (non-identity) KV scales only ever accompany an
-    // FP8 cache, and an FP8 cache is rejected up front by the `cache_dtype`
-    // check in `rocm_fwd_inner` — so any cache that reaches the kernel is
-    // non-FP8 and its scale is identity. The v1 decode kernel does not read
-    // scales in the non-FP8 path, making this a safe no-op (and avoiding a
-    // per-call host read of the scale, which would block decode graph capture).
-    let _ = (k_scale, v_scale);
     let op = PagedAttention {
         softmax_scale,
         key_cache: key_cache.clone(),
@@ -446,6 +468,8 @@ pub fn paged_attention(
         max_context_len,
         softcapping,
         alibi_slopes: alibi_slopes.cloned(),
+        k_scale: k_scale.cloned(),
+        v_scale: v_scale.cloned(),
         sinks: sinks.map(|s| s.to_dtype(DType::F32)).transpose()?,
     };
     q.apply_op1(op)
@@ -454,6 +478,8 @@ pub fn paged_attention(
 fn update_cache(
     key: &Tensor,
     value: &Tensor,
+    k_scale: Option<&Tensor>,
+    v_scale: Option<&Tensor>,
     key_cache: &Tensor,
     value_cache: &Tensor,
     slot_mapping: &Tensor,
@@ -469,6 +495,7 @@ fn update_cache(
         DType::F16 => 0u32,
         DType::BF16 => 1,
         DType::F32 => 2,
+        DType::F8E4M3 => 3,
         dtype => hanzo_ml::bail!("cache dtype {dtype:?} is not supported on rocm"),
     };
 
@@ -547,6 +574,16 @@ fn update_cache(
     let key_stride = k_l.stride()[0] as c_int;
     let value_stride = v_l.stride()[0] as c_int;
     let stream_raw = dev.stream().as_raw() as i64;
+    let k_scale_ptr = if cache_dtype == 3 {
+        scale_ptr_rocm(k_scale)?
+    } else {
+        std::ptr::null()
+    };
+    let v_scale_ptr = if cache_dtype == 3 {
+        scale_ptr_rocm(v_scale)?
+    } else {
+        std::ptr::null()
+    };
 
     unsafe {
         ffi::reshape_and_cache(
@@ -565,8 +602,8 @@ fn update_cache(
             stream_raw,
             internal_type,
             cache_dtype,
-            std::ptr::null(),
-            std::ptr::null(),
+            k_scale_ptr,
+            v_scale_ptr,
         )
     }
     // No per-call dev.synchronize(): reshape_and_cache is enqueued on the
@@ -577,17 +614,51 @@ fn update_cache(
     Ok(())
 }
 
-/// FP8 KV-scale update. Not supported on the ROCm backend (stage 1/2 scope is
-/// the f16/bf16 v1 decode path), but provided so the shared PagedAttention
-/// layer compiles under `feature = "rocm"`. The ROCm cache path never produces
-/// FP8 scales, so this is unreachable at runtime; it bails loudly if hit.
+/// Zero-sync FP8 KV-scale update on ROCm (`k_scale = max(k_scale, amax(key) / 240.0)`).
 pub fn kv_scale_update(
-    _key: &Tensor,
-    _value: &Tensor,
-    _k_scales: &Tensor,
-    _v_scales: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    k_scales: &Tensor,
+    v_scales: &Tensor,
 ) -> Result<()> {
-    hanzo_ml::bail!("FP8 kv_scale_update is not supported on the rocm backend")
+    let dtype_code = match key.dtype() {
+        DType::F16 => 0u32,
+        DType::BF16 => 1,
+        DType::F32 => 2,
+        dt => hanzo_ml::bail!("kv_scale_update on rocm supports f16/bf16/f32, got {dt:?}"),
+    };
+    if value.dtype() != key.dtype() {
+        hanzo_ml::bail!(
+            "kv_scale_update on rocm expects matching key/value dtypes, got {:?} and {:?}",
+            key.dtype(),
+            value.dtype()
+        );
+    }
+    let key = key.contiguous()?;
+    let value = value.contiguous()?;
+    let (k_s, k_l) = key.storage_and_layout();
+    let (v_s, v_l) = value.storage_and_layout();
+    let (ks_s, ks_l) = k_scales.storage_and_layout();
+    let (vs_s, vs_l) = v_scales.storage_and_layout();
+    let (Storage::Rocm(kr), Storage::Rocm(vr), Storage::Rocm(ksr), Storage::Rocm(vsr)) =
+        (&*k_s, &*v_s, &*ks_s, &*vs_s)
+    else {
+        hanzo_ml::bail!("kv_scale_update requires ROCm tensors");
+    };
+    let num_elements = key.elem_count().min(value.elem_count()) as i64;
+    let stream_raw = kr.device().stream().as_raw() as i64;
+    unsafe {
+        ffi::kv_scale_update_rocm(
+            slice_ptr_at(&kr.slice, k_l.start_offset()),
+            slice_ptr_at(&vr.slice, v_l.start_offset()),
+            slice_ptr_at(&ksr.slice, ks_l.start_offset()) as *mut f32,
+            slice_ptr_at(&vsr.slice, vs_l.start_offset()) as *mut f32,
+            num_elements,
+            dtype_code,
+            stream_raw,
+        );
+    }
+    Ok(())
 }
 
 /// Insert key/values at `slot_mapping` into the paged KV cache. ROCm mirror of
@@ -601,15 +672,16 @@ pub fn reshape_and_cache(
     value_cache: &Tensor,
     slot_mapping: &Tensor,
 ) -> Result<()> {
-    // Identity (1.0) scales for a non-FP8 cache are a no-op for the write path;
-    // see `paged_attention` above. The cache dtype is validated in
-    // `update_cache`, which rejects FP8, so any real (non-identity) scale cannot
-    // reach the kernel here.
-    let _ = (k_scale, v_scale);
     match key.dtype() {
-        DType::F16 | DType::BF16 | DType::F32 => {
-            update_cache(key, value, key_cache, value_cache, slot_mapping)
-        }
+        DType::F16 | DType::BF16 | DType::F32 => update_cache(
+            key,
+            value,
+            k_scale,
+            v_scale,
+            key_cache,
+            value_cache,
+            slot_mapping,
+        ),
         dt => hanzo_ml::bail!("reshape_and_cache on rocm supports f32/f16/bf16 ({dt:?})"),
     }
 }

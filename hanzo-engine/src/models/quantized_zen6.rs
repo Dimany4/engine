@@ -25,7 +25,7 @@ use crate::kv_cache::{
 };
 use crate::layers::{CausalMaskConfig, CausalMasker, Qwen3VLRotaryEmbedding, Yarn};
 use crate::layers_masker::PastKvLenCache;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::models::gdn::forward_pooled_direct;
 use crate::models::gdn::{forward_pooled, PoolSlots};
 use crate::models::hyper::{expand, Branch, Mixer};
@@ -406,7 +406,7 @@ impl Layer {
                     }
                     let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
                     let t_gdn = zen7_prof::begin(prof, u.device())?;
-                    #[cfg(feature = "cuda")]
+                    #[cfg(any(feature = "cuda", feature = "rocm"))]
                     let r = match slots {
                         PoolSlots::Many { device, host }
                             if !trail
@@ -447,7 +447,7 @@ impl Layer {
                             gdn.forward_with_deltas(u, cache, phys, deltas)
                         })?,
                     };
-                    #[cfg(not(feature = "cuda"))]
+                    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
                     let r = forward_pooled(pool, slots, i, trail, |cache| {
                         if u.track_op() {
                             // The pool takes the final state in place after this forward; a view
@@ -1780,13 +1780,24 @@ impl ModelWeights {
             return false;
         }
         if seqlen_offsets.len() > 1 {
-            #[cfg(not(feature = "cuda"))]
+            #[cfg(not(any(feature = "cuda", feature = "rocm")))]
             {
                 return false;
             }
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
             {
-                if !self.device.is_cuda() {
+                let supported_dev = {
+                    #[cfg(feature = "cuda")]
+                    let c = self.device.is_cuda();
+                    #[cfg(not(feature = "cuda"))]
+                    let c = false;
+                    #[cfg(feature = "rocm")]
+                    let r = self.device.is_rocm();
+                    #[cfg(not(feature = "rocm"))]
+                    let r = false;
+                    c || r
+                };
+                if !supported_dev {
                     return false;
                 }
                 if let Some(cfg) = self.qsa {
