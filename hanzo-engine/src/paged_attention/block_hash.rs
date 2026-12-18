@@ -85,6 +85,18 @@ pub fn hash_block_tokens(
     block_tokens: &[u32],
     extra_keys: Option<&[ExtraHashKey]>,
 ) -> BlockHash {
+    hash_with_keys(
+        parent_hash,
+        block_tokens,
+        extra_keys.unwrap_or_default().iter(),
+    )
+}
+
+fn hash_with_keys<'a>(
+    parent_hash: Option<BlockHash>,
+    block_tokens: &[u32],
+    extra_keys: impl Iterator<Item = &'a ExtraHashKey>,
+) -> BlockHash {
     let mut hasher = DefaultHasher::new();
 
     // Chain: include parent hash (or seed for first block)
@@ -97,10 +109,8 @@ pub fn hash_block_tokens(
     block_tokens.hash(&mut hasher);
 
     // Hash any extra keys (multimodal hashes, LoRA, salt)
-    if let Some(keys) = extra_keys {
-        for key in keys {
-            key.hash(&mut hasher);
-        }
+    for key in extra_keys {
+        key.hash(&mut hasher);
     }
 
     BlockHash(hasher.finish())
@@ -170,17 +180,12 @@ pub fn compute_block_hashes(
         let block_tokens = &tokens[start..start + block_size];
 
         // Collect extra keys: base keys + multimodal overlap keys
-        let mut extra_keys = extra_keys_base.to_vec();
         let mm_keys = generate_mm_extra_keys(start, block_size, mm_features);
-        extra_keys.extend(mm_keys);
-
-        let extra = if extra_keys.is_empty() {
-            None
-        } else {
-            Some(extra_keys.as_slice())
-        };
-
-        let hash = hash_block_tokens(parent_hash, block_tokens, extra);
+        let hash = hash_with_keys(
+            parent_hash,
+            block_tokens,
+            extra_keys_base.iter().chain(&mm_keys),
+        );
         hashes.push(hash);
         parent_hash = Some(hash);
     }
@@ -214,17 +219,12 @@ pub fn compute_new_block_hashes(
         let start = block_idx * block_size;
         let block_tokens = &tokens[start..start + block_size];
 
-        let mut extra_keys = extra_keys_base.to_vec();
         let mm_keys = generate_mm_extra_keys(start, block_size, mm_features);
-        extra_keys.extend(mm_keys);
-
-        let extra = if extra_keys.is_empty() {
-            None
-        } else {
-            Some(extra_keys.as_slice())
-        };
-
-        let hash = hash_block_tokens(prev_hash, block_tokens, extra);
+        let hash = hash_with_keys(
+            prev_hash,
+            block_tokens,
+            extra_keys_base.iter().chain(&mm_keys),
+        );
         new_hashes.push(hash);
         prev_hash = Some(hash);
     }

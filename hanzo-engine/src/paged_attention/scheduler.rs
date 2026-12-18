@@ -338,25 +338,21 @@ impl PagedAttentionScheduler {
             return;
         }
         let mut still_prefilling = VecDeque::with_capacity(self.prefilling.len());
-        let mut cache_updates: Vec<(HashInputs, usize)> = Vec::new();
         while let Some(seq) = self.prefilling.pop_front() {
-            let (in_progress, inputs, computed_offset) = {
-                let seq_guard = get_mut_arcmutex!(seq);
-                let in_progress = seq_guard.is_prefill_in_progress();
-                let computed = if in_progress && self.prefix_caching_enabled {
-                    Some((HashInputs::of(&seq_guard), seq_guard.prefill_chunk_offset()))
-                } else {
-                    None
-                };
-                match computed {
-                    Some((inp, off)) => (true, Some(inp), off),
-                    None => (in_progress, None, 0),
-                }
+            let (in_progress, id, offset) = {
+                let guard = get_mut_arcmutex!(seq);
+                (
+                    guard.is_prefill_in_progress(),
+                    *guard.id(),
+                    guard.prefill_chunk_offset(),
+                )
             };
             if in_progress {
-                if let Some(inp) = inputs {
-                    if computed_offset > 0 {
-                        cache_updates.push((inp, computed_offset));
+                // Admission hashed the full prompt. Decode ticks may revisit this same
+                // unfinished prefill many times before the next chunk runs.
+                if self.prefix_caching_enabled && offset > 0 {
+                    if let Some(hashes) = self.seq_block_hashes.get(&id) {
+                        get_mut_arcmutex!(self.kv_cache_manager).cache_blocks(id, hashes, offset);
                     }
                 }
                 still_prefilling.push_back(seq);
@@ -365,16 +361,6 @@ impl PagedAttentionScheduler {
             }
         }
         self.prefilling = still_prefilling;
-
-        if self.prefix_caching_enabled {
-            for (inputs, computed_offset) in &cache_updates {
-                self.ensure_block_hashes(inputs);
-                if let Some(block_hashes) = self.seq_block_hashes.get(&inputs.id).cloned() {
-                    let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
-                    kv_mgr.cache_blocks(inputs.id, &block_hashes, *computed_offset);
-                }
-            }
-        }
     }
 
     /// Select the next batch of in-progress chunked prefills without preempting non-matching
@@ -523,9 +509,6 @@ impl PagedAttentionScheduler {
                 match alloc_result {
                     Some(_) => {
                         // Allocation succeeded
-                        if self.prefix_caching_enabled {
-                            logger.add_prefix_lookup(num_computed);
-                        }
                         // Reset waiting count on successful allocation
                         self.waiting_counts.remove(&seq_id);
                     }
@@ -576,9 +559,6 @@ impl PagedAttentionScheduler {
 
                                     if retry.is_some() {
                                         num_computed = retry_computed.num_computed_tokens;
-                                        if self.prefix_caching_enabled {
-                                            logger.add_prefix_lookup(num_computed);
-                                        }
                                         self.waiting_counts.remove(&seq_id);
                                         allocated = true;
                                         break;
@@ -742,22 +722,26 @@ impl PagedAttentionScheduler {
         // Eagerly cache any newly-full blocks so other requests can hit the prefix cache
         // sooner, rather than waiting until finish/preempt. cache_blocks is idempotent.
         if self.prefix_caching_enabled {
-            // Collect sequence info first to avoid borrow conflict with self.ensure_block_hashes
-            let seq_infos: Vec<HashInputs> = self
-                .running
-                .iter()
-                .map(|seq| {
-                    let seq_guard = get_mut_arcmutex!(seq);
-                    HashInputs::of(&seq_guard)
-                })
-                .collect();
-
-            for inputs in &seq_infos {
-                self.ensure_block_hashes(inputs);
-                if let Some(block_hashes) = self.seq_block_hashes.get(&inputs.id).cloned() {
-                    let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
-                    kv_mgr.cache_blocks(inputs.id, &block_hashes, kv_written(inputs.tokens.len()));
+            for seq in &self.running {
+                let guard = get_mut_arcmutex!(seq);
+                let id = *guard.id();
+                let tokens = guard.get_toks();
+                let written = kv_written(tokens.len());
+                let hashes = self.seq_block_hashes.entry(id).or_default();
+                // Never clone a long context on a decode tick. Extend the chain
+                // only when the last KV slot of a new block has been written.
+                if written / self.block_size > hashes.len() {
+                    let new = compute_new_block_hashes(
+                        &tokens[..written],
+                        self.block_size,
+                        hashes,
+                        guard.mm_features(),
+                        &guard.prefix_hash_keys(),
+                    );
+                    hashes.extend(new);
                 }
+                drop(guard);
+                get_mut_arcmutex!(self.kv_cache_manager).cache_blocks(id, hashes, written);
             }
         }
 
@@ -1060,6 +1044,33 @@ mod continuous_batching_tests {
             .collect();
         ids.sort_unstable();
         ids
+    }
+
+    #[test]
+    fn decode_extends_hash_chain_only_after_last_slot_is_written() {
+        let mut sched = scheduler(1, 64);
+        sched.set_prefix_caching_enabled_sync(true);
+        let (tx, _rx) = channel::<Response>(1);
+        let log = logger();
+        sched.add_seq(waiting_seq(1, BLOCK_SIZE - 1, &tx));
+        let out = sched.schedule(&log);
+        let seq = out.scheduled[0].clone();
+        for len in [
+            BLOCK_SIZE,
+            BLOCK_SIZE + 1,
+            2 * BLOCK_SIZE,
+            2 * BLOCK_SIZE + 1,
+        ] {
+            let tokens = (0..len as u32).collect::<Vec<_>>();
+            let expected = compute_block_hashes(&tokens[..len - 1], BLOCK_SIZE, &[], &[]);
+            {
+                let mut guard = get_mut_arcmutex!(seq);
+                guard.set_prefill_toks(tokens);
+                guard.set_state(SequenceState::RunningCompletion);
+            }
+            assert_eq!(scheduled_ids(&sched.schedule(&log)), vec![1]);
+            assert_eq!(sched.seq_block_hashes[&1], expected);
+        }
     }
 
     /// The core win: under length-divergent traffic the decode step batches every

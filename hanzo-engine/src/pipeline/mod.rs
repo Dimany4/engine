@@ -1849,7 +1849,6 @@ pub trait Pipeline:
                         None
                     };
                 struct PromptOrig {
-                    tokens: Vec<u32>,
                     prefix_cache_len: usize,
                     start_offset: usize,
                     total_len: usize,
@@ -1860,15 +1859,13 @@ pub trait Pipeline:
                     input_seqs
                         .iter()
                         .map(|seq| {
-                            let tokens = seq.get_toks().to_vec();
-                            let total_len = tokens.len();
+                            let total_len = seq.get_toks().len();
                             let prefix_cache_len = seq.prefix_cache_len();
                             let start_offset = seq
                                 .prefill_chunk_offset()
                                 .max(prefix_cache_len)
                                 .min(total_len);
                             PromptOrig {
-                                tokens,
                                 prefix_cache_len,
                                 start_offset,
                                 total_len,
@@ -1909,19 +1906,13 @@ pub trait Pipeline:
                         }));
                 let (mut logits, mut raw_out_logits, mut embedding_logits, mut exec_duration) = {
                     let inputs_iter = if needs_chunk_slice {
-                        let saved_prefill_toks: Vec<Option<Vec<u32>>> = input_seqs
-                            .iter_mut()
-                            .map(|seq| seq.take_prefill_toks())
-                            .collect();
                         let mut inputs = Vec::with_capacity(round_forwards.len());
                         for forward in &round_forwards {
                             let rows = forward.iter().map(|c| c.seq).collect::<Vec<_>>();
                             for chunk in forward {
                                 let seq = &mut input_seqs[chunk.seq];
                                 seq.set_prefix_cache_len(chunk.start);
-                                seq.set_prefill_toks(
-                                    originals[chunk.seq].tokens[..chunk.end].to_vec(),
-                                );
+                                seq.set_prefill_view_end(Some(chunk.end));
                             }
                             let mut forward_seqs = input_seqs
                                 .iter_mut()
@@ -1951,17 +1942,9 @@ pub trait Pipeline:
                             }
                             inputs.push(processed);
                         }
-                        for ((seq, orig), saved_toks) in input_seqs
-                            .iter_mut()
-                            .zip(originals.iter())
-                            .zip(saved_prefill_toks.into_iter())
-                        {
+                        for (seq, orig) in input_seqs.iter_mut().zip(&originals) {
                             seq.set_prefix_cache_len(orig.prefix_cache_len);
-                            if let Some(toks) = saved_toks {
-                                seq.set_prefill_toks(toks);
-                            } else {
-                                seq.reset_prefill_toks();
-                            }
+                            seq.set_prefill_view_end(None);
                         }
                         inputs
                     } else {
@@ -2039,7 +2022,8 @@ pub trait Pipeline:
                                 };
                                 if seq_len == 0
                                     || seq_len % pa_block_size != 0
-                                    || seq_len > orig.tokens.len()
+                                    || seq_len > orig.total_len
+                                    || seq_len > seq.get_toks().len()
                                 {
                                     continue;
                                 }
@@ -2050,16 +2034,16 @@ pub trait Pipeline:
                                         let num_blocks = seq_len / pa_block_size;
                                         let block_hashes =
                                             crate::paged_attention::block_hash::compute_block_hashes(
-                                                &orig.tokens,
+                                                &seq.get_toks()[..seq_len],
                                                 pa_block_size,
                                                 seq.mm_features(),
                                                 &seq.prefix_hash_keys(),
                                             );
-                                        if block_hashes.len() >= num_blocks {
+                                        if block_hashes.len() == num_blocks {
                                             let scope = recurrent_prefix_scope(self, seq);
                                             prefix_cacher.add_paged_recurrent_prefix(
                                                 scope,
-                                                block_hashes[..num_blocks].to_vec(),
+                                                block_hashes,
                                                 snapshots,
                                             );
                                         }
@@ -3215,6 +3199,26 @@ mod resumable_chunked_prefill_tests {
         fn category(&self) -> ModelCategory {
             ModelCategory::Text
         }
+    }
+
+    #[test]
+    fn chunk_view_preserves_prompt_and_cached_suffix_storage() {
+        let mut seq = make_seq(1, (0..170_000).collect(), 32);
+        let original = seq.get_toks().as_ptr();
+        for end in [4096, 8192, 170_000] {
+            seq.set_prefill_view_end(Some(end));
+            assert_eq!(seq.len(), end);
+            assert_eq!(seq.get_toks().len(), end);
+            assert_eq!(seq.get_toks().as_ptr(), original);
+        }
+        seq.set_prefill_view_end(None);
+        seq.set_prefill_toks(vec![7, 8, 9]);
+        seq.set_prefill_view_end(Some(2));
+        assert_eq!(seq.get_toks(), &[7, 8]);
+        seq.set_prefill_view_end(None);
+        assert_eq!(seq.get_toks(), &[7, 8, 9]);
+        seq.reset_prefill_toks();
+        assert_eq!(seq.get_toks().as_ptr(), original);
     }
 
     #[tokio::test]

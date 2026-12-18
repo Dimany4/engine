@@ -24,7 +24,7 @@ pub struct IntervalLogger {
     /// Paged KV pool: token positions held by live sequences, and the pool's size (0: no pool).
     kv_used: AtomicUsize,
     kv_positions: AtomicUsize,
-    prefix: PrefixCounters,
+    prefix: Arc<PrefixCounters>,
 }
 
 /// What the engine loop is doing, for the liveness probe behind `/health`.
@@ -160,6 +160,8 @@ impl IntervalLogger {
         let num_running = Arc::new(AtomicUsize::new(0));
         let num_waiting = Arc::new(AtomicUsize::new(0));
 
+        let prefix = Arc::new(PrefixCounters::default());
+        let t_prefix = prefix.clone();
         let t_prefix_cache_hits = prefix_cache_hits.clone();
         let t_tokens_processed = tokens_processed.clone();
         let t_total_new_seqs = total_new_seqs.clone();
@@ -217,7 +219,7 @@ impl IntervalLogger {
                     info!(
                         "Throughput (T/s) {:.2}, Prefix cache hitrate {:.2}%{enc_cache_info}{draft_info}, {num_running} running, {num_waiting} waiting",
                         tokens_processed as f64 / interval.as_secs_f64(),
-                        100. * prefix_cache_hits as f64 / total_new_seqs as f64,
+                        100. * prefix_cache_hits as f64 / prefix_cache_hits.saturating_add(t_prefix.misses.load(Ordering::Relaxed) as usize).max(1) as f64,
                     );
                 }
             }
@@ -237,7 +239,7 @@ impl IntervalLogger {
             oldest: AtomicU64::new(0),
             kv_used: AtomicUsize::new(0),
             kv_positions: AtomicUsize::new(0),
-            prefix: PrefixCounters::default(),
+            prefix,
         }
     }
 
@@ -367,11 +369,12 @@ impl IntervalLogger {
         self.num_waiting.store(waiting, Ordering::Relaxed);
     }
 
-    /// Return cumulative prefix cache (hits, total_sequences).
+    /// Return cumulative prefix cache (hits, total_lookups).
     pub fn prefix_cache_stats(&self) -> (usize, usize) {
+        let hits = self.prefix_cache_hits.load(Ordering::Relaxed);
         (
-            self.prefix_cache_hits.load(Ordering::Relaxed),
-            self.total_new_seqs.load(Ordering::Relaxed),
+            hits,
+            hits.saturating_add(self.prefix.misses.load(Ordering::Relaxed) as usize),
         )
     }
 
@@ -488,6 +491,7 @@ mod tests {
         logger.add_prefix_lookup(0);
         logger.add_prefix_lookup(512);
         logger.add_prefix_lookup(48);
+        assert_eq!(logger.prefix_cache_stats(), (2, 3));
         logger.set_prefix_counts(7, 9, 2);
         let stats = logger.prefix_stats();
         assert_eq!(stats.mode, PrefixMode::Blocks(16));

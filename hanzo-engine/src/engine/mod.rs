@@ -199,9 +199,7 @@ fn after_prompt_step(seq: &crate::sequence::Sequence) {
     match seq.sequence_stepping_type() {
         SeqStepType::OneShot => seq.set_state(SequenceState::Done(StopReason::GeneratedImage)),
         SeqStepType::PromptAndDecode => {
-            if seq.is_running()
-                || matches!(seq.getstate(), SequenceState::RunningPrefillPrompt)
-            {
+            if seq.is_running() || matches!(seq.getstate(), SequenceState::RunningPrefillPrompt) {
                 seq.set_state(SequenceState::RunningCompletion)
             }
         }
@@ -898,6 +896,16 @@ impl Engine {
                                 guards_mut.retain(|seq| !seq.is_finished_paged_attn());
                             }
 
+                            // Count only admitted prompts after recurrent snapshot fallback.
+                            if is_prompt
+                                && matches!(self.logger.prefix_stats().mode, PrefixMode::Blocks(_))
+                            {
+                                for seq in &guards_mut {
+                                    if !seq.prefill_started() {
+                                        self.logger.add_prefix_lookup(seq.prefix_cache_len());
+                                    }
+                                }
+                            }
                             pre_step_offsets = guards_mut
                                 .iter()
                                 .map(|seq| seq.prefill_chunk_offset())

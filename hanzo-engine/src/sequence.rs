@@ -559,6 +559,7 @@ pub struct Sequence {
     staged_speculative_logits: Option<Tensor>,
 
     // Prefix caching
+    prefill_view_end: Option<usize>,
     prefill_prompt_toks: Option<Vec<u32>>,
     /// Number of tokens at the start of the prompt that are cached (KV already computed).
     /// These tokens should be skipped during prefill.
@@ -717,6 +718,7 @@ impl Sequence {
             response_index,
             creation_time,
             recognizer,
+            prefill_view_end: None,
             prefill_prompt_toks: None,
             prefix_cache_len: 0,
             prefill_chunk_offset: 0,
@@ -802,6 +804,9 @@ impl Sequence {
 
     /// This is the number of tokens. If the KV cache is Some, then it will use that.
     pub fn len(&self) -> usize {
+        if let Some(end) = self.prefill_view_end {
+            return end;
+        }
         if let Some(toks) = &self.prefill_prompt_toks {
             return toks.len();
         }
@@ -862,10 +867,8 @@ impl Sequence {
     }
 
     pub fn get_toks(&self) -> &[u32] {
-        if let Some(toks) = &self.prefill_prompt_toks {
-            return toks;
-        }
-        &self.tokens
+        let tokens = self.prefill_prompt_toks.as_deref().unwrap_or(&self.tokens);
+        &tokens[..self.prefill_view_end.unwrap_or(tokens.len())]
     }
 
     /// Up to `n` tokens before position `pos` of the whole sequence, fewer near its start. These
@@ -1176,9 +1179,9 @@ impl Sequence {
         self.prefill_prompt_toks = None
     }
 
-    /// Take any temporary prefill token slice so callers can restore it losslessly.
-    pub(crate) fn take_prefill_toks(&mut self) -> Option<Vec<u32>> {
-        self.prefill_prompt_toks.take()
+    /// Limit input construction to a chunk without copying the growing prefix.
+    pub(crate) fn set_prefill_view_end(&mut self, end: Option<usize>) {
+        self.prefill_view_end = end;
     }
 
     /// Appends a generated token and its text. Returns the stop reason when the text completes a
