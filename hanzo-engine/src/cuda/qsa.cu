@@ -805,3 +805,130 @@ void qsa_sparse_prefill_f16(
 }
 
 } // extern "C"
+
+namespace {
+
+// Single-launch batched gather of prior raw index keys `[B, num_prior, dim]` from
+// a 1-head paged index V cache (Standard Value `[blocks, 1, dim, block_size]` or
+// FlashInfer HND `[blocks, 1, block_size, dim]`, supporting F16/BF16/F32/F8E4M3).
+// Rows with `close_mask[b] == 0.0f` write exact zeros without touching the cache,
+// keeping batched dense QSA group-closing 100% CUDA-graph-capturable in ONE graph.
+__device__ __forceinline__ float qsa_idx_load_f32(
+    const void *cache, size_t idx, int cache_dtype, float fp8_scale) {
+  if (cache_dtype == 0) {
+    return __half2float(static_cast<const __half *>(cache)[idx]);
+  } else if (cache_dtype == 1) {
+#ifndef NO_BF16_KERNEL
+    return __bfloat162float(static_cast<const __nv_bfloat16 *>(cache)[idx]);
+#else
+    return 0.0f;
+#endif
+  } else if (cache_dtype == 2) {
+    return static_cast<const float *>(cache)[idx];
+  } else {
+    uint8_t b = static_cast<const uint8_t *>(cache)[idx];
+    return __half2float(qsa_fp8_e4m3_to_half(b)) * fp8_scale;
+  }
+}
+
+__device__ __forceinline__ void qsa_idx_store_f32(
+    void *out, size_t idx, int out_dtype, float val) {
+  if (out_dtype == 0) {
+    static_cast<__half *>(out)[idx] = __float2half_rn(val);
+  } else if (out_dtype == 1) {
+#ifndef NO_BF16_KERNEL
+    static_cast<__nv_bfloat16 *>(out)[idx] = __float2bfloat16_rn(val);
+#else
+    (void)out;
+    (void)idx;
+    (void)val;
+#endif
+  } else {
+    static_cast<float *>(out)[idx] = val;
+  }
+}
+
+__global__ void qsa_gather_batched_index_values_kernel(
+    const void *__restrict__ v_cache,
+    const float *__restrict__ v_scale,
+    const uint32_t *__restrict__ block_tables,
+    const uint32_t *__restrict__ prior_tokens,
+    const float *__restrict__ close_mask,
+    void *__restrict__ out,
+    uint32_t batch_size,
+    uint32_t num_prior,
+    uint32_t dim,
+    uint32_t block_size,
+    uint32_t table_stride,
+    int cache_layout, // 0 = Standard Value [blocks, 1, dim, block_size], 1 = HND [blocks, 1, block_size, dim]
+    int cache_dtype,  // 0 = F16, 1 = BF16, 2 = F32, 3 = F8E4M3
+    int out_dtype) {  // 0 = F16, 1 = BF16, 2 = F32
+  const uint32_t b = blockIdx.x;
+  const uint32_t p = blockIdx.y;
+  if (b >= batch_size || p >= num_prior)
+    return;
+
+  const bool active = close_mask[b] != 0.0f;
+  uint32_t blk = 0u;
+  uint32_t off = 0u;
+  bool in_bounds = false;
+  if (active) {
+    const uint32_t tok = prior_tokens[(size_t)b * num_prior + p];
+    const uint32_t log_blk = tok / block_size;
+    off = tok % block_size;
+    if (log_blk < table_stride) {
+      blk = block_tables[(size_t)b * table_stride + log_blk];
+      in_bounds = true;
+    }
+  }
+  const float fp8_scale =
+      (cache_dtype == 3 && v_scale != nullptr) ? v_scale[0] : 1.0f;
+
+  for (uint32_t d = threadIdx.x; d < dim; d += blockDim.x) {
+    float val = 0.0f;
+    if (in_bounds) {
+      const size_t src_idx =
+          (cache_layout == 0)
+              ? (((size_t)blk * (size_t)dim + (size_t)d) * (size_t)block_size +
+                 (size_t)off)
+              : (((size_t)blk * (size_t)block_size + (size_t)off) *
+                     (size_t)dim +
+                 (size_t)d);
+      val = qsa_idx_load_f32(v_cache, src_idx, cache_dtype, fp8_scale);
+    }
+    const size_t dst_idx = ((size_t)b * num_prior + p) * dim + d;
+    qsa_idx_store_f32(out, dst_idx, out_dtype, val);
+  }
+}
+
+} // namespace
+
+extern "C" void qsa_gather_batched_index_values(
+    const void *v_cache,
+    const float *v_scale,
+    const uint32_t *block_tables,
+    const uint32_t *prior_tokens,
+    const float *close_mask,
+    void *out,
+    uint32_t batch_size,
+    uint32_t num_prior,
+    uint32_t dim,
+    uint32_t block_size,
+    uint32_t table_stride,
+    int cache_layout,
+    int cache_dtype,
+    int out_dtype,
+    int64_t stream) {
+  if (batch_size == 0 || num_prior == 0 || dim == 0)
+    return;
+  uint32_t threads = dim < 256u ? ((dim + 31u) & ~31u) : 256u;
+  if (threads < 32u)
+    threads = 32u;
+  dim3 grid(batch_size, num_prior);
+  dim3 block(threads);
+  qsa_gather_batched_index_values_kernel<<<grid, block, 0,
+                                           reinterpret_cast<cudaStream_t>(stream)>>>(
+      v_cache, v_scale, block_tables, prior_tokens, close_mask, out,
+      batch_size, num_prior, dim, block_size, table_stride, cache_layout,
+      cache_dtype, out_dtype);
+}

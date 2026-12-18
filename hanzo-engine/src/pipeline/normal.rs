@@ -1469,6 +1469,7 @@ impl NormalPipeline {
             || position_ids.len() != batch
             || !input_ids.device().is_cuda()
             || (self.model.cuda_decode_graph_single_seq_only() && batch != 1)
+            || (passes.len() > 1 && passes.windows(2).any(|w| w[0] != w[1]))
             || !self.model.can_use_cuda_decode_graph(seqlen_offsets)
         {
             return Ok(None);
@@ -1478,6 +1479,11 @@ impl NormalPipeline {
         };
         let overlay_snap = self.model.memory_overlay_snapshot()?;
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
+        let active_state_indices = if batch > 1 {
+            self.model.active_recurrent_state_indices()
+        } else {
+            None
+        };
         let effective_passes = self.model.effective_decode_passes(passes);
         let qsa_cfg = self.model.qsa_decode_graph_config();
         let pool_gen = self.model.recurrent_pool_generation();
@@ -1531,7 +1537,11 @@ impl NormalPipeline {
             if let (Some(var), Some(embed)) = (&entry.ngram_embed, &ngram_embed) {
                 var.set(embed)?;
             }
-            entry.metadata_buffers.copy_from(metadata, seqlen_offsets)?;
+            entry.metadata_buffers.copy_from_with_recurrent(
+                metadata,
+                seqlen_offsets,
+                active_state_indices.as_ref(),
+            )?;
             entry
                 .graph
                 .launch()
@@ -1547,12 +1557,14 @@ impl NormalPipeline {
         let Device::Cuda(cuda_device) = input_ids.device() else {
             return Ok(None);
         };
-        let (metadata_buffers, rebound_metadata) = CudaDecodeGraphMetadataBuffers::new_with_qsa(
-            metadata,
-            seqlen_offsets,
-            cache_config.block_size,
-            qsa_cfg,
-        )?;
+        let (metadata_buffers, rebound_metadata) =
+            CudaDecodeGraphMetadataBuffers::new_with_qsa_and_recurrent(
+                metadata,
+                seqlen_offsets,
+                cache_config.block_size,
+                qsa_cfg,
+                active_state_indices.as_ref(),
+            )?;
         let _htod_cache_guard = cuda_device.enable_cuda_graph_htod_cache();
 
         let mut ctx = ModelForwardContext::new(
@@ -1737,7 +1749,11 @@ impl NormalPipeline {
             // Replay: refresh the stable buffers in place, then re-run the forward.
             let mut entry = state.entries.remove(pos);
             entry.input_ids.set(input_ids)?;
-            entry.metadata_buffers.copy_from(metadata, seqlen_offsets)?;
+            entry.metadata_buffers.copy_from_with_recurrent(
+                metadata,
+                seqlen_offsets,
+                active_state_indices.as_ref(),
+            )?;
             let graph_input_ids = entry.input_ids.as_detached_tensor();
             let mut ctx = ModelForwardContext::new(
                 seqlen_offsets,
@@ -1937,7 +1953,10 @@ impl Pipeline for NormalPipeline {
                     .map(|meta| (meta.0.get_kv_cache().clone(), meta.1.clone()));
 
                 #[cfg(feature = "cuda")]
-                if !return_raw_logits && !overlay_active {
+                if !return_raw_logits
+                    && !overlay_active
+                    && adapter_skus.iter().all(|s| s.is_none())
+                {
                     let decode_scope = memory_scopes
                         .first()
                         .cloned()

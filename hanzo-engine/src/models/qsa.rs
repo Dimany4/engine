@@ -280,13 +280,18 @@ impl Config {
 #[cfg_attr(not(any(feature = "cuda", feature = "rocm", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DecodeGraphMode {
-    /// Dense QSA (`offset + 1 <= cfg.width()`): 2 graph variants per bucket
+    /// Dense QSA (`B == 1`, `offset + 1 <= cfg.width()`): 2 graph variants per bucket
     /// (`closes_group = false` for non-closing steps, `true` for `(offset + 1) % ratio == 0`).
     Dense { closes_group: bool },
-    /// Sparse QSA (`offset + 1 > cfg.width()`): `ratio` graph variants per block-table bucket
-    /// (`phase = (offset + 1) % ratio`, where `phase == 0` closes a group with `tail_len = 0`
-    /// and `phase > 0` is non-closing with `tail_len = phase`), with fixed padded compressed-key
-    /// length `cap_groups >= visible_g`.
+    /// Batched dense QSA (`B > 1`, every `offset + 1 <= cfg.width()`): ONE graph variant per
+    /// `(B, block_table_bucket)` covering arbitrary combinations of closing and non-closing
+    /// sequences via fixed-address `batch_prior_tokens`, `batch_group_start_pos`, and
+    /// `batch_close_mask` buffers.
+    DenseBatched,
+    /// Sparse QSA (`B == 1`, `offset + 1 > cfg.width()`): `ratio` graph variants per block-table
+    /// bucket (`phase = (offset + 1) % ratio`, where `phase == 0` closes a group with
+    /// `tail_len = 0` and `phase > 0` is non-closing with `tail_len = phase`), with fixed padded
+    /// compressed-key length `cap_groups >= visible_g`.
     Sparse { phase: usize, cap_groups: usize },
 }
 
@@ -312,20 +317,21 @@ impl DecodeGraphMode {
     pub(crate) fn closes_group(&self) -> bool {
         match *self {
             Self::Dense { closes_group } => closes_group,
+            Self::DenseBatched => true,
             Self::Sparse { phase, .. } => phase == 0,
         }
     }
 
     pub(crate) fn sparse_out_width(&self, cfg: Config) -> Option<usize> {
         match *self {
-            Self::Dense { .. } => None,
+            Self::Dense { .. } | Self::DenseBatched => None,
             Self::Sparse { phase, .. } => Some(cfg.blocks * cfg.ratio + phase),
         }
     }
 
     pub(crate) fn cap_groups(&self) -> Option<usize> {
         match *self {
-            Self::Dense { .. } => None,
+            Self::Dense { .. } | Self::DenseBatched => None,
             Self::Sparse { cap_groups, .. } => Some(cap_groups),
         }
     }
@@ -351,6 +357,40 @@ pub(crate) fn decode_graph_step_words(cfg: Config, offset: usize) -> Vec<u32> {
         words.push(offset as u32);
     }
     words
+}
+
+/// Batched dense decode-graph control vectors for `B > 1` sequences:
+/// - `prior_tokens`: `[B * (ratio - 1).max(1)]` logical prior token IDs for closing rows (`0` else)
+/// - `group_start_pos`: `[B]` RoPE positions for group compression (`offset - (ratio - 1)` or `0`)
+/// - `close_mask`: `[B]` `1.0f32` when `(offset + 1) % ratio == 0`, else `0.0f32`.
+#[cfg_attr(not(any(feature = "cuda", feature = "rocm", test)), allow(dead_code))]
+pub(crate) fn decode_graph_batched_dense_controls(
+    cfg: Config,
+    offsets: &[usize],
+) -> (Vec<u32>, Vec<u32>, Vec<f32>) {
+    let num_prior = (cfg.ratio - 1).max(1);
+    let b_sz = offsets.len();
+    let mut prior_tokens = Vec::with_capacity(b_sz * num_prior);
+    let mut group_start_pos = Vec::with_capacity(b_sz);
+    let mut close_mask = Vec::with_capacity(b_sz);
+    for &offset in offsets {
+        let closes = (offset + 1) % cfg.ratio == 0;
+        let base = if closes {
+            offset.saturating_sub(cfg.ratio - 1)
+        } else {
+            0
+        };
+        if cfg.ratio > 1 {
+            for k in 0..(cfg.ratio - 1) {
+                prior_tokens.push(if closes { (base + k) as u32 } else { 0 });
+            }
+        } else {
+            prior_tokens.push(base as u32);
+        }
+        group_start_pos.push(base as u32);
+        close_mask.push(if closes { 1.0 } else { 0.0 });
+    }
+    (prior_tokens, group_start_pos, close_mask)
 }
 
 /// Immutable bucket-constant group-end logical token indices `[ratio - 1, 2*ratio - 1, ...]`
@@ -1848,15 +1888,21 @@ fn sparse(q: &Tensor, sel: &[Vec<u32>], main: &Pair, kv_heads: usize) -> Result<
     Tensor::cat(&out, 1)
 }
 
-/// Fixed-address device state bound into a single-token CUDA/ROCm decode graph.
+/// Fixed-address device state bound into a single-token CUDA/ROCm decode graph
+/// (both `B == 1` dense/sparse and `B > 1` batched dense).
 struct GraphDecodeState {
     closes_group: bool,
     sparse_out_width: Option<usize>,
+    batch_size: usize,
+    table_stride: usize,
     block_size: usize,
     table_gpu: Tensor,
     step_words: Tensor,
     ends_gpu: Option<Tensor>,
     group_cos_sin: Option<(Tensor, Tensor)>,
+    batch_prior_tokens: Option<Tensor>,
+    batch_group_start_pos: Option<Tensor>,
+    batch_close_mask: Option<Tensor>,
 }
 
 /// One forward's sequences, as every QSA layer reads them.
@@ -1897,15 +1943,28 @@ impl Batch {
         let (lens, tables) = match paged {
             None => (vec![seq; b_sz], None),
             Some(meta) => {
-                // Single-token single-sequence decode with host block table never has padded
-                // slots: skip `slot_mappings.to_device(&Device::Cpu)` to stay CUDA-graph safe.
+                // Prefer host-resident slot lengths and block tables plumbed by the inputs
+                // processor so `B >= 1` decode and verify steps execute ZERO GPU->CPU stalls.
                 let has_row0_cpu = b_sz == 1
                     && meta
                         .full_block_tables_row0_cpu
                         .as_ref()
                         .or(meta.block_tables_row0_cpu.as_ref())
                         .is_some_and(|r| !r.is_empty());
-                let lens = if b_sz == 1 && seq == 1 && has_row0_cpu {
+                let lens = if let Some(host_lens) = meta
+                    .slot_real_lens_cpu
+                    .as_ref()
+                    .filter(|l| l.len() == b_sz)
+                {
+                    host_lens.clone()
+                } else if seq == 1
+                    && meta
+                        .decode_tokens_cpu
+                        .as_ref()
+                        .is_some_and(|toks| toks.len() == b_sz)
+                {
+                    vec![1; b_sz]
+                } else if b_sz == 1 && seq == 1 && has_row0_cpu {
                     vec![1]
                 } else {
                     let slots_t = pick(&meta.slot_mappings)
@@ -1936,6 +1995,11 @@ impl Batch {
                 };
                 let tables: Option<(Vec<Vec<u32>>, usize)> = match meta.block_size {
                     Some(size) => {
+                        let tables_cpu = meta
+                            .full_block_tables_cpu
+                            .as_ref()
+                            .or(meta.block_tables_cpu.as_ref())
+                            .filter(|ts| ts.len() == b_sz && ts.iter().all(|r| !r.is_empty()));
                         let row0_cpu = if b_sz == 1 {
                             meta.full_block_tables_row0_cpu
                                 .as_ref()
@@ -1944,7 +2008,9 @@ impl Batch {
                         } else {
                             None
                         };
-                        if let Some(row0) = row0_cpu {
+                        if let Some(ts) = tables_cpu {
+                            Some((ts.as_ref().clone(), size))
+                        } else if let Some(row0) = row0_cpu {
                             Some((vec![row0.iter().map(|&x| x as u32).collect()], size))
                         } else if let Some(tables) = meta
                             .full_block_tables
@@ -2021,6 +2087,10 @@ impl Batch {
         let spans: Vec<(usize, usize)> = offsets.iter().copied().zip(lens).collect();
         // A query at `p` drops a group once it sees more than `blocks`: from `p = width` on.
         let sparse = spans.iter().any(|&(a, n)| a + n > cfg.width());
+        let needs_prior = spans.iter().any(|&(a, n)| {
+            let p = a % cfg.ratio;
+            p != 0 && p + n >= cfg.ratio
+        });
         let ends = if sparse {
             let ends = spans
                 .iter()
@@ -2042,14 +2112,61 @@ impl Batch {
         } else {
             None
         };
-        let tables_gpu = if !dev.is_cpu() {
-            match &tables {
-                Some((ts, _)) => Some(
-                    ts.iter()
-                        .map(|t| Tensor::from_slice(t, t.len(), dev))
-                        .collect::<Result<Vec<_>>>()?,
-                ),
-                None => None,
+        // Only materialize GPU block-table views when QSA will actually gather paged rows
+        // (sparse attention or group-closing prior-key read). Dense non-closing decode never
+        // touches `tables_gpu`, saving `B` HtoD uploads per step; when standard GPU `block_tables`
+        // are already resident, slice zero-copy 1D views instead of re-uploading from host.
+        let tables_gpu = if !dev.is_cpu() && (sparse || needs_prior) {
+            let existing_gpu_bt = paged
+                .and_then(|meta| {
+                    meta.full_block_tables
+                        .as_ref()
+                        .or(meta.block_tables.as_ref())
+                        .and_then(pick)
+                })
+                .filter(|t| {
+                    t.device().same_device(dev)
+                        && t.dtype() == DType::U32
+                        && t.rank() == 2
+                        && t.dim(0).unwrap_or(0) >= b_sz
+                });
+            if let Some(bt_gpu) = existing_gpu_bt {
+                let rows = bt_gpu.dim(0)?;
+                let per = (rows / b_sz.max(1)).max(1);
+                let mut views = Vec::with_capacity(b_sz);
+                for b in 0..b_sz {
+                    views.push(bt_gpu.narrow(0, b * per, 1)?.squeeze(0)?);
+                }
+                Some(views)
+            } else {
+                match &tables {
+                    Some((ts, _)) if !ts.is_empty() => {
+                        // Pack all B block tables into one HtoD upload and slice zero-copy rows.
+                        let max_len = ts.iter().map(Vec::len).max().unwrap_or(0);
+                        if max_len == 0 {
+                            None
+                        } else if ts.len() == 1 {
+                            Some(vec![Tensor::from_slice(&ts[0], ts[0].len(), dev)?])
+                        } else {
+                            let mut packed = vec![0u32; ts.len() * max_len];
+                            for (b, row) in ts.iter().enumerate() {
+                                packed[b * max_len..b * max_len + row.len()].copy_from_slice(row);
+                            }
+                            let packed_t = Tensor::from_vec(packed, (ts.len(), max_len), dev)?;
+                            let mut views = Vec::with_capacity(ts.len());
+                            for (b, row) in ts.iter().enumerate() {
+                                views.push(
+                                    packed_t
+                                        .narrow(0, b, 1)?
+                                        .squeeze(0)?
+                                        .narrow(0, 0, row.len())?,
+                                );
+                            }
+                            Some(views)
+                        }
+                    }
+                    _ => None,
+                }
             }
         } else {
             None
@@ -2111,11 +2228,87 @@ impl Batch {
             graph_state: Some(GraphDecodeState {
                 closes_group: meta.closes_group,
                 sparse_out_width: meta.sparse_out_width,
+                batch_size: 1,
+                table_stride: meta.block_table_stride,
                 block_size,
                 table_gpu,
                 step_words,
                 ends_gpu,
                 group_cos_sin,
+                batch_prior_tokens: None,
+                batch_group_start_pos: None,
+                batch_close_mask: None,
+            }),
+        })
+    }
+
+    /// Batched (`B > 1`) single-token dense decode batch bound to fixed-address CUDA decode-graph
+    /// buffers, supporting arbitrary per-sequence group-closing phases in ONE captured graph.
+    pub(crate) fn decode_batched_dense_graph_with_meta(
+        cfg: Config,
+        offsets: &[usize],
+        meta: &QsaDecodeGraphMetadata,
+        block_size: usize,
+        dev: &Device,
+        group_cos_sin: Option<(Tensor, Tensor)>,
+    ) -> Result<Self> {
+        let b_sz = offsets.len();
+        if meta.batch_size != b_sz || meta.sparse_out_width.is_some() {
+            hanzo_ml::bail!(
+                "QSA batched dense graph decode mismatch: meta batch={} sparse={:?} vs offsets={b_sz}",
+                meta.batch_size,
+                meta.sparse_out_width
+            );
+        }
+        let pick = |map: &std::collections::HashMap<hanzo_ml::DeviceLocation, Tensor>| {
+            map.get(&dev.location())
+                .or_else(|| map.values().next())
+                .cloned()
+        };
+        let table_gpu = pick(&meta.block_table).ok_or_else(|| {
+            hanzo_ml::Error::msg("QSA batched graph decode: missing device block table")
+        })?;
+        let batch_prior_tokens = meta
+            .batch_prior_tokens
+            .as_ref()
+            .and_then(pick)
+            .ok_or_else(|| {
+                hanzo_ml::Error::msg("QSA batched graph decode: missing batch_prior_tokens")
+            })?;
+        let batch_group_start_pos = meta
+            .batch_group_start_pos
+            .as_ref()
+            .and_then(pick)
+            .ok_or_else(|| {
+                hanzo_ml::Error::msg("QSA batched graph decode: missing batch_group_start_pos")
+            })?;
+        let batch_close_mask = meta
+            .batch_close_mask
+            .as_ref()
+            .and_then(pick)
+            .ok_or_else(|| {
+                hanzo_ml::Error::msg("QSA batched graph decode: missing batch_close_mask")
+            })?;
+        let step_words = batch_group_start_pos.clone();
+        Ok(Self {
+            cfg,
+            spans: offsets.iter().map(|&o| (o, 1)).collect(),
+            tables: None,
+            tables_gpu: None,
+            ends: None,
+            graph_state: Some(GraphDecodeState {
+                closes_group: true,
+                sparse_out_width: None,
+                batch_size: b_sz,
+                table_stride: meta.block_table_stride,
+                block_size,
+                table_gpu,
+                step_words,
+                ends_gpu: None,
+                group_cos_sin,
+                batch_prior_tokens: Some(batch_prior_tokens),
+                batch_group_start_pos: Some(batch_group_start_pos),
+                batch_close_mask: Some(batch_close_mask),
             }),
         })
     }
@@ -2210,13 +2403,69 @@ pub(crate) fn forward_with_deltas(
         None => (None, None, None),
     };
 
-    // Fast graph-capture-safe single-token decode path (dense, group-closing, and sparse >width):
-    // reads every per-step parameter from fixed-address device buffers (`step_words`, `table_gpu`,
-    // immutable `ends_gpu`) with zero host syncs, zero `Tensor::from_vec`, and fixed tensor shapes.
+    // Fast graph-capture-safe single-token decode path (B==1 dense/group-closing/sparse,
+    // and B>1 batched dense with arbitrary per-sequence group-closing phases):
+    // reads every per-step parameter from fixed-address device buffers with zero host syncs,
+    // zero `Tensor::from_vec`, and fixed tensor shapes.
     if let Some(gs) = batch.graph_state.as_ref() {
         let (Some(main), Some(index), Some(meta)) = (main_paged, index_paged, meta) else {
             hanzo_ml::bail!("QSA graph decode requires paged KV and index caches");
         };
+        if gs.batch_size > 1 {
+            let raw = indexer.k.forward(u)?.to_dtype(k.dtype())?;
+            let close_mask = gs.batch_close_mask.as_ref().ok_or_else(|| {
+                hanzo_ml::Error::msg("QSA batched graph decode: missing close_mask")
+            })?;
+            let keys = if cfg.ratio > 1 {
+                let prior_tokens = gs.batch_prior_tokens.as_ref().ok_or_else(|| {
+                    hanzo_ml::Error::msg("QSA batched graph decode: missing prior_tokens")
+                })?;
+                let is_hnd = matches!(Layout::of(&index.0, &index.1)?, (Layout::Hnd, Layout::Hnd));
+                let prior = crate::cuda::qsa::qsa_gather_batched_index_values_cuda(
+                    &index.1,
+                    indexer.kv_scales().1,
+                    &gs.table_gpu,
+                    prior_tokens,
+                    close_mask,
+                    cfg.dim,
+                    gs.block_size,
+                    gs.table_stride,
+                    is_hnd,
+                    raw.dtype(),
+                )?;
+                Tensor::cat(&[&prior, &raw], 1)?.reshape((b_sz * cfg.ratio, cfg.dim))?
+            } else {
+                raw.reshape((b_sz, cfg.dim))?
+            };
+            let group_cos_sin = match &gs.group_cos_sin {
+                Some((cos, sin))
+                    if cos.device().same_device(raw.device()) && cos.dtype() == raw.dtype() =>
+                {
+                    (cos.clone(), sin.clone())
+                }
+                _ => {
+                    let gpos = gs.batch_group_start_pos.as_ref().ok_or_else(|| {
+                        hanzo_ml::Error::msg("QSA batched graph decode: missing group_start_pos")
+                    })?;
+                    let p = gpos.reshape((1, 1, b_sz))?;
+                    let planes = Tensor::cat(&[&p, &p, &p], 0)?;
+                    attn.rotary_cos_sin(&planes, raw.dtype())?
+                }
+            };
+            let compressed = indexer.compress(&keys, &group_cos_sin)?.unsqueeze(1)?;
+            let mask_col = close_mask
+                .reshape((b_sz, 1, 1))?
+                .to_dtype(compressed.dtype())?;
+            let closed = compressed.broadcast_mul(&mask_col)?;
+            let write_dtype = match index.0.dtype() {
+                DType::F8E4M3 => raw.dtype(),
+                other => other,
+            };
+            let idx_rows = |t: &Tensor| t.reshape((b_sz, 1, cfg.dim))?.to_dtype(write_dtype);
+            indexer.write_paged(&idx_rows(&closed)?, &idx_rows(&raw)?, index, meta)?;
+            let y = attn.attend(&q, &k, &v, mask, store.kv, Some((main.clone(), meta)))?;
+            return attn.output_with_deltas(&y, &gate, u.dtype(), layer_idx, deltas);
+        }
         let is_sparse = gs.sparse_out_width.is_some();
         let (iq_opt, raw) = if is_sparse {
             let (iq, raw) = indexer.project(u, cos_sin)?;
@@ -3559,6 +3808,55 @@ mod tests {
 
         let batch_row0 = Batch::new(LAYER_QSA, &[41], 1, Some(&meta_row0), &dev)?;
         assert_eq!(batch_row0.tables, Some((vec![vec![3u32, 11u32]], 32)));
+
+        // 3. Multi-sequence decode (`B=4`) with plumbed CPU `slot_real_lens_cpu` and
+        //    `block_tables_cpu`: must reconstruct `spans` and `tables` without reading
+        //    `slot_mappings` or `block_tables` tensors (dummy 1-element `slot_mappings` would
+        //    fail if touched).
+        let mut meta_multi = PagedAttentionInputMetadata::dummy(&dev)?;
+        meta_multi.block_size = Some(16);
+        meta_multi.slot_real_lens_cpu = Some(vec![1, 1, 1, 1]);
+        meta_multi.full_block_tables_cpu = Some(std::sync::Arc::new(vec![
+            vec![0u32, 4],
+            vec![1u32, 5, 9],
+            vec![2u32],
+            vec![3u32, 6],
+        ]));
+        let batch_multi = Batch::new(LAYER_QSA, &[17, 35, 7, 19], 1, Some(&meta_multi), &dev)?;
+        assert_eq!(batch_multi.spans, vec![(17, 1), (35, 1), (7, 1), (19, 1)]);
+        assert_eq!(
+            batch_multi.tables,
+            Some((
+                vec![vec![0, 4], vec![1, 5, 9], vec![2], vec![3, 6]],
+                16
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_graph_batched_dense_controls_handles_mixed_closing_phases() -> Result<()> {
+        let cfg = Config::new(4, 64, 4, 2048)?;
+        let offsets = [1usize, 3, 4, 7, 10, 11, 15, 2047];
+        let (prior, gpos, mask) = decode_graph_batched_dense_controls(cfg, &offsets);
+        assert_eq!(mask, vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0]);
+        assert_eq!(gpos, vec![0, 0, 0, 4, 0, 8, 12, 2044]);
+        assert_eq!(
+            prior,
+            vec![
+                0, 0, 0, // pos=1 (open)
+                0, 1, 2, // pos=3 (closes [0..=3])
+                0, 0, 0, // pos=4 (open)
+                4, 5, 6, // pos=7 (closes [4..=7])
+                0, 0, 0, // pos=10 (open)
+                8, 9, 10, // pos=11 (closes [8..=11])
+                12, 13, 14, // pos=15 (closes [12..=15])
+                2044, 2045, 2046, // pos=2047 (closes [2044..=2047])
+            ]
+        );
+        assert_eq!(DecodeGraphMode::DenseBatched.closes_group(), true);
+        assert_eq!(DecodeGraphMode::DenseBatched.sparse_out_width(cfg), None);
+        assert_eq!(DecodeGraphMode::DenseBatched.cap_groups(), None);
         Ok(())
     }
 
