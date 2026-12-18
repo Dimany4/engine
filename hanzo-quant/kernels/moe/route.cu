@@ -7,7 +7,8 @@
  * with __match_any_sync, warps are ordered by an exclusive scan of per-warp counts, and chunks
  * of 4096 rows by an exclusive scan of per-chunk counts. The result is a pure function of ids.
  *
- * R <= 4096: one 1024-thread CTA does everything. Larger R: rank per chunk, one CTA scans the
+ * R <= 128 and E <= 256: one 256-thread CTA ranks up to four warps.
+ * Otherwise R <= 4096: one 1024-thread CTA does everything. Larger R: rank per chunk, one CTA scans the
  * [chunks x E] counts, then a scatter. Nothing synchronizes with the host.
  */
 
@@ -127,6 +128,68 @@ __device__ void finish(const int *tot, int E, int G, int32_t *offsets, int32_t *
   for (int i = count + e; i < G; i += THREADS)
     active[i] = -1;
   __syncthreads();
+}
+
+// Short decode batches: one row per lane, up to four input warps.
+// Pack row counts and nonempty expert counts into one scan. Both totals
+// are bounded by 128, so the low half cannot carry into the high half.
+template<int W>
+__global__ void route_decode(const int32_t *ids, int R, int E, int G,
+                             int32_t *offsets, int32_t *src, int32_t *dst,
+                             int32_t *group, int32_t *active, int32_t *nactive) {
+  __shared__ int counts[W][256], warp_sums[8], base[256];
+  const int t = threadIdx.x, lane = t % 32, warp = t / 32;
+#pragma unroll
+  for (int w = 0; w < W; ++w)
+    counts[w][t] = 0;
+  __syncthreads();
+  const int expert = t < R ? ids[t] : -1;
+  const unsigned peers = __match_any_sync(0xffffffffu, expert);
+  const int rank = __popc(peers & ((1u << lane) - 1u));
+  if (t < R && rank == 0)
+    counts[warp][expert] = __popc(peers);
+  __syncthreads();
+  int n = 0;
+#pragma unroll
+  for (int w = 0; w < W; ++w) {
+    int c = counts[w][t];
+    counts[w][t] = n;
+    n += c;
+  }
+  const int value = n + ((n != 0) << 16);
+  int x = value;
+#pragma unroll
+  for (int d = 1; d < 32; d *= 2) {
+    int y = __shfl_up_sync(0xffffffffu, x, d);
+    if (lane >= d) x += y;
+  }
+  if (lane == 31) warp_sums[warp] = x;
+  __syncthreads();
+  int prefix = 0, total = 0;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) {
+    if (w < warp) prefix += warp_sums[w];
+    total += warp_sums[w];
+  }
+  int before = prefix + x - value;
+  int g = before >> 16;
+  if (t < E) {
+    base[t] = before & 65535;
+    offsets[t] = before & 65535;
+    group[t] = n ? g : -1;
+    if (n) active[g] = t;
+  }
+  if (t == 0) {
+    offsets[E] = R;
+    *nactive = total >> 16;
+  }
+  if (t >= (total >> 16) && t < G) active[t] = -1;
+  __syncthreads();
+  if (t < R) {
+    int pos = base[expert] + counts[warp][expert] + rank;
+    dst[t] = pos;
+    src[pos] = t;
+  }
 }
 
 __global__ void __launch_bounds__(THREADS)
@@ -253,6 +316,14 @@ extern "C" int hanzo_moe_route(const int32_t *ids, int m, int k, int e, int32_t 
   const int R = (int)r64;
   const int G = R < e ? R : e;
   const size_t smem = rank_smem(e);
+  if (R <= 128 && e <= 256) {
+    if (R <= 32)
+      route_decode<1><<<1, 256, 0, stream>>>(ids, R, e, G, offsets, src, dst, group, active, nactive);
+    else
+      route_decode<4><<<1, 256, 0, stream>>>(ids, R, e, G, offsets, src, dst, group, active, nactive);
+    if (launches) *launches = 1;
+    return status(cudaGetLastError());
+  }
   if (R <= CHUNK) {
     route_one<<<1, THREADS, smem, stream>>>(ids, R, e, G, offsets, src, dst, group, active,
                                             nactive);

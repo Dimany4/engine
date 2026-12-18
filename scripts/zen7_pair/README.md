@@ -74,3 +74,24 @@ Review cached tokens, visible output, early stops and host pressure before drawi
 conclusions. Linux pswpin/out are host-wide page counts. Stall times are host-wide
 microseconds with some task blocked. Missing counters mean unavailable telemetry.
 A complete run has three rows per trial plus three warmup rows and exits zero.
+
+### Isolate expert routing and combination
+
+The standalone benchmark compiles the actual CUDA helpers directly. It requires
+no weights, server or API access. Select the GPU and set CUDA_COMPUTE_CAP as above.
+
+```bash
+nvcc -std=c++17 -O3 --fmad=false -lineinfo -arch=sm_${CUDA_COMPUTE_CAP} \
+  scripts/bench_route_decode.cu -o /tmp/bench_route_decode
+/tmp/bench_route_decode
+for tool in memcheck racecheck; do
+  HANZO_ROUTE_CHECK_ONLY=1 compute-sanitizer --tool "$tool" --error-exitcode 3 /tmp/bench_route_decode
+done
+```
+
+The 630 routing cases check both implementations against CPU stable sorting.
+The 100 combination cases compare BF16 outputs byte for byte with the general kernel.
+Each timing is a median of seven CUDA event samples, alternating implementation
+order, with 16 replays of a 256-node graph after one warmup replay per sample.
+The same buffers are reused. This isolates dispatch and execution with hot data.
+The timing excludes expert matrix multiplies, attention, sampling and server overhead.

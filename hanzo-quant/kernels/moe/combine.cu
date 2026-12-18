@@ -10,7 +10,7 @@
  *             router weight having been applied in the GEMM2 epilogue.
  * An addend (the shared expert) joins as bf16_rn(f32(bf16_rn(s)) + f32(addend)).
  *
- * One CTA per token, 8 bf16 (16 bytes) per thread per slot. No atomics: deterministic.
+ * One or more CTAs per token, 8 bf16 (16 bytes) per thread per slot. No atomics: deterministic.
  * The FTZ operation is inline PTX so neither --fmad nor fast math can change it.
  */
 
@@ -42,11 +42,12 @@ union Pack {
   __nv_bfloat16 v[VEC];
 };
 
-template <int RULE, bool ADDEND>
+template <int RULE, bool ADDEND, bool DECODE = false>
 __global__ void combine_kernel(const __nv_bfloat16 *__restrict__ y, const int32_t *__restrict__ dst,
                                const float *__restrict__ weights,
                                const __nv_bfloat16 *__restrict__ addend,
                                __nv_bfloat16 *__restrict__ out, int k, int h) {
+  if (DECODE) k = 8;
   __shared__ int rows[MAX_K];
   __shared__ float w[MAX_K];
   const long t = blockIdx.x;
@@ -56,7 +57,8 @@ __global__ void combine_kernel(const __nv_bfloat16 *__restrict__ y, const int32_
   }
   __syncthreads();
   const int vecs = h / VEC;
-  for (int c = threadIdx.x; c < vecs; c += blockDim.x) {
+  for (int c = threadIdx.x + (DECODE ? blockIdx.y * blockDim.x : 0); c < vecs;
+       c += blockDim.x * (DECODE ? gridDim.y : 1)) {
     float s[VEC];
 #pragma unroll
     for (int i = 0; i < VEC; i++)
@@ -91,6 +93,16 @@ template <int RULE>
 void launch(const __nv_bfloat16 *y, const int32_t *dst, const float *weights,
             const __nv_bfloat16 *addend, __nv_bfloat16 *out, int m, int k, int h,
             cudaStream_t stream) {
+  // For short top-8 batches, split independent columns across SMs.
+  // The order of the eight contributions to each output stays unchanged.
+  if (k == 8 && m <= 16 && h >= 512 && h <= 4096) {
+    const dim3 grid(m, (h / VEC + 31) / 32);
+    if (addend)
+      combine_kernel<RULE, true, true><<<grid, 32, 0, stream>>>(y, dst, weights, addend, out, k, h);
+    else
+      combine_kernel<RULE, false, true><<<grid, 32, 0, stream>>>(y, dst, weights, addend, out, k, h);
+    return;
+  }
   int threads = h / VEC;
   threads = threads > 512 ? 512 : ((threads + 31) / 32) * 32;
   if (addend)
