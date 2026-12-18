@@ -51,3 +51,11 @@ The first LONG records are long prompts. The next 16 are short. This is a synthe
 With an authorized local JSON dataset containing an items array of id, question (including choices) and answer (A through D), run
 `python3 scripts/zen7_pair/science.py questions.json results.jsonl --port 18987 --passes 1`.
 The client sends only the question and fixed instruction along with generation settings. It records a dataset digest, requested settings, finish reasons and item-level correctness. Request failures stop the run without a summary. Unparseable completed responses count as misses. Use the same parser on every arm. This stricter parser supersedes an exploratory runner that could mistake a letter in reasoning for an answer.
+
+For the final held-out run add `--diamond --precision nvfp4 --weights-sha256 HASH --binary-sha256 HASH`.
+Record hashes of the weight manifest and executable from the isolated host. These are operator declarations.
+Independently check dataset provenance and effective passes from the server. Use separate new output files
+for each precision, supported pass count (1, 3, 6, 9) and sampling mode. Freeze all choices before testing.
+Default is greedy. `--samples 8` requests eight concurrent trajectories at temperature 0.7 with consecutive
+seeds per question. Unique plurality among parsed votes wins. Ties and no votes score zero.
+Capped counts are per trajectory. Do not treat eight-way consensus as pass@1 or tune on Diamond.
