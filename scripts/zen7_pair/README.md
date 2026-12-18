@@ -25,3 +25,23 @@ Each mode starts a private loopback server on port 18987, warms it up and runs t
 Each trial generates 256 tokens alone, then repeats with a separate cold 16K prompt submitted 200 ms after streaming begins. Decode rate uses reported completion tokens minus one over first-to-last output chunk time, including reasoning. Chunk buffering can affect this estimate. First visible text excludes reasoning. The gap covers adjacent output chunks overlapping the long prefill. Compare long first chunk latency as well as short stream speed. A missing cached token count means cache reuse is unknown. This workload does not measure coding correctness or 24-way throughput.
 
 Share fixed.json, priority.json, gpu.txt and the commit and model revision. Server logs and checksums may include local paths.
+
+## Concurrent 65K regression
+
+On an isolated test GPU with the same environment as above, start one test server. Use a fresh server for each case. Four long prompts require at least 260K aggregate KV tokens plus room for short prompts and generation. Confirm the capacity in the startup log. Reduce concurrency if the cache cannot fit. Record any allocation errors.
+
+```bash
+target/release/hanzo-engine serve --host 127.0.0.1 --port 18987 --token-source none \
+  --no-ui --no-advertise --no-dflash --served-model-name zen7 --max-seqs 24 \
+  text -m "$MODEL" --num-loops 1 --paged-attn on --pa-cache-type f8e4m3 \
+  --pa-memory-mb 12288 --max-seq-len 65536
+```
+
+In a second shell with the same MODEL and Python environment run the first case, then restart the test server and repeat with LONG=4.
+
+```bash
+LONG=1
+python3 scripts/zen7_pair/burst.py --tokenizer "$MODEL/tokenizer.json" --long "$LONG" --out "burst-$LONG.json"
+```
+
+The first LONG records are long prompts. The next 16 are short. This is a synthetic availability check. The exit code covers transport, stream completion and long prompt truncation. Inspect visible replies separately because reasoning can consume the 128-token budget.

@@ -2664,18 +2664,18 @@ impl Hanzo {
         // Get the engine instance and create UnloadedModelState
         let mut engines = self.engines.write().map_err(|_| Error::EnginePoisoned)?;
 
-        let engine_instance = engines
-            .remove(&resolved_model_id)
-            .ok_or_else(|| Error::ModelNotFound(resolved_model_id.clone()))?;
-
-        // Check if we have loader config for reloading
-        let loader_config = engine_instance
+        // A failed unload must leave the live engine and its aliases reachable.
+        let loader_config = engines
+            .get(&resolved_model_id)
+            .ok_or_else(|| Error::ModelNotFound(resolved_model_id.clone()))?
             .reboot_state
             .loader_config
             .clone()
             .ok_or_else(|| Error::NoLoaderConfig(resolved_model_id.clone()))?;
+        let engine_instance = engines
+            .remove(&resolved_model_id)
+            .ok_or_else(|| Error::ModelNotFound(resolved_model_id.clone()))?;
 
-        // Create the unloaded state
         let unloaded_state = UnloadedModelState {
             loader_config,
             scheduler_config: engine_instance.reboot_state.method.clone(),

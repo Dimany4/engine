@@ -328,9 +328,11 @@ pub const DEFAULT_PAGED_PREFILL_CHUNK_SIZE: usize = 4096;
 // 4096-token forward can take 40s. Bound work per mixed round across all rows,
 // leaving at least one KV block per row unless the caller chose a smaller cap.
 fn prefill_budget(max: usize, block: usize, rows: usize, budget: Option<usize>) -> usize {
-    let Some(budget) = budget else {
-        return max;
-    };
+    // Cold bursts also need a batch budget before there is any decode debt.
+    // Five padded 4096-token rows times Zen 7's 248320 vocabulary would
+    // require 5_085_593_600 elements for a full vocabulary projection.
+    let budget = budget.unwrap_or(DEFAULT_PAGED_PREFILL_CHUNK_SIZE)
+        .min(DEFAULT_PAGED_PREFILL_CHUNK_SIZE);
     let blocks = (budget / rows.max(1) / block.max(1)).max(1);
     max.min(blocks * block.max(1))
 }
@@ -3214,6 +3216,27 @@ mod resumable_chunked_prefill_tests {
 
         fn category(&self) -> ModelCategory {
             ModelCategory::Text
+        }
+    }
+
+    #[test]
+    fn zen7_cold_burst_bounds_each_forward_and_completes_every_row() {
+        for rows in [5, 20, 24] {
+            let cap = super::prefill_budget(4096, 32, rows, None);
+            let spans: Vec<_> = (0..rows)
+                .map(|i| (0, if i < 4 || rows == 5 { 65536 } else { 80 }, None))
+                .collect();
+            let mut offsets = vec![0; rows];
+            for group in super::prefill_forwards(&spans, Some(cap), 32, true) {
+                let padded = group.len() * group.iter().map(|c| c.end - c.start).max().unwrap();
+                assert!(padded <= 4096);
+                assert!(padded as u64 * 248320 <= i32::MAX as u64);
+                for c in group {
+                    assert_eq!(offsets[c.seq], c.start);
+                    offsets[c.seq] = c.end;
+                }
+            }
+            assert_eq!(offsets, spans.iter().map(|s| s.1).collect::<Vec<_>>());
         }
     }
 

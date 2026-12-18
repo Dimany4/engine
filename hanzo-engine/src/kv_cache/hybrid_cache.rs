@@ -269,9 +269,11 @@ impl RecurrentStatePool {
             + self.recurrent_state.elem_count() * self.recurrent_state.dtype().size_in_bytes()
     }
 
-    /// Grow the pool by doubling capacity.
+    /// Double small pools, then add at most eight slots per growth.
+    /// At 20 concurrent requests this keeps 24 slots instead of 32 in
+    /// every GDN layer, including while copying from the previous pool.
     fn grow(&mut self) -> Result<()> {
-        let new_capacity = self.capacity * 2;
+        let new_capacity = self.capacity + self.capacity.min(8);
 
         if !self.materialized {
             self.free_slots.extend((self.capacity..new_capacity).rev());
@@ -1723,6 +1725,20 @@ mod tests {
         // Resetting reallocates zero tensors and must also bump generation.
         cache.reset();
         assert!(cache.recurrent_pool_generation() > gen_after_grow);
+        Ok(())
+    }
+
+    #[test]
+    fn twenty_requests_do_not_allocate_thirty_two_recurrent_slots() -> Result<()> {
+        let mut pool = RecurrentStatePool::new_with_capacity(
+            config(&STATE, DType::F32, DType::F32),
+            &Device::Cpu,
+            4,
+        )?;
+        for slot in 0..20 {
+            assert_eq!(pool.allocate(), Some(slot));
+        }
+        assert_eq!(pool.capacity(), 24);
         Ok(())
     }
 
