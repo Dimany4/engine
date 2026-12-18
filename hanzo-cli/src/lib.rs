@@ -44,6 +44,7 @@ const LOG_TARGETS: &[&str] = &[
 
 /// Entrypoint for the standalone `hanzo-engine` CLI binary.
 pub async fn run_main() -> Result<()> {
+    hanzo_engine::pin_cuda_device_order();
     let cli = Cli::parse();
     init_tracing(cli.global.verbose);
 

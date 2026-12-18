@@ -659,7 +659,7 @@ pub async fn parse_request(
         hanzo_engine::engine_env_var("ENGINE_NANO_ENABLE_TOOLS", "HANZO_NANO_ENABLE_TOOLS").ok();
     let suppress_nano_tools = should_suppress_nano_tools(
         &oairequest.model,
-        defaults.served_name.as_deref(),
+        defaults.served_name(),
         &loaded_models,
         tool_choice.as_ref(),
         nano_tools_env.as_deref(),
@@ -1224,7 +1224,7 @@ pub async fn chatcompletions(
         _ => None,
     };
     let framing = Framing {
-        model: defaults.served_name.clone(),
+        model: defaults.served_name().map(str::to_owned),
         include_usage: oairequest
             .stream_options
             .as_ref()

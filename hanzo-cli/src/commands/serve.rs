@@ -134,7 +134,12 @@ pub(crate) async fn start_server(
         )
         .with_num_device_layers_optional(device_layers)
         .with_in_situ_quant_optional(isq)
-        .with_model_id_override_optional(defaults.served_name.clone().or(api_id_override))
+        .with_model_id_override_optional(
+            defaults
+                .served_name()
+                .map(str::to_owned)
+                .or(api_id_override),
+        )
         .with_paged_attn_gpu_mem_optional(paged_attn_gpu_mem)
         .with_paged_attn_gpu_mem_usage_optional(paged_attn_gpu_mem_usage)
         .with_paged_ctxt_len_optional(paged_ctxt_len)
@@ -174,18 +179,23 @@ pub(crate) async fn start_server(
     let _ = sandbox_policy;
 
     let hanzo = builder.build().await?;
-    if let Some(served) = &defaults.served_name {
-        // Requests that still name the model they were loaded from reach it.
+    if let Some(served) = defaults.served_name() {
+        // Requests that name the model it was loaded from, or any other served name, reach it.
         hanzo
             .register_model_alias(original_model_id, served)
             .map_err(anyhow::Error::msg)?;
+        for alias in defaults.served_aliases() {
+            hanzo
+                .register_model_alias(alias.clone(), served)
+                .map_err(anyhow::Error::msg)?;
+        }
     }
     let hanzo_for_ui = hanzo.clone();
     let hanzo_for_mdns = hanzo.clone();
 
     let default_zen7_model = defaults
-        .served_name
-        .clone()
+        .served_name()
+        .map(str::to_owned)
         .or_else(|| hanzo.get_default_model_id().ok().flatten());
     let kai_cfg = server
         .to_kai_config()
@@ -343,7 +353,7 @@ pub(crate) async fn shutdown_signal() {
 }
 
 /// License gate. With `license-enforce`, verify a valid Hanzo license for this build's app or
-/// hard-exit before doing any work. Without it (dev/CLI/perf), this is a no-op (a one-line note).
+/// hard-exit before doing any work. Without it, this does nothing.
 /// Called before `initialize_logging()`, so it uses stderr rather than `tracing`.
 #[cfg(feature = "license-enforce")]
 fn enforce_license_or_abort() {
@@ -369,9 +379,7 @@ fn enforce_license_or_abort() {
 }
 
 #[cfg(not(feature = "license-enforce"))]
-fn enforce_license_or_abort() {
-    eprintln!("license enforcement disabled (dev build)");
-}
+fn enforce_license_or_abort() {}
 
 pub(crate) fn log_api_surfaces(host: &str, port: u16) {
     let client_host = match host {

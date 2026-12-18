@@ -1740,11 +1740,11 @@ pub async fn create_response(
     let model_id = dispatch.effective_model_id.clone();
 
     let model_name = defaults
-        .served_name
-        .clone()
+        .served_name()
+        .map(str::to_owned)
         .unwrap_or_else(|| oairequest.model.clone());
     let framing = Framing {
-        model: defaults.served_name.clone(),
+        model: defaults.served_name().map(str::to_owned),
         include_usage: false,
         single_call: oairequest.parallel_tool_calls == Some(false),
         structured: false,

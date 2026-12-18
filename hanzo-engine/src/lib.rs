@@ -250,7 +250,8 @@ mod xlora_models;
 pub mod zap;
 
 pub use diagnostics::{
-    check_hf_gated_access, collect_system_info, run_doctor, BuildInfo, CpuInfo, DeviceInfo,
+    check_hf_gated_access, collect_system_info, describe_cuda_device, pin_cuda_device_order,
+    run_doctor, BuildInfo, CpuInfo, DeviceInfo,
     DoctorCheck, DoctorReport, DoctorStatus, HfConnectivityInfo, MemoryInfo, SystemInfo,
 };
 mod tuning;

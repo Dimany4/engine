@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 
 /// License gate for every embedder of the engine (node, CLI, pyo3) that goes through the server
 /// builder. With `license-enforce`, a missing/invalid/expired/wrong-app license aborts the build so
-/// the engine never opens its listener. Without it (dev), this is a no-op note.
+/// the engine never opens its listener. Without it, this does nothing.
 #[cfg(feature = "license-enforce")]
 fn enforce_license() -> Result<()> {
     match hanzo_engine::load_and_verify_license() {
@@ -44,7 +44,6 @@ fn enforce_license() -> Result<()> {
 
 #[cfg(not(feature = "license-enforce"))]
 fn enforce_license() -> Result<()> {
-    debug!("license enforcement disabled (dev build)");
     Ok(())
 }
 
@@ -1715,6 +1714,11 @@ fn init_device(force_cpu: bool, seed: Option<u64>) -> Result<hanzo_ml::Device> {
     } else {
         Device::cuda_if_available(0)?
     };
+    if let hanzo_ml::DeviceLocation::Cuda { gpu_id } = device.location() {
+        if let Some(line) = hanzo_engine::describe_cuda_device(gpu_id) {
+            info!("{line}");
+        }
+    }
 
     if let Some(seed) = seed {
         device.set_seed(seed)?;

@@ -394,7 +394,7 @@ pub fn health(s: &Snapshot, d: &Defaults) -> (bool, Value) {
 /// The request defaults that are set, under the `hanzo serve` flags that set them.
 fn server_defaults(d: &Defaults) -> Map<String, Value> {
     let Defaults {
-        served_name: _,
+        served_names: _,
         max_tokens: _,
         completion_max_tokens: _,
         max_tokens_cap: _,

@@ -11,9 +11,11 @@ const MOST: usize = 1 << 30;
 #[derive(Clone, Debug, clap::Args, Deserialize)]
 #[serde(default)]
 pub struct Defaults {
-    /// The model id `/v1/models` lists and every response carries; unset keeps the engine's id.
-    #[arg(long = "served-model-name")]
-    pub served_name: Option<String>,
+    /// Model ids `/v1/models` lists and requests may name, repeated or comma-separated; responses
+    /// carry the first. Unset keeps the engine's id.
+    #[arg(long = "served-model-name", value_delimiter = ',')]
+    #[serde(rename = "served_name", deserialize_with = "one_or_many")]
+    pub served_names: Vec<String>,
     /// Token budget (reasoning plus answer) for chat, Responses and Messages requests that send none.
     #[arg(long, default_value_t = 8192)]
     pub max_tokens: usize,
@@ -60,7 +62,7 @@ pub struct Defaults {
 impl Default for Defaults {
     fn default() -> Self {
         Self {
-            served_name: None,
+            served_names: Vec::new(),
             max_tokens: 8192,
             completion_max_tokens: 128,
             max_tokens_cap: 65536,
@@ -139,13 +141,45 @@ impl Defaults {
             };
             self.reasoning_effort = Some(mapped.to_string());
         }
-        if let Some(name) = &self.served_name {
+        for (i, name) in self.served_names.iter().enumerate() {
             if name.trim().is_empty() {
                 anyhow::bail!("--served-model-name must not be empty");
+            }
+            if self.served_names[..i].contains(name) {
+                anyhow::bail!("--served-model-name names {name} twice");
             }
         }
         Ok(self)
     }
+}
+
+impl Defaults {
+    /// The id every response carries: the first served name.
+    pub fn served_name(&self) -> Option<&str> {
+        self.served_names.first().map(String::as_str)
+    }
+
+    /// Served names after the first, which requests may use for the same model.
+    pub fn served_aliases(&self) -> &[String] {
+        self.served_names.get(1..).unwrap_or_default()
+    }
+}
+
+/// `served_name` in a config file: one name or a list.
+fn one_or_many<'de, D>(d: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(name) => vec![name],
+        OneOrMany::Many(names) => names,
+    })
 }
 
 #[cfg(test)]
@@ -172,7 +206,9 @@ mod tests {
         assert_eq!(d.max_tokens, 8192);
         assert_eq!(d.completion_max_tokens, 128);
         assert_eq!(d.max_tokens_cap, 65536);
-        assert!(d.served_name.is_none() && d.temperature.is_none() && d.enable_thinking.is_none());
+        assert!(
+            d.served_names.is_empty() && d.temperature.is_none() && d.enable_thinking.is_none()
+        );
         let empty = Defaults::default();
         assert_eq!(empty.max_tokens, d.max_tokens);
         assert_eq!(empty.completion_max_tokens, d.completion_max_tokens);
@@ -198,7 +234,7 @@ mod tests {
             "0",
         ])
         .unwrap();
-        assert_eq!(d.served_name.as_deref(), Some("zen"));
+        assert_eq!(d.served_name(), Some("zen"));
         assert_eq!(d.temperature, Some(0.6));
         assert_eq!(d.top_k, Some(20));
         assert_eq!(d.presence_penalty, Some(-1.5));
@@ -271,5 +307,30 @@ mod tests {
         }
         assert!(parse(&["--enable-thinking", "maybe"]).is_err());
         assert!(parse(&["--max-tokens", "128", "--max-tokens-cap", "128"]).is_ok());
+    }
+
+    #[test]
+    fn served_names_repeat_or_split_and_the_first_is_served() {
+        let d = parse(&[
+            "--served-model-name",
+            "zen7,zen7-coder",
+            "--served-model-name",
+            "qwen4",
+        ])
+        .unwrap();
+        assert_eq!(d.served_name(), Some("zen7"));
+        assert_eq!(d.served_aliases(), ["zen7-coder", "qwen4"]);
+        assert!(parse(&["--served-model-name", "zen7,zen7"]).is_err());
+        assert!(parse(&["--served-model-name", "zen7,"]).is_err());
+    }
+
+    #[test]
+    fn config_served_name_is_one_name_or_a_list() {
+        let one: Defaults = serde_json::from_str(r#"{"served_name":"zen7"}"#).unwrap();
+        assert_eq!(one.served_names, ["zen7"]);
+        let many: Defaults = serde_json::from_str(r#"{"served_name":["zen7","coder"]}"#).unwrap();
+        assert_eq!(many.served_aliases(), ["coder"]);
+        let none: Defaults = serde_json::from_str("{}").unwrap();
+        assert!(none.served_name().is_none());
     }
 }

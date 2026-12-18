@@ -199,35 +199,61 @@ fn collect_devices(sys: &System) -> Vec<DeviceInfo> {
     devices
 }
 
-/// Get CUDA compute capability for a device ordinal
+/// Numbers GPUs by PCI bus, as `nvidia-smi` does, unless `CUDA_DEVICE_ORDER` is already set.
+/// CUDA's default numbers them fastest first, so on a host with two different cards
+/// `CUDA_VISIBLE_DEVICES=1` and `nvidia-smi -i 1` can name different cards. Call before the first
+/// CUDA call; once the driver has initialised the variable is no longer read.
+pub fn pin_cuda_device_order() {
+    if std::env::var_os("CUDA_DEVICE_ORDER").is_none() {
+        std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+    }
+}
+
+/// Compute capability of CUDA ordinal `ordinal`, read from the driver, so it is the card this
+/// process sees after `CUDA_VISIBLE_DEVICES` (which `nvidia-smi` ignores).
 #[cfg(feature = "cuda")]
 pub(crate) fn get_cuda_compute_capability(ordinal: usize) -> Option<(u32, u32)> {
-    // Use nvidia-smi to query compute capability
-    let output = std::process::Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=compute_cap",
-            "--format=csv,noheader",
-            &format!("-i={ordinal}"),
-        ])
-        .output()
+    use hanzo_ml::cuda::cudarc::driver::{sys::CUdevice_attribute as Attr, CudaContext};
+    let ctx = CudaContext::new(ordinal).ok()?;
+    let major = ctx
+        .attribute(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
         .ok()?;
+    let minor = ctx
+        .attribute(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+        .ok()?;
+    Some((major as u32, minor as u32))
+}
 
-    if !output.status.success() {
-        return None;
-    }
+/// One line naming CUDA ordinal `ordinal`: card name, compute capability, PCI address and the
+/// `CUDA_VISIBLE_DEVICES` / `CUDA_DEVICE_ORDER` it was picked under.
+#[cfg(feature = "cuda")]
+pub fn describe_cuda_device(ordinal: usize) -> Option<String> {
+    use hanzo_ml::cuda::cudarc::driver::{sys::CUdevice_attribute as Attr, CudaContext};
+    let ctx = CudaContext::new(ordinal).ok()?;
+    let name = ctx.name().unwrap_or_else(|_| "unknown".to_string());
+    let attr = |a| ctx.attribute(a).ok();
+    let major = attr(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
+    let minor = attr(Attr::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+    let pci = match (
+        attr(Attr::CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID),
+        attr(Attr::CU_DEVICE_ATTRIBUTE_PCI_BUS_ID),
+        attr(Attr::CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID),
+    ) {
+        (Some(d), Some(b), Some(s)) => format!("{d:04x}:{b:02x}:{s:02x}.0"),
+        _ => "unknown".to_string(),
+    };
+    let env = |k| std::env::var(k).unwrap_or_else(|_| "unset".to_string());
+    Some(format!(
+        "CUDA device {ordinal}: {name}, sm_{major}{minor}, PCI {pci} \
+         (CUDA_VISIBLE_DEVICES={}, CUDA_DEVICE_ORDER={})",
+        env("CUDA_VISIBLE_DEVICES"),
+        env("CUDA_DEVICE_ORDER"),
+    ))
+}
 
-    let stdout = String::from_utf8(output.stdout).ok()?;
-    let cap = stdout.trim();
-
-    // Parse "8.9" format
-    let parts: Vec<&str> = cap.split('.').collect();
-    if parts.len() == 2 {
-        let major = parts[0].parse().ok()?;
-        let minor = parts[1].parse().ok()?;
-        Some((major, minor))
-    } else {
-        None
-    }
+#[cfg(not(feature = "cuda"))]
+pub fn describe_cuda_device(_ordinal: usize) -> Option<String> {
+    None
 }
 
 #[cfg(not(feature = "cuda"))]

@@ -60,7 +60,7 @@ pub async fn models(
 
     // Add "default" as a special model option. With `--served-model-name` the served id is the
     // one model listed, so a client that takes the first id gets it.
-    if defaults.served_name.is_none() {
+    if defaults.served_name().is_none() {
         model_objects.push(ModelObject {
             id: "default".to_string(),
             object: "model",
@@ -94,18 +94,26 @@ pub async fn models(
                 (None, None, None)
             };
 
-        model_objects.push(ModelObject {
-            id: model_id,
-            object: "model",
-            created: state.get_creation_time(),
-            owned_by: "local",
-            status: Some(status.to_string()),
-            tools_available,
-            mcp_tools_count,
-            mcp_servers_connected,
-            description: None,
-            backbone: None,
-        });
+        // The other served names answer as the same model, so they are listed beside it.
+        let aliases = if defaults.served_name() == Some(model_id.as_str()) {
+            defaults.served_aliases()
+        } else {
+            &[]
+        };
+        for id in std::iter::once(model_id.clone()).chain(aliases.iter().cloned()) {
+            model_objects.push(ModelObject {
+                id,
+                object: "model",
+                created: state.get_creation_time(),
+                owned_by: "local",
+                status: Some(status.to_string()),
+                tools_available,
+                mcp_tools_count,
+                mcp_servers_connected,
+                description: None,
+                backbone: None,
+            });
+        }
     }
 
     // Include in-process Kai decision models (`kai`, `kai-1`, `kai-2`, `zkai-2`, ...) when loaded.
@@ -191,8 +199,8 @@ pub async fn health(
     Extension(defaults): Extension<Defaults>,
 ) -> (StatusCode, Json<Value>) {
     let model = defaults
-        .served_name
-        .clone()
+        .served_name()
+        .map(str::to_owned)
         .or_else(|| state.get_default_model_id().ok().flatten())
         .unwrap_or_else(|| "default".to_string());
     match snapshot(&state, model.clone()) {
