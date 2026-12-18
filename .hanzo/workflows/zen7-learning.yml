@@ -1,0 +1,48 @@
+name: Zen 7 learning on ARM64
+on:
+  workflow_dispatch:
+  push:
+    branches: ['feat/zen7-*']
+    paths:
+      - 'hanzo-engine/**'
+      - 'hanzo-server-core/**'
+      - 'hanzo-bench/**'
+      - 'hanzo-train/**'
+      - 'Cargo.*'
+      - '.hanzo/scripts/zen7-learning.sh'
+      - '.hanzo/workflows/zen7-learning.yml'
+permissions:
+  contents: read
+concurrency:
+  group: zen7-learning-arm64-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  cpu:
+    runs-on: [linux-arm64]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run the checkpoint-free learning tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
+            test "$(uname -m)" = aarch64
+            tmp=$(mktemp -d "${RUNNER_TEMP:-/tmp}/zen7-rust.XXXXXX")
+            trap 'rm -rf -- "$tmp"' EXIT
+            export CARGO_HOME="$tmp/cargo" RUSTUP_HOME="$tmp/rustup"
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+              https://static.rust-lang.org/rustup/archive/1.29.1/aarch64-unknown-linux-gnu/rustup-init \
+              -o "$tmp/rustup-init"
+            echo "15f6e4ce9f583b929c996c91562bad6d4454f3281de858b02cdfdef615fac433  $tmp/rustup-init" | sha256sum -c -
+            chmod +x "$tmp/rustup-init"
+            "$tmp/rustup-init" -y --profile minimal --default-toolchain stable --no-modify-path
+            export PATH="$CARGO_HOME/bin:$PATH"
+          fi
+          export RUSTC_WRAPPER="" CARGO_BUILD_RUSTC_WRAPPER="" GIT_CONFIG_NOSYSTEM=1
+          export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0
+          export RUSTFLAGS="-C target-feature=+fp16"
+          bash .hanzo/scripts/zen7-learning.sh
