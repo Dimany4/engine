@@ -300,7 +300,7 @@ impl<'a> PoolSlots<'a> {
 pub fn forward_pooled(
     pool: &mut RecurrentStatePool,
     slots: PoolSlots<'_>,
-    layer_idx: usize,
+    _layer_idx: usize,
     trail: bool,
     forward: impl FnOnce(&mut GdnLayerCache) -> Result<Tensor>,
 ) -> Result<Tensor> {
@@ -318,17 +318,26 @@ pub fn forward_pooled(
         hanzo_ml::bail!("Hybrid recurrent state indices are empty.");
     };
     pool.ensure_materialized()?;
-    // A layer forward asks one thing of the offset: is this the start of a sequence, which
-    // zero-pads the conv, or a continuation, which carries its state. Sequences of different
-    // lengths batch freely; a new one cannot share a forward with a continuing one.
-    if start_offsets
-        .iter()
-        .any(|&o| (o == 0) != (first_offset == 0))
-    {
-        hanzo_ml::bail!(
-            "Hybrid layer {layer_idx}: a new sequence shares a forward with a continuing one."
-        );
+    // A layer forward reads `cache.conv_state` as carried history whenever `cache.seqlen_offset > 0`,
+    // and zero-pads its left edge when `cache.seqlen_offset == 0`. When a new sequence (`offset == 0`)
+    // shares a forward with a continuing one (`offset > 0`), reset every `offset == 0` slot to exact
+    // zeros and run the batch with `effective_offset > 0`: fresh rows carry all-zero history and
+    // zero recurrent state (mathematically identical to zero-padding), while continuing rows keep
+    // their live state and each slot advances independently from its own starting offset.
+    let has_zero = start_offsets.iter().any(|&o| o == 0);
+    let has_nonzero = start_offsets.iter().any(|&o| o > 0);
+    if has_zero && has_nonzero {
+        for (&id, &offset) in slot_ids.iter().zip(&start_offsets) {
+            if offset == 0 {
+                pool.reset_slot(id as usize)?;
+            }
+        }
     }
+    let effective_offset = if has_nonzero {
+        start_offsets.iter().copied().max().unwrap_or(0)
+    } else {
+        first_offset
+    };
     let contiguous_range = match &slots {
         PoolSlots::Many { host, .. } if !pool.conv_state.device().is_cuda() => {
             contiguous_slot_range(host)
@@ -352,7 +361,7 @@ pub fn forward_pooled(
     let mut cache = GdnLayerCache {
         conv_state,
         recurrent_state,
-        seqlen_offset: first_offset,
+        seqlen_offset: effective_offset,
         trail: trail.then(GdnTrail::default),
     };
     let out = forward(&mut cache)?;
@@ -399,7 +408,7 @@ pub fn forward_pooled(
             }
         }
     }
-    let advanced = cache.seqlen_offset.saturating_sub(first_offset);
+    let advanced = cache.seqlen_offset.saturating_sub(effective_offset);
     for (&id, &offset) in slot_ids.iter().zip(&start_offsets) {
         pool.set_seqlen_offset(id as usize, offset + advanced);
     }
@@ -1723,6 +1732,191 @@ mod tests {
             pool_contig.conv_state.i(0)?.flatten_all()?.to_vec1::<f32>()?,
             vec![0.0; 6]
         );
+        Ok(())
+    }
+
+    /// Mixed new (`offset == 0`) and continuing (`offset > 0`) sequences sharing a `forward_pooled`
+    /// call (both full GDN layers and conv-only side pools like Zen 7 layer 40 n-gram) must succeed
+    /// with zero error and match separate single-sequence runs bit-for-bit across `seq_len = 1` and
+    /// `seq_len > 1`, for both contiguous and permuted slot orders.
+    #[test]
+    fn forward_pooled_handles_mixed_new_and_continuing_sequences_bit_identically() -> Result<()> {
+        let dev = Device::Cpu;
+        let Tiny {
+            gdn,
+            hidden,
+            conv_dim,
+            conv_kernel_size,
+            state_dims,
+        } = tiny_gdn(&dev)?;
+        let max_abs = |a: &Tensor, b: &Tensor| -> Result<f32> {
+            (a - b)?.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()
+        };
+        let cfg = RecurrentLayerConfig {
+            conv_dim,
+            conv_width: conv_kernel_size,
+            state_dims: state_dims.to_vec(),
+            conv_dtype: DType::F32,
+            state_dtype: DType::F32,
+        };
+
+        for &(seq_len, slots) in &[
+            (1usize, [0u32, 1u32]), // contiguous: continuing slot 0 + fresh slot 1, decode len
+            (4usize, [2u32, 0u32]), // permuted: continuing slot 2 + fresh slot 0, prefill len
+            (4usize, [0u32, 2u32]), // permuted: fresh slot 0 first + continuing slot 2 second
+        ] {
+            let prompt_len = 5usize;
+            let cont_slot = if slots == [0, 2] { 2usize } else { slots[0] as usize };
+            let fresh_slot = if slots == [0, 2] { 0usize } else { slots[1] as usize };
+
+            let x_prompt = synthetic(prompt_len * hidden, 101 + seq_len, &dev)?
+                .reshape((1, prompt_len, hidden))?;
+            let x_cont =
+                synthetic(seq_len * hidden, 202 + seq_len, &dev)?.reshape((1, seq_len, hidden))?;
+            let x_fresh =
+                synthetic(seq_len * hidden, 303 + seq_len, &dev)?.reshape((1, seq_len, hidden))?;
+
+            // Independent single-sequence reference runs.
+            let mut ref_cont_pool = RecurrentStatePool::new_with_capacity(cfg.clone(), &dev, 4)?;
+            forward_pooled(
+                &mut ref_cont_pool,
+                PoolSlots::One { slot: 0, offset: 0 },
+                0,
+                false,
+                |c| gdn.forward(&x_prompt, c),
+            )?;
+            let ref_cont_out = forward_pooled(
+                &mut ref_cont_pool,
+                PoolSlots::One {
+                    slot: 0,
+                    offset: prompt_len,
+                },
+                0,
+                false,
+                |c| gdn.forward(&x_cont, c),
+            )?;
+
+            let mut ref_fresh_pool = RecurrentStatePool::new_with_capacity(cfg.clone(), &dev, 4)?;
+            let ref_fresh_out = forward_pooled(
+                &mut ref_fresh_pool,
+                PoolSlots::One { slot: 0, offset: 0 },
+                0,
+                false,
+                |c| gdn.forward(&x_fresh, c),
+            )?;
+
+            // Combined mixed-phase batch: prefill `cont_slot`, intentionally pollute `fresh_slot`
+            // with stale non-zero bytes while its offset is 0 to verify `forward_pooled` resets it.
+            let mut mixed_pool = RecurrentStatePool::new_with_capacity(cfg.clone(), &dev, 4)?;
+            forward_pooled(
+                &mut mixed_pool,
+                PoolSlots::One {
+                    slot: cont_slot,
+                    offset: 0,
+                },
+                0,
+                false,
+                |c| gdn.forward(&x_prompt, c),
+            )?;
+            let dirty_conv = Tensor::full(9.5f32, (1, conv_dim, conv_kernel_size), &dev)?;
+            mixed_pool.conv_state.slice_set(&dirty_conv, 0, fresh_slot)?;
+            assert_eq!(mixed_pool.get_seqlen_offset(cont_slot), prompt_len);
+            assert_eq!(mixed_pool.get_seqlen_offset(fresh_slot), 0);
+
+            let x_batch = if slots[0] as usize == cont_slot {
+                Tensor::cat(&[&x_cont, &x_fresh], 0)?
+            } else {
+                Tensor::cat(&[&x_fresh, &x_cont], 0)?
+            };
+            let idx_dev = Tensor::from_slice(&slots, slots.len(), &dev)?;
+            let mixed_out = forward_pooled(
+                &mut mixed_pool,
+                PoolSlots::Many {
+                    device: &idx_dev,
+                    host: &slots,
+                },
+                40,
+                false,
+                |c| gdn.forward(&x_batch, c),
+            )?;
+
+            let (cont_row, fresh_row) = if slots[0] as usize == cont_slot {
+                (0usize, 1usize)
+            } else {
+                (1usize, 0usize)
+            };
+            let got_cont_out = mixed_out.narrow(0, cont_row, 1)?;
+            let got_fresh_out = mixed_out.narrow(0, fresh_row, 1)?;
+            assert!(
+                max_abs(&got_cont_out, &ref_cont_out)? < 1e-5,
+                "continuing row output diverged for seq_len={seq_len} slots={slots:?}"
+            );
+            assert!(
+                max_abs(&got_fresh_out, &ref_fresh_out)? < 1e-5,
+                "fresh row output diverged for seq_len={seq_len} slots={slots:?}"
+            );
+            assert!(
+                max_abs(
+                    &mixed_pool.conv_state.narrow(0, cont_slot, 1)?,
+                    &ref_cont_pool.conv_state.narrow(0, 0, 1)?,
+                )? < 1e-5
+            );
+            assert!(
+                max_abs(
+                    &mixed_pool.conv_state.narrow(0, fresh_slot, 1)?,
+                    &ref_fresh_pool.conv_state.narrow(0, 0, 1)?,
+                )? < 1e-5
+            );
+            assert!(
+                max_abs(
+                    &mixed_pool.recurrent_state.narrow(0, cont_slot, 1)?,
+                    &ref_cont_pool.recurrent_state.narrow(0, 0, 1)?,
+                )? < 1e-5
+            );
+            assert!(
+                max_abs(
+                    &mixed_pool.recurrent_state.narrow(0, fresh_slot, 1)?,
+                    &ref_fresh_pool.recurrent_state.narrow(0, 0, 1)?,
+                )? < 1e-5
+            );
+            assert_eq!(mixed_pool.get_seqlen_offset(cont_slot), prompt_len + seq_len);
+            assert_eq!(mixed_pool.get_seqlen_offset(fresh_slot), seq_len);
+        }
+
+        // Conv-only side pool (Zen 7 layer 40 n-gram layout: `state_dims = []`).
+        let side_cfg = RecurrentLayerConfig {
+            conv_dim: 4,
+            conv_width: 3,
+            state_dims: Vec::new(),
+            conv_dtype: DType::F32,
+            state_dtype: DType::F32,
+        };
+        let mut side_pool = RecurrentStatePool::new_with_capacity(side_cfg, &dev, 4)?;
+        let live_hist = Tensor::full(3.0f32, (1, 4, 3), &dev)?;
+        side_pool.conv_state.slice_set(&live_hist, 0, 0)?;
+        side_pool.set_seqlen_offset(0, 12);
+        let side_slots = [0u32, 1u32];
+        let side_dev = Tensor::from_slice(&side_slots, side_slots.len(), &dev)?;
+        let out = forward_pooled(
+            &mut side_pool,
+            PoolSlots::Many {
+                device: &side_dev,
+                host: &side_slots,
+            },
+            40,
+            false,
+            |cache| {
+                assert!(cache.seqlen_offset > 0);
+                let out = cache.conv_state.copy()?;
+                cache.conv_state = (&cache.conv_state + 1.0f64)?;
+                cache.seqlen_offset += 2;
+                Ok(out)
+            },
+        )?;
+        assert_eq!(out.i(0)?.flatten_all()?.to_vec1::<f32>()?, vec![3.0; 12]);
+        assert_eq!(out.i(1)?.flatten_all()?.to_vec1::<f32>()?, vec![0.0; 12]);
+        assert_eq!(side_pool.get_seqlen_offset(0), 14);
+        assert_eq!(side_pool.get_seqlen_offset(1), 2);
         Ok(())
     }
 

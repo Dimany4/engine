@@ -29,7 +29,10 @@ use super::CacheConfig;
 /// Bucket key: (sequence length, has_images && is_prompt, token_offset)
 /// We bucket sequences by these criteria to ensure all sequences in a batch have the same
 /// length, avoiding padding issues with flash attention varlen.
-type BucketKey = (usize, bool, usize);
+// Bucket key: (effective_len, has_images && is_prompt, token_offset, is_fresh_prefill)
+// Separates fresh (`prefill_chunk_offset == 0`) from continuing (`> 0`) prompts, matching
+// `select_in_progress_prefill` so hybrid recurrent layers receive homogeneous phase batches.
+type BucketKey = (usize, bool, usize, bool);
 
 /// Allow sequences to wait for 64 scheduling passes before warning of deprivation.
 const WAITING_TIMEOUT: usize = 64;
@@ -336,6 +339,7 @@ impl PagedAttentionScheduler {
                 effective_len,
                 seq_guard.images().is_some() && seq_guard.is_prompt(),
                 seq_guard.token_offset(),
+                seq_guard.prefill_chunk_offset() == 0,
             );
             drop(seq_guard);
 
@@ -346,10 +350,10 @@ impl PagedAttentionScheduler {
             return buckets.into_values().next().unwrap();
         }
 
-        // Find the bucket with the shortest sequence length
+        // Find the bucket with the shortest sequence length (deterministic tie-break).
         let min_key = *buckets
             .keys()
-            .min_by_key(|(len, _, _)| *len)
+            .min_by_key(|(len, has_img, tok_off, is_new)| (*len, *has_img, *tok_off, *is_new))
             .expect("No sequence buckets");
 
         let selected = buckets.remove(&min_key).unwrap();
@@ -1941,5 +1945,110 @@ mod continuous_batching_tests {
         assert_eq!(mixed.running_len(), 0);
         let kv = get_mut_arcmutex!(mixed.kv_cache_manager);
         assert_eq!(kv.num_free_blocks(), kv.num_usable_blocks());
+    }
+
+    /// Regression test for mixed fresh (`prefill_chunk_offset == 0`) vs prefix-cached continuing
+    /// (`prefill_chunk_offset > 0`) prompts arriving concurrently with identical `effective_len`
+    /// while another sequence is already mid-decode. `BucketKey` must keep them in separate
+    /// prefill batches so hybrid recurrent models never mix new and continuing rows in one step,
+    /// and all three sequences must converge into continuous batched decode without error.
+    #[test]
+    fn prefill_bucketing_separates_fresh_and_prefix_cached_prompts_with_equal_effective_len() {
+        let mut sched = PagedAttentionScheduler::new(
+            PagedAttentionSchedulerConfig { max_num_seqs: 4 },
+            CacheConfig {
+                block_size: BLOCK_SIZE,
+                num_gpu_blocks: 64,
+                cache_type: PagedCacheType::default(),
+            },
+        );
+        sched.set_prefix_caching_enabled_sync(true);
+        let (tx, _rx) = channel::<Response>(1);
+        let log = logger();
+
+        // Sequence 1 (32 tokens = 2 blocks) prefills, enters decode, and caches block 0 (16 toks).
+        let mut seq1 = waiting_seq(1, 2 * BLOCK_SIZE, &tx);
+        let shared_prefix: Vec<u32> = (100..100 + BLOCK_SIZE as u32).collect();
+        let mut seq1_toks = shared_prefix.clone();
+        seq1_toks.extend(200..200 + BLOCK_SIZE as u32);
+        seq1.set_toks_and_reallocate(seq1_toks, None);
+        sched.add_seq(seq1);
+
+        let out = sched.schedule(&log);
+        assert_eq!(scheduled_ids(&out), vec![1]);
+        {
+            let mut g = get_mut_arcmutex!(out.scheduled[0]);
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(2 * BLOCK_SIZE);
+            g.set_state(SequenceState::RunningCompletion);
+        }
+        // Run one decode step for Seq 1 so block 0 is eagerly cached in the prefix cache.
+        let out = sched.schedule(&log);
+        assert_eq!(scheduled_ids(&out), vec![1]);
+        assert!(get_mut_arcmutex!(out.scheduled[0]).is_completion());
+
+        // Now TWO prompts arrive while Seq 1 is mid-decode:
+        // - Seq 2: 32 tokens sharing block 0 (16 cached) => effective_len = 16, offset = 16 (> 0)
+        // - Seq 3: 16 unrelated tokens (0 cached)        => effective_len = 16, offset = 0 (== 0)
+        let mut seq2 = waiting_seq(2, 2 * BLOCK_SIZE, &tx);
+        let mut seq2_toks = shared_prefix;
+        seq2_toks.extend(300..300 + BLOCK_SIZE as u32);
+        seq2.set_toks_and_reallocate(seq2_toks, None);
+
+        let mut seq3 = waiting_seq(3, BLOCK_SIZE, &tx);
+        let seq3_toks: Vec<u32> = (400..400 + BLOCK_SIZE as u32).collect();
+        seq3.set_toks_and_reallocate(seq3_toks, None);
+
+        sched.add_seq(seq2);
+        sched.add_seq(seq3);
+
+        let mut saw_prefill_2 = false;
+        let mut saw_prefill_3 = false;
+        let mut converged = false;
+        for _ in 0..16 {
+            let out = sched.schedule(&log);
+            assert!(!out.scheduled.is_empty());
+            let first_is_prompt = get_mut_arcmutex!(out.scheduled[0]).is_prompt();
+            assert!(
+                out.scheduled
+                    .iter()
+                    .all(|s| get_mut_arcmutex!(s).is_prompt() == first_is_prompt),
+                "scheduler must never mix prompt and decode phases in one batch"
+            );
+            if first_is_prompt {
+                // Every prompt in a prefill batch must agree on `prefill_chunk_offset == 0`.
+                let first_is_fresh = get_mut_arcmutex!(out.scheduled[0]).prefill_chunk_offset() == 0;
+                assert!(
+                    out.scheduled
+                        .iter()
+                        .all(|s| (get_mut_arcmutex!(s).prefill_chunk_offset() == 0)
+                            == first_is_fresh),
+                    "prefill batch must never mix fresh (offset=0) and prefix-cached (offset>0) prompts"
+                );
+                for s in &out.scheduled {
+                    let mut g = get_mut_arcmutex!(s);
+                    let id = *g.id();
+                    if id == 2 {
+                        assert_eq!(g.prefix_cache_len(), BLOCK_SIZE);
+                        assert_eq!(g.prefill_chunk_offset(), BLOCK_SIZE);
+                        saw_prefill_2 = true;
+                    } else if id == 3 {
+                        assert_eq!(g.prefix_cache_len(), 0);
+                        assert_eq!(g.prefill_chunk_offset(), 0);
+                        saw_prefill_3 = true;
+                    }
+                    let len = g.prompt_tokens();
+                    g.set_prefill_started(true);
+                    g.set_prefill_chunk_offset(len);
+                    g.set_state(SequenceState::RunningCompletion);
+                }
+            } else if scheduled_ids(&out) == vec![1, 2, 3] {
+                converged = true;
+                break;
+            }
+        }
+        assert!(saw_prefill_2, "Seq 2 must have prefilled with prefix hit");
+        assert!(saw_prefill_3, "Seq 3 must have prefilled fresh at offset 0");
+        assert!(converged, "Seq 1, 2, and 3 must converge into batched decode");
     }
 }
