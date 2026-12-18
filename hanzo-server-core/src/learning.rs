@@ -2787,6 +2787,8 @@ pub(crate) async fn run_compile_job_with_engine(
     let mut changed_memory_rows = 0usize;
     let mut changed_memory_row_bytes = 0u64;
     let mut tier2_artifacts = None;
+    // Closed-form supplied targets need no iterative optimization.
+    let mut actual_optimization_steps = 0usize;
 
     let tier_used = match req.tier {
         CompilerTier::Auto => {
@@ -2908,6 +2910,8 @@ pub(crate) async fn run_compile_job_with_engine(
                             .to_string(),
                     );
                 }
+                // In-process fits solve the target first, then fit the closed-form delta.
+                actual_optimization_steps = rep.target_opt_steps_run;
                 tier2_artifacts = Some(crate::learning_compiler::Tier2FitArtifacts {
                     low_rank: None,
                     delta_path: delta_out.display().to_string(),
@@ -2953,7 +2957,6 @@ pub(crate) async fn run_compile_job_with_engine(
     let mut fitted_rank = None;
     let mut fitted_solver = None;
     let mut fitted_kept_protected_dims = None;
-    let mut actual_optimization_steps = 0usize;
 
     let (delta_path_str, delta_sha256, delta_bytes, changed_tensors) = match tier_used {
         CompilerTier::Tier0Evidence | CompilerTier::Tier1Hmem => (None, None, 0u64, Vec::new()),
