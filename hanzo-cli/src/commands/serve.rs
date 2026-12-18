@@ -36,6 +36,7 @@ pub async fn run_server(
     sandbox: SandboxOptions,
     global: GlobalOptions,
 ) -> Result<()> {
+    crate::ensure_cuda_device_order();
     enforce_license_or_abort();
     start_server(model_type, server, runtime, agent_options, sandbox, global)
         .await?
@@ -54,6 +55,7 @@ pub(crate) async fn start_server(
     sandbox: SandboxOptions,
     global: GlobalOptions,
 ) -> Result<EmbeddedServerHandle> {
+    crate::ensure_cuda_device_order();
     initialize_logging();
 
     let defaults = server.defaults.clone().validated()?;
@@ -353,8 +355,7 @@ pub(crate) async fn shutdown_signal() {
 }
 
 /// License gate. With `license-enforce`, verify a valid Hanzo license for this build's app or
-/// hard-exit before doing any work. Without it (dev/CLI/perf), this is a no-op (a one-line note).
-/// Called before `initialize_logging()`, so it uses stderr rather than `tracing`.
+/// hard-exit before doing any work. Without it (OSS/source builds), log at `debug!` only.
 #[cfg(feature = "license-enforce")]
 fn enforce_license_or_abort() {
     match hanzo_engine::load_and_verify_license() {
@@ -380,7 +381,7 @@ fn enforce_license_or_abort() {
 
 #[cfg(not(feature = "license-enforce"))]
 fn enforce_license_or_abort() {
-    eprintln!("license enforcement disabled (dev build)");
+    debug!("license enforcement disabled (dev build)");
 }
 
 pub(crate) fn log_api_surfaces(host: &str, port: u16) {
