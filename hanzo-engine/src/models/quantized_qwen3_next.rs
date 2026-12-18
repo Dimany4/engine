@@ -225,9 +225,13 @@ impl QGatedFullAttention {
             y.reshape((b_sz, seq_len, ()))?
         };
 
-        // Output gate: y = y * sigmoid(gate).
-        let gate = sigmoid(&gate.to_dtype(y.dtype())?)?;
-        let y = y.broadcast_mul(&gate)?;
+        // Output gate: y = y * sigmoid(gate), routed through canonical DSL when available.
+        let y = if let Some(out) = hanzo_ml::zen6::try_mul_sigmoid(&y, &gate)? {
+            out
+        } else {
+            let gate = sigmoid(&gate.to_dtype(y.dtype())?)?;
+            y.broadcast_mul(&gate)?
+        };
 
         self.attn_o.forward(&y.to_dtype(x.dtype())?)
     }
@@ -408,6 +412,23 @@ impl QGatedDeltaNet {
 
     fn causal_conv1d_update(&self, x: &Tensor, cache: &mut GdnLayerCache) -> Result<Tensor> {
         let (_batch, seq_len, _conv_dim) = x.dims3()?;
+        if seq_len == 1 && self.conv_kernel_size == 4 {
+            let cs_dtype = cache.conv_state.dtype();
+            let x_cs = if x.dtype() == cs_dtype {
+                x.clone()
+            } else {
+                x.to_dtype(cs_dtype)?
+            };
+            if let Some(out) =
+                hanzo_ml::gdn::try_conv1d_step(&x_cs, &self.conv1d_weight, &mut cache.conv_state)?
+            {
+                return if out.dtype() == x.dtype() {
+                    Ok(out)
+                } else {
+                    out.to_dtype(x.dtype())
+                };
+            }
+        }
         let x_t = x.transpose(1, 2)?.contiguous()?;
 
         let state_len = cache.conv_state.dim(2)?;
@@ -434,6 +455,37 @@ impl QGatedDeltaNet {
 
     fn causal_conv1d_full(&self, x: &Tensor, cache: &mut GdnLayerCache) -> Result<Tensor> {
         let (batch_size, seq_len, conv_dim) = x.dims3()?;
+        if self.conv_kernel_size == 4
+            && hanzo_ml::quantized::dsl::select_impl(
+                hanzo_ml::quantized::dsl::QkBackend::from_device(x.device()),
+                hanzo_ml::quantized::dsl::QkOp::Gdn {
+                    seq_len,
+                    k_dim: 128,
+                    v_dim: 128,
+                },
+            ) == hanzo_ml::quantized::dsl::QkImpl::Dsl
+        {
+            let cs_dtype = cache.conv_state.dtype();
+            let x_raw_t = if x.dtype() == cs_dtype {
+                x.transpose(1, 2)?.contiguous()?
+            } else {
+                x.to_dtype(cs_dtype)?.transpose(1, 2)?.contiguous()?
+            };
+            if let Some((out_t, new_state)) = hanzo_ml::gdn::try_conv1d_stateful(
+                &x_raw_t,
+                &self.conv1d_weight,
+                &cache.conv_state,
+                cache.seqlen_offset > 0,
+            )? {
+                cache.conv_state = new_state;
+                let out = out_t.transpose(1, 2)?.contiguous()?;
+                return if out.dtype() == x.dtype() {
+                    Ok(out)
+                } else {
+                    out.to_dtype(x.dtype())
+                };
+            }
+        }
         // The full kernel has no conv_state argument and zero-pads its left edge, which is right
         // only at the start of a sequence. A continuation (a later prefill chunk, or a speculative
         // replay) must see the previous tokens, so splice them on and drop their outputs after.

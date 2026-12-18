@@ -1639,14 +1639,6 @@ fn top_k_indices_last_dim(scores: &Tensor, k: usize) -> Result<Tensor> {
     if let Some((_vals, ids)) = hanzo_ml::dflash2_qsa::try_dflash2_topk(scores, k)? {
         return Ok(ids);
     }
-    #[cfg(feature = "metal")]
-    if dev.is_metal()
-        && k <= crate::metal::dflash2::DFLASH2_MAX_TOPK
-        && matches!(scores.dtype(), DType::F32 | DType::F16 | DType::BF16)
-    {
-        let (_vals, ids) = crate::metal::dflash2::dflash2_topk_metal(scores, k)?;
-        return Ok(ids);
-    }
     // Canonical DSL radix-histogram top-k (`try_qsa_topk_expand`) stays 100% on GPU for any `k`
     // (including `k > 1024` at `ctx > 32K`) and any `cur_cols` on CUDA, Metal, ROCm, and Vulkan,
     // avoiding both CPU round-trips and Metal's 1024-thread bitonic `arg_sort_last_dim` limit.

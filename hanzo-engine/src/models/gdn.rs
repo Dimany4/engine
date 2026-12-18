@@ -239,26 +239,6 @@ impl GdnLayerCache {
                 return Ok(out);
             }
         }
-        #[cfg(feature = "cuda")]
-        if q.device().is_cuda() && !gdn_force_portable() && seq_len > 0 {
-            let (out, rec_trail) =
-                recurrence_cuda_with_trail(q, k, v, g, beta, &mut self.recurrent_state)?;
-            trail.recurrent = rec_trail;
-            trail.delta_tape = None;
-            return Ok(out);
-        }
-        #[cfg(feature = "metal")]
-        if q.device().is_metal()
-            && !gdn_force_portable()
-            && seq_len > 0
-            && matches!(q.dim(D::Minus1)?, 64 | 128)
-        {
-            let (out, rec_trail) =
-                recurrence_metal_with_trail(q, k, v, g, beta, &mut self.recurrent_state)?;
-            trail.recurrent = rec_trail;
-            trail.delta_tape = None;
-            return Ok(out);
-        }
         // Portable fallback: one position at a time, copying the state after each.
         trail.recurrent = Vec::with_capacity(seq_len);
         trail.delta_tape = None;
@@ -603,10 +583,8 @@ pub fn gated_delta_rule_recurrence(
     recurrence_portable(q, k, v, g, beta, state)
 }
 
-/// Native Vulkan single decode step (seq==1). q,k,v,g,beta arrive (1, 1, v_heads, ..); the state
-/// (1, v_heads, k_dim, v_dim) is updated in place in VRAM. Applies the 1/sqrt(k_dim) q-scale that
-/// the portable scan does internally, then returns y (1, 1, v_heads, v_dim).
-#[allow(dead_code)]
+/// Native Vulkan single decode step (seq==1) fallback when canonical DSL does not apply.
+#[cfg(feature = "vulkan")]
 fn recurrence_vulkan_step(
     q: &Tensor,
     k: &Tensor,
@@ -846,51 +824,6 @@ fn recurrence_dsl_with_trail(
         .map(|t| trail_all.narrow(0, t, 1)?.reshape((b, nh, kd, vd)))
         .collect::<Result<Vec<_>>>()?;
     Ok(Some((out, states)))
-}
-
-#[cfg(feature = "cuda")]
-fn recurrence_cuda_with_trail(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    g: &Tensor,
-    beta: &Tensor,
-    state: &mut Tensor,
-) -> Result<(Tensor, Vec<Tensor>)> {
-    let (b, s_len, nh, kd) = q.dims4()?;
-    let vd = v.dim(D::Minus1)?;
-    let (q_bh, k_bh, v_bh, g_bh, beta_bh, mut s) = recurrence_flatten(q, k, v, g, beta, state)?;
-    let (out_bh, trail_all) = crate::cuda::gdn::gated_delta_rule_recurrence_with_trail_cuda(
-        &q_bh, &k_bh, &v_bh, &g_bh, &beta_bh, &mut s,
-    )?;
-    let out = recurrence_unflatten(&out_bh, &s, q, v, state)?;
-    let states = (0..s_len)
-        .map(|t| trail_all.narrow(0, t, 1)?.reshape((b, nh, kd, vd)))
-        .collect::<Result<Vec<_>>>()?;
-    Ok((out, states))
-}
-
-/// Fused Metal recurrence with per-step state trail recording (mirrors `recurrence_cuda_with_trail`).
-#[cfg(feature = "metal")]
-fn recurrence_metal_with_trail(
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    g: &Tensor,
-    beta: &Tensor,
-    state: &mut Tensor,
-) -> Result<(Tensor, Vec<Tensor>)> {
-    let (b, s_len, nh, kd) = q.dims4()?;
-    let vd = v.dim(D::Minus1)?;
-    let (q_bh, k_bh, v_bh, g_bh, beta_bh, mut s) = recurrence_flatten(q, k, v, g, beta, state)?;
-    let (out_bh, trail_all) = crate::metal::gdn::gated_delta_rule_recurrence_with_trail_metal(
-        &q_bh, &k_bh, &v_bh, &g_bh, &beta_bh, &mut s,
-    )?;
-    let out = recurrence_unflatten(&out_bh, &s, q, v, state)?;
-    let states = (0..s_len)
-        .map(|t| trail_all.narrow(0, t, 1)?.reshape((b, nh, kd, vd)))
-        .collect::<Result<Vec<_>>>()?;
-    Ok((out, states))
 }
 
 /// Fused Metal recurrence (mirrors the CUDA layout-native prefill path).
@@ -1440,7 +1373,7 @@ impl GatedDeltaNet {
             }
         }
 
-        // Native Vulkan single decode step: conv_state stays in VRAM, no per-token readback.
+        // Native Vulkan single decode step fallback when canonical DSL does not apply.
         #[cfg(feature = "vulkan")]
         if x.device().is_vulkan()
             && x.dtype() == DType::F32
@@ -1531,7 +1464,15 @@ impl GatedDeltaNet {
     /// Full sequence causal conv1d for prefill.
     fn causal_conv1d_full(&self, x: &Tensor, cache: &mut GdnLayerCache) -> Result<Tensor> {
         let (batch_size, seq_len, conv_dim) = x.dims3()?;
-        if hanzo_ml::quantized::dsl::gdn_impl() == hanzo_ml::quantized::dsl::QkImpl::Dsl {
+        if hanzo_ml::quantized::dsl::select_impl(
+            hanzo_ml::quantized::dsl::QkBackend::from_device(x.device()),
+            hanzo_ml::quantized::dsl::QkOp::Gdn {
+                seq_len,
+                k_dim: 128,
+                v_dim: 128,
+            },
+        ) == hanzo_ml::quantized::dsl::QkImpl::Dsl
+        {
             let x_raw_t = x.transpose(1, 2)?.contiguous()?;
             if let Some((out_t, new_state)) = hanzo_ml::gdn::try_conv1d_stateful(
                 &x_raw_t,
@@ -3293,10 +3234,10 @@ mod tests {
         }
         let ref_out = Tensor::cat(&ref_outs, 1)?;
 
-        // 2) Old full-snapshot Metal trail (`S=16` full [BH, K, V] copies).
+        // 2) Full-snapshot DSL trail (`S=16` full [BH, K, V] copies via canonical DSL).
         let mut old_state = s0.copy()?;
-        let (old_out, old_trail) =
-            recurrence_metal_with_trail(&q, &k, &v, &g, &beta, &mut old_state)?;
+        let (old_out, old_trail) = recurrence_dsl_with_trail(&q, &k, &v, &g, &beta, &mut old_state)?
+            .expect("canonical DSL gdn_scan_trail available on Metal");
 
         // 3) New GdnDeltaTape via GdnLayerCache::recurrence.
         let mut cache = GdnLayerCache {
@@ -3369,7 +3310,7 @@ mod tests {
         // Warmup both paths.
         for _ in 0..3 {
             let mut st_old = s0.copy()?;
-            let _ = recurrence_metal_with_trail(&q, &k, &v, &g, &beta, &mut st_old)?;
+            let _ = recurrence_dsl_with_trail(&q, &k, &v, &g, &beta, &mut st_old)?;
             let mut c_new = GdnLayerCache {
                 conv_state: Tensor::zeros((b, 4, 3), DType::F32, &dev)?,
                 recurrent_state: s0.copy()?,
@@ -3388,7 +3329,8 @@ mod tests {
         let t0 = Instant::now();
         for _ in 0..iters {
             for st in &mut old_states {
-                let (_o, _tr) = recurrence_metal_with_trail(&q, &k, &v, &g, &beta, st)?;
+                let (_o, _tr) = recurrence_dsl_with_trail(&q, &k, &v, &g, &beta, st)?
+                    .expect("canonical DSL gdn_scan_trail available on Metal");
             }
         }
         dev.synchronize()?;

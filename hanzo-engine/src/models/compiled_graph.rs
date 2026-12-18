@@ -78,17 +78,31 @@ pub fn detect_hw_profile_for_rocm_info(
     (profile, info.compiled_graph_driver_tag())
 }
 
+/// Map a runtime CUDA compute capability (`major * 10 + minor`, e.g. `80`..`121`) to its
+/// compiler [`HwProfile`] and distinct SM driver capability tag so compiled plans never collide
+/// or hardcode a single SM across Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), Hopper (`sm_90`),
+/// and Blackwell (`sm_100`/`sm_120`/`sm_121`).
+pub fn cuda_hw_profile_for_sm(sm: Option<u32>) -> (HwProfile, &'static str) {
+    match sm {
+        Some(121) => (HwProfile::NvidiaGb10, "cuda-sm121"),
+        Some(120) => (HwProfile::NvidiaDatacenter, "cuda-sm120"),
+        Some(100) => (HwProfile::NvidiaDatacenter, "cuda-sm100"),
+        Some(90) => (HwProfile::NvidiaDatacenter, "cuda-sm90"),
+        Some(89) => (HwProfile::NvidiaDatacenter, "cuda-sm89"),
+        Some(86) => (HwProfile::NvidiaDatacenter, "cuda-sm86"),
+        Some(80) => (HwProfile::NvidiaDatacenter, "cuda-sm80"),
+        Some(cap) if cap >= 121 => (HwProfile::NvidiaGb10, "cuda-sm12x-plus"),
+        Some(cap) if cap >= 100 => (HwProfile::NvidiaDatacenter, "cuda-sm10x-plus"),
+        Some(cap) if cap >= 90 => (HwProfile::NvidiaDatacenter, "cuda-sm9x"),
+        Some(_) => (HwProfile::NvidiaDatacenter, "cuda-sm8x-or-older"),
+        None => (HwProfile::NvidiaDatacenter, "cuda-generic"),
+    }
+}
+
 /// Detect the compiler [`HwProfile`] and static driver capability tag for a live runtime [`Device`].
 pub fn detect_hw_profile(device: &Device) -> (HwProfile, &'static str) {
     if device.is_cuda() {
-        #[cfg(target_arch = "aarch64")]
-        {
-            (HwProfile::NvidiaGb10, "cuda-aarch64-gb10")
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            (HwProfile::NvidiaDatacenter, "cuda-x86_64-datacenter")
-        }
+        cuda_hw_profile_for_sm(crate::utils::normal::cuda_device_compute_cap(device))
     } else if device.is_metal() {
         (HwProfile::AppleM1Max, "metal-apple-silicon")
     } else if device.is_rocm() {
@@ -778,6 +792,30 @@ mod tests {
             let (hw, tag) = detect_hw_profile_for_rocm_info(&info);
             assert_eq!(hw, expected_hw, "hw profile mismatch for {name}");
             assert_eq!(tag, expected_tag, "driver tag mismatch for {name}");
+        }
+    }
+
+    #[test]
+    fn cuda_hw_profile_distinguishes_all_supported_sms() {
+        let cases = [
+            (Some(80), HwProfile::NvidiaDatacenter, "cuda-sm80"),
+            (Some(86), HwProfile::NvidiaDatacenter, "cuda-sm86"),
+            (Some(89), HwProfile::NvidiaDatacenter, "cuda-sm89"),
+            (Some(90), HwProfile::NvidiaDatacenter, "cuda-sm90"),
+            (Some(100), HwProfile::NvidiaDatacenter, "cuda-sm100"),
+            (Some(120), HwProfile::NvidiaDatacenter, "cuda-sm120"),
+            (Some(121), HwProfile::NvidiaGb10, "cuda-sm121"),
+            (None, HwProfile::NvidiaDatacenter, "cuda-generic"),
+        ];
+        let mut seen_tags = std::collections::HashSet::new();
+        for (sm, expected_hw, expected_tag) in cases {
+            let (hw, tag) = cuda_hw_profile_for_sm(sm);
+            assert_eq!(hw, expected_hw, "SM {sm:?} HwProfile mismatch");
+            assert_eq!(tag, expected_tag, "SM {sm:?} driver tag mismatch");
+            assert!(
+                seen_tags.insert(tag),
+                "duplicate driver tag {tag} for SM {sm:?}"
+            );
         }
     }
 }

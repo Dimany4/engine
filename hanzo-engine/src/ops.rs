@@ -334,6 +334,44 @@ pub fn moe_router_topk(
         return crate::cuda::route::topk(logits, config, selection_bias, expert_scale);
     }
 
+    // Canonical cross-backend DSL MoE router (CUDA / Metal / ROCm / Vulkan) for standard
+    // softmax + top-k (+ optional renormalization) routing in a single warp/wavefront launch.
+    if !proof
+        && !logits.track_op()
+        && selection_bias.is_none()
+        && expert_scale.is_none()
+        && config.logit_clip.is_none()
+        && matches!(config.score_function, MoeRouterScoreFunction::Softmax)
+        && matches!(config.selected_weight, MoeRouterSelectedWeight::Score)
+        && config.norm_min == 0.0
+        && config.output_scale == 1.0
+    {
+        let orig_dims = logits.dims();
+        if let Some(&num_experts) = orig_dims.last() {
+            if orig_dims.len() >= 2 && num_experts > 0 && config.top_k <= num_experts {
+                let rows: usize = orig_dims[..orig_dims.len() - 1].iter().product();
+                let flat = if orig_dims.len() == 2 {
+                    logits.clone()
+                } else {
+                    logits.reshape((rows, num_experts))?
+                };
+                if let Some((indices, values)) =
+                    hanzo_ml::zen6::try_moe_route(&flat, config.top_k, config.renormalize)?
+                {
+                    if orig_dims.len() == 2 {
+                        return Ok(TopKOutput { values, indices });
+                    }
+                    let mut out_dims = orig_dims.to_vec();
+                    *out_dims.last_mut().unwrap() = config.top_k;
+                    return Ok(TopKOutput {
+                        values: values.reshape(out_dims.as_slice())?,
+                        indices: indices.reshape(out_dims.as_slice())?,
+                    });
+                }
+            }
+        }
+    }
+
     let logits = logits.to_dtype(DType::F32)?;
     let logits = match config.logit_clip {
         Some((min, max)) => logits.clamp(min as f64, max as f64)?,
@@ -3532,28 +3570,33 @@ impl TopKLastDimOp for Tensor {
             return cuda_topk(self, topk);
         }
 
-        // Single-pass streaming top-k on Apple Silicon Metal (avoids full O(N log^2 N) bitonic
-        // sort over 248K-vocab / long-context score tensors).
-        #[cfg(feature = "metal")]
-        if self.device().is_metal()
+        // Single-pass canonical DSL streaming top-k across Metal / ROCm / Vulkan (and non-CUDA
+        // GPU backends), avoiding full O(N log^2 N) bitonic sorts over large vocab/score tensors.
+        if !self.device().is_cpu()
             && topk > 0
-            && topk <= crate::metal::dflash2::DFLASH2_MAX_TOPK
+            && topk <= 128
             && matches!(self.dtype(), DType::F32 | DType::F16 | DType::BF16)
         {
             let orig_dims = self.dims().to_vec();
             if let Some(&last) = orig_dims.last() {
-                if topk <= last && orig_dims.len() >= 2 {
+                if topk <= last && !orig_dims.is_empty() {
                     let rows: usize = orig_dims[..orig_dims.len() - 1].iter().product();
-                    let flat = self.contiguous()?.reshape((rows, last))?;
-                    let (vals_f32, ids_u32) =
-                        crate::metal::dflash2::dflash2_topk_metal(&flat, topk)?;
-                    let mut out_dims = orig_dims;
-                    *out_dims.last_mut().unwrap() = topk;
-                    let values = vals_f32
-                        .to_dtype(self.dtype())?
-                        .reshape(out_dims.as_slice())?;
-                    let indices = ids_u32.reshape(out_dims.as_slice())?;
-                    return Ok(TopKOutput { values, indices });
+                    let flat = if orig_dims.len() == 1 {
+                        self.contiguous()?
+                    } else {
+                        self.contiguous()?.reshape((rows, last))?
+                    };
+                    if let Some((vals_f32, ids_u32)) =
+                        hanzo_ml::dflash2_qsa::try_dflash2_topk(&flat, topk)?
+                    {
+                        let mut out_dims = orig_dims;
+                        *out_dims.last_mut().unwrap() = topk;
+                        let values = vals_f32
+                            .to_dtype(self.dtype())?
+                            .reshape(out_dims.as_slice())?;
+                        let indices = ids_u32.reshape(out_dims.as_slice())?;
+                        return Ok(TopKOutput { values, indices });
+                    }
                 }
             }
         }
@@ -4366,6 +4409,173 @@ mod cuda_offset_tests {
             );
         }
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod dsl_oracle_tests {
+    use super::*;
+    use hanzo_ml::{DType, Device, Tensor};
+
+    fn test_device() -> Device {
+        #[cfg(feature = "cuda")]
+        if let Ok(d) = Device::new_cuda(0) {
+            return d;
+        }
+        #[cfg(feature = "metal")]
+        if let Ok(d) = Device::new_metal(0) {
+            return d;
+        }
+        #[cfg(feature = "rocm")]
+        if let Ok(d) = Device::new_rocm(0) {
+            return d;
+        }
+        #[cfg(feature = "vulkan")]
+        if let Ok(d) = Device::new_vulkan(0) {
+            return d;
+        }
+        Device::Cpu
+    }
+
+    #[test]
+    fn moe_router_topk_dsl_matches_cpu_oracle() -> Result<()> {
+        let dev = test_device();
+        for &(rows, experts, top_k, renormalize) in &[
+            (1usize, 64usize, 4usize, true),
+            (4, 128, 8, true),
+            (6, 128, 8, false),
+            (3, 256, 8, true),
+            (2, 96, 6, true),
+        ] {
+            let data: Vec<f32> = (0..(rows * experts))
+                .map(|i| ((i as f32) * 0.371 - 1.7).sin() * 2.5)
+                .collect();
+            let cfg = MoeRouterTopKConfig {
+                top_k,
+                score_function: MoeRouterScoreFunction::Softmax,
+                selected_weight: MoeRouterSelectedWeight::Score,
+                renormalize,
+                norm_min: 0.0,
+                output_scale: 1.0,
+                logit_clip: None,
+            };
+
+            let cpu_t = Tensor::from_vec(data.clone(), (rows, experts), &Device::Cpu)?;
+            let ref_out = moe_router_topk(&cpu_t, cfg, None, None)?;
+            let ref_ids = ref_out.indices.to_vec2::<u32>()?;
+            let ref_vals = ref_out.values.to_vec2::<f32>()?;
+
+            let dev_t = Tensor::from_vec(data.clone(), (rows, experts), &dev)?;
+            let got_out = moe_router_topk(&dev_t, cfg, None, None)?;
+            let got_ids = got_out.indices.to_vec2::<u32>()?;
+            let got_vals = got_out.values.to_vec2::<f32>()?;
+
+            assert_eq!(
+                got_ids, ref_ids,
+                "moe_router_topk ids mismatch ({dev:?} {rows}x{experts} k={top_k} renorm={renormalize})"
+            );
+            let max_diff = got_vals
+                .iter()
+                .flatten()
+                .zip(ref_vals.iter().flatten())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "moe_router_topk values max_diff={max_diff:.2e} ({dev:?} {rows}x{experts} k={top_k} renorm={renormalize})"
+            );
+
+            // Also verify 3D [1, rows, experts] preserves rank and matches 2D bit-exact.
+            let dev_3d = dev_t.unsqueeze(0)?;
+            let got_3d = moe_router_topk(&dev_3d, cfg, None, None)?;
+            assert_eq!(got_3d.indices.dims(), &[1, rows, top_k]);
+            assert_eq!(got_3d.values.dims(), &[1, rows, top_k]);
+            assert_eq!(got_3d.indices.squeeze(0)?.to_vec2::<u32>()?, ref_ids);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn topk_last_dim_dsl_matches_cpu_oracle() -> Result<()> {
+        let dev = test_device();
+        for &dt in &[DType::F32, DType::F16, DType::BF16] {
+            for &(rows, cols, k) in &[
+                (1usize, 64usize, 1usize),
+                (3, 257, 8),
+                (2, 1025, 64),
+                (2, 4096, 128),
+            ] {
+                let mut data: Vec<f32> = (0..(rows * cols))
+                    .map(|i| ((i as f32) * 0.213 - 0.9).cos() * 4.0)
+                    .collect();
+                // Deterministic tie-breaking to lower column index.
+                data[3] = 50.0;
+                data[17] = 50.0;
+                let cpu_t = Tensor::from_vec(data, (rows, cols), &Device::Cpu)?.to_dtype(dt)?;
+                let ref_out = cpu_t.topk(k)?;
+                let dev_t = cpu_t.to_device(&dev)?;
+                let got_out = dev_t.topk(k)?;
+
+                assert_eq!(got_out.values.dtype(), dt);
+                assert_eq!(got_out.values.dims(), &[rows, k]);
+                assert_eq!(got_out.indices.dims(), &[rows, k]);
+                assert_eq!(
+                    got_out.indices.to_vec2::<u32>()?,
+                    ref_out.indices.to_vec2::<u32>()?,
+                    "topk indices mismatch ({dev:?} {dt:?} {rows}x{cols} k={k})"
+                );
+                assert_eq!(
+                    got_out.values.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+                    ref_out.values.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+                    "topk values mismatch ({dev:?} {dt:?} {rows}x{cols} k={k})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mul_sigmoid_dsl_matches_cpu_oracle() -> Result<()> {
+        let dev = test_device();
+        let (b, s, d) = (2usize, 5usize, 128usize);
+        let y_v: Vec<f32> = (0..(b * s * d))
+            .map(|i| ((i as f32) * 0.17).sin() * 2.0)
+            .collect();
+        let g_v: Vec<f32> = (0..(b * s * d))
+            .map(|i| ((i as f32) * 0.31 - 0.5).cos() * 3.0)
+            .collect();
+        for &(dt, tol) in &[(DType::F32, 1e-6f32), (DType::F16, 2e-3), (DType::BF16, 2e-2)] {
+            let y_cpu = Tensor::from_vec(y_v.clone(), (b, s, d), &Device::Cpu)?.to_dtype(dt)?;
+            let g_cpu = Tensor::from_vec(g_v.clone(), (b, s, d), &Device::Cpu)?.to_dtype(dt)?;
+            let ref_out = y_cpu
+                .to_dtype(DType::F32)?
+                .broadcast_mul(&hanzo_nn::ops::sigmoid(&g_cpu.to_dtype(DType::F32)?)?)?
+                .to_dtype(dt)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            let y_dev = y_cpu.to_device(&dev)?;
+            let g_dev = g_cpu.to_device(&dev)?;
+            let got = match hanzo_ml::zen6::try_mul_sigmoid(&y_dev, &g_dev)? {
+                Some(out) => out,
+                None => y_dev.broadcast_mul(&hanzo_nn::ops::sigmoid(&g_dev)?)?,
+            };
+            let got_v = got
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let max_diff = got_v
+                .iter()
+                .zip(ref_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff <= tol,
+                "mul_sigmoid mismatch ({dev:?} {dt:?}): max_diff={max_diff:.2e} > {tol:.2e}"
+            );
+        }
         Ok(())
     }
 }

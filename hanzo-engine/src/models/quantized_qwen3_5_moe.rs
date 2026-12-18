@@ -4072,7 +4072,14 @@ impl QGatedDeltaNet {
             let k = k.reshape((batch_size, seq_len, self.num_k_heads, self.head_k_dim))?;
             let v = v.reshape((batch_size, seq_len, self.num_v_heads, self.head_v_dim))?;
 
-            let (beta, g) = {
+            let dsl_gated = if fast_gpu || b.device().is_vulkan() {
+                hanzo_ml::gdn::try_gating(&b, &a, &self.a_log, &self.dt_bias)?
+            } else {
+                None
+            };
+            let (beta, g) = if let Some(pair) = dsl_gated {
+                pair
+            } else {
                 #[cfg(feature = "metal")]
                 let metal_gated = if fast_gpu && b.device().is_metal() {
                     let b_flat = b.contiguous()?.flatten_all()?;
@@ -4095,35 +4102,26 @@ impl QGatedDeltaNet {
                     pair
                 } else {
                     #[cfg(feature = "cuda")]
-                    {
-                        if fast_gpu && b.device().is_cuda() {
-                            let b_flat = b.contiguous()?.flatten_all()?;
-                            let a_flat = a.contiguous()?.flatten_all()?;
-                            let (beta_flat, g_flat) = crate::cuda::gdn::fused_gdn_gating_cuda(
-                                &b_flat,
-                                &a_flat,
-                                &self.a,
-                                &self.dt_bias,
-                            )?;
-                            let shape = b.shape();
-                            (beta_flat.reshape(shape)?, g_flat.reshape(shape)?)
-                        } else {
-                            let beta = sigmoid(&b)?;
-                            let dt_bias = self.dt_bias.unsqueeze(0)?.unsqueeze(0)?;
-                            let xa = a.broadcast_add(&dt_bias)?;
-                            let sp = {
-                                let pos = (xa.clone() + (xa.neg()?.exp()? + 1.0)?.log()?)?;
-                                let neg = (xa.exp()? + 1.0)?.log()?;
-                                let zero = xa.zeros_like()?;
-                                let sp = xa.gt(&zero)?.where_cond(&pos, &neg)?;
-                                xa.le(20.0)?.where_cond(&sp, &xa)?
-                            };
-                            let g = self.a.unsqueeze(0)?.unsqueeze(0)?.broadcast_mul(&sp)?;
-                            (beta, g)
-                        }
-                    }
+                    let cuda_gated = if fast_gpu && b.device().is_cuda() {
+                        let b_flat = b.contiguous()?.flatten_all()?;
+                        let a_flat = a.contiguous()?.flatten_all()?;
+                        let (beta_flat, g_flat) = crate::cuda::gdn::fused_gdn_gating_cuda(
+                            &b_flat,
+                            &a_flat,
+                            &self.a,
+                            &self.dt_bias,
+                        )?;
+                        let shape = b.shape();
+                        Some((beta_flat.reshape(shape)?, g_flat.reshape(shape)?))
+                    } else {
+                        None
+                    };
                     #[cfg(not(feature = "cuda"))]
-                    {
+                    let cuda_gated: Option<(Tensor, Tensor)> = None;
+
+                    if let Some(pair) = cuda_gated {
+                        pair
+                    } else {
                         let beta = sigmoid(&b)?;
                         let dt_bias = self.dt_bias.unsqueeze(0)?.unsqueeze(0)?;
                         let xa = a.broadcast_add(&dt_bias)?;
@@ -4274,6 +4272,24 @@ impl QGatedDeltaNet {
     fn causal_conv1d_update(&self, x: &Tensor, cache: &mut GdnLayerCache) -> Result<Tensor> {
         let (_batch, seq_len, _conv_dim) = x.dims3()?;
 
+        if seq_len == 1 && self.conv_kernel_size == 4 {
+            let cs_dtype = cache.conv_state.dtype();
+            let x_cs = if x.dtype() == cs_dtype {
+                x.clone()
+            } else {
+                x.to_dtype(cs_dtype)?
+            };
+            if let Some(out) =
+                hanzo_ml::gdn::try_conv1d_step(&x_cs, &self.conv1d_weight, &mut cache.conv_state)?
+            {
+                return if out.dtype() == x.dtype() {
+                    Ok(out)
+                } else {
+                    out.to_dtype(x.dtype())
+                };
+            }
+        }
+
         #[cfg(feature = "cuda")]
         if x.device().is_cuda() && seq_len == 1 {
             let cs_dtype = cache.conv_state.dtype();
@@ -4329,26 +4345,39 @@ impl QGatedDeltaNet {
         out.transpose(1, 2)
     }
 
-    // Single decode step (seq_len==1, batch==1) of the causal conv1d on Vulkan. conv_state is
-    // (1, conv_dim, k) -- it stores k columns; the step drops the oldest and appends x, exactly as
-    // the CPU causal_conv1d_update does. conv_state is updated in place in VRAM (aliases the pool
-    // buffer); x is (1, 1, conv_dim). Returns silu(conv) as (1, 1, conv_dim). The GGUF conv1d_weight
-    // is (conv_dim, k) with no bias.
-    #[allow(dead_code)]
-    fn causal_conv1d_update_vulkan(&self, x: &Tensor, cache: &mut GdnLayerCache) -> Result<Tensor> {
-        let conv_dim = self.conv1d_weight.dim(0)?;
-        let x_flat = x.reshape(conv_dim)?.to_dtype(DType::F32)?.contiguous()?;
-        let weight = self.conv1d_weight.to_dtype(DType::F32)?.contiguous()?;
-        let mut conv_state = cache
-            .conv_state
-            .reshape((conv_dim, self.conv_kernel_size))?;
-        let out = crate::vulkan::gdn::gdn_conv1d_step_vulkan(&mut conv_state, &x_flat, &weight)?;
-        cache.conv_state = conv_state.reshape((1, conv_dim, self.conv_kernel_size))?;
-        out.reshape((1, 1, conv_dim))
-    }
-
     fn causal_conv1d_full(&self, x: &Tensor, cache: &mut GdnLayerCache) -> Result<Tensor> {
         let (batch_size, seq_len, conv_dim) = x.dims3()?;
+        if self.conv_kernel_size == 4
+            && hanzo_ml::quantized::dsl::select_impl(
+                hanzo_ml::quantized::dsl::QkBackend::from_device(x.device()),
+                hanzo_ml::quantized::dsl::QkOp::Gdn {
+                    seq_len,
+                    k_dim: 128,
+                    v_dim: 128,
+                },
+            ) == hanzo_ml::quantized::dsl::QkImpl::Dsl
+        {
+            let cs_dtype = cache.conv_state.dtype();
+            let x_raw_t = if x.dtype() == cs_dtype {
+                x.transpose(1, 2)?.contiguous()?
+            } else {
+                x.to_dtype(cs_dtype)?.transpose(1, 2)?.contiguous()?
+            };
+            if let Some((out_t, new_state)) = hanzo_ml::gdn::try_conv1d_stateful(
+                &x_raw_t,
+                &self.conv1d_weight,
+                &cache.conv_state,
+                cache.seqlen_offset > 0,
+            )? {
+                cache.conv_state = new_state;
+                let out = out_t.transpose(1, 2)?.contiguous()?;
+                return if out.dtype() == x.dtype() {
+                    Ok(out)
+                } else {
+                    out.to_dtype(x.dtype())
+                };
+            }
+        }
         // The full kernel has no conv_state argument and zero-pads its left edge, which is right
         // only at the start of a sequence. A continuation (a later prefill chunk, or a speculative
         // replay) must see the previous tokens, so splice them on and drop their outputs after.
