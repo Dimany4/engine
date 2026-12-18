@@ -763,8 +763,12 @@ impl Engine {
                                                 admitted.push(seq);
                                             } else {
                                                 deferred_ids.push(*seq_guard.id());
-                                                new_slot_cap =
-                                                    Some(hybrid_cache.min_recurrent_capacity().max(1));
+                                                new_slot_cap = Some(
+                                                    hybrid_cache
+                                                        .max_recurrent_slots()
+                                                        .unwrap_or_else(|| hybrid_cache.min_recurrent_capacity())
+                                                        .max(1),
+                                                );
                                                 drop(seq_guard);
                                             }
                                         } else {

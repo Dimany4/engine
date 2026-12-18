@@ -385,8 +385,12 @@ impl RecurrentStatePool {
             }
         }
         let slot_idx = self.free_slots.pop()?;
-        if self.reset_slot(slot_idx).is_err() {
-            tracing::warn!("Failed to reset recurrent state slot {slot_idx}, state may be stale");
+        if let Err(err) = self.reset_slot(slot_idx) {
+            // A partial reset may retain a previous request's state. Retry the
+            // same slot on the next admission, in sync with sibling pools.
+            self.free(slot_idx);
+            tracing::warn!("Deferring sequence after slot {slot_idx} reset failed: {err}");
+            return None;
         }
         Some(slot_idx)
     }
@@ -1013,75 +1017,35 @@ impl HybridCache {
     /// Allocate state slots for a new sequence across all recurrent pools.
     /// Returns the slot index (same for all pools).
     pub fn allocate_seq(&mut self) -> Option<usize> {
-        // Collect recurrent layer indices once so rollback can target only recurrent pools.
-        let recurrent_layers: Vec<usize> = self
-            .caches
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, cache)| match cache {
-                HybridLayerCache::Recurrent(_) => Some(idx),
-                HybridLayerCache::Attention(_) => None,
-            })
-            .collect();
-
+        // Every successful layer owns the same slot, so the visited prefix
+        // suffices for rollback. No per-admission vectors are needed.
         let mut expected_slot = None;
-        let mut allocated_slots = Vec::new();
-
-        for &layer_idx in &recurrent_layers {
-            let slot_idx = {
-                let HybridLayerCache::Recurrent(pool) = &mut self.caches[layer_idx] else {
-                    unreachable!("recurrent_layers only contains recurrent entries");
-                };
-                match pool.allocate() {
-                    Some(idx) => idx,
-                    None => {
-                        for (&rollback_layer_idx, &rollback_slot_idx) in
-                            recurrent_layers.iter().zip(allocated_slots.iter())
-                        {
-                            if let HybridLayerCache::Recurrent(pool) =
-                                &mut self.caches[rollback_layer_idx]
-                            {
-                                pool.free(rollback_slot_idx);
-                            }
-                        }
-                        // Propagate the tightest pool ceiling to all layers so subsequent
-                        // attempts fail fast instead of growing earlier layers and OOMing late.
-                        let cap = self.min_recurrent_capacity().max(1);
-                        let tighter = self
-                            .max_recurrent_slots()
-                            .map_or(cap, |existing| existing.min(cap));
-                        self.set_max_recurrent_slots(Some(tighter));
-                        return None;
-                    }
-                }
+        for layer in 0..self.caches.len() {
+            let HybridLayerCache::Recurrent(pool) = &mut self.caches[layer] else {
+                continue;
             };
-
-            if let Some(expected) = expected_slot {
-                if slot_idx != expected {
-                    tracing::warn!(
-                        "Hybrid recurrent pool slot mismatch: expected {expected}, got {slot_idx}. Rolling back allocation."
-                    );
-                    if let HybridLayerCache::Recurrent(pool) = &mut self.caches[layer_idx] {
-                        pool.free(slot_idx);
-                    }
-                    for (&rollback_layer_idx, &rollback_slot_idx) in
-                        recurrent_layers.iter().zip(allocated_slots.iter())
-                    {
-                        if let HybridLayerCache::Recurrent(pool) =
-                            &mut self.caches[rollback_layer_idx]
-                        {
-                            pool.free(rollback_slot_idx);
-                        }
-                    }
-                    return None;
+            let allocated = pool.allocate();
+            if let Some(slot) = allocated {
+                if slot == *expected_slot.get_or_insert(slot) {
+                    continue;
                 }
-            } else {
-                expected_slot = Some(slot_idx);
+                tracing::warn!("Hybrid recurrent slot mismatch at layer {layer}, rolling back");
+                pool.free(slot);
             }
-
-            allocated_slots.push(slot_idx);
+            if let Some(slot) = expected_slot {
+                for cache in &mut self.caches[..layer] {
+                    if let HybridLayerCache::Recurrent(previous) = cache {
+                        previous.free(slot);
+                    }
+                }
+            }
+            if allocated.is_none() {
+                let cap = self.min_recurrent_capacity().max(1);
+                let tighter = self.max_recurrent_slots().map_or(cap, |n| n.min(cap));
+                self.set_max_recurrent_slots(Some(tighter));
+            }
+            return None;
         }
-
         expected_slot
     }
 
@@ -1890,6 +1854,24 @@ mod tests {
     }
 
     #[test]
+    fn failed_reset_never_exposes_previous_request_state() -> Result<()> {
+        let mut pool = pool()?;
+        pool.free(1);
+        let state = pool.recurrent_state.ones_like()?;
+        // Simulate a partial reset: the convolution copy succeeds but the
+        // recurrent backing tensor cannot accept the slot.
+        pool.recurrent_state = state.narrow(0, 0, 1)?.contiguous()?;
+        assert_eq!(pool.allocate(), None);
+        assert_eq!(pool.in_use_slots(), 1);
+        pool.recurrent_state = state;
+        assert_eq!(pool.allocate(), Some(1));
+        assert_eq!(pool.in_use_slots(), 2);
+        assert_eq!(pool.recurrent_state.i(1)?.sum_all()?.to_scalar::<f32>()?, 0.);
+        assert!(pool.recurrent_state.i(0)?.sum_all()?.to_scalar::<f32>()? > 0.);
+        Ok(())
+    }
+
+    #[test]
     fn twenty_requests_do_not_allocate_thirty_two_recurrent_slots() -> Result<()> {
         let mut pool = RecurrentStatePool::new_with_capacity(
             config(&STATE, DType::F32, DType::F32),
@@ -2119,6 +2101,34 @@ mod tests {
         let s1 = pool1.allocate().expect("grown slot 1");
         assert_eq!(s1, 1);
         assert_eq!(pool1.capacity(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn later_pool_rejection_rolls_back_across_attention_layers() -> Result<()> {
+        let cfg = HybridCacheConfig::uniform(
+            vec![
+                HybridLayerType::Recurrent,
+                HybridLayerType::Attention,
+                HybridLayerType::Recurrent,
+            ],
+            256,
+            config(&STATE, DType::F32, DType::F32),
+        );
+        let mut cache = HybridCache::new(cfg, &Device::Cpu)?;
+        assert_eq!(cache.allocate_seq(), Some(0));
+        if let HybridLayerCache::Recurrent(last) = &mut cache.caches[2] {
+            last.set_max_capacity(Some(1));
+        }
+        assert_eq!(cache.allocate_seq(), None);
+        assert_eq!(cache.max_recurrent_slots(), Some(1));
+        for layer in &cache.caches {
+            if let HybridLayerCache::Recurrent(pool) = layer {
+                assert_eq!(pool.in_use_slots(), 1);
+            }
+        }
+        cache.set_max_recurrent_slots(Some(2));
+        assert_eq!(cache.allocate_seq(), Some(1));
         Ok(())
     }
 
