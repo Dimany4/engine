@@ -1024,6 +1024,16 @@ pub struct RuntimeOptions {
     #[serde(default)]
     pub lsa_top_p: Option<usize>,
 
+    /// Local dense sliding window & cluster block size for LSA (implies `--lsa` when set).
+    #[arg(long)]
+    #[serde(default)]
+    pub lsa_window_size: Option<usize>,
+
+    /// Number of leading attention sink tokens permanently pinned by LSA (implies `--lsa` when set).
+    #[arg(long)]
+    #[serde(default)]
+    pub lsa_sink_size: Option<usize>,
+
     /// Programmable Zen 7 `.hmem` memory bank(s) to mount at startup (repeatable; merges with `HANZO_MEMORY_BANKS`).
     #[arg(long = "memory-bank", value_name = "PATH")]
     #[serde(default)]
@@ -1232,6 +1242,14 @@ pub struct BenchRuntimeOptions {
     /// Number of LSA buckets selected per query `p` (implies `--lsa` when set).
     #[arg(long)]
     pub lsa_top_p: Option<usize>,
+
+    /// Local dense sliding window & cluster block size for LSA (implies `--lsa` when set).
+    #[arg(long)]
+    pub lsa_window_size: Option<usize>,
+
+    /// Number of leading attention sink tokens permanently pinned by LSA (implies `--lsa` when set).
+    #[arg(long)]
+    pub lsa_sink_size: Option<usize>,
 }
 
 impl BenchRuntimeOptions {
@@ -1273,6 +1291,8 @@ impl BenchRuntimeOptions {
             self.lsa_min_seq_len,
             self.lsa_top_k,
             self.lsa_top_p,
+            self.lsa_window_size,
+            self.lsa_sink_size,
         )
     }
 }
@@ -1351,6 +1371,8 @@ impl RuntimeOptions {
             self.lsa_min_seq_len,
             self.lsa_top_k,
             self.lsa_top_p,
+            self.lsa_window_size,
+            self.lsa_sink_size,
         )
     }
 }
@@ -1361,14 +1383,22 @@ fn build_lsa_config(
     min_seq_len: Option<usize>,
     top_k: Option<usize>,
     top_p: Option<usize>,
+    window_size: Option<usize>,
+    sink_size: Option<usize>,
 ) -> Option<hanzo_engine::LsaConfig> {
     if disabled {
         return None;
     }
-    if !enabled && min_seq_len.is_none() && top_k.is_none() && top_p.is_none() {
+    if !enabled
+        && min_seq_len.is_none()
+        && top_k.is_none()
+        && top_p.is_none()
+        && window_size.is_none()
+        && sink_size.is_none()
+    {
         return None;
     }
-    let mut cfg = hanzo_engine::LsaConfig::zen_27b().with_min_seq_len(16_384);
+    let mut cfg = hanzo_engine::LsaConfig::zen7();
     if let Some(v) = min_seq_len {
         cfg.min_seq_len = v;
     }
@@ -1377,6 +1407,12 @@ fn build_lsa_config(
     }
     if let Some(v) = top_p {
         cfg.top_p = v;
+    }
+    if let Some(v) = window_size {
+        cfg.window_size = v;
+    }
+    if let Some(v) = sink_size {
+        cfg.sink_size = v;
     }
     Some(cfg)
 }
@@ -1458,6 +1494,8 @@ impl Default for RuntimeOptions {
             lsa_min_seq_len: None,
             lsa_top_k: None,
             lsa_top_p: None,
+            lsa_window_size: None,
+            lsa_sink_size: None,
             memory_banks: Vec::new(),
             mcp_config: None,
             agent: false,

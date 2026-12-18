@@ -899,6 +899,11 @@ impl ServerBuilder {
             init_device(self.cpu, self.seed)?
         };
 
+        if self.no_lsa {
+            hanzo_engine::LsaConfig::clear();
+        } else if let Some(ref lsa) = self.lsa {
+            lsa.clone().install();
+        }
         let mut auto_profile = crate::auto_profile::AutoHardwareProfile::detect_for_device(&device);
         let effective_cache_type = auto_profile.resolve_kv_cache_type(
             self.paged_cache_type,
@@ -911,9 +916,6 @@ impl ServerBuilder {
         }
         auto_profile.apply_runtime_defaults(&device);
         auto_profile.log_startup();
-        if self.no_lsa {
-            hanzo_engine::LsaConfig::clear();
-        }
         let model_hint = model_id_hint(&model).unwrap_or_default();
         let effective_dflash = if self.draft_model.is_some() || self.mtp_config.is_some() {
             self.dflash.clone()
@@ -1134,6 +1136,11 @@ impl ServerBuilder {
 
         hanzo_instance_info(&*loader);
 
+        if self.no_lsa {
+            hanzo_engine::LsaConfig::clear();
+        } else if let Some(ref lsa) = self.lsa {
+            lsa.clone().install();
+        }
         let mut auto_profile = crate::auto_profile::AutoHardwareProfile::detect_for_device(&device);
         let effective_cache_type = auto_profile.resolve_kv_cache_type(
             self.paged_cache_type,
@@ -1146,9 +1153,6 @@ impl ServerBuilder {
         }
         auto_profile.apply_runtime_defaults(&device);
         auto_profile.log_startup();
-        if self.no_lsa {
-            hanzo_engine::LsaConfig::clear();
-        }
         let multi_model_hint = model_id_hint(&model).unwrap_or_else(|| first_model.model_id.clone());
         let effective_dflash = if self.draft_model.is_some() || self.mtp_config.is_some() {
             self.dflash.clone()

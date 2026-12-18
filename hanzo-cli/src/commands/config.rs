@@ -511,6 +511,20 @@ mod tests {
         assert_eq!(lsa.min_seq_len, 16384);
         assert_eq!(lsa.top_k, 4096);
         assert_eq!(lsa.top_p, 1024);
+        assert_eq!(lsa.window_size, 1024);
+        assert_eq!(lsa.sink_size, 64);
+
+        let custom = runtime_of(
+            "lsa = true\nlsa_min_seq_len = 24576\nlsa_top_k = 6144\nlsa_top_p = 768\nlsa_window_size = 2048\nlsa_sink_size = 128",
+        );
+        let custom_lsa = custom
+            .lsa_config()
+            .expect("explicit lsa overrides must produce LsaConfig");
+        assert_eq!(custom_lsa.min_seq_len, 24576);
+        assert_eq!(custom_lsa.top_k, 6144);
+        assert_eq!(custom_lsa.top_p, 768);
+        assert_eq!(custom_lsa.window_size, 2048);
+        assert_eq!(custom_lsa.sink_size, 128);
 
         // Verify ServerBuilder accepts the exact wiring used by `from-config`.
         let _builder = ServerBuilder::new()

@@ -6683,4 +6683,264 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn qsa_zen7_24k_paged_fp8_and_bf16_prefill_decode_parity() -> Result<()> {
+        // Zen 7 exact native QSA geometry at 24K (`kv_len = 24_576`, 6,144 groups, 1,536 blocks)
+        // with PagedAttention Standard 5D-K / 4D-V in BOTH BF16 and F8E4M3 (non-unit scales).
+        let dev = {
+            #[cfg(feature = "metal")]
+            {
+                Device::new_metal(0).unwrap_or(Device::Cpu)
+            }
+            #[cfg(not(feature = "metal"))]
+            {
+                Device::Cpu
+            }
+        };
+        let cfg = Config::new(4, 128, 4, 2048)?;
+        let heads = 16usize;
+        let kv_heads = 2usize;
+        let head_dim = 256usize;
+        let block_size = 16usize;
+        let total = 24_576usize;
+        let n_prefill = 16usize;
+        let a_prefill = total - n_prefill;
+        let groups = total / cfg.ratio; // 6,144
+        let num_blocks = total / block_size; // 1,536
+
+        // Deterministic long-context distribution: 64 leading sink tokens + 3 distant salient
+        // clusters (3K, 9K, 15K) + local tail [23552..24576), where the learned QSA indexer keys
+        // `kc` assign high scores to sinks, salient clusters, and recent groups.
+        let mut rng = StdRng::seed_from_u64(0x7E27_24A7_CAFE);
+        let mut k_f32 = vec![0.0f32; kv_heads * total * head_dim];
+        let mut v_f32 = vec![0.0f32; kv_heads * total * head_dim];
+        let mut q_sig = vec![0.0f32; head_dim];
+        for (d, slot) in q_sig.iter_mut().enumerate() {
+            *slot = if d % 2 == 0 { 0.85 } else { -0.85 };
+        }
+        let salient_tok = |t: usize| {
+            t < 64
+                || (3072..3088).contains(&t)
+                || (9216..9232).contains(&t)
+                || (15360..15376).contains(&t)
+                || t >= total - 512
+        };
+        for h in 0..kv_heads {
+            for t in 0..total {
+                let base = (h * total + t) * head_dim;
+                let is_salient = salient_tok(t);
+                for d in 0..head_dim {
+                    let noise = rng.random_range(-0.12f32..0.12f32);
+                    k_f32[base + d] = if is_salient {
+                        q_sig[d] * 1.10 + noise * 0.2
+                    } else {
+                        -q_sig[d] * 0.15 + noise
+                    };
+                    v_f32[base + d] = if is_salient {
+                        0.75 + noise
+                    } else {
+                        noise
+                    };
+                }
+            }
+        }
+        let mut q_f32 = vec![0.0f32; heads * n_prefill * head_dim];
+        for h in 0..heads {
+            for qi in 0..n_prefill {
+                let base = (h * n_prefill + qi) * head_dim;
+                for d in 0..head_dim {
+                    q_f32[base + d] = q_sig[d] * 1.05 + rng.random_range(-0.05f32..0.05f32);
+                }
+            }
+        }
+        let mut iq_f32 = vec![0.0f32; n_prefill * cfg.heads * cfg.dim];
+        for v in &mut iq_f32 {
+            *v = 0.5;
+        }
+        let mut kc_f32 = vec![0.0f32; groups * cfg.dim];
+        for g in 0..groups {
+            let t0 = g * cfg.ratio;
+            let sal = (0..cfg.ratio).any(|r| salient_tok(t0 + r));
+            let val = if sal { 1.0f32 } else { 0.05f32 };
+            for d in 0..cfg.dim {
+                kc_f32[g * cfg.dim + d] = val + rng.random_range(-0.01f32..0.01f32);
+            }
+        }
+
+        // Exact full 24K dense causal attention reference (F32) on `q_f32` at positions `a_prefill..total`.
+        let dense_ref = {
+            let q_t = Tensor::from_vec(q_f32.clone(), (1, heads, n_prefill, head_dim), &dev)?;
+            let k_t = Tensor::from_vec(k_f32.clone(), (1, kv_heads, total, head_dim), &dev)?;
+            let v_t = Tensor::from_vec(v_f32.clone(), (1, kv_heads, total, head_dim), &dev)?;
+            attend(&q_t, &k_t, &v_t)?
+                .squeeze(0)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+        };
+        let dense_decode_ref: Vec<f32> = (0..heads)
+            .flat_map(|h| {
+                let start = (h * n_prefill + (n_prefill - 1)) * head_dim;
+                dense_ref[start..start + head_dim].iter().copied()
+            })
+            .collect();
+
+        // Shuffled physical block table covering all 1,536 blocks.
+        let table: Vec<u32> = (0..num_blocks)
+            .map(|i| ((i * 13 + 7) % num_blocks) as u32)
+            .collect();
+        let table_gpu = Tensor::from_slice(&table, table.len(), &dev)?;
+
+        let metrics = |a: &[f32], b: &[f32]| -> (f64, f64, f64) {
+            let (mut dot, mut na, mut nb, mut max_d, mut sum_d) = (0.0, 0.0, 0.0, 0.0f64, 0.0);
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                let (xf, yf) = (f64::from(x), f64::from(y));
+                dot += xf * yf;
+                na += xf * xf;
+                nb += yf * yf;
+                let d = (xf - yf).abs();
+                max_d = max_d.max(d);
+                sum_d += d;
+            }
+            (dot / (na.sqrt() * nb.sqrt()).max(1e-12), max_d, sum_d / a.len() as f64)
+        };
+
+        let q_dt = if dev.is_metal() { DType::BF16 } else { DType::F32 };
+        for &(label, kv_dt, k_scale_v, v_scale_v, min_cos) in &[
+            ("paged_bf16", q_dt, 1.0f32, 1.0f32, 0.9999f64),
+            ("paged_fp8", DType::F8E4M3, 0.75f32, 1.25f32, 0.9995f64),
+        ] {
+            let x_vec = if kv_dt == DType::F8E4M3 {
+                16usize
+            } else if kv_dt == DType::F32 {
+                4usize
+            } else {
+                8usize
+            };
+            let chunks = head_dim / x_vec;
+            let mut kb = vec![0.0f32; num_blocks * kv_heads * chunks * block_size * x_vec];
+            let mut vb = vec![0.0f32; num_blocks * kv_heads * head_dim * block_size];
+            let inv_ks = if kv_dt == DType::F8E4M3 { 1.0 / k_scale_v } else { 1.0 };
+            let inv_vs = if kv_dt == DType::F8E4M3 { 1.0 / v_scale_v } else { 1.0 };
+            for h in 0..kv_heads {
+                for tok in 0..total {
+                    let blk = table[tok / block_size] as usize;
+                    let off = tok % block_size;
+                    let src = (h * total + tok) * head_dim;
+                    for d in 0..head_dim {
+                        let k_idx = (((blk * kv_heads + h) * chunks + d / x_vec) * block_size + off)
+                            * x_vec
+                            + (d % x_vec);
+                        let v_idx = ((blk * kv_heads + h) * head_dim + d) * block_size + off;
+                        kb[k_idx] = k_f32[src + d] * inv_ks;
+                        vb[v_idx] = v_f32[src + d] * inv_vs;
+                    }
+                }
+            }
+            let k_p = Tensor::from_vec(
+                kb,
+                (num_blocks, kv_heads, chunks, block_size, x_vec),
+                &Device::Cpu,
+            )?
+            .to_dtype(kv_dt)?
+            .to_device(&dev)?;
+            let v_p = Tensor::from_vec(
+                vb,
+                (num_blocks, kv_heads, head_dim, block_size),
+                &Device::Cpu,
+            )?
+            .to_dtype(kv_dt)?
+            .to_device(&dev)?;
+            let k_scale = (kv_dt == DType::F8E4M3)
+                .then(|| Tensor::from_vec(vec![k_scale_v], (1,), &dev))
+                .transpose()?;
+            let v_scale = (kv_dt == DType::F8E4M3)
+                .then(|| Tensor::from_vec(vec![v_scale_v], (1,), &dev))
+                .transpose()?;
+
+            let kv_pair = (k_p, v_p);
+            let main = Pair::paged_with_scales(
+                &kv_pair,
+                (k_scale.as_ref(), v_scale.as_ref()),
+                Some(q_dt),
+                &table,
+                Some(&table_gpu),
+                block_size,
+            )?;
+            let q_seq =
+                Tensor::from_vec(q_f32.clone(), (heads, n_prefill, head_dim), &dev)?.to_dtype(q_dt)?;
+            let iq = Tensor::from_vec(iq_f32.clone(), (n_prefill, cfg.heads, cfg.dim), &dev)?
+                .to_dtype(q_dt)?;
+            let kc = Tensor::from_vec(kc_f32.clone(), (groups, cfg.dim), &dev)?.to_dtype(q_dt)?;
+
+            // 1. 24K QSA sparse prefill (`try_sparse_prefill_gpu` on GPU, `select + sparse` fallback on CPU)
+            let y_prefill = match try_sparse_prefill_gpu(&q_seq, &iq, &kc, &main, a_prefill, &cfg)? {
+                Some(y) => y,
+                None => {
+                    let pos: Vec<usize> = (a_prefill..total).collect();
+                    let sel = select(&iq, &kc, &pos, &cfg)?;
+                    sparse(&q_seq, &sel, &main, kv_heads)?
+                }
+            }
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+            // 2. 24K QSA single-token sparse decode at `pos = total - 1 = 24_575`
+            let q_dec = q_seq.narrow(1, n_prefill - 1, 1)?;
+            let iq_dec = iq.narrow(0, n_prefill - 1, 1)?;
+            let pos_dec = total - 1;
+            let visible_g = cfg.visible(pos_dec).min(groups);
+            assert!(visible_g > cfg.blocks, "24K decode must enter sparse QSA path");
+            let y_decode = if !dev.is_cpu() {
+                let tail_start = visible_g * cfg.ratio;
+                let tail_len = (pos_dec + 1).saturating_sub(tail_start);
+                let out_width = cfg.blocks * cfg.ratio + tail_len;
+                let s_gpu = scores(&iq_dec, &kc.narrow(0, 0, visible_g)?)?;
+                let meta_t = Tensor::from_vec(
+                    vec![visible_g as u32, tail_start as u32, tail_len as u32],
+                    (3,),
+                    &dev,
+                )?;
+                let tokens_gpu = hanzo_ml::dflash2_qsa::try_qsa_topk_expand(
+                    &s_gpu, &meta_t, cfg.blocks, cfg.ratio, out_width,
+                )?
+                .expect("try_qsa_topk_expand must dispatch on GPU at 24K");
+                let tokens_1d = tokens_gpu.squeeze(0)?;
+                let k_sel = main
+                    .try_rows_by_tokens(&tokens_1d, true)?
+                    .expect("paged K gather must dispatch on GPU at 24K");
+                let v_sel = main
+                    .try_rows_by_tokens(&tokens_1d, false)?
+                    .expect("paged V gather must dispatch on GPU at 24K");
+                attend_single_sparse(&q_dec, &k_sel, &v_sel, heads, kv_heads, head_dim)?
+            } else {
+                let sel = select(&iq_dec, &kc, &[pos_dec], &cfg)?;
+                sparse(&q_dec, &sel, &main, kv_heads)?
+            }
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+            let (p_cos, p_max, p_mean) = metrics(&y_prefill, &dense_ref);
+            let (d_cos, d_max, d_mean) = metrics(&y_decode, &dense_decode_ref);
+            eprintln!(
+                "QSA_24K_PARITY label={label} device={dev:?} kv_len={total} \
+                 prefill_cos={p_cos:.6} prefill_max_diff={p_max:.6} prefill_mean_diff={p_mean:.6} \
+                 decode_cos={d_cos:.6} decode_max_diff={d_max:.6} decode_mean_diff={d_mean:.6}"
+            );
+            assert!(
+                p_cos >= min_cos,
+                "QSA 24K {label} prefill cosine {p_cos:.6} < {min_cos} (max_diff={p_max:.6})"
+            );
+            assert!(
+                d_cos >= min_cos,
+                "QSA 24K {label} decode cosine {d_cos:.6} < {min_cos} (max_diff={d_max:.6})"
+            );
+        }
+        Ok(())
+    }
 }
