@@ -21,8 +21,9 @@
 # Environment overrides:
 #   HANZO_FEATURES        Comma-separated feature list (skips feature auto-detection)
 #   CUDA_COMPUTE_CAP      Single SM (e.g. 120) or comma-separated SMs (e.g. 89,120)
-#   HANZO_CUDA_ARCHS      Explicit multi-SM fat-binary list for hanzo-quant/hanzo-paged-attn
-#   CUDA_HOME             CUDA toolkit root (auto-detected if unset)
+#   HANZO_CUDA_ARCHS      Explicit multi-SM fat-binary list for hanzo-quant/hanzo-paged-attn/hanzo-engine
+#   HANZO_CUDA_FATBIN=1   Build universal multi-SM fat binary (sm_80..sm_121a + dual CUTLASS)
+#   CUDA_HOME             CUDA toolkit root (auto-detected, prefers <= 13.4 if unset)
 #   HANZO_NCCL=1          Force-enable nccl feature when libnccl is available
 #   HANZO_NO_NCCL=1       Disable auto-enabling nccl on multi-GPU hosts
 #   HANZO_NO_CUDNN=1      Disable auto-enabling cudnn
@@ -473,17 +474,30 @@ configure_nvidia_env() {
         fi
     fi
 
+    local min_cc=""
     local max_cc=""
     local all_caps_csv=""
     if [ "${#unique_caps[@]}" -gt 0 ]; then
+        min_cc="${unique_caps[0]}"
         max_cc="${unique_caps[$((${#unique_caps[@]} - 1))]}"
         all_caps_csv="$(IFS=,; printf '%s' "${unique_caps[*]}")"
     fi
 
-    if [ -n "${CUDA_COMPUTE_CAP:-}" ]; then
-        # User explicitly set CUDA_COMPUTE_CAP. If comma-separated (e.g. 89,120),
-        # keep the highest integer in CUDA_COMPUTE_CAP (required by bindgen_cuda)
-        # and forward the full list via HANZO_CUDA_ARCHS for multi-SM fat binaries.
+    if [ "${HANZO_CUDA_FATBIN:-0}" = "1" ] || [ "${HANZO_CUDA_FATBIN:-}" = "true" ] || [ "${HANZO_CUDA_FATBIN:-}" = "TRUE" ]; then
+        # Universal fat binary: pin bindgen_cuda (hanzo-ml) to sm_80 so PTX is
+        # forward-compatible across Ampere..Blackwell/Thor, while hanzo-quant,
+        # hanzo-paged-attn, and hanzo-engine embed all cubins + dual sm_120a/sm_121a CUTLASS.
+        if [ -z "${CUDA_COMPUTE_CAP:-}" ]; then
+            export CUDA_COMPUTE_CAP="80"
+            EXPORTED_ENV+=("CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP}")
+        fi
+        export HANZO_CUDA_FATBIN=1
+        EXPORTED_ENV+=("HANZO_CUDA_FATBIN=1")
+        max_cc="${max_cc:-121}"
+    elif [ -n "${CUDA_COMPUTE_CAP:-}" ]; then
+        # User explicitly set CUDA_COMPUTE_CAP. If comma-separated (e.g. 89,120 or 120,121),
+        # keep the lowest integer in CUDA_COMPUTE_CAP (so bindgen_cuda PTX runs on every SM
+        # in the list) and forward the full list via HANZO_CUDA_ARCHS for multi-SM fat binaries.
         if [[ "$CUDA_COMPUTE_CAP" == *","* ]]; then
             local user_list=()
             local tok norm
@@ -497,12 +511,13 @@ configure_nvidia_env() {
             if [ "${#user_list[@]}" -gt 0 ]; then
                 IFS=$'\n' user_list=($(printf '%s\n' "${user_list[@]}" | sort -n -u))
                 unset IFS
+                local lowest="${user_list[0]}"
                 local highest="${user_list[$((${#user_list[@]} - 1))]}"
                 if [ -z "${HANZO_CUDA_ARCHS:-}" ]; then
                     export HANZO_CUDA_ARCHS="$CUDA_COMPUTE_CAP"
                     EXPORTED_ENV+=("HANZO_CUDA_ARCHS=${HANZO_CUDA_ARCHS}")
                 fi
-                export CUDA_COMPUTE_CAP="$highest"
+                export CUDA_COMPUTE_CAP="$lowest"
                 EXPORTED_ENV+=("CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP}")
                 max_cc="$highest"
             fi
@@ -514,19 +529,22 @@ configure_nvidia_env() {
             max_cc="$norm_single"
         fi
     elif [ -n "$max_cc" ]; then
-        export CUDA_COMPUTE_CAP="$max_cc"
-        EXPORTED_ENV+=("CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP}")
         if [ "${#unique_caps[@]}" -gt 1 ]; then
             local sm_list=""
             local c
             for c in "${unique_caps[@]}"; do
                 sm_list="${sm_list:+${sm_list}, }sm_${c}"
             done
+            export CUDA_COMPUTE_CAP="$min_cc"
+            EXPORTED_ENV+=("CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP}")
             if [ -z "${HANZO_CUDA_ARCHS:-}" ]; then
                 export HANZO_CUDA_ARCHS="$all_caps_csv"
                 EXPORTED_ENV+=("HANZO_CUDA_ARCHS=${HANZO_CUDA_ARCHS}")
             fi
-            echo "warning: heterogeneous NVIDIA GPUs detected (${sm_list}); setting CUDA_COMPUTE_CAP=${max_cc} (highest) and HANZO_CUDA_ARCHS=${HANZO_CUDA_ARCHS} for multi-SM fat binaries. Override with CUDA_COMPUTE_CAP=<sm> to target a single GPU." >&2
+            echo "warning: heterogeneous NVIDIA GPUs detected (${sm_list}); setting CUDA_COMPUTE_CAP=${min_cc} (PTX baseline) and HANZO_CUDA_ARCHS=${HANZO_CUDA_ARCHS} for multi-SM fat binaries. Override with CUDA_COMPUTE_CAP=<sm> to target a single GPU." >&2
+        else
+            export CUDA_COMPUTE_CAP="$max_cc"
+            EXPORTED_ENV+=("CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP}")
         fi
     fi
 

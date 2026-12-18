@@ -4,6 +4,23 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Dual-SM compilation support: compile the same TUs for sm_120a (minor=0)
+ * and/or sm_121a (minor=1) into one universal binary with distinct C ABI
+ * symbols and C++ kernel namespaces (zero linker deduplication). */
+#ifndef HANZO_BLOCKWISE_FP8_TARGET_SM_MINOR
+#define HANZO_BLOCKWISE_FP8_TARGET_SM_MINOR 1
+#endif
+
+#if HANZO_BLOCKWISE_FP8_TARGET_SM_MINOR == 0
+#define HANZO_BLOCKWISE_FP8_SYM(name) name##_sm120a
+#define HANZO_BLOCKWISE_FP8_NS hanzo_blockwise_fp8_sm120a
+#elif HANZO_BLOCKWISE_FP8_TARGET_SM_MINOR == 1
+#define HANZO_BLOCKWISE_FP8_SYM(name) name##_sm121a
+#define HANZO_BLOCKWISE_FP8_NS hanzo_blockwise_fp8_sm121a
+#else
+#error "Unsupported HANZO_BLOCKWISE_FP8_TARGET_SM_MINOR (expected 0 or 1)"
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -56,18 +73,19 @@ typedef struct hanzo_blockwise_fp8_resources {
 } hanzo_blockwise_fp8_resources;
 
 /* Success is zero, CUDA errors are negative, CUTLASS errors are positive. */
-const char *hanzo_blockwise_fp8_error_string(int status);
+const char *HANZO_BLOCKWISE_FP8_SYM(hanzo_blockwise_fp8_error_string)(int status);
 
 /* Prepare outside capture; the requested device must already be current. */
-int hanzo_blockwise_fp8_prepare(int32_t device, int32_t tile,
-                                hanzo_blockwise_fp8_resources *resources);
-int hanzo_blockwise_fp8_workspace_size(const hanzo_blockwise_fp8_context *context,
-                                       const hanzo_blockwise_fp8_shape *shape,
-                                       size_t *bytes);
+int HANZO_BLOCKWISE_FP8_SYM(hanzo_blockwise_fp8_prepare)(
+    int32_t device, int32_t tile, hanzo_blockwise_fp8_resources *resources);
+int HANZO_BLOCKWISE_FP8_SYM(hanzo_blockwise_fp8_workspace_size)(
+    const hanzo_blockwise_fp8_context *context,
+    const hanzo_blockwise_fp8_shape *shape, size_t *bytes);
 
 /* M >= 1, N and K multiples of 128. Operands and output 16-byte aligned,
  * scales 4-byte aligned. Buffers must outlive eager work and graph replay. */
-int hanzo_blockwise_fp8_gemm(const hanzo_blockwise_fp8_launch *launch);
+int HANZO_BLOCKWISE_FP8_SYM(hanzo_blockwise_fp8_gemm)(
+    const hanzo_blockwise_fp8_launch *launch);
 
 #ifdef __cplusplus
 }

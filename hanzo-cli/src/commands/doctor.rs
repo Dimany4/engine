@@ -24,10 +24,23 @@ pub struct CompiledFeatures {
     pub cudnn: bool,
     pub nccl: bool,
     pub cutlass_nvfp4: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cutlass_nvfp4_archs: Vec<String>,
     pub cutlass_fp8: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cutlass_fp8_archs: Vec<String>,
     pub rocm: bool,
     pub vulkan: bool,
     pub mkl: bool,
+}
+
+fn parse_build_csv(raw: Option<&'static str>) -> Vec<String> {
+    raw.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 impl CompiledFeatures {
@@ -41,7 +54,9 @@ impl CompiledFeatures {
             cudnn: cfg!(feature = "cudnn"),
             nccl: cfg!(feature = "nccl"),
             cutlass_nvfp4: cfg!(has_cutlass_nvfp4),
+            cutlass_nvfp4_archs: parse_build_csv(option_env!("HANZO_BUILD_CUTLASS_NVFP4_ARCHS")),
             cutlass_fp8: cfg!(has_cutlass_fp8),
+            cutlass_fp8_archs: parse_build_csv(option_env!("HANZO_BUILD_CUTLASS_FP8_ARCHS")),
             rocm: cfg!(feature = "rocm"),
             vulkan: cfg!(feature = "vulkan"),
             mkl: cfg!(feature = "mkl"),
@@ -78,6 +93,40 @@ impl CompiledFeatures {
             ("cutlass-nvfp4", self.cutlass_nvfp4),
             ("cutlass-fp8", self.cutlass_fp8),
         ]
+    }
+
+    pub fn format_core_matrix(&self) -> String {
+        let fmt_bool = |on: bool| {
+            if on {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            }
+        };
+        let fmt_cutlass = |on: bool, archs: &[String]| {
+            if !on {
+                "off".to_string()
+            } else if archs.is_empty() {
+                "on".to_string()
+            } else {
+                archs.join(",")
+            }
+        };
+        [
+            format!("cuda={}", fmt_bool(self.cuda)),
+            format!("metal={}", fmt_bool(self.metal)),
+            format!("flash-attn={}", fmt_bool(self.flash_attn)),
+            format!("cudnn={}", fmt_bool(self.cudnn)),
+            format!(
+                "cutlass-nvfp4={}",
+                fmt_cutlass(self.cutlass_nvfp4, &self.cutlass_nvfp4_archs)
+            ),
+            format!(
+                "cutlass-fp8={}",
+                fmt_cutlass(self.cutlass_fp8, &self.cutlass_fp8_archs)
+            ),
+        ]
+        .join("  ")
     }
 }
 
@@ -301,12 +350,7 @@ pub fn run_doctor(json: bool) -> Result<()> {
         enabled.join(", ")
     };
     println!("[INFO] Compiled features: {enabled_str}");
-    let matrix = compiled
-        .core_matrix()
-        .into_iter()
-        .map(|(name, on)| format!("{name}={}", if on { "on" } else { "off" }))
-        .collect::<Vec<_>>()
-        .join("  ");
+    let matrix = compiled.format_core_matrix();
     println!("[INFO] Feature matrix:    {matrix}");
     if !platform.compiled_cuda_archs.is_empty() {
         println!(
@@ -867,7 +911,9 @@ mod tests {
             cudnn: false,
             nccl: false,
             cutlass_nvfp4: false,
+            cutlass_nvfp4_archs: vec![],
             cutlass_fp8: false,
+            cutlass_fp8_archs: vec![],
             rocm: false,
             vulkan: false,
             mkl: false,
@@ -1000,7 +1046,9 @@ mod tests {
         f.flash_attn = true;
         f.cudnn = true;
         f.cutlass_nvfp4 = true;
+        f.cutlass_nvfp4_archs = vec!["sm120a".to_string(), "sm121a".to_string()];
         f.cutlass_fp8 = true;
+        f.cutlass_fp8_archs = vec!["sm120a".to_string(), "sm121a".to_string()];
         let keys: Vec<&str> = f.core_matrix().into_iter().map(|(k, _)| k).collect();
         assert_eq!(
             keys,
@@ -1015,5 +1063,21 @@ mod tests {
         );
         assert!(f.enabled_names().contains(&"cutlass-nvfp4"));
         assert!(f.enabled_names().contains(&"cutlass-fp8"));
+        assert_eq!(
+            f.format_core_matrix(),
+            "cuda=on  metal=off  flash-attn=on  cudnn=on  cutlass-nvfp4=sm120a,sm121a  cutlass-fp8=sm120a,sm121a"
+        );
+    }
+
+    #[test]
+    fn core_feature_matrix_formats_single_sm_and_off_cleanly() {
+        let mut f = empty_features();
+        f.cuda = true;
+        f.cutlass_nvfp4 = true;
+        f.cutlass_nvfp4_archs = vec!["sm120a".to_string()];
+        assert_eq!(
+            f.format_core_matrix(),
+            "cuda=on  metal=off  flash-attn=off  cudnn=off  cutlass-nvfp4=sm120a  cutlass-fp8=off"
+        );
     }
 }

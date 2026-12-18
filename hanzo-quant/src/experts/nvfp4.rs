@@ -6,6 +6,9 @@ use std::ffi::c_void;
 use half::bf16;
 use hanzo_ml::{DType, Result, Tensor};
 
+use crate::dispatch::CutlassSm12x;
+use crate::nvfp4::cutlass::{ffi_swizzle_cuda, require_target};
+
 use super::ffi::{self, check, Stream};
 use super::{Layout, Shape, Tile};
 
@@ -29,18 +32,60 @@ struct Launch {
     stream: Stream,
 }
 
+#[cfg(has_nvfp4_cutlass_sm120)]
 extern "C" {
-    fn hanzo_moe_nvfp4_prepare(device: i32) -> i32;
-    fn hanzo_moe_nvfp4_layout(shape: *const Shape, layout: *mut Layout) -> i32;
-    fn hanzo_moe_nvfp4_run(launch: *const Launch, first: i32, last: i32) -> i32;
-    fn hanzo_nvfp4_swizzle_cuda(
-        source: *const c_void,
-        dest: *mut c_void,
-        rows: i32,
-        k: i32,
-        dest_bytes: usize,
-        stream: *mut c_void,
-    ) -> i32;
+    fn hanzo_moe_nvfp4_prepare_sm120a(device: i32) -> i32;
+    fn hanzo_moe_nvfp4_layout_sm120a(shape: *const Shape, layout: *mut Layout) -> i32;
+    fn hanzo_moe_nvfp4_run_sm120a(launch: *const Launch, first: i32, last: i32) -> i32;
+}
+
+#[cfg(has_nvfp4_cutlass_sm121)]
+extern "C" {
+    fn hanzo_moe_nvfp4_prepare_sm121a(device: i32) -> i32;
+    fn hanzo_moe_nvfp4_layout_sm121a(shape: *const Shape, layout: *mut Layout) -> i32;
+    fn hanzo_moe_nvfp4_run_sm121a(launch: *const Launch, first: i32, last: i32) -> i32;
+}
+
+#[inline]
+unsafe fn ffi_prepare(target: CutlassSm12x, device: i32) -> i32 {
+    match target {
+        #[cfg(has_nvfp4_cutlass_sm120)]
+        CutlassSm12x::Sm120a => hanzo_moe_nvfp4_prepare_sm120a(device),
+        #[cfg(not(has_nvfp4_cutlass_sm120))]
+        CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS NVFP4 MoE cubin not compiled"),
+        #[cfg(has_nvfp4_cutlass_sm121)]
+        CutlassSm12x::Sm121a => hanzo_moe_nvfp4_prepare_sm121a(device),
+        #[cfg(not(has_nvfp4_cutlass_sm121))]
+        CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS NVFP4 MoE cubin not compiled"),
+    }
+}
+
+#[inline]
+unsafe fn ffi_layout(target: CutlassSm12x, shape: *const Shape, layout: *mut Layout) -> i32 {
+    match target {
+        #[cfg(has_nvfp4_cutlass_sm120)]
+        CutlassSm12x::Sm120a => hanzo_moe_nvfp4_layout_sm120a(shape, layout),
+        #[cfg(not(has_nvfp4_cutlass_sm120))]
+        CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS NVFP4 MoE cubin not compiled"),
+        #[cfg(has_nvfp4_cutlass_sm121)]
+        CutlassSm12x::Sm121a => hanzo_moe_nvfp4_layout_sm121a(shape, layout),
+        #[cfg(not(has_nvfp4_cutlass_sm121))]
+        CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS NVFP4 MoE cubin not compiled"),
+    }
+}
+
+#[inline]
+unsafe fn ffi_run(target: CutlassSm12x, launch: *const Launch, first: i32, last: i32) -> i32 {
+    match target {
+        #[cfg(has_nvfp4_cutlass_sm120)]
+        CutlassSm12x::Sm120a => hanzo_moe_nvfp4_run_sm120a(launch, first, last),
+        #[cfg(not(has_nvfp4_cutlass_sm120))]
+        CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS NVFP4 MoE cubin not compiled"),
+        #[cfg(has_nvfp4_cutlass_sm121)]
+        CutlassSm12x::Sm121a => hanzo_moe_nvfp4_run_sm121a(launch, first, last),
+        #[cfg(not(has_nvfp4_cutlass_sm121))]
+        CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS NVFP4 MoE cubin not compiled"),
+    }
 }
 
 /// The stages of a forward, in launch order.
@@ -70,6 +115,7 @@ pub struct Experts {
     inter: usize,
     sm_count: i32,
     tile: Option<Tile>,
+    target: CutlassSm12x,
 }
 
 fn per_expert(t: &Tensor, e: usize, what: &str) -> Result<Vec<f32>> {
@@ -80,14 +126,15 @@ fn per_expert(t: &Tensor, e: usize, what: &str) -> Result<Vec<f32>> {
     Ok(v)
 }
 
-fn swizzle(scale: &Tensor, rows: usize, k: usize) -> Result<Tensor> {
+fn swizzle(scale: &Tensor, rows: usize, k: usize, target: CutlassSm12x) -> Result<Tensor> {
     let dev = ffi::cuda(scale.device())?;
     let scale = scale.contiguous()?;
     let bytes = rows * k / 16;
     let out = ffi::empty::<u8>(&dev, bytes)?;
     check(
         unsafe {
-            hanzo_nvfp4_swizzle_cuda(
+            ffi_swizzle_cuda(
+                target,
                 ffi::ptr(&scale)? as *const c_void,
                 ffi::ptr(&out)? as *mut c_void,
                 rows as i32,
@@ -122,8 +169,9 @@ impl Experts {
         w2_input: &Tensor,
     ) -> Result<Self> {
         let dev = ffi::cuda(w13.device())?;
+        let target = require_target(&dev)?;
         ffi::prepare(&dev)?;
-        prepare(&dev)?;
+        prepare(&dev, target)?;
         let (e, n13, h2) = w13.dims3()?;
         let hidden = h2 * 2;
         if n13 % 2 != 0 {
@@ -184,8 +232,8 @@ impl Experts {
                 d => hanzo_ml::bail!("NVFP4 scales must be F8E4M3 bytes, got {d:?}"),
             }
         };
-        let w13_sf = swizzle(&bytes(w13_scale)?, e * n13, hidden)?;
-        let w2_sf = swizzle(&bytes(w2_scale)?, e * hidden, inter)?;
+        let w13_sf = swizzle(&bytes(w13_scale)?, e * n13, hidden, target)?;
+        let w2_sf = swizzle(&bytes(w2_scale)?, e * hidden, inter, target)?;
         Ok(Self {
             w13: w13.contiguous()?,
             w13_sf,
@@ -200,7 +248,13 @@ impl Experts {
             inter,
             sm_count: ffi::sm_count(&dev)?,
             tile: None,
+            target,
         })
+    }
+
+    /// Family-specific SM architecture selected for these experts (`"sm_120a"` or `"sm_121a"`).
+    pub fn arch_name(&self) -> &'static str {
+        self.target.as_str()
     }
 
     /// Pins the GEMM tile (benchmarks and tests); `None` picks it from the rows per expert.
@@ -238,7 +292,7 @@ impl Experts {
         let shape = self.shape(m, k);
         let mut l = Layout::default();
         check(
-            unsafe { hanzo_moe_nvfp4_layout(&shape, &mut l) },
+            unsafe { ffi_layout(self.target, &shape, &mut l) },
             "nvfp4 layout",
         )?;
         Ok(l)
@@ -348,7 +402,7 @@ impl Experts {
     /// Enqueues stages `first..=last` of a bound forward on its stream.
     pub fn exec(&self, b: &Bound, first: Stage, last: Stage) -> Result<()> {
         check(
-            unsafe { hanzo_moe_nvfp4_run(&b.0, first as i32, last as i32) },
+            unsafe { ffi_run(self.target, &b.0, first as i32, last as i32) },
             "nvfp4 forward",
         )
     }
@@ -379,14 +433,14 @@ fn with_reusable_workspace<R>(
     f(ws)
 }
 
-fn prepare(dev: &hanzo_ml::CudaDevice) -> Result<()> {
+fn prepare(dev: &hanzo_ml::CudaDevice, target: CutlassSm12x) -> Result<()> {
     use std::sync::{Mutex, OnceLock};
     static DONE: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
     let ordinal = dev.cuda_stream().context().ordinal();
     let mut done = DONE.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
     if !done.contains(&ordinal) {
         check(
-            unsafe { hanzo_moe_nvfp4_prepare(ordinal as i32) },
+            unsafe { ffi_prepare(target, ordinal as i32) },
             "nvfp4 prepare",
         )?;
         done.push(ordinal);
