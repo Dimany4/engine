@@ -775,7 +775,7 @@ impl PagedAttention {
                 let past_len = max_kv.saturating_sub(seq_len);
                 crate::layers_masker::CausalMasker.make_causal_mask(
                     &Tensor::zeros((batch_size, seq_len), DType::U32, device)?,
-                    &[past_len],
+                    &[past_len].as_slice(),
                     query.dtype(),
                     &crate::layers_masker::CausalMaskConfig {
                         sliding_window: sdpa_params.sliding_window,
