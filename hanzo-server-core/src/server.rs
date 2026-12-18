@@ -907,6 +907,7 @@ impl ServerBuilder {
             auto_profile.kv_cache_dtype =
                 crate::auto_profile::kv_cache_type_label(effective_cache_type).to_string();
         }
+        auto_profile.apply_runtime_defaults(&device);
         auto_profile.log_startup();
         if self.no_lsa {
             hanzo_engine::LsaConfig::clear();
@@ -1139,6 +1140,7 @@ impl ServerBuilder {
             auto_profile.kv_cache_dtype =
                 crate::auto_profile::kv_cache_type_label(effective_cache_type).to_string();
         }
+        auto_profile.apply_runtime_defaults(&device);
         auto_profile.log_startup();
         if self.no_lsa {
             hanzo_engine::LsaConfig::clear();

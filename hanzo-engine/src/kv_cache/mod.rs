@@ -15,6 +15,7 @@ mod hybrid_contract;
 pub mod phase_policy;
 mod rotating_cache;
 mod single_cache;
+pub mod sparse_tier;
 
 pub use full_cache::{EitherCache, LayerCaches};
 pub use hybrid_cache::{
@@ -40,6 +41,17 @@ pub use phase_policy::{
 };
 pub use rotating_cache::{RotatingCache, RotatingCacheSnapshot};
 pub use single_cache::{SingleCache, SingleCacheSnapshot};
+pub use sparse_tier::{
+    compute_page_landmark, compute_sparse_page_hashes, estimate_zen7_multitenant_vram,
+    hash_sparse_page, qsa_attend_gathered, score_query_against_landmarks,
+    select_top_k_indices_deterministic, FlexOutcome, MultiUserVramReport, PageId, PageTier,
+    RestoreOutcome, SessionResidencyState, SharedPrefixAttachment, SparseKvTierConfig,
+    SparseKvTierStats, TieredQsaSelection, TieredSparseKvManager, Zen7ArchDims,
+    DEFAULT_GPU_HOT_BUDGET_BYTES, DEFAULT_HOST_WARM_BUDGET_BYTES, DEFAULT_IDLE_FLEX_THRESHOLD_MS,
+    DEFAULT_NVME_COLD_BUDGET_BYTES, DEFAULT_SPARSE_KV_HOT_PAGES_PER_SESSION,
+    DEFAULT_SPARSE_KV_MIN_OFFLOAD_CONTEXT, DEFAULT_SPARSE_KV_PAGE_SIZE, ENV_ENGINE_IDLE_FLEX_MS,
+    ENV_ENGINE_SPARSE_KV_HOT_PAGES, ENV_ENGINE_SPARSE_KV_NVME_DIR, ENV_ENGINE_SPARSE_KV_TIER,
+};
 
 pub trait CacheManager<T: CacheManagerMixin + MetadataMixin + ?Sized> {
     fn clone_in_cache(
