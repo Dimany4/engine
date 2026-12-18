@@ -464,10 +464,7 @@ impl RocmDecodeGraphMetadataBuffers {
                     closes_group: qsa.mode.closes_group(),
                     sparse_out_width: qsa.mode.sparse_out_width(qsa.cfg),
                     batch_size: 1,
-                    block_table_stride: block_table
-                        .values()
-                        .next()
-                        .map_or(0, |t| t.elem_count()),
+                    block_table_stride: block_table.values().next().map_or(0, |t| t.elem_count()),
                     block_table,
                     step_words: tensor_map_from_var_map(&qsa.step_words),
                     ends: qsa.ends.clone(),

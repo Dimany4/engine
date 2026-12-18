@@ -1524,6 +1524,7 @@ async fn parse_openresponses_request(
     IncludeConfig,
     RequestContext,
 )> {
+    let response_format = requested_response_format(&oairequest);
     // Validate unsupported parameters.
     // parallel_tool_calls is accepted (true/false/None) and echoed back; the engine
     // generates one sequence per turn, so the flag is advisory. Codex-family clients
@@ -1623,26 +1624,6 @@ async fn parse_openresponses_request(
         .truncation
         .map(|t| matches!(t, crate::responses_types::enums::TruncationStrategy::Auto));
 
-    // Convert OpenResponses `text` field to `response_format`, falling back to legacy field
-    let response_format = if let Some(text_config) = oairequest.text {
-        text_config.format.map(|fmt| match fmt {
-            TextFormat::Text => crate::openai::ResponseFormat::Text,
-            TextFormat::JsonSchema {
-                name,
-                schema,
-                strict: _,
-            } => crate::openai::ResponseFormat::JsonSchema {
-                json_schema: crate::openai::JsonSchemaResponseFormat {
-                    name,
-                    schema: schema.unwrap_or(serde_json::Value::Object(Default::default())),
-                },
-            },
-            TextFormat::JsonObject => crate::openai::ResponseFormat::JsonObject,
-        })
-    } else {
-        oairequest.response_format
-    };
-
     // Convert to ChatCompletionRequest
     let chat_request = ChatCompletionRequest {
         cache_salt: None,
@@ -1711,6 +1692,49 @@ async fn parse_openresponses_request(
     ))
 }
 
+fn requested_response_format(
+    request: &OpenResponsesCreateRequest,
+) -> Option<crate::openai::ResponseFormat> {
+    // Convert OpenResponses `text` field to `response_format`, falling back to legacy field
+    if let Some(text_config) = request.text.as_ref() {
+        text_config.format.clone().map(|fmt| match fmt {
+            TextFormat::Text => crate::openai::ResponseFormat::Text,
+            TextFormat::JsonSchema {
+                name,
+                schema,
+                strict: _,
+            } => crate::openai::ResponseFormat::JsonSchema {
+                json_schema: crate::openai::JsonSchemaResponseFormat {
+                    name,
+                    schema: schema.unwrap_or(serde_json::Value::Object(Default::default())),
+                },
+            },
+            TextFormat::JsonObject => crate::openai::ResponseFormat::JsonObject,
+        })
+    } else {
+        request.response_format.clone()
+    }
+}
+
+fn validate_adaptive_route(
+    request: &OpenResponsesCreateRequest,
+    has_config: bool,
+) -> Result<(), String> {
+    if !has_config
+        && (request.passes.is_some()
+            || request.adaptive_recurrence.is_some()
+            || request.execution_mode.is_some())
+    {
+        return Err(
+            "Model capabilities are unavailable for the requested execution options".into(),
+        );
+    }
+    if request.adaptive_recurrence.is_some() && request.background.unwrap_or(false) {
+        return Err("adaptive_recurrence requires background=false".into());
+    }
+    Ok(())
+}
+
 /// Create response endpoint - OpenResponses API
 #[utoipa::path(
     post,
@@ -1759,6 +1783,13 @@ pub async fn create_response(
     // Fail-closed capability admission for `passes`, `adaptive_recurrence`, and `execution_mode`
     // matching `/v1/chat/completions` semantics before any inference work is scheduled.
     let model_cfg = state.config(model_id.as_deref()).ok();
+    if let Err(msg) = validate_adaptive_route(&oairequest, model_cfg.is_some()) {
+        return OpenResponsesResponder::ValidationError(Box::new(ApiError::new(
+            axum::http::StatusCode::BAD_REQUEST,
+            msg,
+        )))
+        .into_response();
+    }
     if let Some(ref cfg) = model_cfg {
         if let Err(msg) = crate::adaptive_inference::validate_execution_capabilities(
             model_id.as_deref().unwrap_or("default"),
@@ -1928,14 +1959,14 @@ pub async fn create_response(
             let mut base_req = oairequest;
             base_req.adaptive_recurrence = None;
             let base_req_c = base_req.clone();
-            let req_ctx_slot: std::sync::Arc<std::sync::Mutex<Option<RequestContext>>> =
-                std::sync::Arc::new(std::sync::Mutex::new(None));
+            let req_ctx_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let response_format = requested_response_format(&base_req);
             let req_ctx_slot_c = req_ctx_slot.clone();
             let result = crate::adaptive_inference::execute_served_adaptive_recurrence(
                 &request_id,
                 cfg,
                 adapt,
-                None,
+                response_format.as_ref(),
                 |pass_override| {
                     let mut pass_req = base_req_c.clone();
                     pass_req.passes = Some(pass_override);
@@ -1948,7 +1979,7 @@ pub async fn create_response(
                     let req_ctx_c = req_ctx_slot_c.clone();
                     async move {
                         let (tx_pass, mut rx_pass) = create_response_channel(None);
-                        let (mut req, _, _, _, parsed_ctx) = parse_openresponses_request(
+                        let (mut req, _, history, _, parsed_ctx) = parse_openresponses_request(
                             pass_req,
                             state_c.clone(),
                             &defaults_c,
@@ -1962,7 +1993,7 @@ pub async fn create_response(
                             resp.into_response()
                         })?;
                         if let Ok(mut g) = req_ctx_c.lock() {
-                            *g = Some(parsed_ctx);
+                            *g = Some((parsed_ctx, history));
                         }
                         crate::tenant::partition_for_headers(&mut req, &headers_c, None);
                         crate::learning::apply_project_dispatch_to_request(&mut req, &dispatch_c);
@@ -1997,44 +2028,50 @@ pub async fn create_response(
             let mut http_resp = match result {
                 Ok(mut chat_resp) => {
                     framing.finish(&mut chat_resp);
-                    let req_ctx = req_ctx_slot
-                        .lock()
-                        .ok()
-                        .and_then(|mut g| g.take())
-                        .unwrap_or(RequestContext {
-                            tools: base_req.tools.clone(),
-                            tool_choice: base_req
-                                .tool_choice
-                                .clone()
-                                .and_then(|c| serde_json::from_value(c).ok()),
-                            parallel_tool_calls: base_req.parallel_tool_calls,
-                            text: base_req.text.clone(),
-                            temperature: base_req.temperature,
-                            top_p: base_req.top_p,
-                            presence_penalty: base_req.presence_penalty,
-                            frequency_penalty: base_req.frequency_penalty,
-                            top_logprobs: base_req.top_logprobs,
-                            max_output_tokens: base_req
-                                .max_output_tokens
-                                .and_then(|v| usize::try_from(v).ok()),
-                            max_tool_calls: base_req.max_tool_calls,
-                            store: base_req.store,
-                            background: base_req.background,
-                        });
+                    let Some((req_ctx, conversation_history)) =
+                        req_ctx_slot.lock().ok().and_then(|mut g| g.take())
+                    else {
+                        return OpenResponsesResponder::InternalError(
+                            anyhow::anyhow!("Missing context for adaptive response").into(),
+                        )
+                        .into_response();
+                    };
                     let response = chat_response_to_response_resource(
                         &chat_resp,
                         request_id.clone(),
                         metadata,
                         &req_ctx,
                     );
+                    // Store if requested
                     if store {
                         let cache = get_response_cache();
                         let _ = cache.store_response(
                             org.as_deref(),
-                            request_id,
+                            request_id.clone(),
                             response.clone(),
                         );
+
+                        if let Some(mut history) = conversation_history {
+                            for choice in &chat_resp.choices {
+                                if let Some(content) = &choice.message.content {
+                                    history.push(Message {
+                                        content: Some(MessageContent::from_text(content.clone())),
+                                        role: choice.message.role.clone(),
+                                        name: None,
+                                        tool_calls: None,
+                                        tool_call_id: None,
+                                        reasoning_content: None,
+                                    });
+                                }
+                            }
+                            let _ = cache.store_conversation_history(
+                                org.as_deref(),
+                                request_id,
+                                history,
+                            );
+                        }
                     }
+
                     OpenResponsesResponder::Json(response).into_response()
                 }
                 Err(err_resp) => err_resp,
@@ -2469,6 +2506,26 @@ mod tests {
             ]
         });
         assert!(serde_json::from_value::<OpenResponsesCreateRequest>(bad).is_err());
+    }
+
+    #[test]
+    fn responses_request_parses_adaptive_schema_and_rejects_unavailable_execution() {
+        let mut req: OpenResponsesCreateRequest = serde_json::from_value(json!({
+            "model": "zen7", "input": "answer as JSON",
+            "adaptive_recurrence": {"require_json_schema_check": true},
+            "text": {"format": {"type":"json_object"}}
+        }))
+        .unwrap();
+        assert!(matches!(
+            requested_response_format(&req),
+            Some(crate::openai::ResponseFormat::JsonObject)
+        ));
+        assert!(validate_adaptive_route(&req, false).is_err());
+        assert!(validate_adaptive_route(&req, true).is_ok());
+        req.background = Some(true);
+        assert!(validate_adaptive_route(&req, true).is_err());
+        req.adaptive_recurrence = None;
+        assert!(validate_adaptive_route(&req, false).is_ok());
     }
 
     #[test]

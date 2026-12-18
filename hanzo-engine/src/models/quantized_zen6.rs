@@ -3306,6 +3306,36 @@ impl ModelWeights {
         if !adapter_skus.is_empty() && adapter_skus.len() != b_sz {
             hanzo_ml::bail!("Adapter selection length does not match batch size");
         }
+        if graph_decode && b_sz > 1 {
+            // Direct graph callers must satisfy the same constraints as the pipelines.
+            // Missing staged metadata must never fall back to capture-time slot IDs.
+            if seq_len != 1
+                || seqlen_offsets.len() != b_sz
+                || crate::models::zen7_adapters::decode_graph_rows(
+                    b_sz,
+                    passes,
+                    adapter_skus,
+                    delta_skus,
+                )
+                .is_err()
+                || self
+                    .decode_graph_ineligible_reason(seqlen_offsets)
+                    .is_some()
+            {
+                hanzo_ml::bail!("Batched decode graph requires uniform base-model rows");
+            }
+            if self.qsa.is_some()
+                && !metadata.as_ref().is_some_and(|(_, meta)| {
+                    meta.block_size.is_some()
+                        && meta
+                            .qsa_decode_graph
+                            .as_ref()
+                            .is_some_and(|qsa| qsa.batch_size == b_sz)
+                })
+            {
+                hanzo_ml::bail!("Missing batched decode graph QSA metadata");
+            }
+        }
         let requested = |b: usize| adapter_skus.get(b).and_then(Option::as_deref);
         let mut adapter_pins = Vec::new();
         let mut row_adapters = Vec::new();
@@ -3413,8 +3443,12 @@ impl ModelWeights {
                     map.get(&self.device.location())
                         .or_else(|| map.values().next())
                 })
+                .filter(|indices| indices.dims() == [b_sz])
                 .cloned()
-                .or_else(|| hybrid_cache.state_indices().cloned())
+                .ok_or_else(|| {
+                    hanzo_ml::Error::msg("Missing batched decode graph recurrent indices")
+                })
+                .map(Some)?
         } else {
             hybrid_cache.state_indices().cloned()
         };
@@ -10751,6 +10785,10 @@ pub(crate) mod tests {
         m.register_compressed_delta_stack("reverse", &["beta", "alpha"])
             .map_err(hanzo_ml::Error::msg)?;
         m.set_default_compressed_delta_bundle(Some("stack".into()));
+        assert_eq!(
+            m.decode_graph_ineligible_reason(&[1, 2]),
+            Some(crate::models::zen7_telemetry::DecodeGraphFallbackReason::AdapterOrDelta),
+        );
         let original = m.pin_decode_personalization(&[])?;
         assert!(original.is_personalized);
         assert!(

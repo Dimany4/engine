@@ -1638,7 +1638,6 @@ pub type RowDeltaStack = Vec<(Arc<hanzo_quant::CompressedDeltaBundle>, f32)>;
 /// A captured batch has a single weight binding and recurrence path. Only
 /// unpersonalized batches can share one graph. Check every row before converting
 /// such a batch to the empty selection understood by the pin and forward APIs.
-#[cfg(any(feature = "cuda", feature = "rocm", test))]
 pub(crate) fn decode_graph_rows<'a>(
     batch: usize,
     passes: &[usize],
@@ -1666,7 +1665,6 @@ pub(crate) fn decode_graph_rows<'a>(
     Ok((&[], &[]))
 }
 
-#[cfg(any(feature = "cuda", feature = "rocm", test))]
 type DecodeGraphRows<'a> = (&'a [Option<String>], &'a [Vec<String>]);
 
 /// Opt-in until GPU parity and latency qualify each backend. Read once per process.
