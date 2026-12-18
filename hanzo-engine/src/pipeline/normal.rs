@@ -1500,6 +1500,17 @@ impl NormalPipeline {
         let Some(cache_config) = self.metadata.cache_config.as_ref() else {
             return Ok(None);
         };
+        if let Some(cfg) = qsa_cfg {
+            let is_packed_u32_kv = cache_config.cache_type.is_packed_u32()
+                || kv_cache
+                    .iter()
+                    .any(|(k, _)| k.dtype() == hanzo_ml::DType::U32);
+            if is_packed_u32_kv
+                && crate::models::qsa::decode_graph_needs_packed_kv_read(cfg, seqlen_offsets)
+            {
+                return Ok(None);
+            }
+        }
         let overlay_snap = self.model.memory_overlay_snapshot()?;
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
         let active_state_indices = if batch > 1 {

@@ -144,21 +144,20 @@ pub fn gather_kv_cache(
     }
 
     if cache_dtype == DType::U32 {
-        if matches!(
-            crate::kv_quant::PackedKvFormat::from_cache_shapes(
-                key_cache.dims(),
-                value_cache.dims()
-            ),
-            Some(crate::kv_quant::PackedKvFormat::Q4 { .. })
-                | Some(crate::kv_quant::PackedKvFormat::Q3 { .. })
-        ) {
-            return crate::kv_quant::gather_kv_cache_packed_cpu(
-                key_cache,
-                value_cache,
-                block_table,
-                cu_seq_lens,
-                out_dtype,
-            );
+        if let (Ok(k5), Ok(v4)) = (key_cache.dims5(), value_cache.dims4()) {
+            if matches!(
+                crate::kv_quant::PackedKvFormat::from_cache_shapes(k5, v4),
+                Some(crate::kv_quant::PackedKvFormat::Q4 { .. })
+                    | Some(crate::kv_quant::PackedKvFormat::Q3 { .. })
+            ) {
+                return crate::kv_quant::gather_kv_cache_packed_cpu(
+                    key_cache,
+                    value_cache,
+                    block_table,
+                    cu_seq_lens,
+                    out_dtype,
+                );
+            }
         }
         let cu = read_index_vec(cu_seq_lens)?;
         let block_table_rows = read_index_rows(block_table)?;
@@ -309,4 +308,55 @@ pub fn gather_kv_cache(
         .reshape((num_tokens, num_kv_heads, head_size))?
         .to_dtype(out_dtype)?;
     Ok((k_out, v_out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv_quant::{
+        q3_key_words_per_token, q3_quantize_key_token, q3_quantize_value_token,
+        q3_value_words_per_token, q4_quantize_token, q4_words_per_token,
+    };
+
+    #[test]
+    fn vulkan_gather_kv_routes_q4_and_q3_packed_u32_caches() -> Result<()> {
+        let dev = Device::Cpu;
+        let (nb, nkv, bs, dim) = (2usize, 1usize, 4usize, 128usize);
+        let mut src = vec![0.0f32; nb * nkv * bs * dim];
+        for (i, x) in src.iter_mut().enumerate() {
+            *x = ((i as f32) * 0.23).sin();
+        }
+        let bt = Tensor::from_vec(vec![1u32, 0u32], (1, 2), &dev)?;
+        let cu = Tensor::from_vec(vec![0u32, 5u32], (2,), &dev)?;
+
+        // Q4
+        let q4_wpt = q4_words_per_token(dim);
+        let mut q4_k = vec![0u32; nb * nkv * bs * q4_wpt];
+        let mut q4_v = vec![0u32; nb * nkv * bs * q4_wpt];
+        for r in 0..(nb * nkv * bs) {
+            q4_quantize_token(&src[r * dim..(r + 1) * dim], true, &mut q4_k[r * q4_wpt..(r + 1) * q4_wpt]);
+            q4_quantize_token(&src[r * dim..(r + 1) * dim], false, &mut q4_v[r * q4_wpt..(r + 1) * q4_wpt]);
+        }
+        let kc4 = Tensor::from_vec(q4_k, (nb, nkv, bs, q4_wpt / 2, 2), &dev)?;
+        let vc4 = Tensor::from_vec(q4_v, (nb, nkv, bs, q4_wpt), &dev)?;
+        let (gk4, gv4) = gather_kv_cache(&kc4, &vc4, None, None, &bt, &cu, DType::F32)?;
+        assert_eq!(gk4.dims(), &[5, nkv, dim]);
+        assert_eq!(gv4.dims(), &[5, nkv, dim]);
+
+        // Q3
+        let q3_kw = q3_key_words_per_token(dim);
+        let q3_vw = q3_value_words_per_token(dim);
+        let mut q3_k = vec![0u32; nb * nkv * bs * q3_kw];
+        let mut q3_v = vec![0u32; nb * nkv * bs * q3_vw];
+        for r in 0..(nb * nkv * bs) {
+            q3_quantize_key_token(&src[r * dim..(r + 1) * dim], &mut q3_k[r * q3_kw..(r + 1) * q3_kw]);
+            q3_quantize_value_token(&src[r * dim..(r + 1) * dim], &mut q3_v[r * q3_vw..(r + 1) * q3_vw]);
+        }
+        let kc3 = Tensor::from_vec(q3_k, (nb, nkv, bs, q3_kw, 1), &dev)?;
+        let vc3 = Tensor::from_vec(q3_v, (nb, nkv, bs, q3_vw), &dev)?;
+        let (gk3, gv3) = gather_kv_cache(&kc3, &vc3, None, None, &bt, &cu, DType::F32)?;
+        assert_eq!(gk3.dims(), &[5, nkv, dim]);
+        assert_eq!(gv3.dims(), &[5, nkv, dim]);
+        Ok(())
+    }
 }
