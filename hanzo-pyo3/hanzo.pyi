@@ -556,6 +556,9 @@ class Which(Enum):
 class PagedCacheType(Enum):
     Auto: int = 0
     F8E4M3: int = 1
+    Int8: int = 2
+    Q4: int = 3
+    Q3: int = 4
 
 class Runner:
     def __init__(

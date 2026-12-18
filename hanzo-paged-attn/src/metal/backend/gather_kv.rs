@@ -1,5 +1,6 @@
 use hanzo_ml::{DType, IndexOp, Result, Storage, Tensor};
 
+use crate::kv_quant::PackedKvFormat;
 use crate::metal::kernels::{self, PagedAttentionDType};
 
 pub fn gather_kv_cache(
@@ -36,18 +37,141 @@ pub fn gather_kv_cache(
         );
     }
 
+    if key_cache.device().is_cpu() && cache_dtype == DType::U32 {
+        return crate::kv_quant::gather_kv_cache_packed_cpu(
+            key_cache,
+            value_cache,
+            &block_table,
+            &cu_seq_lens,
+            out_dtype,
+        );
+    }
+
+    let out_ty = match out_dtype {
+        DType::F16 => PagedAttentionDType::F16,
+        DType::BF16 => PagedAttentionDType::BF16,
+        DType::F32 => PagedAttentionDType::F32,
+        other => hanzo_ml::bail!("unsupported output dtype {other:?}"),
+    };
+
+    if cache_dtype == DType::U32 {
+        let k_dims5 = key_cache.dims5()?;
+        let v_dims4 = value_cache.dims4()?;
+        let fmt = PackedKvFormat::from_cache_shapes(k_dims5, v_dims4).ok_or_else(|| {
+            hanzo_ml::Error::Msg(format!(
+                "unrecognized packed U32 KV cache shapes: key_cache={k_dims5:?}, value_cache={v_dims4:?}"
+            ))
+        })?;
+        let is_q3 = match fmt {
+            PackedKvFormat::Q4 { .. } => false,
+            PackedKvFormat::Q3 { .. } => true,
+            PackedKvFormat::Int8 { .. } => {
+                hanzo_ml::bail!("Int8 U32 KV cache gather is not supported on Metal; use Q4, Q3, or F8E4M3")
+            }
+        };
+        let num_kv_heads = k_dims5.1;
+        let block_size = k_dims5.2;
+        let head_size = fmt.head_size();
+
+        let cu_seq_lens_len = cu_seq_lens.dims1()?;
+        let num_seqs = cu_seq_lens_len - 1;
+        let num_tokens = if cu_seq_lens.dtype() == DType::I32 {
+            cu_seq_lens.i(cu_seq_lens_len - 1)?.to_scalar::<i32>()? as usize
+        } else {
+            cu_seq_lens.i(cu_seq_lens_len - 1)?.to_scalar::<u32>()? as usize
+        };
+        if num_tokens == 0 {
+            return Ok((
+                Tensor::zeros((0, num_kv_heads, head_size), out_dtype, key_cache.device())?,
+                Tensor::zeros((0, num_kv_heads, head_size), out_dtype, key_cache.device())?,
+            ));
+        }
+
+        let k_out = Tensor::zeros(
+            (num_tokens, num_kv_heads, head_size),
+            out_dtype,
+            key_cache.device(),
+        )?;
+        let v_out = Tensor::zeros(
+            (num_tokens, num_kv_heads, head_size),
+            out_dtype,
+            key_cache.device(),
+        )?;
+
+        {
+            let (kc_s, kc_l) = key_cache.storage_and_layout();
+            let kc = match &*kc_s {
+                Storage::Metal(s) => s,
+                _ => hanzo_ml::bail!("key_cache must be a metal tensor"),
+            };
+            let (vc_s, vc_l) = value_cache.storage_and_layout();
+            let vc = match &*vc_s {
+                Storage::Metal(s) => s,
+                _ => hanzo_ml::bail!("value_cache must be a metal tensor"),
+            };
+            let (ko_s, ko_l) = k_out.storage_and_layout();
+            let ko = match &*ko_s {
+                Storage::Metal(s) => s,
+                _ => hanzo_ml::bail!("k_out must be a metal tensor"),
+            };
+            let (vo_s, vo_l) = v_out.storage_and_layout();
+            let vo = match &*vo_s {
+                Storage::Metal(s) => s,
+                _ => hanzo_ml::bail!("v_out must be a metal tensor"),
+            };
+            let (bt_s, bt_l) = block_table.storage_and_layout();
+            let bt = match &*bt_s {
+                Storage::Metal(s) => s,
+                _ => hanzo_ml::bail!("block_table must be a metal tensor"),
+            };
+            let (cu_s, cu_l) = cu_seq_lens.storage_and_layout();
+            let cu = match &*cu_s {
+                Storage::Metal(s) => s,
+                _ => hanzo_ml::bail!("cu_seq_lens must be a metal tensor"),
+            };
+            let (_, block_table_stride) = bt_l.shape().dims2()?;
+            let dev = key_cache.device().as_metal_device()?;
+            let encoder = dev.command_encoder()?;
+            encoder.set_label("gather-kv-cache-packed");
+
+            kernels::call_gather_kv_cache_packed(
+                dev.device(),
+                &encoder,
+                &kernels::Kernels::new(),
+                out_ty,
+                is_q3,
+                kc.buffer(),
+                kc_l.start_offset() * cache_dtype.size_in_bytes(),
+                vc.buffer(),
+                vc_l.start_offset() * cache_dtype.size_in_bytes(),
+                ko.buffer(),
+                ko_l.start_offset() * out_dtype.size_in_bytes(),
+                vo.buffer(),
+                vo_l.start_offset() * out_dtype.size_in_bytes(),
+                bt.buffer(),
+                bt_l.start_offset() * block_table.dtype().size_in_bytes(),
+                cu.buffer(),
+                cu_l.start_offset() * cu_seq_lens.dtype().size_in_bytes(),
+                num_tokens as i32,
+                num_seqs as i32,
+                block_size as i32,
+                block_table_stride as i32,
+                num_kv_heads as i32,
+                head_size as i32,
+                fmt.key_words_per_token() as i32,
+                fmt.value_words_per_token() as i32,
+            )
+            .map_err(hanzo_ml::Error::wrap)?;
+        }
+        return Ok((k_out, v_out));
+    }
+
     let cache_ty = match cache_dtype {
         DType::F16 => PagedAttentionDType::F16,
         DType::BF16 => PagedAttentionDType::BF16,
         DType::F32 => PagedAttentionDType::F32,
         DType::F8E4M3 => PagedAttentionDType::F8E4M3,
         other => hanzo_ml::bail!("unsupported cache dtype {other:?}"),
-    };
-    let out_ty = match out_dtype {
-        DType::F16 => PagedAttentionDType::F16,
-        DType::BF16 => PagedAttentionDType::BF16,
-        DType::F32 => PagedAttentionDType::F32,
-        other => hanzo_ml::bail!("unsupported output dtype {other:?}"),
     };
 
     // Extract dimensions

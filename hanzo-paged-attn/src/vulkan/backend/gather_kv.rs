@@ -11,13 +11,22 @@
 use hanzo_ml::{DType, Result, Tensor};
 
 pub fn gather_kv_cache(
-    _key_cache: &Tensor,
-    _value_cache: &Tensor,
+    key_cache: &Tensor,
+    value_cache: &Tensor,
     _k_scale: Option<&Tensor>,
     _v_scale: Option<&Tensor>,
-    _block_table: &Tensor,
-    _cu_seq_lens: &Tensor,
-    _out_dtype: DType,
+    block_table: &Tensor,
+    cu_seq_lens: &Tensor,
+    out_dtype: DType,
 ) -> Result<(Tensor, Tensor)> {
-    hanzo_ml::bail!("vulkan gather_kv_cache is not yet implemented (prefix-cache gather path)")
+    if key_cache.dtype() == DType::U32 {
+        return crate::kv_quant::gather_kv_cache_packed_cpu(
+            key_cache,
+            value_cache,
+            block_table,
+            cu_seq_lens,
+            out_dtype,
+        );
+    }
+    hanzo_ml::bail!("vulkan gather_kv_cache is not yet implemented for non-packed dtypes")
 }

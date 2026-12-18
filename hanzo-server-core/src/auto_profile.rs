@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hanzo_engine::{LsaConfig, PrefixMode, PrefixStats};
+use hanzo_engine::{LsaConfig, PagedCacheType, PrefixMode, PrefixStats};
 use hanzo_ml::Device;
 use serde::{Deserialize, Serialize};
 use tracing::info;
@@ -51,6 +51,36 @@ pub const DEFAULT_LSA_MIN_SEQ_LEN: usize = 16_384;
 pub const DEFAULT_LSA_TOP_K: usize = 4_096;
 /// Default bucket count `top_p` for LSA.
 pub const DEFAULT_LSA_TOP_P: usize = 1_024;
+
+/// Default context length threshold (tokens) above which zero-config auto-selection promotes
+/// KV cache precision to 4-bit `Q4` (`~5.31 GiB` per 1M tokens on Zen 7).
+pub const DEFAULT_AUTO_Q4_CONTEXT_LEN: usize = 131_072;
+/// Default aggregate concurrent token demand (`context_len * max_seqs`) above which zero-config
+/// auto-selection promotes KV cache precision to 4-bit `Q4`.
+pub const DEFAULT_AUTO_Q4_TOTAL_TOKENS: usize = 262_144;
+/// Default aggregate concurrent token demand (`context_len * max_seqs`) above which zero-config
+/// auto-selection promotes KV cache precision to 3-bit Polar/TurboQuant `Q3` (`~3.59 GiB` / 1M).
+pub const DEFAULT_AUTO_Q3_TOTAL_TOKENS: usize = 1_048_576;
+
+/// Parse an explicit `ENGINE_KV_CACHE_DTYPE` / `HANZO_KV_CACHE_DTYPE` override
+/// (`"q4" | "int4" | "q3" | "turboquant" | "polar" | "fp8" | "f8e4m3" | "int8" | "auto"`).
+pub fn kv_cache_dtype_env_override() -> Option<PagedCacheType> {
+    let raw = std::env::var("ENGINE_KV_CACHE_DTYPE")
+        .ok()
+        .or_else(|| std::env::var("HANZO_KV_CACHE_DTYPE").ok())?;
+    raw.parse::<PagedCacheType>().ok()
+}
+
+/// Format a [`PagedCacheType`] concisely for startup logs and `/health` hardware profiles.
+pub fn kv_cache_type_label(ct: PagedCacheType) -> &'static str {
+    match ct {
+        PagedCacheType::Auto => "Auto",
+        PagedCacheType::F8E4M3 => "F8E4M3",
+        PagedCacheType::Int8 => "Int8",
+        PagedCacheType::Q4 => "Q4",
+        PagedCacheType::Q3 => "Q3",
+    }
+}
 
 /// Returns `true` when `ENGINE_DFLASH` or `HANZO_DFLASH` explicitly disables DFlash auto-discovery.
 pub fn dflash_env_disabled() -> bool {
@@ -380,6 +410,54 @@ impl AutoHardwareProfile {
         }
     }
 
+    /// Resolve the effective [`PagedCacheType`] for this hardware profile and workload:
+    /// 1. Explicit non-`Auto` CLI/API `requested` (`--pa-cache-type q4|q3|fp8|int8`) always wins.
+    /// 2. Explicit `ENGINE_KV_CACHE_DTYPE` / `HANZO_KV_CACHE_DTYPE` env override wins next.
+    /// 3. Zero-config auto-selection for high-concurrency / long-context workloads:
+    ///    - `total_tokens >= 1M` (e.g. multi-session 512K+ or 1M+ aggregate) -> `Q3` (3-bit Polar/TurboQuant)
+    ///    - `context_len >= 128K` or `total_tokens >= 256K` -> `Q4` (4-bit RHT + group-64 LM4)
+    ///    - Otherwise preserves `Auto` (full precision / backend default).
+    pub fn resolve_kv_cache_type(
+        &self,
+        requested: PagedCacheType,
+        target_context_len: Option<usize>,
+        max_seqs: usize,
+    ) -> PagedCacheType {
+        self.resolve_kv_cache_type_with_env(
+            requested,
+            kv_cache_dtype_env_override(),
+            target_context_len,
+            max_seqs,
+        )
+    }
+
+    /// Deterministic testable core of [`Self::resolve_kv_cache_type`].
+    pub fn resolve_kv_cache_type_with_env(
+        &self,
+        requested: PagedCacheType,
+        env_override: Option<PagedCacheType>,
+        target_context_len: Option<usize>,
+        max_seqs: usize,
+    ) -> PagedCacheType {
+        if requested != PagedCacheType::Auto {
+            return requested;
+        }
+        if let Some(ov) = env_override {
+            return ov;
+        }
+        let ctx = target_context_len.unwrap_or(0);
+        let seqs = max_seqs.max(1);
+        let total_tokens = ctx.saturating_mul(seqs);
+
+        if ctx >= 524_288 && seqs >= 2 || total_tokens >= DEFAULT_AUTO_Q3_TOTAL_TOKENS {
+            return PagedCacheType::Q3;
+        }
+        if ctx >= DEFAULT_AUTO_Q4_CONTEXT_LEN || total_tokens >= DEFAULT_AUTO_Q4_TOTAL_TOKENS {
+            return PagedCacheType::Q4;
+        }
+        PagedCacheType::Auto
+    }
+
     /// Log a concise one-line startup banner summarizing all active zero-env-var optimizations.
     pub fn log_startup(&self) {
         info!(
@@ -505,5 +583,73 @@ mod tests {
         assert!(enc.prefix_cache_enabled);
         assert_eq!(enc.prefix_cache_mode, "blocks(16)");
         assert_eq!(enc.prefix_cache_hit_rate, Some(0.95));
+    }
+
+    #[test]
+    fn auto_profile_selects_q4_and_q3_for_long_context_and_respects_overrides() {
+        let metal = AutoHardwareProfile::for_backend("metal", None, false);
+        let blackwell = AutoHardwareProfile::for_backend("cuda", Some(121), false);
+        let rocm = AutoHardwareProfile::for_backend("rocm", None, false);
+        let vulkan = AutoHardwareProfile::for_backend("vulkan", None, false);
+
+        for profile in [&metal, &blackwell, &rocm, &vulkan] {
+            // Short context / default -> Auto
+            assert_eq!(
+                profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(32_768), 4),
+                PagedCacheType::Auto
+            );
+            // High-concurrency / >=128K context -> Q4
+            assert_eq!(
+                profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(131_072), 1),
+                PagedCacheType::Q4
+            );
+            assert_eq!(
+                profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(65_536), 4),
+                PagedCacheType::Q4
+            );
+            // Ultra-long / 1M+ aggregate token demand -> Q3 Polar/TurboQuant
+            assert_eq!(
+                profile.resolve_kv_cache_type_with_env(
+                    PagedCacheType::Auto,
+                    None,
+                    Some(1_048_576),
+                    1
+                ),
+                PagedCacheType::Q3
+            );
+            assert_eq!(
+                profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(524_288), 2),
+                PagedCacheType::Q3
+            );
+            // Explicit CLI override always wins over env and auto heuristics
+            assert_eq!(
+                profile.resolve_kv_cache_type_with_env(
+                    PagedCacheType::F8E4M3,
+                    Some(PagedCacheType::Q3),
+                    Some(1_048_576),
+                    4
+                ),
+                PagedCacheType::F8E4M3
+            );
+            // Env override wins when CLI is Auto
+            assert_eq!(
+                profile.resolve_kv_cache_type_with_env(
+                    PagedCacheType::Auto,
+                    Some(PagedCacheType::Q4),
+                    Some(4_096),
+                    1
+                ),
+                PagedCacheType::Q4
+            );
+            assert_eq!(
+                profile.resolve_kv_cache_type_with_env(
+                    PagedCacheType::Auto,
+                    Some(PagedCacheType::Auto),
+                    Some(1_048_576),
+                    4
+                ),
+                PagedCacheType::Auto
+            );
+        }
     }
 }

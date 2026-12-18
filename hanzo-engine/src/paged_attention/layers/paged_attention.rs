@@ -99,10 +99,18 @@ fn cache_kv_shape(key_cache: &Tensor, value_cache: &Tensor) -> Result<(usize, us
             let (_, num_kv_heads, _, head_size) = key_cache.dims4()?;
             Ok((num_kv_heads, head_size))
         }
-        // int8-packed key cache [nb, nkv, block_size, wpt, 1]: head_size = (wpt - 1) * 4.
+        // Packed U32 quantized KV cache (Int8 / Q4 / Q3): decode exact head_size from shape.
         AttentionBackendKind::Standard if key_cache.dtype() == DType::U32 => {
-            let (_, num_kv_heads, _block_size, wpt, _) = key_cache.dims5()?;
-            Ok((num_kv_heads, (wpt - 1) * 4))
+            let k_dims = key_cache.dims5()?;
+            let v_dims = value_cache.dims4()?;
+            if let Some(fmt) =
+                hanzo_paged_attn::kv_quant::PackedKvFormat::from_cache_shapes(k_dims, v_dims)
+            {
+                Ok((k_dims.1, fmt.head_size()))
+            } else {
+                let (_, num_kv_heads, _block_size, wpt, _) = k_dims;
+                Ok((num_kv_heads, (wpt - 1) * 4))
+            }
         }
         AttentionBackendKind::Standard => {
             let (_, num_kv_heads, head_size_blocks, _, x) = key_cache.dims5()?;
@@ -1076,7 +1084,10 @@ impl PagedAttention {
                 resolve_block_tables(&dev),
                 resolve_context_lens(&dev),
             ) {
-                if kc.rank() == 5 && vc.rank() == 4 {
+                if kc.rank() == 5
+                    && vc.rank() == 4
+                    && !matches!(kc.dtype(), DType::U32 | DType::F8E4M3)
+                {
                     let x_vec = kc.dim(4)?;
                     let bt_u32 = if bt_t.dtype() == DType::U32 {
                         bt_t.clone()
