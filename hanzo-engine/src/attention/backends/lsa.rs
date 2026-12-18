@@ -3526,11 +3526,24 @@ mod tests {
         #[allow(unused_mut)]
         let mut devices = vec![Device::Cpu];
         #[cfg(feature = "cuda")]
-        if let Ok(cuda_dev) = Device::new_cuda(0) {
+        if let Some(cuda_dev) = crate::models::zen_dsl::test_device::cuda(
+            0,
+            "test_paged_lsa_multi_query_verify_and_rollback",
+        )? {
             devices.push(cuda_dev);
         }
+        #[cfg(feature = "rocm")]
+        if let Some(rocm_dev) = crate::models::zen_dsl::test_device::rocm(
+            0,
+            "test_paged_lsa_multi_query_verify_and_rollback",
+        )? {
+            devices.push(rocm_dev);
+        }
         #[cfg(feature = "metal")]
-        if let Ok(metal_dev) = Device::new_metal(0) {
+        if let Some(metal_dev) = crate::models::zen_dsl::test_device::metal(
+            0,
+            "test_paged_lsa_multi_query_verify_and_rollback",
+        )? {
             devices.push(metal_dev);
         }
         for device in devices {
@@ -3826,11 +3839,24 @@ mod tests {
         #[allow(unused_mut)]
         let mut devices = vec![Device::Cpu];
         #[cfg(feature = "cuda")]
-        if let Ok(cuda_dev) = Device::new_cuda(0) {
+        if let Some(cuda_dev) = crate::models::zen_dsl::test_device::cuda(
+            0,
+            "test_top_k_indices_last_dim_large_cols_parity",
+        )? {
             devices.push(cuda_dev);
         }
+        #[cfg(feature = "rocm")]
+        if let Some(rocm_dev) = crate::models::zen_dsl::test_device::rocm(
+            0,
+            "test_top_k_indices_last_dim_large_cols_parity",
+        )? {
+            devices.push(rocm_dev);
+        }
         #[cfg(feature = "metal")]
-        if let Ok(metal_dev) = Device::new_metal(0) {
+        if let Some(metal_dev) = crate::models::zen_dsl::test_device::metal(
+            0,
+            "test_top_k_indices_last_dim_large_cols_parity",
+        )? {
             devices.push(metal_dev);
         }
 

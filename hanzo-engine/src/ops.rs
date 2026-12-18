@@ -323,6 +323,46 @@ pub fn moe_router_topk(
     // the IDENTICAL experts (a different expert is a different sub-network). Off during normal
     // inference: `proving()` is false, so the fast CUDA/hanzo-ml path is byte-for-byte unchanged.
     let proof = crate::poi_forward::proving();
+    // Canonical Hanzo DSL fused softmax + top-k + optional renormalization across CUDA, ROCm,
+    // Metal, and Vulkan (1 warp/wavefront launch). Keeps PoI proving deterministic and falls
+    // through cleanly for sigmoid/biased/clipped/scaled routers or autograd.
+    if !proof
+        && !logits.track_op()
+        && matches!(config.score_function, MoeRouterScoreFunction::Softmax)
+        && matches!(config.selected_weight, MoeRouterSelectedWeight::Score)
+        && config.logit_clip.is_none()
+        && config.norm_min == 0.0
+        && config.output_scale == 1.0
+        && selection_bias.is_none()
+        && expert_scale.is_none()
+        && logits.rank() >= 2
+    {
+        let orig_dims = logits.dims();
+        let num_experts = orig_dims[orig_dims.len() - 1];
+        let num_tokens: usize = orig_dims[..orig_dims.len() - 1].iter().product();
+        let logits_2d = if logits.rank() == 2 {
+            logits.clone()
+        } else {
+            logits.reshape((num_tokens, num_experts))?
+        };
+        if let Some((indices, scores)) =
+            crate::models::zen_dsl::try_moe_route(&logits_2d, config.top_k, config.renormalize)?
+        {
+            let mut out_dims = orig_dims[..orig_dims.len() - 1].to_vec();
+            out_dims.push(config.top_k);
+            let indices = if logits.rank() == 2 {
+                indices
+            } else {
+                indices.reshape(out_dims.as_slice())?
+            };
+            let values = if logits.rank() == 2 {
+                scores
+            } else {
+                scores.reshape(out_dims.as_slice())?
+            };
+            return Ok(TopKOutput { values, indices });
+        }
+    }
     #[cfg(feature = "cuda")]
     if !proof
         && logits.device().is_cuda()

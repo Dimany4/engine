@@ -841,7 +841,10 @@ fn try_dense_prefix_gpu(
                 main.try_rows_by_tokens(&tokens_gpu, true)?,
                 main.try_rows_by_tokens(&tokens_gpu, false)?,
             ) {
-                Some((k_rows.unsqueeze(0)?.contiguous()?, v_rows.unsqueeze(0)?.contiguous()?))
+                Some((
+                    k_rows.unsqueeze(0)?.contiguous()?,
+                    v_rows.unsqueeze(0)?.contiguous()?,
+                ))
             } else {
                 let toks: Vec<u32> = (0..kv_len as u32).collect();
                 let at = main.at(&toks)?;
@@ -863,8 +866,8 @@ fn try_dense_prefix_gpu(
         && matches!(q_seq.dtype(), DType::BF16 | DType::F16)
         && matches!(head_dim, 32 | 64 | 72 | 80 | 96 | 128 | 256)
     {
-        let y_dense =
-            hanzo_nn::ops::sdpa(&q_dense, &k_dense, &v_dense, None, true, scale, 1.0)?.squeeze(0)?;
+        let y_dense = hanzo_nn::ops::sdpa(&q_dense, &k_dense, &v_dense, None, true, scale, 1.0)?
+            .squeeze(0)?;
         return Ok(Some(y_dense));
     }
 
@@ -918,7 +921,14 @@ fn try_dense_prefix_gpu(
         sinks: None,
     };
     let y_dense = crate::attention::Sdpa
-        .run_attention_noflash(&q_dense, &k_dense, &v_dense, Some(&mask), &sdpa_params, true)?
+        .run_attention_noflash(
+            &q_dense,
+            &k_dense,
+            &v_dense,
+            Some(&mask),
+            &sdpa_params,
+            true,
+        )?
         .squeeze(0)?;
     Ok(Some(y_dense))
 }
@@ -3188,25 +3198,25 @@ pub(crate) fn forward_with_deltas(
                 // Queries at positions `p < cfg.width()` see at most `cfg.blocks` groups, so
                 // their QSA selection is 100% standard causal dense attention (`0..=p`). Split
                 // that dense prefix off on ALL GPUs instead of running CPU `select()` + union/mask.
-                let dense_prefix_out: Option<(usize, Tensor)> =
-                    if n > 1 && a < cfg.width() && !q.device().is_cpu() {
-                        #[cfg(feature = "cuda")]
-                        let cuda_disabled =
-                            q.device().is_cuda() && !crate::cuda::qsa::qsa_cuda_prefill_enabled();
-                        #[cfg(not(feature = "cuda"))]
-                        let cuda_disabled = false;
-                        if cuda_disabled {
-                            None
-                        } else {
-                            let dense_n = (cfg.width() - a).min(n);
-                            try_dense_prefix_gpu(
-                                &q_seq, &main, a, dense_n, heads, kv_heads, head_dim,
-                            )?
-                            .map(|y| (dense_n, y))
-                        }
-                    } else {
+                let dense_prefix_out: Option<(usize, Tensor)> = if n > 1
+                    && a < cfg.width()
+                    && !q.device().is_cpu()
+                {
+                    #[cfg(feature = "cuda")]
+                    let cuda_disabled =
+                        q.device().is_cuda() && !crate::cuda::qsa::qsa_cuda_prefill_enabled();
+                    #[cfg(not(feature = "cuda"))]
+                    let cuda_disabled = false;
+                    if cuda_disabled {
                         None
-                    };
+                    } else {
+                        let dense_n = (cfg.width() - a).min(n);
+                        try_dense_prefix_gpu(&q_seq, &main, a, dense_n, heads, kv_heads, head_dim)?
+                            .map(|y| (dense_n, y))
+                    }
+                } else {
+                    None
+                };
                 match dense_prefix_out {
                     Some((dense_n, y_dense)) if dense_n == n => y_dense,
                     Some((dense_n, y_dense)) => {
@@ -4828,7 +4838,11 @@ mod tests {
         use crate::models::quantized_qwen3_5_moe::PropsGGUF;
         use crate::paged_attention::PagedAttention;
 
-        let Ok(dev) = Device::new_cuda(0) else {
+        let Some(dev) = crate::models::zen_dsl::test_device::cuda(
+            0,
+            "cuda_fp8_qsa_paged_short_and_long_context_parity",
+        )?
+        else {
             return Ok(());
         };
         let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
@@ -5225,7 +5239,11 @@ mod tests {
     #[cfg(feature = "metal")]
     #[test]
     fn qsa_metal_prefill_zen7_parity_and_speed() -> Result<()> {
-        let Ok(dev) = Device::new_metal(0) else {
+        let Some(dev) = crate::models::zen_dsl::test_device::metal(
+            0,
+            "qsa_metal_prefill_zen7_parity_and_speed",
+        )?
+        else {
             return Ok(());
         };
         let cfg = Config {
@@ -5517,7 +5535,11 @@ mod tests {
     #[cfg(feature = "rocm")]
     #[test]
     fn rocm_qsa_sparse_prefill_and_verify_parity_and_bench() -> Result<()> {
-        let Ok(dev) = Device::new_rocm(0) else {
+        let Some(dev) = crate::models::zen_dsl::test_device::rocm(
+            0,
+            "rocm_qsa_sparse_prefill_and_verify_parity_and_bench",
+        )?
+        else {
             return Ok(());
         };
         let cfg = Config {
@@ -5841,7 +5863,11 @@ mod tests {
         use float8::F8E4M3;
         use hanzo_ml::backend::BackendDevice;
 
-        let Ok(dev) = Device::new_cuda(0) else {
+        let Some(dev) = crate::models::zen_dsl::test_device::cuda(
+            0,
+            "qsa_cuda_prefill_and_verify_zen7_parity_and_speed",
+        )?
+        else {
             return Ok(());
         };
         let cuda_dev = dev.as_cuda_device()?;
@@ -6366,8 +6392,8 @@ mod tests {
                     .to_dtype(q_dt)?;
                 let kc =
                     Tensor::from_vec(kc_f32.clone(), (groups, cfg.dim), &dev)?.to_dtype(q_dt)?;
-                let q_seq = Tensor::from_vec(q_f32.clone(), (heads, n, head_dim), &dev)?
-                    .to_dtype(q_dt)?;
+                let q_seq =
+                    Tensor::from_vec(q_f32.clone(), (heads, n, head_dim), &dev)?.to_dtype(q_dt)?;
                 let (k_p, v_p, table, table_gpu) = pack_paged(&k_f32, &v_f32, total, kv_dt, hnd)?;
                 let k_scale = (kv_dt == DType::F8E4M3)
                     .then(|| Tensor::from_vec(vec![0.75f32], (1,), &dev))
