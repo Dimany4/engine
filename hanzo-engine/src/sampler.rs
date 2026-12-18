@@ -705,6 +705,24 @@ impl Sampler {
     }
 
     #[cfg(any(feature = "cuda", feature = "metal"))]
+    #[cfg(feature = "cuda")]
+    fn can_sample_greedy_on_device(
+        &self,
+        return_logprobs: bool,
+        sample_speculative: bool,
+        multiple_sequences: bool,
+    ) -> bool {
+        !return_logprobs
+            && !sample_speculative
+            && !multiple_sequences
+            && self.temperature.is_none()
+            && self.logits_processors.is_empty()
+            && self
+                .dry_params
+                .as_ref()
+                .is_none_or(|params| params.multiplier.abs() <= f32::EPSILON)
+    }
+
     fn can_sample_topk_on_device(
         &self,
         return_logprobs: bool,
@@ -1500,6 +1518,29 @@ impl Sampler {
         sample_speculative: bool,
         multiple_sequences: bool,
     ) -> Result<Logprobs> {
+        #[cfg(feature = "cuda")]
+        if logits.device().is_cuda()
+            && self.can_sample_greedy_on_device(
+                return_logprobs,
+                sample_speculative,
+                multiple_sequences,
+            )
+        {
+            let logits = self.apply_device_sparse_penalties_if_needed(logits, context)?;
+            let packed = {
+                let mut cache = self.top1_cache.lock().unwrap();
+                crate::ops::cuda_top1_logits_f32_cached(&logits, &mut cache)?
+            };
+            if packed[0].is_finite() {
+                return Ok(Logprobs {
+                    token: packed[1] as u32,
+                    logprob: 0.0,
+                    top_logprobs: None,
+                    bytes: None,
+                });
+            }
+        }
+
         #[cfg(feature = "cuda")]
         if logits.device().is_cuda()
             && self.can_sample_topk_on_device(

@@ -918,16 +918,11 @@ impl Engine {
                 seq.seed_completion(prefill);
             }
 
-            // Allocate recurrent state pool slot for hybrid models
-            {
-                let pipeline = get_mut_arcmutex!(self.pipeline);
-                if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
-                    let mut hybrid_cache = pipeline.cache().hybrid();
-                    if let Some(slot_idx) = hybrid_cache.allocate_seq() {
-                        seq.set_recurrent_state_idx(Some(slot_idx));
-                    }
-                }
-            }
+            // NOTE: Do NOT allocate a hybrid recurrent-state pool slot eagerly at request arrival
+            // time. Excess concurrent requests sit in `scheduler.waiting` until admitted; allocating
+            // slots up front for queued requests causes unbounded pool doubling and CUDA OOM under
+            // concurrent bursts (e.g. 20-64 requests). Slots are allocated at scheduler admission
+            // in `Engine::run` (or lazily in `clone_in_cache` / non-paged prefix restore below).
 
             // Run the inputs processor to normalize multimodal prompts before prefix-cache lookup.
             // Rely on the sequence's attached modalities rather than just the top-level request
@@ -1001,12 +996,19 @@ impl Engine {
                     toks,
                     offset,
                 }) => {
-                    // Restore recurrent state for hybrid models
+                    // Restore recurrent state for hybrid models (non-paged prefix cache hit).
                     if let Some(snapshots) = recurrent_snapshots {
-                        if let Some(slot_idx) = seq.recurrent_state_idx() {
-                            let pipeline = get_mut_arcmutex!(self.pipeline);
-                            if pipeline.has_hybrid_cache() {
-                                let mut hybrid_cache = pipeline.cache().hybrid();
+                        let pipeline = get_mut_arcmutex!(self.pipeline);
+                        if !pipeline.get_metadata().no_kv_cache && pipeline.has_hybrid_cache() {
+                            let mut hybrid_cache = pipeline.cache().hybrid();
+                            let slot_idx = seq.recurrent_state_idx().or_else(|| {
+                                let idx = hybrid_cache.allocate_seq();
+                                if let Some(slot) = idx {
+                                    seq.set_recurrent_state_idx(Some(slot));
+                                }
+                                idx
+                            });
+                            if let Some(slot_idx) = slot_idx {
                                 if let Err(e) =
                                     hybrid_cache.restore_recurrent_state(slot_idx, &snapshots)
                                 {

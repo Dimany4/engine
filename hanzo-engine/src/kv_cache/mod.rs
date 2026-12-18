@@ -19,9 +19,9 @@ pub mod sparse_tier;
 
 pub use full_cache::{EitherCache, LayerCaches};
 pub use hybrid_cache::{
-    set_hybrid_initial_pool_capacity_hint, GdnDeltaTape, HybridCache, HybridCacheConfig,
-    HybridLayerCache, HybridLayerType, RecurrentLayerConfig, RecurrentStatePool,
-    RecurrentStateSnapshot, RecurrentTrail,
+    compute_safe_recurrent_pool_cap, set_hybrid_initial_pool_capacity_hint, GdnDeltaTape,
+    HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType, RecurrentLayerConfig,
+    RecurrentStatePool, RecurrentStateSnapshot, RecurrentTrail,
 };
 pub use hybrid_contract::{
     CacheProvenance, HybridPrefixCheckpoint, HybridReplayStep, HybridRequestBinding,

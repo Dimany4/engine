@@ -72,7 +72,7 @@ fn build_info(
     models: &[String],
 ) -> Result<ServiceInfo> {
     let props = HashMap::from([
-        ("v".to_string(), env!("CARGO_PKG_VERSION").to_string()),
+        ("v".to_string(), env!("HANZO_ENGINE_VERSION").to_string()),
         ("models".to_string(), models.join(",")),
         ("port".to_string(), port.to_string()),
     ]);

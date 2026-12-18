@@ -132,8 +132,11 @@ pub struct RecurrentStatePool {
     trail: Option<RecurrentTrail>,
     /// Stack of free slot indices (for allocation)
     free_slots: Vec<usize>,
-    /// Current capacity (grows dynamically)
+    /// Current capacity (grows dynamically up to `max_capacity`)
     capacity: usize,
+    /// Optional hard upper bound on active/allocated slots so excess concurrent requests queue
+    /// cleanly in the scheduler instead of triggering CUDA OOM during pool growth.
+    max_capacity: Option<usize>,
     /// Monotonic generation counter incremented whenever `conv_state` / `recurrent_state`
     /// storage is reallocated (`grow` or `reset`), so captured CUDA/ROCm decode graphs
     /// holding raw pointers to the previous pool tensors are invalidated before replay.
@@ -211,6 +214,7 @@ impl RecurrentStatePool {
             trail: None,
             free_slots,
             capacity,
+            max_capacity: None,
             generation: 0,
             config,
             device: device.clone(),
@@ -235,6 +239,7 @@ impl RecurrentStatePool {
             trail: None,
             free_slots,
             capacity,
+            max_capacity: None,
             generation: 0,
             config,
             device: device.clone(),
@@ -269,19 +274,78 @@ impl RecurrentStatePool {
             + self.recurrent_state.elem_count() * self.recurrent_state.dtype().size_in_bytes()
     }
 
-    /// Grow the pool by doubling capacity.
+    /// Device bytes required per slot in this pool.
+    pub fn per_slot_bytes(&self) -> usize {
+        self.config.per_slot_bytes()
+    }
+
+    /// Configured maximum active/allocated slots (`None` means unbounded).
+    pub fn max_capacity(&self) -> Option<usize> {
+        self.max_capacity
+    }
+
+    /// Set (or clear) the maximum active/allocated slot bound (`>= 1` when `Some`).
+    pub fn set_max_capacity(&mut self, max_capacity: Option<usize>) {
+        self.max_capacity = max_capacity.map(|cap| cap.max(1));
+    }
+
+    /// Number of slots currently checked out by active sequences.
+    pub fn in_use_slots(&self) -> usize {
+        self.capacity.saturating_sub(self.free_slots.len())
+    }
+
+    /// Grow the pool up to `max_capacity` (doubling when headroom permits, stepping down to `+1`
+    /// on tight-VRAM allocation failure, and clamping `max_capacity` cleanly on OOM so excess
+    /// requests queue in the scheduler instead of failing with HTTP 500).
     fn grow(&mut self) -> Result<()> {
-        let new_capacity = self.capacity * 2;
+        let mut target = self.capacity.saturating_mul(2);
+        if let Some(max_cap) = self.max_capacity {
+            if self.capacity >= max_cap {
+                hanzo_ml::bail!(
+                    "Recurrent state pool reached max_capacity ({max_cap}); deferring new sequence"
+                );
+            }
+            target = target.min(max_cap);
+        }
 
         if !self.materialized {
-            self.free_slots.extend((self.capacity..new_capacity).rev());
-            self.seqlen_offsets.resize(new_capacity, 0);
-            self.capacity = new_capacity;
+            self.free_slots.extend((self.capacity..target).rev());
+            self.seqlen_offsets.resize(target, 0);
+            self.capacity = target;
             return Ok(());
         }
 
-        // Allocate larger pools and copy existing data
-        let (new_conv, new_recurrent) = self.config.zeros(new_capacity, &self.device)?;
+        // Allocate larger pools; if doubling OOMs under tight VRAM, step down to +1 slot
+        // before clamping max_capacity to the current live capacity.
+        let (new_capacity, new_conv, new_recurrent) = match self.config.zeros(target, &self.device)
+        {
+            Ok((c, r)) => (target, c, r),
+            Err(first_err) => {
+                let step_target = self.capacity + 1;
+                if step_target < target {
+                    match self.config.zeros(step_target, &self.device) {
+                        Ok((c, r)) => (step_target, c, r),
+                        Err(step_err) => {
+                            self.max_capacity = Some(self.capacity);
+                            tracing::warn!(
+                                capacity = self.capacity,
+                                "Recurrent state pool hit VRAM ceiling ({step_err}); capping active slots at {}",
+                                self.capacity
+                            );
+                            return Err(step_err);
+                        }
+                    }
+                } else {
+                    self.max_capacity = Some(self.capacity);
+                    tracing::warn!(
+                        capacity = self.capacity,
+                        "Recurrent state pool hit VRAM ceiling ({first_err}); capping active slots at {}",
+                        self.capacity
+                    );
+                    return Err(first_err);
+                }
+            }
+        };
         new_conv.slice_set(&self.conv_state, 0, 0)?;
         new_recurrent.slice_set(&self.recurrent_state, 0, 0)?;
         // Drain any in-flight GPU work referencing the old pool buffers (including
@@ -305,12 +369,18 @@ impl RecurrentStatePool {
     }
 
     /// Allocate a state slot for a new sequence. Returns the slot index.
-    /// The pool grows dynamically if no free slots are available.
+    /// The pool grows dynamically up to `max_capacity` if no free slots are available.
+    /// Returns `None` without attempting GPU allocation once `max_capacity` is reached.
     /// The slot's state is reset to zeros to prevent state bleeding.
     pub fn allocate(&mut self) -> Option<usize> {
+        if let Some(max_cap) = self.max_capacity {
+            if self.in_use_slots() >= max_cap {
+                return None;
+            }
+        }
         if self.free_slots.is_empty() {
             if let Err(e) = self.grow() {
-                tracing::error!("Failed to grow recurrent state pool: {e}");
+                tracing::warn!("Recurrent state pool could not grow (deferring to queue): {e}");
                 return None;
             }
         }
@@ -676,6 +746,22 @@ pub struct RecurrentLayerConfig {
 }
 
 impl RecurrentLayerConfig {
+    /// Device bytes occupied by a single slot of this layer's conv + recurrent state.
+    pub fn per_slot_bytes(&self) -> usize {
+        let conv_elems = self.conv_dim.saturating_mul(self.conv_width);
+        let conv_bytes = conv_elems.saturating_mul(self.conv_dtype.size_in_bytes());
+        let state_elems: usize = if self.state_dims.is_empty() {
+            1
+        } else {
+            self.state_dims
+                .iter()
+                .copied()
+                .fold(1usize, usize::saturating_mul)
+        };
+        let state_bytes = state_elems.saturating_mul(self.state_dtype.size_in_bytes());
+        conv_bytes.saturating_add(state_bytes)
+    }
+
     /// Zeroed conv and recurrent state for `slots` slots.
     fn zeros(&self, slots: usize, device: &Device) -> Result<(Tensor, Tensor)> {
         let conv = Tensor::zeros(
@@ -688,6 +774,38 @@ impl RecurrentLayerConfig {
         let recurrent = Tensor::zeros(shape, self.state_dtype, device)?;
         Ok((conv, recurrent))
     }
+}
+
+/// Compute a safe maximum recurrent-state slot cap given free device memory, per-slot bytes,
+/// currently allocated slots, configured `max_num_seqs`, and an optional explicit override
+/// (`ENGINE_RECURRENT_POOL_MAX_SLOTS` / `HANZO_RECURRENT_POOL_MAX_SLOTS`).
+///
+/// Accounts for activation headroom (up to 1.5 GiB or 25% of free memory) and peak copy-on-grow
+/// memory (`~1.5x` target slots while copying old -> new pool tensors) so concurrent bursts queue
+/// cleanly in the scheduler rather than OOMing mid-growth.
+pub fn compute_safe_recurrent_pool_cap(
+    available_vram_bytes: usize,
+    per_slot_bytes: usize,
+    current_slots: usize,
+    max_num_seqs: usize,
+    env_override: Option<usize>,
+) -> usize {
+    let seq_cap = max_num_seqs.max(1);
+    if let Some(explicit) = env_override.filter(|&n| n >= 1) {
+        return explicit.min(seq_cap);
+    }
+    if per_slot_bytes == 0 {
+        return seq_cap;
+    }
+    const MAX_RESERVE_BYTES: usize = 1_536 * 1024 * 1024;
+    let reserve = (available_vram_bytes / 4).min(MAX_RESERVE_BYTES);
+    let usable = available_vram_bytes.saturating_sub(reserve);
+    let extra_slots = usable / per_slot_bytes;
+    let max_from_vram = extra_slots
+        .saturating_add(current_slots)
+        .saturating_mul(2)
+        / 3;
+    max_from_vram.max(current_slots.max(1)).min(seq_cap)
 }
 
 /// Configuration for creating a hybrid cache
@@ -841,6 +959,44 @@ impl HybridCache {
             .sum()
     }
 
+    /// Total device bytes required per sequence slot across all materialized recurrent pools.
+    pub fn per_slot_recurrent_bytes(&self) -> usize {
+        self.caches
+            .iter()
+            .filter_map(HybridLayerCache::as_recurrent_pool)
+            .filter(|pool| pool.is_materialized())
+            .map(RecurrentStatePool::per_slot_bytes)
+            .sum()
+    }
+
+    /// Minimum current slot capacity across all recurrent pools (`0` if none exist).
+    pub fn min_recurrent_capacity(&self) -> usize {
+        self.caches
+            .iter()
+            .filter_map(HybridLayerCache::as_recurrent_pool)
+            .map(RecurrentStatePool::capacity)
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Effective upper bound on concurrent recurrent slots across all pools.
+    pub fn max_recurrent_slots(&self) -> Option<usize> {
+        self.caches
+            .iter()
+            .filter_map(HybridLayerCache::as_recurrent_pool)
+            .filter_map(RecurrentStatePool::max_capacity)
+            .min()
+    }
+
+    /// Apply a maximum concurrent recurrent slot cap across all recurrent pools.
+    pub fn set_max_recurrent_slots(&mut self, max_slots: Option<usize>) {
+        for cache in &mut self.caches {
+            if let HybridLayerCache::Recurrent(pool) = cache {
+                pool.set_max_capacity(max_slots);
+            }
+        }
+    }
+
     /// Undo the last `rejected` positions of the latest forward, in every active recurrent pool.
     pub fn rewind_recurrent(&mut self, slot_idx: usize, rejected: usize) -> Result<()> {
         for cache in &mut self.caches {
@@ -888,6 +1044,13 @@ impl HybridCache {
                                 pool.free(rollback_slot_idx);
                             }
                         }
+                        // Propagate the tightest pool ceiling to all layers so subsequent
+                        // attempts fail fast instead of growing earlier layers and OOMing late.
+                        let cap = self.min_recurrent_capacity().max(1);
+                        let tighter = self
+                            .max_recurrent_slots()
+                            .map_or(cap, |existing| existing.min(cap));
+                        self.set_max_recurrent_slots(Some(tighter));
                         return None;
                     }
                 }
@@ -1942,6 +2105,56 @@ mod tests {
         let s1 = pool1.allocate().expect("grown slot 1");
         assert_eq!(s1, 1);
         assert_eq!(pool1.capacity(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_recurrent_pool_caps_growth_and_recycles_freed_slots() -> Result<()> {
+        let cfg = config(&STATE, DType::BF16, DType::F32);
+        let hcfg = HybridCacheConfig::uniform(
+            vec![
+                HybridLayerType::Recurrent,
+                HybridLayerType::Attention,
+                HybridLayerType::Recurrent,
+            ],
+            256,
+            cfg,
+        );
+        let mut cache = HybridCache::new(hcfg, &Device::Cpu)?;
+        // Cap at 6 slots: initial 4 -> grows to 6 (never 8), then returns None for 7th.
+        cache.set_max_recurrent_slots(Some(6));
+        let mut slots = Vec::new();
+        for _ in 0..6 {
+            slots.push(cache.allocate_seq().expect("within bounded capacity"));
+        }
+        assert_eq!(cache.min_recurrent_capacity(), 6);
+        assert_eq!(
+            cache.allocate_seq(),
+            None,
+            "7th concurrent allocation must return None cleanly instead of OOM-growing"
+        );
+        // Freeing a slot makes it immediately available for a queued sequence.
+        cache.free_seq(slots[2]);
+        assert_eq!(cache.allocate_seq(), Some(slots[2]));
+        assert_eq!(cache.allocate_seq(), None);
+
+        // Safe cap computation under tight VRAM (e.g. 1.5 GiB free, 62 MiB/slot Zen 7).
+        let zen7_slot = 62 * 1024 * 1024;
+        let cap_tight =
+            compute_safe_recurrent_pool_cap(1536 * 1024 * 1024, zen7_slot, 4, 32, None);
+        assert!(
+            (4..=16).contains(&cap_tight),
+            "tight VRAM cap should stay bounded without doubling to 32, got {cap_tight}"
+        );
+        // Explicit override takes precedence (clamped to max_num_seqs).
+        assert_eq!(
+            compute_safe_recurrent_pool_cap(1536 * 1024 * 1024, zen7_slot, 4, 32, Some(10)),
+            10
+        );
+        assert_eq!(
+            compute_safe_recurrent_pool_cap(1536 * 1024 * 1024, zen7_slot, 4, 8, Some(16)),
+            8
+        );
         Ok(())
     }
 }

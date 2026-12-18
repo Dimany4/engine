@@ -24,7 +24,7 @@ use crate::config::{load_cli_config, CliConfig};
 pub fn version() -> &'static str {
     concat!(
         "hanzo ",
-        env!("CARGO_PKG_VERSION"),
+        env!("HANZO_ENGINE_VERSION"),
         " (",
         env!("HANZO_ENGINE_COMMIT"),
         ")"
@@ -224,7 +224,13 @@ mod tests {
     fn version_matches_expected_prefix() {
         let v = version();
         assert!(v.starts_with("hanzo "), "unexpected version string: {v}");
-        assert!(v.contains(env!("CARGO_PKG_VERSION")));
+        let stamped = env!("HANZO_ENGINE_VERSION");
+        assert!(
+            v.contains(stamped),
+            "version string {v} must contain stamped HANZO_ENGINE_VERSION ({stamped})"
+        );
+        // Ensure version is no longer stuck at the stale 1.7.110 workspace string.
+        assert_ne!(stamped, "1.7.110");
     }
 
     #[tokio::test]

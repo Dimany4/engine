@@ -75,6 +75,8 @@ jobs:
           sudo apt-get install -y libvulkan-dev
 
       - name: Build hanzo-engine (${{ matrix.asset_id }})
+        env:
+          HANZO_ENGINE_VERSION: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           if [ -n "${{ matrix.features }}" ]; then
@@ -126,6 +128,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           UPLOAD_TAG: ${{ inputs.tag || github.ref_name }}
+          HANZO_ENGINE_VERSION: ${{ inputs.tag || github.ref_name }}
           OUT_DIR: dist
         run: |
           set -euo pipefail
@@ -149,6 +152,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           UPLOAD_TAG: ${{ inputs.tag || github.ref_name }}
+          HANZO_ENGINE_VERSION: ${{ inputs.tag || github.ref_name }}
           OUT_DIR: dist
         run: |
           set -euo pipefail
