@@ -892,6 +892,7 @@ impl ServerBuilder {
 
         let device = if let Some(device) = self.device {
             hanzo_engine::log_selected_cuda_device(&device);
+            hanzo_engine::log_selected_rocm_device(&device);
             hanzo_engine::log_selected_vulkan_device(&device);
             device
         } else {
@@ -1105,6 +1106,7 @@ impl ServerBuilder {
 
         let device = if let Some(device) = self.device {
             hanzo_engine::log_selected_cuda_device(&device);
+            hanzo_engine::log_selected_rocm_device(&device);
             hanzo_engine::log_selected_vulkan_device(&device);
             device
         } else {
@@ -1765,8 +1767,9 @@ fn init_device(force_cpu: bool, seed: Option<u64>) -> Result<hanzo_ml::Device> {
         Device::cuda_if_available(0)?
     };
 
-    // Log resolved GPU identity (CUDA or Vulkan) BEFORE set_seed() or model loading triggers JIT.
+    // Log resolved GPU identity (CUDA, ROCm, or Vulkan) BEFORE set_seed() or model loading triggers JIT.
     hanzo_engine::log_selected_cuda_device(&device);
+    hanzo_engine::log_selected_rocm_device(&device);
     hanzo_engine::log_selected_vulkan_device(&device);
 
     if let Some(seed) = seed {

@@ -36,9 +36,8 @@
 #include <stdint.h>
 #include <type_traits>
 
-// RDNA3 / RDNA3.5 wavefronts are 32 lanes wide (warpSize == 32). We hardcode
-// 32 rather than relying on the runtime `warpSize` so the reduction unrolls
-// are compile-time, matching the CUDA WARP_SIZE==32 assumption.
+// Use a portable 32-lane subwarp reduction (`__shfl_xor(..., WARP_SIZE)` / `__shfl(..., WARP_SIZE)`)
+// so the compile-time unroll works identically on both RDNA3/3.5/4 (Wave32) and CDNA2/3/4 (Wave64).
 #define WARP_SIZE 32
 
 #ifndef DIVIDE_ROUND_UP
@@ -107,7 +106,7 @@ __device__ __forceinline__ float block_reduce_max(float val, float *red) {
   constexpr int NUM_WARPS = NUM_THREADS / WARP_SIZE;
 #pragma unroll
   for (int mask = WARP_SIZE / 2; mask >= 1; mask >>= 1) {
-    val = fmaxf(val, __shfl_xor(val, mask));
+    val = fmaxf(val, __shfl_xor(val, mask, WARP_SIZE));
   }
   if (lane == 0) {
     red[warp] = val;
@@ -116,9 +115,9 @@ __device__ __forceinline__ float block_reduce_max(float val, float *red) {
   val = (lane < NUM_WARPS) ? red[lane] : -FLT_MAX;
 #pragma unroll
   for (int mask = NUM_WARPS / 2; mask >= 1; mask >>= 1) {
-    val = fmaxf(val, __shfl_xor(val, mask));
+    val = fmaxf(val, __shfl_xor(val, mask, WARP_SIZE));
   }
-  return __shfl(val, 0);
+  return __shfl(val, 0, WARP_SIZE);
 }
 
 template <int NUM_THREADS>
@@ -128,7 +127,7 @@ __device__ __forceinline__ float block_reduce_sum(float val, float *red) {
   constexpr int NUM_WARPS = NUM_THREADS / WARP_SIZE;
 #pragma unroll
   for (int mask = WARP_SIZE / 2; mask >= 1; mask >>= 1) {
-    val += __shfl_xor(val, mask);
+    val += __shfl_xor(val, mask, WARP_SIZE);
   }
   if (lane == 0) {
     red[warp] = val;
@@ -137,9 +136,9 @@ __device__ __forceinline__ float block_reduce_sum(float val, float *red) {
   val = (lane < NUM_WARPS) ? red[lane] : 0.f;
 #pragma unroll
   for (int mask = NUM_WARPS / 2; mask >= 1; mask >>= 1) {
-    val += __shfl_xor(val, mask);
+    val += __shfl_xor(val, mask, WARP_SIZE);
   }
-  return __shfl(val, 0);
+  return __shfl(val, 0, WARP_SIZE);
 }
 
 // One thread block per (head_idx = blockIdx.x, seq_idx = blockIdx.y).

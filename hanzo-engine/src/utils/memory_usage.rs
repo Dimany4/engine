@@ -264,11 +264,16 @@ impl MemoryUsage {
             }
             #[cfg(feature = "rocm")]
             Device::Rocm(dev) => {
-                if dev.is_integrated() {
-                    // gfx1151 Strix Halo APU: unified memory backed by GTT + carved VRAM.
-                    // Bound by IGPU_MEMORY_FRACTION of min(system RAM, GTT+VRAM pool) and live
-                    // GTT/VRAM headroom so c=10 concurrent users cannot hit TTM GTT exhaustion
-                    // or trigger AMDGPU GPU faults / earlyoom kills.
+                // Distinguish discrete Instinct HBM cards (MI210/MI250X/MI300X/MI325X/MI350X/MI355X)
+                // and discrete Radeon GPUs from unified-memory APUs (MI300A, Strix Halo gfx1151).
+                let info = crate::rocm::device_info::rocm_device_info(device);
+                let is_unified = info
+                    .as_ref()
+                    .map(|i| i.is_unified_memory())
+                    .unwrap_or_else(|| dev.is_integrated());
+                if is_unified {
+                    // Unified APU (MI300A, Strix Halo gfx1151): bound by IGPU_MEMORY_FRACTION
+                    // and live DRM GTT+VRAM headroom so concurrent users cannot exhaust TTM GTT.
                     let (total_bytes, avail_bytes) = system_memory_bytes()?;
                     let fraction = igpu_memory_fraction();
                     #[cfg(target_os = "linux")]
@@ -288,6 +293,21 @@ impl MemoryUsage {
                     let rc = unsafe { hip::hipMemGetInfo(&mut free, &mut total) };
                     if rc == hip::hipError_t_hipSuccess && total > 0 {
                         Ok(DeviceMemory::Discrete { total, free })
+                    } else if let Some(ref i) = info {
+                        if i.vram_bytes > 0 {
+                            let total = usize::try_from(i.vram_bytes).unwrap_or(usize::MAX);
+                            let free = i
+                                .available_vram_bytes
+                                .and_then(|b| usize::try_from(b).ok())
+                                .map(|b| b.min(total))
+                                .unwrap_or(total);
+                            return Ok(DeviceMemory::Discrete { total, free });
+                        }
+                        let (total_bytes, avail_bytes) = system_memory_bytes()?;
+                        Ok(DeviceMemory::Discrete {
+                            total: total_bytes,
+                            free: avail_bytes,
+                        })
                     } else {
                         #[cfg(target_os = "linux")]
                         if let Some(drm) = read_linux_drm_gpu_memory() {

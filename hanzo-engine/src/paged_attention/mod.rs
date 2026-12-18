@@ -240,9 +240,12 @@ pub fn calculate_cache_config(
     // VRAM path.
     #[allow(unused_mut, unused_variables)]
     let mut mem_gpu = min_mem_gpu;
+    // `is_integrated_gpu` distinguishes unified-memory ROCm APUs (MI300A, Strix Halo gfx1151)
+    // from discrete Instinct HBM cards (MI210/MI250X/MI300X/MI325X/MI350X/MI355X) and discrete
+    // Radeon cards so discrete HBM stays on the discrete-VRAM allocation path.
     let unified_memory = crate::utils::normal::is_integrated_gpu(device);
     // `is_integrated_gpu` accurately distinguishes unified APUs/iGPUs (Metal, CUDA GB10/GH200,
-    // ROCm Strix Halo, Vulkan Core Ultra Xe2/Xe3 & AMD 8060S) from discrete VRAM GPUs.
+    // ROCm MI300A & Strix Halo, Vulkan Core Ultra Xe2/Xe3 & AMD 8060S) from discrete HBM/VRAM GPUs.
     if unified_memory {
         // One pool holds the weights, the fixed working set and the KV, so the KV is planned
         // against the device budget (the fraction), sized to demand on the automatic path.

@@ -119,10 +119,15 @@ fn get_dtypes() -> Vec<DType> {
 }
 
 fn determine_auto_dtype_all(devices: &[&Device]) -> hanzo_ml::Result<DType> {
-    // RDNA3.5 (ROCm) has fast f16 matrix cores (WMMA) but no fast bf16 matmul path; bf16
-    // "works" but runs ~4x slower, so prefer f16 there.
+    // On ROCm: CDNA2/3/4 (AMD Instinct MI210/MI250X/MI300X/MI325X/MI355X) have native BF16 MFMA,
+    // whereas RDNA3/3.5/4 (e.g. Strix Halo) have fast FP16 WMMA and slower BF16 matmuls.
     #[cfg(feature = "rocm")]
-    if devices.iter().any(|d| d.is_rocm()) {
+    if let Some(rocm_dev) = devices.iter().find(|d| d.is_rocm()) {
+        if crate::rocm::device_info::rocm_device_info(rocm_dev)
+            .is_some_and(|info| info.bf16_mfma_ready)
+        {
+            return Ok(DType::BF16);
+        }
         return Ok(DType::F16);
     }
     // We can safely use bf16 for accelerate because we cast up to f32 in all matmuls anyway.
@@ -314,7 +319,9 @@ pub fn log_selected_cuda_device(device: &Device) {
 /// share the same physical memory. This includes:
 /// - Metal (Apple Silicon)
 /// - CUDA integrated GPUs (e.g. NVIDIA Grace Hopper, Grace Blackwell)
-/// - ROCm APUs (e.g. AMD Strix Halo `gfx1151`, where `hipDeviceProp_t::integrated != 0`)
+/// - ROCm unified-memory APUs (e.g. AMD Instinct MI300A, Ryzen AI Strix Halo `gfx1151`),
+///   while returning `false` for discrete HBM Instinct cards (`MI210`/`MI250X`/`MI300X`/
+///   `MI325X`/`MI350X`/`MI355X`) and discrete Radeon cards.
 /// - Vulkan integrated GPUs / APUs (e.g. Intel Core Ultra Xe2/Xe3 iGPUs, AMD Radeon 8060S APU),
 ///   while returning `false` for discrete Vulkan cards (Intel Arc B580 / Arc Pro B50 / B60,
 ///   discrete AMD/NVIDIA Vulkan).
@@ -325,7 +332,9 @@ pub fn is_integrated_gpu(device: &Device) -> bool {
         #[cfg(feature = "metal")]
         Device::Metal(_) => true,
         #[cfg(feature = "rocm")]
-        Device::Rocm(dev) => dev.is_integrated(),
+        Device::Rocm(dev) => crate::rocm::device_info::rocm_device_info(device)
+            .map(|info| info.is_unified_memory())
+            .unwrap_or_else(|| dev.is_integrated()),
         #[cfg(feature = "vulkan")]
         Device::Vulkan(_) => crate::vulkan::device_info::vulkan_device_is_unified(device),
         #[cfg(feature = "cuda")]
