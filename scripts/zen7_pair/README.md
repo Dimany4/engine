@@ -1,6 +1,6 @@
 # Zen 7 streaming comparison on one NVIDIA GPU
 
-Use a quiet Linux machine with CUDA 13, Rust and an NVFP4 checkpoint. On a dual-GPU IGX select the discrete RTX PRO 6000 by UUID. Build and run from the repository root. Set CUDA_COMPUTE_CAP to 121 on GB10 or 120 on RTX PRO 6000 Blackwell.
+Use a Linux machine with an idle GPU, flock, CUDA 13, Rust and an NVFP4 checkpoint. On a dual-GPU IGX select the discrete RTX PRO 6000 by UUID. Build and run from the repository root. Set CUDA_COMPUTE_CAP to 121 on GB10 or 120 on RTX PRO 6000 Blackwell.
 
 ```bash
 nvidia-smi -L
@@ -95,3 +95,9 @@ Each timing is a median of seven CUDA event samples, alternating implementation
 order, with 16 replays of a 256-node graph after one warmup replay per sample.
 The same buffers are reused. This isolates dispatch and execution with hot data.
 The timing excludes expert matrix multiplies, attention, sampling and server overhead.
+
+Before starting each server, run.sh checks the selected GPU for compute clients.
+An occupied GPU or failed inventory check stops the run. Use the full UUID when
+multiple GPUs are present. A local advisory lock coordinates paired runs by the
+same user. Other launchers can still take the device, so reserve it for the run.
+On shared-memory GPUs, host MemAvailable alone cannot establish GPU headroom.
