@@ -288,6 +288,11 @@ pub(crate) enum DecodeGraphMode {
     /// sequences via fixed-address `batch_prior_tokens`, `batch_group_start_pos`, and
     /// `batch_close_mask` buffers.
     DenseBatched,
+    /// Batched sparse/mixed QSA (`B > 1`, any `offset + 1 > cfg.width()`): ONE graph variant per
+    /// `(B, bucket)` covering arbitrary combinations of dense (`visible_g <= blocks`), sparse
+    /// (`visible_g > blocks`), closing/non-closing phases, and recurrent slot permutations via
+    /// fixed-address batched control buffers and fused paged QSA CUDA kernels.
+    SparseBatched { cap_groups: usize },
     /// Sparse QSA (`B == 1`, `offset + 1 > cfg.width()`): `ratio` graph variants per block-table
     /// bucket (`phase = (offset + 1) % ratio`, where `phase == 0` closes a group with
     /// `tail_len = 0` and `phase > 0` is non-closing with `tail_len = phase`), with fixed padded
@@ -314,10 +319,26 @@ impl DecodeGraphMode {
         }
     }
 
+    pub(crate) fn for_batched_step(
+        cfg: Config,
+        offsets: &[usize],
+        table_blocks: usize,
+        block_size: usize,
+    ) -> Self {
+        if offsets.iter().all(|&o| o + 1 <= cfg.width()) {
+            Self::DenseBatched
+        } else {
+            let max_visible_g = offsets.iter().map(|&o| cfg.visible(o)).max().unwrap_or(0);
+            let cap_groups =
+                ((table_blocks.saturating_mul(block_size)) / cfg.ratio).max(max_visible_g);
+            Self::SparseBatched { cap_groups }
+        }
+    }
+
     pub(crate) fn closes_group(&self) -> bool {
         match *self {
             Self::Dense { closes_group } => closes_group,
-            Self::DenseBatched => true,
+            Self::DenseBatched | Self::SparseBatched { .. } => true,
             Self::Sparse { phase, .. } => phase == 0,
         }
     }
@@ -325,6 +346,7 @@ impl DecodeGraphMode {
     pub(crate) fn sparse_out_width(&self, cfg: Config) -> Option<usize> {
         match *self {
             Self::Dense { .. } | Self::DenseBatched => None,
+            Self::SparseBatched { cap_groups } => Some(cap_groups),
             Self::Sparse { phase, .. } => Some(cfg.blocks * cfg.ratio + phase),
         }
     }
@@ -332,7 +354,9 @@ impl DecodeGraphMode {
     pub(crate) fn cap_groups(&self) -> Option<usize> {
         match *self {
             Self::Dense { .. } | Self::DenseBatched => None,
-            Self::Sparse { cap_groups, .. } => Some(cap_groups),
+            Self::SparseBatched { cap_groups } | Self::Sparse { cap_groups, .. } => {
+                Some(cap_groups)
+            }
         }
     }
 }
@@ -355,6 +379,25 @@ pub(crate) fn decode_graph_step_words(cfg: Config, offset: usize) -> Vec<u32> {
         }
     } else {
         words.push(offset as u32);
+    }
+    words
+}
+
+/// Batched sparse decode-graph control words (`4 * B` `U32`s) refreshed in place before
+/// `cudaGraphLaunch`:
+/// - `[0..3*B]`: `row_meta` triples `[visible_g[b], 0, 0]` for `try_qsa_topk_expand`
+/// - `[3*B..4*B]`: `ctx_lens` `[offset[b] + 1]` for fused paged index score & sparse decode.
+#[cfg_attr(not(any(feature = "cuda", feature = "rocm", test)), allow(dead_code))]
+pub(crate) fn decode_graph_batched_sparse_step_words(cfg: Config, offsets: &[usize]) -> Vec<u32> {
+    let b_sz = offsets.len();
+    let mut words = Vec::with_capacity(b_sz * 4);
+    for &offset in offsets {
+        words.push(cfg.visible(offset) as u32);
+        words.push(0u32);
+        words.push(0u32);
+    }
+    for &offset in offsets {
+        words.push((offset + 1) as u32);
     }
     words
 }
@@ -1985,6 +2028,14 @@ pub(crate) struct Batch {
     /// Device-resident copy of each sequence's block table (uploaded once per forward for all
     /// QSA layers when running on GPU), used by single-launch `try_qsa_gather_paged_kv`.
     tables_gpu: Option<Vec<Tensor>>,
+    /// Packed flat `[B * table_stride]` device block table and `table_stride` for single-launch
+    /// batched CUDA QSA sparse decode across all layers.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    packed_table_gpu: Option<(Tensor, usize)>,
+    /// Pre-uploaded `[4 * B]` sparse decode control words (`row_meta` + `ctx_lens`) shared across
+    /// all QSA layers in eager batched CUDA sparse decode.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    batched_sparse_step_words: Option<Tensor>,
     /// Where each sequence's group-end tokens sit, for reading its compressed keys; present when
     /// some query of the forward sees more than `blocks` groups.
     ends: Option<Vec<At>>,
@@ -2185,6 +2236,7 @@ impl Batch {
         // (sparse attention or group-closing prior-key read). Dense non-closing decode never
         // touches `tables_gpu`, saving `B` HtoD uploads per step; when standard GPU `block_tables`
         // are already resident, slice zero-copy 1D views instead of re-uploading from host.
+        let mut packed_table_gpu: Option<(Tensor, usize)> = None;
         let tables_gpu = if !dev.is_cpu() && (sparse || needs_prior) {
             let existing_gpu_bt = paged
                 .and_then(|meta| {
@@ -2201,7 +2253,12 @@ impl Batch {
                 });
             if let Some(bt_gpu) = existing_gpu_bt {
                 let rows = bt_gpu.dim(0)?;
+                let stride = bt_gpu.dim(1)?;
                 let per = (rows / b_sz.max(1)).max(1);
+                if per == 1 && rows == b_sz && stride > 0 {
+                    packed_table_gpu =
+                        Some((bt_gpu.contiguous()?.reshape((b_sz * stride,))?, stride));
+                }
                 let mut views = Vec::with_capacity(b_sz);
                 for b in 0..b_sz {
                     views.push(bt_gpu.narrow(0, b * per, 1)?.squeeze(0)?);
@@ -2222,6 +2279,8 @@ impl Batch {
                                 packed[b * max_len..b * max_len + row.len()].copy_from_slice(row);
                             }
                             let packed_t = Tensor::from_vec(packed, (ts.len(), max_len), dev)?;
+                            packed_table_gpu =
+                                Some((packed_t.reshape((ts.len() * max_len,))?, max_len));
                             let mut views = Vec::with_capacity(ts.len());
                             for (b, row) in ts.iter().enumerate() {
                                 views.push(
@@ -2240,11 +2299,25 @@ impl Batch {
         } else {
             None
         };
+        let batched_sparse_step_words = if sparse
+            && b_sz > 1
+            && seq == 1
+            && dev.is_cuda()
+            && packed_table_gpu.is_some()
+            && spans.iter().all(|&(_, n)| n == 1)
+        {
+            let words = decode_graph_batched_sparse_step_words(cfg, offsets);
+            Some(Tensor::from_vec(words, (b_sz * 4,), dev)?)
+        } else {
+            None
+        };
         Ok(Self {
             cfg,
             spans,
             tables,
             tables_gpu,
+            packed_table_gpu,
+            batched_sparse_step_words,
             ends,
             graph_state: None,
         })
@@ -2258,6 +2331,8 @@ impl Batch {
             spans: vec![(offset, 1)],
             tables: None,
             tables_gpu: None,
+            packed_table_gpu: None,
+            batched_sparse_step_words: None,
             ends: None,
             graph_state: None,
         }
@@ -2293,6 +2368,8 @@ impl Batch {
             spans: vec![(offset, 1)],
             tables: None,
             tables_gpu: None,
+            packed_table_gpu: None,
+            batched_sparse_step_words: None,
             ends: None,
             graph_state: Some(GraphDecodeState {
                 closes_group: meta.closes_group,
@@ -2311,9 +2388,11 @@ impl Batch {
         })
     }
 
-    /// Batched (`B > 1`) single-token dense decode batch bound to fixed-address CUDA decode-graph
-    /// buffers, supporting arbitrary per-sequence group-closing phases in ONE captured graph.
-    pub(crate) fn decode_batched_dense_graph_with_meta(
+    /// Batched (`B > 1`) single-token decode batch bound to fixed-address CUDA decode-graph
+    /// buffers, supporting both dense batches (`sparse_out_width = None`) and long-context
+    /// sparse/mixed batches (`sparse_out_width = Some(cap_groups)`) with arbitrary per-sequence
+    /// group-closing phases in ONE captured graph per `(B, bucket)`.
+    pub(crate) fn decode_batched_graph_with_meta(
         cfg: Config,
         offsets: &[usize],
         meta: &QsaDecodeGraphMetadata,
@@ -2322,11 +2401,10 @@ impl Batch {
         group_cos_sin: Option<(Tensor, Tensor)>,
     ) -> Result<Self> {
         let b_sz = offsets.len();
-        if meta.batch_size != b_sz || meta.sparse_out_width.is_some() {
+        if meta.batch_size != b_sz {
             hanzo_ml::bail!(
-                "QSA batched dense graph decode mismatch: meta batch={} sparse={:?} vs offsets={b_sz}",
-                meta.batch_size,
-                meta.sparse_out_width
+                "QSA batched graph decode mismatch: meta batch={} vs offsets={b_sz}",
+                meta.batch_size
             );
         }
         let pick = |map: &std::collections::HashMap<hanzo_ml::DeviceLocation, Tensor>| {
@@ -2358,16 +2436,24 @@ impl Batch {
             .ok_or_else(|| {
                 hanzo_ml::Error::msg("QSA batched graph decode: missing batch_close_mask")
             })?;
-        let step_words = batch_group_start_pos.clone();
+        let step_words = if meta.sparse_out_width.is_some() {
+            pick(&meta.step_words).ok_or_else(|| {
+                hanzo_ml::Error::msg("QSA batched sparse graph decode: missing step_words buffer")
+            })?
+        } else {
+            batch_group_start_pos.clone()
+        };
         Ok(Self {
             cfg,
             spans: offsets.iter().map(|&o| (o, 1)).collect(),
             tables: None,
             tables_gpu: None,
+            packed_table_gpu: None,
+            batched_sparse_step_words: None,
             ends: None,
             graph_state: Some(GraphDecodeState {
                 closes_group: true,
-                sparse_out_width: None,
+                sparse_out_width: meta.sparse_out_width,
                 batch_size: b_sz,
                 table_stride: meta.block_table_stride,
                 block_size,
@@ -2432,6 +2518,88 @@ pub(crate) struct Store<'a> {
     pub paged: Option<Paged<'a>>,
 }
 
+/// Zero-sync single-launch batched paged QSA sparse+dense decode on CUDA:
+/// 1. `qsa_batched_paged_index_score_cuda`: fused paged index scoring directly from `index.0`
+///    (zero intermediate `kc` gather buffer; skips dense sequences `visible_g <= cfg.blocks`).
+/// 2. `try_qsa_topk_expand`: deterministic on-GPU radix top-`cfg.blocks` group selection `[B, blocks]`.
+/// 3. `try_qsa_sparse_decode_batched_cuda`: fused paged sparse+dense GQA decode attention `[B, 1, H*D]`.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn try_run_batched_sparse_decode_cuda(
+    q: &Tensor,
+    iq: &Tensor,
+    main: &(Tensor, Tensor),
+    main_scales: (Option<&Tensor>, Option<&Tensor>),
+    index: &(Tensor, Tensor),
+    index_scales: (Option<&Tensor>, Option<&Tensor>),
+    table_gpu: &Tensor,
+    row_meta: &Tensor,
+    ctx_lens: &Tensor,
+    block_size: usize,
+    table_stride: usize,
+    cap_groups: usize,
+    cfg: &Config,
+) -> Result<Option<Tensor>> {
+    if !q.device().is_cuda() || cap_groups == 0 || block_size == 0 || table_stride == 0 {
+        return Ok(None);
+    }
+    let b_sz = q.dim(0)?;
+    let (idx_is_hnd, idx_x_vec) = match Layout::of(&index.0, &index.1)? {
+        (Layout::Key, Layout::Value) => {
+            let (_, _, _, _, x_vec) = index.0.dims5()?;
+            (false, x_vec)
+        }
+        (Layout::Hnd, Layout::Hnd) => (true, 1usize),
+        _ => return Ok(None),
+    };
+    let main_paged_layout = match Layout::of(&main.0, &main.1)? {
+        (Layout::Key, Layout::Value) => {
+            let (_, _, _, _, x_vec) = main.0.dims5()?;
+            if main.0.dtype() == DType::F8E4M3 {
+                crate::cuda::qsa::QsaCudaPagedLayout::StandardFp8 { x_vec }
+            } else {
+                crate::cuda::qsa::QsaCudaPagedLayout::Standard { x_vec }
+            }
+        }
+        (Layout::Hnd, Layout::Hnd) => crate::cuda::qsa::QsaCudaPagedLayout::Hnd,
+        _ => return Ok(None),
+    };
+    let iq_3d = iq.reshape((b_sz, cfg.heads, cfg.dim))?;
+    let scores_gpu = crate::cuda::qsa::qsa_batched_paged_index_score_cuda(
+        &iq_3d,
+        &index.0,
+        index_scales.0,
+        table_gpu,
+        ctx_lens,
+        cap_groups,
+        cfg.ratio,
+        cfg.blocks,
+        block_size,
+        table_stride,
+        idx_x_vec,
+        idx_is_hnd,
+    )?;
+    let Some(top_groups) =
+        hanzo_ml::dflash2_qsa::try_qsa_topk_expand(&scores_gpu, row_meta, cfg.blocks, 1, cfg.blocks)?
+    else {
+        return Ok(None);
+    };
+    crate::cuda::qsa::try_qsa_sparse_decode_batched_cuda(
+        q,
+        &main.0,
+        &main.1,
+        &top_groups,
+        table_gpu,
+        ctx_lens,
+        main_paged_layout,
+        block_size,
+        table_stride,
+        main_scales.0,
+        main_scales.1,
+        cfg.ratio,
+    )
+}
+
 /// One QSA attention layer on `u` `[B, S, hidden]`: `attn`'s projections and output around
 /// attention restricted to `indexer`'s selections, as `attn.forward` returns it.
 #[allow(dead_code)]
@@ -2473,7 +2641,7 @@ pub(crate) fn forward_with_deltas(
     };
 
     // Fast graph-capture-safe single-token decode path (B==1 dense/group-closing/sparse,
-    // and B>1 batched dense with arbitrary per-sequence group-closing phases):
+    // and B>1 unified batched dense/sparse/mixed with arbitrary per-sequence group-closing phases):
     // reads every per-step parameter from fixed-address device buffers with zero host syncs,
     // zero `Tensor::from_vec`, and fixed tensor shapes.
     if let Some(gs) = batch.graph_state.as_ref() {
@@ -2481,7 +2649,14 @@ pub(crate) fn forward_with_deltas(
             hanzo_ml::bail!("QSA graph decode requires paged KV and index caches");
         };
         if gs.batch_size > 1 {
-            let raw = indexer.k.forward(u)?.to_dtype(k.dtype())?;
+            let cap_groups_opt = gs.sparse_out_width;
+            let (iq_opt, raw) = if cap_groups_opt.is_some() {
+                let (iq, raw) = indexer.project(u, cos_sin)?;
+                (Some(iq), raw)
+            } else {
+                (None, indexer.k.forward(u)?)
+            };
+            let raw = raw.to_dtype(k.dtype())?;
             let close_mask = gs.batch_close_mask.as_ref().ok_or_else(|| {
                 hanzo_ml::Error::msg("QSA batched graph decode: missing close_mask")
             })?;
@@ -2561,8 +2736,50 @@ pub(crate) fn forward_with_deltas(
             };
             let idx_rows = |t: &Tensor| t.reshape((b_sz, 1, cfg.dim))?.to_dtype(write_dtype);
             indexer.write_paged(&idx_rows(&closed)?, &idx_rows(&raw)?, index, meta)?;
-            let y = attn.attend(&q, &k, &v, mask, store.kv, Some((main.clone(), meta)))?;
-            return attn.output_with_deltas(&y, &gate, u.dtype(), layer_idx, deltas);
+            let Some(cap_groups) = cap_groups_opt else {
+                let y = attn.attend(&q, &k, &v, mask, store.kv, Some((main.clone(), meta)))?;
+                return attn.output_with_deltas(&y, &gate, u.dtype(), layer_idx, deltas);
+            };
+            if attn.stateless() {
+                hanzo_ml::bail!("training attends densely: the context must fit the indexer budget");
+            }
+            let (_heads, kv_heads, head_dim) = attn.heads();
+            let kv_rows = |t: &Tensor| t.transpose(1, 2)?.reshape((b_sz, kv_heads, head_dim));
+            attn.write_paged(&kv_rows(&k)?, &kv_rows(&v)?, main, meta)?;
+            #[cfg(feature = "cuda")]
+            {
+                let iq = iq_opt.as_ref().ok_or_else(|| {
+                    hanzo_ml::Error::msg("QSA batched sparse graph decode: missing indexer queries")
+                })?;
+                let row_meta = gs.step_words.narrow(0, 0, b_sz * 3)?;
+                let ctx_lens = gs.step_words.narrow(0, b_sz * 3, b_sz)?;
+                let y_out = try_run_batched_sparse_decode_cuda(
+                    &q,
+                    iq,
+                    main,
+                    attn.kv_scales(),
+                    index,
+                    indexer.kv_scales(),
+                    &gs.table_gpu,
+                    &row_meta,
+                    &ctx_lens,
+                    gs.block_size,
+                    gs.table_stride,
+                    cap_groups,
+                    &cfg,
+                )?
+                .ok_or_else(|| {
+                    hanzo_ml::Error::msg(
+                        "QSA batched sparse graph decode: CUDA sparse decode kernel unavailable",
+                    )
+                })?;
+                return attn.output_with_deltas(&y_out, &gate, u.dtype(), layer_idx, deltas);
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = (cap_groups, iq_opt);
+                hanzo_ml::bail!("QSA batched sparse graph decode requires the cuda feature");
+            }
         }
         let is_sparse = gs.sparse_out_width.is_some();
         let (iq_opt, raw) = if is_sparse {
@@ -2735,6 +2952,56 @@ pub(crate) fn forward_with_deltas(
         }
         _ => {
             store.kv.append(&k, &v)?;
+        }
+    }
+    // Single-launch batched GPU QSA sparse+dense decode for eager `B > 1, seq == 1` on CUDA
+    // with paged KV caches (eliminates serial per-sequence host loop even outside CUDA graphs).
+    #[cfg(feature = "cuda")]
+    if b_sz > 1
+        && seq == 1
+        && q.device().is_cuda()
+        && crate::cuda::qsa::qsa_cuda_batched_decode_enabled()
+    {
+        if let (
+            Some(main),
+            Some(index),
+            Some(iq),
+            Some((table_gpu, table_stride)),
+            Some(step_words),
+            Some((_, block_size)),
+        ) = (
+            main_paged,
+            index_paged,
+            iq_opt.as_ref(),
+            batch.packed_table_gpu.as_ref(),
+            batch.batched_sparse_step_words.as_ref(),
+            batch.tables.as_ref(),
+        ) {
+            let cap_groups = batch
+                .spans
+                .iter()
+                .map(|&(a, _)| cfg.visible(a))
+                .max()
+                .unwrap_or(0);
+            let row_meta = step_words.narrow(0, 0, b_sz * 3)?;
+            let ctx_lens = step_words.narrow(0, b_sz * 3, b_sz)?;
+            if let Some(y_out) = try_run_batched_sparse_decode_cuda(
+                &q,
+                iq,
+                main,
+                attn.kv_scales(),
+                index,
+                indexer.kv_scales(),
+                table_gpu,
+                &row_meta,
+                &ctx_lens,
+                *block_size,
+                *table_stride,
+                cap_groups,
+                &cfg,
+            )? {
+                return attn.output_with_deltas(&y_out, &gate, u.dtype(), layer_idx, deltas);
+            }
         }
     }
     let mut ys = Vec::with_capacity(b_sz);
@@ -3952,9 +4219,31 @@ mod tests {
                 2044, 2045, 2046, // pos=2047 (closes [2044..=2047])
             ]
         );
-        assert_eq!(DecodeGraphMode::DenseBatched.closes_group(), true);
-        assert_eq!(DecodeGraphMode::DenseBatched.sparse_out_width(cfg), None);
-        assert_eq!(DecodeGraphMode::DenseBatched.cap_groups(), None);
+        let dense_mode = DecodeGraphMode::for_batched_step(cfg, &offsets, 128, 16);
+        assert_eq!(dense_mode, DecodeGraphMode::DenseBatched);
+        assert!(dense_mode.closes_group());
+        assert_eq!(dense_mode.sparse_out_width(cfg), None);
+        assert_eq!(dense_mode.cap_groups(), None);
+
+        let mixed_offsets = [127usize, 2047, 8191, 16383];
+        let sparse_mode = DecodeGraphMode::for_batched_step(cfg, &mixed_offsets, 1024, 16);
+        assert_eq!(
+            sparse_mode,
+            DecodeGraphMode::SparseBatched { cap_groups: 4096 }
+        );
+        assert!(sparse_mode.closes_group());
+        assert_eq!(sparse_mode.sparse_out_width(cfg), Some(4096));
+        assert_eq!(sparse_mode.cap_groups(), Some(4096));
+        assert_eq!(
+            decode_graph_batched_sparse_step_words(cfg, &mixed_offsets),
+            vec![
+                32, 0, 0, // seq 0: visible_g=32 (dense)
+                512, 0, 0, // seq 1: visible_g=512 (dense boundary)
+                2048, 0, 0, // seq 2: visible_g=2048 (sparse)
+                4096, 0, 0, // seq 3: visible_g=4096 (sparse)
+                128, 2048, 8192, 16384, // ctx_lens
+            ]
+        );
         Ok(())
     }
 

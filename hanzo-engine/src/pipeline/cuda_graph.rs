@@ -313,7 +313,7 @@ impl CudaDecodeGraphKey {
     ) -> Self {
         self.qsa_mode = match (qsa_cfg, seqlen_offsets) {
             (Some(cfg), &[offset]) => {
-                let table_blocks = qsa_table_blocks_per_seq_from_metadata(metadata, 1);
+                let table_blocks = qsa_table_blocks_per_seq_from_metadata(metadata, 1, false);
                 Some(qsa::DecodeGraphMode::for_step(
                     cfg,
                     offset,
@@ -321,10 +321,16 @@ impl CudaDecodeGraphKey {
                     block_size,
                 ))
             }
-            (Some(cfg), offsets)
-                if offsets.len() > 1 && offsets.iter().all(|&o| o + 1 <= cfg.width()) =>
-            {
-                Some(qsa::DecodeGraphMode::DenseBatched)
+            (Some(cfg), offsets) if offsets.len() > 1 => {
+                let is_sparse = offsets.iter().any(|&o| o + 1 > cfg.width());
+                let table_blocks =
+                    qsa_table_blocks_per_seq_from_metadata(metadata, offsets.len(), is_sparse);
+                Some(qsa::DecodeGraphMode::for_batched_step(
+                    cfg,
+                    offsets,
+                    table_blocks,
+                    block_size,
+                ))
             }
             _ => None,
         };
@@ -369,7 +375,7 @@ impl CudaDecodeGraphMetadataBuffers {
             option_var_map_from_tensor_map(metadata.full_block_tables.as_ref())?;
         let qsa = match (qsa_cfg, seqlen_offsets) {
             (Some(cfg), &[offset]) => {
-                let table_blocks = qsa_table_blocks_per_seq_from_metadata(metadata, 1);
+                let table_blocks = qsa_table_blocks_per_seq_from_metadata(metadata, 1, false);
                 let mode = qsa::DecodeGraphMode::for_step(cfg, offset, table_blocks, block_size);
                 let step_words = qsa_step_words_var_map(&metadata.slot_mappings, cfg, offset)?;
                 let ends = mode
@@ -401,13 +407,24 @@ impl CudaDecodeGraphMetadataBuffers {
                     flashinfer_table_len: table_blocks,
                 })
             }
-            (Some(cfg), offsets)
-                if offsets.len() > 1 && offsets.iter().all(|&o| o + 1 <= cfg.width()) =>
-            {
+            (Some(cfg), offsets) if offsets.len() > 1 => {
                 let b_sz = offsets.len();
-                let table_stride = qsa_table_blocks_per_seq_from_metadata(metadata, b_sz);
+                let is_sparse = offsets.iter().any(|&o| o + 1 > cfg.width());
+                let table_stride =
+                    qsa_table_blocks_per_seq_from_metadata(metadata, b_sz, is_sparse);
+                let mode =
+                    qsa::DecodeGraphMode::for_batched_step(cfg, offsets, table_stride, block_size);
                 let (batch_prior_tokens, batch_group_start_pos, batch_close_mask) =
                     qsa_batched_dense_var_maps(&metadata.slot_mappings, cfg, offsets)?;
+                let step_words = if mode.cap_groups().is_some() {
+                    Some(qsa_batched_sparse_step_words_var_map(
+                        &metadata.slot_mappings,
+                        cfg,
+                        offsets,
+                    )?)
+                } else {
+                    None
+                };
                 let need_fi_table = full_block_tables.is_none() && block_tables.is_none();
                 let flashinfer_table_u32 = if need_fi_table && table_stride > 0 {
                     Some(flashinfer_qsa_table_var_map(
@@ -421,10 +438,10 @@ impl CudaDecodeGraphMetadataBuffers {
                 };
                 Some(QsaDecodeGraphBuffers {
                     cfg,
-                    mode: qsa::DecodeGraphMode::DenseBatched,
+                    mode,
                     batch_size: b_sz,
                     table_stride,
-                    step_words: None,
+                    step_words,
                     ends: None,
                     batch_prior_tokens: Some(batch_prior_tokens),
                     batch_group_start_pos: Some(batch_group_start_pos),
@@ -648,6 +665,9 @@ impl CudaDecodeGraphMetadataBuffers {
                     &qsa.batch_close_mask,
                 ) {
                     copy_qsa_batched_dense_controls(pt, gp, cm, qsa.cfg, seqlen_offsets)?;
+                }
+                if let Some(step_words) = &qsa.step_words {
+                    copy_qsa_batched_sparse_step_words(step_words, qsa.cfg, seqlen_offsets)?;
                 }
             }
             if let Some(fi_table) = &qsa.flashinfer_table_u32 {
@@ -1052,6 +1072,7 @@ fn copy_recurrent_indices(dst: &CudaGraphVarMap, indices: &Tensor) -> hanzo_ml::
 fn qsa_table_blocks_per_seq_from_metadata(
     metadata: &PagedAttentionInputMetadata,
     batch_size: usize,
+    is_sparse: bool,
 ) -> usize {
     if let Some(t) = metadata
         .full_block_tables
@@ -1061,14 +1082,64 @@ fn qsa_table_blocks_per_seq_from_metadata(
     {
         return t.dims().last().copied().unwrap_or(0);
     }
-    metadata
+    let fi_total = metadata
         .full_paged_kv_indices
         .as_ref()
         .or(metadata.paged_kv_indices.as_ref())
         .and_then(|map| map.values().next())
         .and_then(|tensor| tensor.dims().last().copied())
-        .map(|total| total / batch_size.max(1))
-        .unwrap_or(0)
+        .unwrap_or(0);
+    if batch_size <= 1 {
+        return fi_total;
+    }
+    // FlashInfer CSR packs variable-length per-sequence block lists into `fi_total`.
+    // In mixed-length sparse batches (e.g. [128, 2048, 8192, 16384]), the longest sequence
+    // can exceed `fi_total / batch_size`, so bucket by the longest row rounded up to a
+    // power of two (included in `DecodeGraphMode::SparseBatched { cap_groups }` for key safety).
+    // In dense batches (`cap_groups = None`), `fi_total` is already part of `CudaDecodeGraphKey`
+    // and bounds every sequence's block count with zero truncation.
+    if is_sparse {
+        let max_row = metadata
+            .full_block_tables_cpu
+            .as_ref()
+            .or(metadata.block_tables_cpu.as_ref())
+            .and_then(|ts| ts.iter().map(Vec::len).max())
+            .unwrap_or(0);
+        if max_row > 0 {
+            return max_row.next_power_of_two().max(16);
+        }
+    }
+    fi_total
+}
+
+fn qsa_batched_sparse_step_words_var_map(
+    slot_mappings: &HashMap<DeviceLocation, Tensor>,
+    cfg: qsa::Config,
+    offsets: &[usize],
+) -> hanzo_ml::Result<CudaGraphVarMap> {
+    let words = qsa::decode_graph_batched_sparse_step_words(cfg, offsets);
+    let len = words.len();
+    slot_mappings
+        .iter()
+        .map(|(location, tensor)| {
+            let t = Tensor::from_vec(words.clone(), (len,), tensor.device())?;
+            Ok((*location, Var::from_tensor(&t)?))
+        })
+        .collect()
+}
+
+fn copy_qsa_batched_sparse_step_words(
+    dst: &CudaGraphVarMap,
+    cfg: qsa::Config,
+    offsets: &[usize],
+) -> hanzo_ml::Result<()> {
+    let words = qsa::decode_graph_batched_sparse_step_words(cfg, offsets);
+    let len = words.len();
+    for var in dst.values() {
+        let t = Tensor::from_vec(words.clone(), (len,), var.device())?;
+        var.set(&t)?;
+    }
+    Ok(())
 }
 
 fn qsa_batched_dense_var_maps(
@@ -1491,6 +1562,120 @@ mod tests {
         assert_eq!(bt_vals[128], 128);
         assert_eq!(bt_vals[129], 129);
         assert_eq!(bt_vals[130], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn qsa_batched_sparse_flashinfer_buffers_preserve_mixed_lengths_and_step_words(
+    ) -> hanzo_ml::Result<()> {
+        use super::{CudaDecodeGraphKey, CudaDecodeGraphMetadataBuffers};
+        use crate::models::qsa;
+        use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let Ok(dev) = Device::new_cuda_with_stream(0) else {
+            return Ok(());
+        };
+        let loc = dev.location();
+        let cfg = qsa::Config::new(4, 128, 4, 2048)?;
+        let block_size = 16usize;
+        let ids = Tensor::from_vec(vec![1u32, 2, 3, 4], (4, 1), &dev)?;
+
+        // Mixed dense + sparse lengths: [128, 2048, 8192, 16384] -> blocks = [8, 128, 512, 1024].
+        let make_fi_meta = |offsets: &[usize],
+                            sig: u64|
+         -> hanzo_ml::Result<PagedAttentionInputMetadata> {
+            let mut m = PagedAttentionInputMetadata::dummy(&dev)?;
+            m.block_size = Some(block_size);
+            m.slot_mappings = HashMap::from([(
+                loc,
+                Tensor::from_vec(
+                    offsets.iter().map(|&o| o as i64).collect::<Vec<_>>(),
+                    (4, 1),
+                    &dev,
+                )?,
+            )]);
+            m.block_tables = None;
+            let mut bt_cpu: Vec<Vec<u32>> = Vec::with_capacity(4);
+            let mut flat_indices: Vec<i32> = Vec::new();
+            let mut indptr: Vec<i32> = vec![0];
+            let mut next_blk = 10u32;
+            for &o in offsets {
+                let nb = (o + 1).div_ceil(block_size);
+                let row: Vec<u32> = (0..nb)
+                    .map(|_| {
+                        let b = next_blk;
+                        next_blk += 1;
+                        b
+                    })
+                    .collect();
+                flat_indices.extend(row.iter().map(|&b| b as i32));
+                bt_cpu.push(row);
+                indptr.push(flat_indices.len() as i32);
+            }
+            flat_indices.resize(2048, 0);
+            m.paged_kv_indices = Some(HashMap::from([(
+                loc,
+                Tensor::from_vec(flat_indices, 2048, &dev)?,
+            )]));
+            m.paged_kv_indptr = Some(HashMap::from([(
+                loc,
+                Tensor::from_vec(indptr, 5, &dev)?,
+            )]));
+            m.block_tables_cpu = Some(Arc::new(bt_cpu));
+            m.block_table_signature = Some(vec![sig]);
+            Ok(m)
+        };
+
+        let off1 = [127usize, 2047, 8191, 16383];
+        let m1 = make_fi_meta(&off1, 1)?;
+        let key1 = CudaDecodeGraphKey::new(&ids, &m1, block_size)?.with_qsa_mode(
+            Some(cfg),
+            &off1,
+            &m1,
+            block_size,
+        );
+        let (mut bufs, rebound) =
+            CudaDecodeGraphMetadataBuffers::new_with_qsa(&m1, &off1, block_size, Some(cfg))?;
+        let qsa_meta = rebound
+            .qsa_decode_graph
+            .as_ref()
+            .expect("batched sparse qsa metadata");
+        assert_eq!(qsa_meta.batch_size, 4);
+        assert_eq!(qsa_meta.block_table_stride, 1024);
+        assert_eq!(qsa_meta.sparse_out_width, Some(4096));
+        let bt_view = qsa_meta.block_table.get(&loc).expect("u32 block table");
+        assert_eq!(bt_view.dims(), &[4 * 1024]);
+        let sw_view = qsa_meta.step_words.get(&loc).expect("batched step_words");
+        assert_eq!(
+            sw_view.to_vec1::<u32>()?,
+            vec![
+                32, 0, 0, 512, 0, 0, 2048, 0, 0, 4096, 0, 0, 128, 2048, 8192, 16384
+            ]
+        );
+        // Verify seq 3's 1024th block was NOT truncated!
+        let bt_vals = bt_view.to_vec1::<u32>()?;
+        assert!(bt_vals[3 * 1024 + 1023] > 0, "seq 3 last block truncated");
+
+        // Advance every sequence by 1 token (mixed non-closing phases) -> SAME graph key, in-place update!
+        let off2 = [128usize, 2048, 8192, 16382];
+        let m2 = make_fi_meta(&off2, 2)?;
+        let key2 = CudaDecodeGraphKey::new(&ids, &m2, block_size)?.with_qsa_mode(
+            Some(cfg),
+            &off2,
+            &m2,
+            block_size,
+        );
+        assert_eq!(key1, key2);
+        bufs.copy_from(&m2, &off2)?;
+        dev.synchronize()?;
+        assert_eq!(
+            sw_view.to_vec1::<u32>()?,
+            vec![
+                32, 0, 0, 512, 0, 0, 2048, 0, 0, 4095, 0, 0, 129, 2049, 8193, 16383
+            ]
+        );
         Ok(())
     }
 }
