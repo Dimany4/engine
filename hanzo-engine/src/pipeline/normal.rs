@@ -1749,11 +1749,7 @@ impl NormalPipeline {
             // Replay: refresh the stable buffers in place, then re-run the forward.
             let mut entry = state.entries.remove(pos);
             entry.input_ids.set(input_ids)?;
-            entry.metadata_buffers.copy_from_with_recurrent(
-                metadata,
-                seqlen_offsets,
-                active_state_indices.as_ref(),
-            )?;
+            entry.metadata_buffers.copy_from(metadata, seqlen_offsets)?;
             let graph_input_ids = entry.input_ids.as_detached_tensor();
             let mut ctx = ModelForwardContext::new(
                 seqlen_offsets,
