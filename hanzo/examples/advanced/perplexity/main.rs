@@ -67,6 +67,7 @@ async fn process_chunk(runner: &Hanzo, chunk: Vec<u32>) -> anyhow::Result<(Tenso
         session_id: None,
         files: None,
         cache_salt: None,
+        delta_skus: Vec::new(),
         memory_namespaces: None,
         passes: None,
     }));

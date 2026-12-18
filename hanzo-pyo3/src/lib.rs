@@ -1336,6 +1336,7 @@ impl Runner {
                     .clone()
                     .map(|fs| fs.into_iter().map(Into::into).collect()),
                 cache_salt: None,
+                delta_skus: Vec::new(),
                 memory_namespaces: None,
                 passes: None,
             }));
@@ -1428,6 +1429,7 @@ impl Runner {
                         session_id: None,
                         files: None,
                         cache_salt: None,
+                        delta_skus: Vec::new(),
                         memory_namespaces: None,
                         passes: None,
                     }));
@@ -1559,6 +1561,7 @@ impl Runner {
                 session_id: None,
                 files: None,
                 cache_salt: None,
+                delta_skus: Vec::new(),
                 memory_namespaces: None,
                 passes: None,
             }));
@@ -1630,6 +1633,7 @@ impl Runner {
             session_id: None,
             files: None,
             cache_salt: None,
+            delta_skus: Vec::new(),
             memory_namespaces: None,
             passes: None,
         }));
@@ -1693,6 +1697,7 @@ impl Runner {
             session_id: None,
             files: None,
             cache_salt: None,
+            delta_skus: Vec::new(),
             memory_namespaces: None,
             passes: None,
         }));
@@ -2251,6 +2256,7 @@ impl Runner {
                     .clone()
                     .map(|fs| fs.into_iter().map(Into::into).collect()),
                 cache_salt: None,
+                delta_skus: Vec::new(),
                 memory_namespaces: None,
                 passes: None,
             }));
@@ -2370,6 +2376,7 @@ impl Runner {
                 session_id: None,
                 files: None,
                 cache_salt: None,
+                delta_skus: Vec::new(),
                 memory_namespaces: None,
                 passes: None,
             }));
