@@ -485,7 +485,10 @@ pub use utils::debug::{
 };
 pub use utils::memory_admission;
 pub use utils::memory_usage::MemoryUsage;
-pub use utils::normal::{ModelDType, TryIntoDType};
+pub use utils::normal::{
+    cuda_device_compute_cap, cuda_device_selection_info, log_selected_cuda_device,
+    CudaDeviceSelectionInfo, ModelDType, TryIntoDType,
+};
 pub use utils::{paged_attn_default, paged_attn_supported, using_flash_attn};
 
 // re-export llguidance for easier LlguidanceGrammar construction

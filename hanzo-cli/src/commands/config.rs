@@ -50,7 +50,7 @@ pub(crate) async fn start_serve_config(
 
     let global = global.to_global_options()?;
     let defaults = server.defaults.clone().validated()?;
-    if defaults.served_name.is_some() {
+    if defaults.has_served_names() {
         anyhow::bail!(
             "served_name names the one model `hanzo serve` loads; a config names each model with its model_id"
         );

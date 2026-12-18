@@ -746,7 +746,7 @@ fn messages_schema() -> Schema {
 }
 
 /// Model information metadata about an available mode
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Clone, Debug, Serialize, ToSchema)]
 pub struct ModelObject {
     pub id: String,
     pub object: &'static str,
