@@ -892,12 +892,23 @@ impl ServerBuilder {
 
         let device = if let Some(device) = self.device {
             hanzo_engine::log_selected_cuda_device(&device);
+            hanzo_engine::log_selected_vulkan_device(&device);
             device
         } else {
             init_device(self.cpu, self.seed)?
         };
 
-        let auto_profile = crate::auto_profile::AutoHardwareProfile::detect_for_device(&device);
+        let mut auto_profile = crate::auto_profile::AutoHardwareProfile::detect_for_device(&device);
+        let effective_cache_type = auto_profile.resolve_kv_cache_type(
+            self.paged_cache_type,
+            self.paged_ctxt_len,
+            self.max_seqs,
+        );
+        if effective_cache_type != PagedCacheType::Auto {
+            auto_profile.kv_cache_dtype =
+                crate::auto_profile::kv_cache_type_label(effective_cache_type).to_string();
+        }
+        auto_profile.apply_runtime_defaults(&device);
         auto_profile.log_startup();
         if self.no_lsa {
             hanzo_engine::LsaConfig::clear();
@@ -924,7 +935,7 @@ impl ServerBuilder {
             self.paged_attn_gpu_mem,
             self.paged_attn_gpu_mem_usage,
             self.paged_ctxt_len,
-            self.paged_cache_type,
+            effective_cache_type,
             !paged_attn,
         )?;
 
@@ -1094,6 +1105,7 @@ impl ServerBuilder {
 
         let device = if let Some(device) = self.device {
             hanzo_engine::log_selected_cuda_device(&device);
+            hanzo_engine::log_selected_vulkan_device(&device);
             device
         } else {
             init_device(self.cpu, self.seed)?
@@ -1120,7 +1132,17 @@ impl ServerBuilder {
 
         hanzo_instance_info(&*loader);
 
-        let auto_profile = crate::auto_profile::AutoHardwareProfile::detect_for_device(&device);
+        let mut auto_profile = crate::auto_profile::AutoHardwareProfile::detect_for_device(&device);
+        let effective_cache_type = auto_profile.resolve_kv_cache_type(
+            self.paged_cache_type,
+            self.paged_ctxt_len,
+            self.max_seqs,
+        );
+        if effective_cache_type != PagedCacheType::Auto {
+            auto_profile.kv_cache_dtype =
+                crate::auto_profile::kv_cache_type_label(effective_cache_type).to_string();
+        }
+        auto_profile.apply_runtime_defaults(&device);
         auto_profile.log_startup();
         if self.no_lsa {
             hanzo_engine::LsaConfig::clear();
@@ -1153,7 +1175,7 @@ impl ServerBuilder {
             self.paged_attn_gpu_mem,
             self.paged_attn_gpu_mem_usage,
             self.paged_ctxt_len,
-            self.paged_cache_type,
+            effective_cache_type,
             !paged_attn,
         )?;
 
@@ -1743,9 +1765,9 @@ fn init_device(force_cpu: bool, seed: Option<u64>) -> Result<hanzo_ml::Device> {
         Device::cuda_if_available(0)?
     };
 
-    // Log resolved CUDA device identity (ordinal, name, PCI bus ID, compute_cap) BEFORE
-    // set_seed() or model loading triggers any PTX / CUTLASS JIT.
+    // Log resolved GPU identity (CUDA or Vulkan) BEFORE set_seed() or model loading triggers JIT.
     hanzo_engine::log_selected_cuda_device(&device);
+    hanzo_engine::log_selected_vulkan_device(&device);
 
     if let Some(seed) = seed {
         device.set_seed(seed)?;

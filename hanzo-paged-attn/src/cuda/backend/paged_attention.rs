@@ -4,6 +4,7 @@ use crate::cuda::ffi::{
     paged_attention_v1_bf16, paged_attention_v1_f16, paged_attention_v1_f32,
     paged_attention_v2_bf16, paged_attention_v2_f16, paged_attention_v2_f32,
 };
+use crate::kv_quant::PackedKvFormat;
 use float8::F8E4M3;
 use half::{bf16, f16};
 use hanzo_ml::backend::BackendStorage;
@@ -82,6 +83,165 @@ impl PagedAttention {
         q_l: &Layout,
     ) -> Result<(CudaStorage, Shape)> {
         let dtype = q.dtype();
+
+        if self.key_cache.dtype() == DType::U32 {
+            let dtype_code: u32 = match dtype {
+                DType::F16 => 0,
+                DType::BF16 => 1,
+                DType::F32 => 2,
+                other => hanzo_ml::bail!("dtype {other:?} is not supported"),
+            };
+            let dev = q.device();
+            let out_shape = q_l.shape().clone();
+            let (num_seqs, num_heads, head_size) = q_l.shape().dims3()?;
+
+            let (kc, kc_l) = self.key_cache.storage_and_layout();
+            let kc = match &*kc {
+                Storage::Cuda(kc) => kc,
+                _ => hanzo_ml::bail!("key_cache must be a cuda tensor"),
+            };
+            let (vc, vc_l) = self.value_cache.storage_and_layout();
+            let vc = match &*vc {
+                Storage::Cuda(vc) => vc,
+                _ => hanzo_ml::bail!("value_cache must be a cuda tensor"),
+            };
+            let (bt, bt_l) = self.block_tables.storage_and_layout();
+            let bt = match &*bt {
+                Storage::Cuda(bt) => bt,
+                _ => hanzo_ml::bail!("block_tables must be a cuda tensor"),
+            };
+            let (cl, cl_l) = self.context_lens.storage_and_layout();
+            let cl = match &*cl {
+                Storage::Cuda(cl) => cl,
+                _ => hanzo_ml::bail!("context_lens must be a cuda tensor"),
+            };
+
+            let k_dims5 = kc_l.shape().dims5()?;
+            let v_dims4 = vc_l.shape().dims4()?;
+            let fmt = PackedKvFormat::from_cache_shapes(k_dims5, v_dims4).ok_or_else(|| {
+                hanzo_ml::Error::Msg(format!(
+                    "unrecognized packed U32 KV cache shapes: key_cache={k_dims5:?}, value_cache={v_dims4:?}"
+                ))
+            })?;
+            let is_q3: u32 = match fmt {
+                PackedKvFormat::Q4 { .. } => 0,
+                PackedKvFormat::Q3 { .. } => 1,
+                PackedKvFormat::Int8 { .. } => {
+                    hanzo_ml::bail!("Int8 U32 KV cache is not supported on CUDA; use Q4, Q3, or F8E4M3")
+                }
+            };
+            if head_size != fmt.head_size() {
+                hanzo_ml::bail!(
+                    "packed paged-attention head_size mismatch: q={head_size}, cache={}",
+                    fmt.head_size()
+                );
+            }
+            let (_num_blocks, num_kv_heads, block_size, _, _) = k_dims5;
+            let (num_seqs_bt, max_num_blocks_per_seq) = bt_l.shape().dims2()?;
+            if num_seqs_bt != num_seqs || num_seqs != cl_l.shape().dims1()? {
+                hanzo_ml::bail!("packed paged-attention batch dimension mismatch");
+            }
+
+            let q_slice = q.as_cuda_slice::<T>()?.slice(q_l.start_offset()..);
+            let (kc_ptr, _kc_guard) = slice_ptr(kc.as_cuda_slice::<u32>()?, kc_l.start_offset());
+            let (vc_ptr, _vc_guard) = slice_ptr(vc.as_cuda_slice::<u32>()?, vc_l.start_offset());
+            let bt_slice = bt.as_cuda_slice::<u32>()?.slice(bt_l.start_offset()..);
+            let cl_slice = cl.as_cuda_slice::<u32>()?.slice(cl_l.start_offset()..);
+
+            let _alibi_storage = self.alibi_slopes.as_ref().map(|a| a.storage_and_layout());
+            let (alibi_ptr, _alibi_guard) = if let Some((ref s, l)) = _alibi_storage {
+                let s = match &**s {
+                    Storage::Cuda(s) => s,
+                    _ => hanzo_ml::bail!("alibi_slopes must be a cuda tensor"),
+                };
+                let (p, g) = slice_ptr(s.as_cuda_slice::<f32>()?, l.start_offset());
+                (p as *const f32, Some(g))
+            } else {
+                (std::ptr::null(), None)
+            };
+
+            let _sinks_storage = self.sinks.as_ref().map(|s| s.storage_and_layout());
+            let (sinks_ptr, _sinks_guard) = if let Some((ref s, l)) = _sinks_storage {
+                let s = match &**s {
+                    Storage::Cuda(s) => s,
+                    _ => hanzo_ml::bail!("sinks must be a cuda tensor"),
+                };
+                let (p, g) = slice_ptr(s.as_cuda_slice::<f32>()?, l.start_offset());
+                (p as *const f32, Some(g))
+            } else {
+                (std::ptr::null(), None)
+            };
+
+            let partition_size = 512usize;
+            let effective_max_ctx = (max_num_blocks_per_seq * block_size)
+                .min(self.max_context_len)
+                .max(1);
+            let max_num_partitions = if num_seqs * num_heads > 512 {
+                1
+            } else {
+                effective_max_ctx.div_ceil(partition_size)
+            };
+
+            let elem_count = out_shape.elem_count();
+            let out = unsafe { dev.alloc::<T>(elem_count) }?;
+            let (out_ptr, out_guard) = out.device_ptr(out.stream());
+            let (q_ptr, _q_guard) = q_slice.device_ptr(q_slice.stream());
+            let (bt_ptr, _bt_guard) = bt_slice.device_ptr(bt_slice.stream());
+            let (cl_ptr, _cl_guard) = cl_slice.device_ptr(cl_slice.stream());
+
+            let (exp_sums_ptr, max_logits_ptr, tmp_out_ptr, _ws_guard) = if max_num_partitions > 1 {
+                let stat_elems = num_seqs * num_heads * max_num_partitions;
+                let tmp_out_bytes = stat_elems * head_size * std::mem::size_of::<f32>();
+                let stat_bytes = stat_elems * std::mem::size_of::<f32>();
+                let tmp_off = 0;
+                let exp_off = align_up(tmp_off + tmp_out_bytes, 16);
+                let max_off = align_up(exp_off + stat_bytes, 16);
+                let (ws_ptr, ws_guard) = workspace_ensure(dev, max_off + stat_bytes)?;
+                (
+                    (ws_ptr + exp_off as u64) as *mut f32,
+                    (ws_ptr + max_off as u64) as *mut f32,
+                    (ws_ptr + tmp_off as u64) as *mut f32,
+                    Some(ws_guard),
+                )
+            } else {
+                (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), None)
+            };
+
+            unsafe {
+                ffi::paged_attention_packed(
+                    out_ptr as *const std::ffi::c_void,
+                    exp_sums_ptr,
+                    max_logits_ptr,
+                    tmp_out_ptr,
+                    q_ptr as *const std::ffi::c_void,
+                    kc_ptr as *const std::ffi::c_void,
+                    vc_ptr as *const std::ffi::c_void,
+                    alibi_ptr,
+                    sinks_ptr,
+                    num_kv_heads as c_int,
+                    self.softmax_scale,
+                    self.softcapping,
+                    bt_ptr as *const i32,
+                    cl_ptr as *const i32,
+                    block_size as c_int,
+                    head_size as c_int,
+                    num_seqs as c_int,
+                    num_heads as c_int,
+                    max_num_blocks_per_seq as c_int,
+                    q_l.stride()[0] as c_int,
+                    fmt.key_words_per_token() as c_int,
+                    fmt.value_words_per_token() as c_int,
+                    partition_size as c_int,
+                    max_num_partitions as c_int,
+                    is_q3,
+                    dtype_code,
+                    dev.cuda_stream().cu_stream(),
+                );
+            }
+            drop(out_guard);
+            return Ok((CudaStorage::wrap_cuda_slice(out, dev.clone()), out_shape));
+        }
+
         let cache_dtype = match self.key_cache.dtype() {
             DType::F16 => 0,
             DType::BF16 => 1,
@@ -469,6 +629,87 @@ fn update_cache<
         DType::F32 => 2,
         dtype => hanzo_ml::bail!("dtype {dtype:?} is not supported"),
     };
+
+    if key_cache.dtype() == DType::U32 {
+        let (k, k_l) = key.storage_and_layout();
+        let k = match &*k {
+            Storage::Cuda(k) => k,
+            _ => hanzo_ml::bail!("key must be a cuda tensor"),
+        };
+        let (v, v_l) = value.storage_and_layout();
+        let v = match &*v {
+            Storage::Cuda(v) => v,
+            _ => hanzo_ml::bail!("value must be a cuda tensor"),
+        };
+        let (kc, kc_l) = key_cache.storage_and_layout();
+        let kc = match &*kc {
+            Storage::Cuda(kc) => kc,
+            _ => hanzo_ml::bail!("key_cache must be a cuda tensor"),
+        };
+        let (vc, vc_l) = value_cache.storage_and_layout();
+        let vc = match &*vc {
+            Storage::Cuda(vc) => vc,
+            _ => hanzo_ml::bail!("value_cache must be a cuda tensor"),
+        };
+        let (s, s_l) = slot_mapping.storage_and_layout();
+        let s = match &*s {
+            Storage::Cuda(s) => s,
+            _ => hanzo_ml::bail!("slot_mapping must be a cuda tensor"),
+        };
+
+        let (num_tokens, num_heads, head_size) = k_l.shape().dims3()?;
+        if (num_tokens, num_heads, head_size) != v_l.shape().dims3()? {
+            hanzo_ml::bail!("shape mismatch k {:?} and v {:?}", k_l.shape(), v_l.shape());
+        }
+        let k_dims5 = kc_l.shape().dims5()?;
+        let v_dims4 = vc_l.shape().dims4()?;
+        let fmt = PackedKvFormat::from_cache_shapes(k_dims5, v_dims4).ok_or_else(|| {
+            hanzo_ml::Error::Msg(format!(
+                "unrecognized packed U32 KV cache shapes: key_cache={k_dims5:?}, value_cache={v_dims4:?}"
+            ))
+        })?;
+        let is_q3: u32 = match fmt {
+            PackedKvFormat::Q4 { .. } => 0,
+            PackedKvFormat::Q3 { .. } => 1,
+            PackedKvFormat::Int8 { .. } => {
+                hanzo_ml::bail!("Int8 U32 KV cache is not supported on CUDA; use Q4, Q3, or F8E4M3")
+            }
+        };
+        if head_size != fmt.head_size() || num_heads != k_dims5.1 {
+            hanzo_ml::bail!("packed reshape_and_cache shape mismatch");
+        }
+        let dev = k.device();
+        let k_s = k.as_cuda_slice::<T>()?.slice(k_l.start_offset()..);
+        let v_s = v.as_cuda_slice::<T>()?.slice(v_l.start_offset()..);
+        let s_s = s.as_cuda_slice::<i64>()?.slice(s_l.start_offset()..);
+        let (kc_ptr, _kc_guard) = slice_ptr(kc.as_cuda_slice::<u32>()?, kc_l.start_offset());
+        let (vc_ptr, _vc_guard) = slice_ptr(vc.as_cuda_slice::<u32>()?, vc_l.start_offset());
+        let (k_ptr, _k_guard) = k_s.device_ptr(k_s.stream());
+        let (v_ptr, _v_guard) = v_s.device_ptr(v_s.stream());
+        let (s_ptr, _s_guard) = s_s.device_ptr(s_s.stream());
+
+        unsafe {
+            ffi::reshape_and_cache_packed(
+                k_ptr as *const core::ffi::c_void,
+                v_ptr as *const core::ffi::c_void,
+                kc_ptr as *const core::ffi::c_void,
+                vc_ptr as *const core::ffi::c_void,
+                s_ptr as *const core::ffi::c_long,
+                num_tokens as c_int,
+                num_heads as c_int,
+                head_size as c_int,
+                k_dims5.2 as c_int,
+                k_l.stride()[0] as c_int,
+                v_l.stride()[0] as c_int,
+                fmt.key_words_per_token() as c_int,
+                fmt.value_words_per_token() as c_int,
+                is_q3,
+                internal_type,
+                dev.cuda_stream().cu_stream(),
+            );
+        }
+        return Ok(());
+    }
 
     let cache_dtype = match key_cache.dtype() {
         DType::F16 => 0,

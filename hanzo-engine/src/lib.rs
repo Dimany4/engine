@@ -66,18 +66,27 @@ mod embedding_models;
 mod kv_cache;
 mod legacy;
 pub use kv_cache::{
-    active_hybrid_residency_policy, active_kv_phase_policy, evaluate_multiturn_hybrid_prefix_reuse,
-    evaluate_phase_aware_kv_precision, hybrid_prefix_cache_enabled,
-    set_hybrid_initial_pool_capacity_hint, set_hybrid_prefix_cache_override,
-    set_kv_phase_policy_override,
-    verify_hybrid_prefix_provenance_isolation, CacheProvenance, HybridBudgetDims, HybridEvalConfig,
-    HybridMultiturnEvalReport, HybridPrefixCheckpoint, HybridPrefixRadixCache, HybridPrefixStats,
-    HybridReplayStep, HybridRequestBinding, HybridResidencyBudget, HybridResidencyPolicy,
-    HybridStateCheckpoint, HybridStateContract, KvPhaseEvalReport, KvPhasePointMetrics,
-    KvPhasePolicy, PleResidencyController, PleResidencyStats, PleResidencyTier,
-    ProvenanceIsolationReport, RecurrentPrecisionFloor, SummaryStats, TurnReuseMetrics,
-    DEFAULT_MIN_FP8_DECODE_CTX, DEFAULT_PLE_GPU_BUDGET_BYTES, ENV_ENGINE_HYBRID_PREFIX_CACHE,
-    ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_KV_PHASE_POLICY,
+    active_hybrid_residency_policy, active_kv_phase_policy, compute_page_landmark,
+    compute_sparse_page_hashes, estimate_zen7_multitenant_vram,
+    evaluate_multiturn_hybrid_prefix_reuse, evaluate_phase_aware_kv_precision, hash_sparse_page,
+    hybrid_prefix_cache_enabled, qsa_attend_gathered, score_query_against_landmarks,
+    select_top_k_indices_deterministic, set_hybrid_initial_pool_capacity_hint,
+    set_hybrid_prefix_cache_override, set_kv_phase_policy_override,
+    verify_hybrid_prefix_provenance_isolation, CacheProvenance, FlexOutcome, HybridBudgetDims,
+    HybridEvalConfig, HybridMultiturnEvalReport, HybridPrefixCheckpoint, HybridPrefixRadixCache,
+    HybridPrefixStats, HybridReplayStep, HybridRequestBinding, HybridResidencyBudget,
+    HybridResidencyPolicy, HybridStateCheckpoint, HybridStateContract, KvPhaseEvalReport,
+    KvPhasePointMetrics, KvPhasePolicy, MultiUserVramReport, PageId, PageTier,
+    PleResidencyController, PleResidencyStats, PleResidencyTier, ProvenanceIsolationReport,
+    RecurrentPrecisionFloor, RestoreOutcome, SessionResidencyState, SharedPrefixAttachment,
+    SparseKvTierConfig, SparseKvTierStats, SummaryStats, TieredQsaSelection,
+    TieredSparseKvManager, TurnReuseMetrics, Zen7ArchDims, DEFAULT_GPU_HOT_BUDGET_BYTES,
+    DEFAULT_HOST_WARM_BUDGET_BYTES, DEFAULT_IDLE_FLEX_THRESHOLD_MS, DEFAULT_MIN_FP8_DECODE_CTX,
+    DEFAULT_NVME_COLD_BUDGET_BYTES, DEFAULT_PLE_GPU_BUDGET_BYTES,
+    DEFAULT_SPARSE_KV_HOT_PAGES_PER_SESSION, DEFAULT_SPARSE_KV_MIN_OFFLOAD_CONTEXT,
+    DEFAULT_SPARSE_KV_PAGE_SIZE, ENV_ENGINE_HYBRID_PREFIX_CACHE,
+    ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_IDLE_FLEX_MS, ENV_ENGINE_KV_PHASE_POLICY,
+    ENV_ENGINE_SPARSE_KV_HOT_PAGES, ENV_ENGINE_SPARSE_KV_NVME_DIR, ENV_ENGINE_SPARSE_KV_TIER,
 };
 pub use models::compiled_graph::{
     compiled_graph_enabled, detect_hw_profile, dtype_to_quant_format,
@@ -99,7 +108,9 @@ pub use toml_selector::{get_toml_selected_model_device_map_params, get_toml_sele
 
 mod amoe;
 pub mod attention;
-pub use attention::{EarlyBudget, LearnedProjection, LsaConfig, LsaSessionCache, RotaryLayout};
+pub use attention::{
+    EarlyBudget, LearnedProjection, LsaConfig, LsaGpuSessionCache, LsaSessionCache, RotaryLayout,
+};
 pub mod bench_stats;
 pub mod cluster;
 mod diagnostics;
@@ -494,6 +505,11 @@ pub use utils::normal::{
     CudaDeviceSelectionInfo, ModelDType, TryIntoDType,
 };
 pub use utils::{paged_attn_default, paged_attn_supported, using_flash_attn};
+pub use vulkan::device_info::{
+    classify_intel_arch, log_selected_vulkan_device, vulkan_device_info, IntelGpuArch,
+    VulkanCoopMatCaps, VulkanDeviceInfo, VulkanDeviceType, VulkanVendor, VENDOR_ID_AMD,
+    VENDOR_ID_APPLE, VENDOR_ID_INTEL, VENDOR_ID_NVIDIA,
+};
 
 // re-export llguidance for easier LlguidanceGrammar construction
 pub use llguidance;

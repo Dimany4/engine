@@ -1,4 +1,6 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+use std::sync::Arc;
+
 use hanzo_ml::{Device, Result};
 use indexmap::IndexMap;
 use itertools::Itertools;
@@ -242,10 +244,13 @@ struct PagedRecurrentKey {
 
 pub struct PrefixCacheManagerV2 {
     caches: IndexMap<Tokens, CacheElement>,
-    paged_recurrent_caches: IndexMap<PagedRecurrentKey, Vec<RecurrentStateSnapshot>>,
+    paged_recurrent_caches: IndexMap<PagedRecurrentKey, Arc<Vec<RecurrentStateSnapshot>>>,
     n_on_device: usize,
     no_prefix_cache: bool,
     has_paged_attention: bool,
+    /// When true, paged recurrent prefix snapshots are demoted to Host CPU RAM on insert and
+    /// shared zero-copy via `Arc` across concurrent users (`0` GPU VRAM held by cached prefixes).
+    host_tier_recurrent_prefixes: bool,
     /// Optional disk-backed spill store. When present, on-device prefixes are
     /// written here on eviction instead of being dropped, and can be restored
     /// later (including across process restarts).
@@ -290,10 +295,19 @@ impl PrefixCacheManagerV2 {
             n_on_device,
             no_prefix_cache,
             has_paged_attention,
+            host_tier_recurrent_prefixes: crate::kv_cache::SparseKvTierConfig::is_enabled(),
             disk: None,
             stores: 0,
             evicted: 0,
         }
+    }
+
+    /// Explicitly control whether paged recurrent prefix snapshots are tiered to Host CPU RAM
+    /// (`0` GPU VRAM) and shared zero-copy via `Arc` across concurrent users.
+    #[must_use]
+    pub fn with_host_tiered_recurrent_prefixes(mut self, enabled: bool) -> Self {
+        self.host_tier_recurrent_prefixes = enabled;
+        self
     }
 
     /// Whether this cache holds whole sequences, the non-paged mode. Under paged attention the
@@ -327,12 +341,30 @@ impl PrefixCacheManagerV2 {
         self.n_on_device.max(1).saturating_mul(8)
     }
 
-    /// Bytes the recurrent-prefix snapshots hold on the device.
+    /// Bytes the recurrent-prefix snapshots hold in total (GPU + Host RAM).
     fn paged_recurrent_bytes(&self) -> usize {
         self.paged_recurrent_caches
             .values()
-            .flatten()
+            .flat_map(|v| v.iter())
             .map(RecurrentStateSnapshot::bytes)
+            .sum()
+    }
+
+    /// GPU accelerator VRAM bytes currently held by cached paged recurrent prefix snapshots.
+    pub fn paged_recurrent_gpu_bytes(&self) -> usize {
+        self.paged_recurrent_caches
+            .values()
+            .flat_map(|v| v.iter())
+            .map(RecurrentStateSnapshot::gpu_bytes)
+            .sum()
+    }
+
+    /// Host CPU RAM bytes currently held by cached paged recurrent prefix snapshots.
+    pub fn paged_recurrent_host_bytes(&self) -> usize {
+        self.paged_recurrent_caches
+            .values()
+            .flat_map(|v| v.iter())
+            .map(RecurrentStateSnapshot::host_bytes)
             .sum()
     }
 
@@ -597,6 +629,8 @@ impl PrefixCacheManagerV2 {
 
     /// Add a recurrent-state snapshot for a scoped paged-attention block-hash prefix key.
     /// This is used by hybrid models to restore recurrent states alongside paged KV prefix hits.
+    /// When `host_tier_recurrent_prefixes` is enabled, snapshots are demoted to Host CPU RAM on
+    /// insert and shared zero-copy across concurrent users via `Arc`.
     pub fn add_paged_recurrent_prefix(
         &mut self,
         scope: RecurrentPrefixScope,
@@ -611,16 +645,35 @@ impl PrefixCacheManagerV2 {
             return;
         }
 
+        let stored = if self.host_tier_recurrent_prefixes {
+            let mut host_snaps = Vec::with_capacity(snapshots.len());
+            for snap in &snapshots {
+                match snap.to_device(&Device::Cpu) {
+                    Ok(cpu_snap) => host_snaps.push(cpu_snap),
+                    Err(e) => {
+                        tracing::warn!(
+                            "paged recurrent prefix host-tier demotion failed ({e}); keeping on original device"
+                        );
+                        host_snaps = snapshots;
+                        break;
+                    }
+                }
+            }
+            Arc::new(host_snaps)
+        } else {
+            Arc::new(snapshots)
+        };
+
         let key = PagedRecurrentKey {
             scope,
             block_hashes,
         };
         // Maintain LRU order by reinserting on update.
         let _ = self.paged_recurrent_caches.shift_remove(&key);
-        self.paged_recurrent_caches.insert(key, snapshots);
+        self.paged_recurrent_caches.insert(key, stored);
 
-        // A snapshot is every recurrent layer's state (153 MB for a 27B hybrid), so the bound is
-        // bytes as well as entries; the newest snapshot always stays.
+        // A snapshot is every recurrent layer's state (~61.9 MB for Zen 7, 153 MB for 27B hybrid),
+        // so the bound is bytes as well as entries; the newest snapshot always stays.
         while self.paged_recurrent_caches.len() > 1
             && (self.paged_recurrent_caches.len() > self.paged_recurrent_capacity()
                 || self.paged_recurrent_bytes() > PAGED_RECURRENT_BUDGET_BYTES)
@@ -629,13 +682,13 @@ impl PrefixCacheManagerV2 {
         }
     }
 
-    /// Lookup a recurrent-state snapshot for a scoped paged-attention block-hash prefix key.
-    /// Returns a cloned snapshot and updates LRU order.
-    pub fn get_paged_recurrent_prefix(
+    /// Zero-copy shared lookup of a recurrent-state snapshot for a scoped paged-attention
+    /// block-hash prefix key. Multiple concurrent users share the same `Arc` with refcounting.
+    pub fn get_paged_recurrent_prefix_shared(
         &mut self,
         scope: &RecurrentPrefixScope,
         block_hashes: &[BlockHash],
-    ) -> Option<Vec<RecurrentStateSnapshot>> {
+    ) -> Option<Arc<Vec<RecurrentStateSnapshot>>> {
         if self.no_prefix_cache || !self.has_paged_attention || block_hashes.is_empty() {
             return None;
         }
@@ -645,9 +698,40 @@ impl PrefixCacheManagerV2 {
             block_hashes: block_hashes.to_vec(),
         };
         let snapshots = self.paged_recurrent_caches.shift_remove(&key)?;
-        let out = snapshots.clone();
+        let out = Arc::clone(&snapshots);
         self.paged_recurrent_caches.insert(key, snapshots);
         Some(out)
+    }
+
+    /// Lookup a recurrent-state snapshot for a scoped paged-attention block-hash prefix key.
+    /// Returns a cloned snapshot vector (cheap Tensor `Arc` clones) and updates LRU order.
+    pub fn get_paged_recurrent_prefix(
+        &mut self,
+        scope: &RecurrentPrefixScope,
+        block_hashes: &[BlockHash],
+    ) -> Option<Vec<RecurrentStateSnapshot>> {
+        self.get_paged_recurrent_prefix_shared(scope, block_hashes)
+            .map(|arc| (*arc).clone())
+    }
+
+    /// Zero-copy shared lookup of the longest recurrent-state snapshot matching any non-empty
+    /// prefix of `block_hashes` within `scope`.
+    pub fn get_longest_paged_recurrent_prefix_shared(
+        &mut self,
+        scope: &RecurrentPrefixScope,
+        block_hashes: &[BlockHash],
+    ) -> Option<(usize, Arc<Vec<RecurrentStateSnapshot>>)> {
+        if self.no_prefix_cache || !self.has_paged_attention || block_hashes.is_empty() {
+            return None;
+        }
+        for len in (1..=block_hashes.len()).rev() {
+            if let Some(snapshots) =
+                self.get_paged_recurrent_prefix_shared(scope, &block_hashes[..len])
+            {
+                return Some((len, snapshots));
+            }
+        }
+        None
     }
 
     /// Lookup the longest recurrent-state snapshot matching any non-empty prefix of `block_hashes`
@@ -657,15 +741,8 @@ impl PrefixCacheManagerV2 {
         scope: &RecurrentPrefixScope,
         block_hashes: &[BlockHash],
     ) -> Option<(usize, Vec<RecurrentStateSnapshot>)> {
-        if self.no_prefix_cache || !self.has_paged_attention || block_hashes.is_empty() {
-            return None;
-        }
-        for len in (1..=block_hashes.len()).rev() {
-            if let Some(snapshots) = self.get_paged_recurrent_prefix(scope, &block_hashes[..len]) {
-                return Some((len, snapshots));
-            }
-        }
-        None
+        self.get_longest_paged_recurrent_prefix_shared(scope, block_hashes)
+            .map(|(len, arc)| (len, (*arc).clone()))
     }
 
     /// Search for a matching cache given some tokens. Image-containing sequences are now cached too.
@@ -2039,5 +2116,47 @@ mod speculative_encoding_prefix_tests {
             looped_hit > 0.95,
             "looped multi-turn prefix reuse {looped_hit:.4} must exceed 0.95"
         );
+    }
+
+    #[test]
+    fn paged_recurrent_prefix_shares_host_tiered_arc_zero_copy_across_10_users() -> Result<()> {
+        use crate::paged_attention::block_hash::compute_block_hashes;
+        use hanzo_ml::Tensor;
+
+        let mut mgr = PrefixCacheManagerV2::new(8, false, true)
+            .with_host_tiered_recurrent_prefixes(true);
+        let scope = RecurrentPrefixScope {
+            model_fingerprint: 0x7777,
+            quantization: Some("nvfp4|kv:F8E4M3".into()),
+            adapter: None,
+            cache_salt: Some("shared-repo".into()),
+        };
+        let toks: Vec<u32> = (1..=128).collect();
+        let hashes = compute_block_hashes(&toks, 16, &[], &[]);
+        let snap = vec![RecurrentStateSnapshot {
+            conv_state: Tensor::full(1.0f32, (1, 16, 4), &Device::Cpu)?,
+            recurrent_state: Tensor::full(2.0f32, (1, 4, 8, 8), &Device::Cpu)?,
+            seqlen_offset: 128,
+        }];
+        mgr.add_paged_recurrent_prefix(scope.clone(), hashes.clone(), snap);
+        assert_eq!(mgr.paged_recurrent_gpu_bytes(), 0);
+        assert!(mgr.paged_recurrent_host_bytes() > 0);
+
+        // 10 concurrent users receive zero-copy Arc handles to the exact same host buffer.
+        let mut refs = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let (matched, shared) = mgr
+                .get_longest_paged_recurrent_prefix_shared(&scope, &hashes)
+                .expect("prefix hit");
+            assert_eq!(matched, hashes.len());
+            refs.push(shared);
+        }
+        let first_ptr = Arc::as_ptr(&refs[0]);
+        for r in &refs[1..] {
+            assert_eq!(Arc::as_ptr(r), first_ptr);
+        }
+        // 10 live user handles + 1 resident in PrefixCacheManagerV2 = 11.
+        assert_eq!(Arc::strong_count(&refs[0]), 11);
+        Ok(())
     }
 }

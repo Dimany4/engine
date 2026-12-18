@@ -314,12 +314,20 @@ pub fn log_selected_cuda_device(device: &Device) {
 /// share the same physical memory. This includes:
 /// - Metal (Apple Silicon)
 /// - CUDA integrated GPUs (e.g. NVIDIA Grace Hopper, Grace Blackwell)
+/// - ROCm APUs (e.g. AMD Strix Halo `gfx1151`, where `hipDeviceProp_t::integrated != 0`)
+/// - Vulkan integrated GPUs / APUs (e.g. Intel Core Ultra Xe2/Xe3 iGPUs, AMD Radeon 8060S APU),
+///   while returning `false` for discrete Vulkan cards (Intel Arc B580 / Arc Pro B50 / B60,
+///   discrete AMD/NVIDIA Vulkan).
 ///
 /// On such systems, loading tensors to CPU first provides no memory benefit.
 pub fn is_integrated_gpu(device: &Device) -> bool {
     match device {
         #[cfg(feature = "metal")]
         Device::Metal(_) => true,
+        #[cfg(feature = "rocm")]
+        Device::Rocm(dev) => dev.is_integrated(),
+        #[cfg(feature = "vulkan")]
+        Device::Vulkan(_) => crate::vulkan::device_info::vulkan_device_is_unified(device),
         #[cfg(feature = "cuda")]
         Device::Cuda(dev) => {
             use hanzo_ml::cuda::cudarc::driver::{result, sys};

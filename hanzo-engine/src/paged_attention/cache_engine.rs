@@ -22,29 +22,100 @@ pub enum PagedCacheType {
     /// the packed layout is built by `calculate_{key,value}_block_shape`. See
     /// `hanzo_paged_attn::quant` for the reference/oracle and the Vulkan `*_q8` kernels.
     Int8,
+    /// 4-bit RHT + group-64 Lloyd-Max KV cache (`5.31 GiB` per 1M tokens on Zen 7: `1.88x` vs FP8,
+    /// `3.76x` vs BF16). Packed 8 nibbles/`u32` + packed `f16` group scales into `DType::U32`
+    /// (`key_cache` trailing dim `2`, `value_cache` trailing dim `wpt`).
+    Q4,
+    /// 3-bit Polar/TurboQuant asymmetric KV cache (`K = Polar-16` 2.0 bpe, `V = Polar-128` 3.5 bpe;
+    /// `3.59 GiB` per 1M tokens on Zen 7: `2.78x` vs FP8, `5.57x` vs BF16). Packed into
+    /// `DType::U32` (`key_cache` trailing dim `1` with `k_wpt != v_wpt`).
+    Q3,
 }
 
 impl PagedCacheType {
     pub fn to_dtype(&self, act_dtype: DType) -> DType {
         match self {
             PagedCacheType::F8E4M3 => DType::F8E4M3,
-            // int8 codes are packed 4-per-u32 with a co-located f32 scale word; the storage
-            // element is u32. `U32` is the unique marker for an int8 KV cache downstream.
-            PagedCacheType::Int8 => DType::U32,
+            // Packed quantized KV caches store codes + scales in `DType::U32` with
+            // format-specific shapes (`Int8`, `Q4`, `Q3`).
+            PagedCacheType::Int8 | PagedCacheType::Q4 | PagedCacheType::Q3 => DType::U32,
             PagedCacheType::Auto => act_dtype,
         }
+    }
+
+    pub fn is_packed_quant(self) -> bool {
+        matches!(self, Self::Int8 | Self::Q4 | Self::Q3)
+    }
+
+    /// Exact KV-cache storage bytes per token for a single cached layer entry.
+    pub fn bytes_per_token_for_layer(
+        self,
+        model_config: &dyn ModelConfigLike,
+        act_dtype: DType,
+        layer_idx: usize,
+    ) -> usize {
+        match self {
+            Self::Auto => {
+                model_config.kv_cache_elements_per_token_for_layer(layer_idx)
+                    * act_dtype.size_in_bytes()
+            }
+            Self::F8E4M3 => model_config.kv_cache_elements_per_token_for_layer(layer_idx),
+            Self::Int8 | Self::Q4 | Self::Q3 => match model_config.kv_cache_layout_for_layer(layer_idx)
+            {
+                KvCacheLayout::Mla {
+                    kv_lora_rank,
+                    kpe_head_dim,
+                } => (kv_lora_rank + kpe_head_dim) * act_dtype.size_in_bytes(),
+                KvCacheLayout::Standard
+                | KvCacheLayout::StandardNoFlashInfer
+                | KvCacheLayout::FlashInferHnd => {
+                    let spec = model_config.attention_layer_spec(layer_idx);
+                    let (k_words, v_words) = match self {
+                        Self::Int8 => (
+                            hanzo_paged_attn::quant::words_per_token(spec.k_head_dim),
+                            hanzo_paged_attn::quant::words_per_token(spec.v_head_dim),
+                        ),
+                        Self::Q4 => (
+                            hanzo_paged_attn::kv_quant::q4_words_per_token(spec.k_head_dim),
+                            hanzo_paged_attn::kv_quant::q4_words_per_token(spec.v_head_dim),
+                        ),
+                        Self::Q3 => (
+                            hanzo_paged_attn::kv_quant::q3_key_words_per_token(spec.k_head_dim),
+                            hanzo_paged_attn::kv_quant::q3_value_words_per_token(spec.v_head_dim),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    spec.kv_heads * (k_words + v_words) * std::mem::size_of::<u32>()
+                }
+            },
+        }
+    }
+
+    /// Exact KV-cache storage bytes per token across all cached layers of `model_config`.
+    pub fn bytes_per_token(
+        self,
+        model_config: &dyn ModelConfigLike,
+        act_dtype: DType,
+    ) -> usize {
+        model_config
+            .kv_layers()
+            .into_iter()
+            .map(|layer_idx| self.bytes_per_token_for_layer(model_config, act_dtype, layer_idx))
+            .sum()
     }
 }
 
 impl FromStr for PagedCacheType {
     type Err = String;
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s {
+        match s.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
-            "f8e4m3" => Ok(Self::F8E4M3),
-            "int8" => Ok(Self::Int8),
+            "f8e4m3" | "fp8" => Ok(Self::F8E4M3),
+            "int8" | "q8" => Ok(Self::Int8),
+            "q4" | "int4" => Ok(Self::Q4),
+            "q3" | "turboquant" | "polar" => Ok(Self::Q3),
             other => Err(format!(
-                "Unexpected `PagedCacheType`, got `{other}` but expected `auto`, `f8e4m3`, or `int8`."
+                "Unexpected `PagedCacheType`, got `{other}` but expected `auto`, `fp8`/`f8e4m3`, `int8`, `q4`/`int4`, or `q3`/`turboquant`/`polar`."
             )),
         }
     }
@@ -454,12 +525,14 @@ impl CacheEngine {
                         key: Self::calculate_key_block_shape(
                             model_config,
                             dtype,
+                            cache_config.cache_type,
                             cache_config.block_size,
                             layer_idx,
                         ),
                         value: Self::calculate_value_block_shape(
                             model_config,
                             dtype,
+                            cache_config.cache_type,
                             cache_config.block_size,
                             layer_idx,
                         ),
@@ -525,19 +598,31 @@ impl CacheEngine {
     fn calculate_key_block_shape(
         model_config: &dyn ModelConfigLike,
         dtype: DType,
+        cache_type: PagedCacheType,
         block_size: usize,
         layer_idx: usize,
     ) -> (usize, usize, usize, usize) {
         let num_kv_heads = model_config.num_kv_heads_for_layer(layer_idx);
         let head_dim = model_config.k_head_dim_for_layer(layer_idx);
         if dtype == DType::U32 {
-            // int8-packed key cache, token-major: [num_kv_heads, block_size, head_dim/4 + 1] u32
-            // (head_dim/4 code words + 1 co-located per-token f32 scale word), rank-padded with a
-            // trailing 1 so the Standard rank-5 allocation and block-shape readers still apply.
-            // Element (block, head, token, word) sits at token*wpt + word, matching the `*_q8`
-            // shaders whose strides are computed from head_size/block_size/num_kv_heads.
-            let wpt = head_dim / 4 + 1;
-            return (num_kv_heads, block_size, wpt, 1);
+            match cache_type {
+                PagedCacheType::Q4 => {
+                    // Q4 RHT + group-64 Lloyd-Max: [num_kv_heads, block_size, wpt/2, 2] u32.
+                    // Trailing dim `2` uniquely distinguishes Q4 from Int8 and Q3 with zero padding.
+                    let wpt = hanzo_paged_attn::kv_quant::q4_words_per_token(head_dim);
+                    return (num_kv_heads, block_size, wpt / 2, 2);
+                }
+                PagedCacheType::Q3 => {
+                    // Q3 Polar/TurboQuant Key (Polar-16, 2.0 bpe): [num_kv_heads, block_size, k_wpt, 1] u32.
+                    let k_wpt = hanzo_paged_attn::kv_quant::q3_key_words_per_token(head_dim);
+                    return (num_kv_heads, block_size, k_wpt, 1);
+                }
+                _ => {
+                    // Int8-packed key cache, token-major: [num_kv_heads, block_size, head_dim/4 + 1, 1] u32.
+                    let wpt = head_dim / 4 + 1;
+                    return (num_kv_heads, block_size, wpt, 1);
+                }
+            }
         }
         let element_size = dtype.size_in_bytes();
         let x = 16 / element_size;
@@ -547,21 +632,30 @@ impl CacheEngine {
     fn calculate_value_block_shape(
         model_config: &dyn ModelConfigLike,
         dtype: DType,
+        cache_type: PagedCacheType,
         block_size: usize,
         layer_idx: usize,
     ) -> (usize, usize, usize) {
         let num_kv_heads = model_config.num_kv_heads_for_layer(layer_idx);
+        let head_dim = model_config.v_head_dim_for_layer(layer_idx);
         if dtype == DType::U32 {
-            // int8-packed value cache, token-major: [num_kv_heads, block_size, head_dim/4 + 1] u32,
-            // the same per-token layout as the key cache (KIVI uses per-token grouping for values).
-            let wpt = model_config.v_head_dim_for_layer(layer_idx) / 4 + 1;
-            return (num_kv_heads, block_size, wpt);
+            match cache_type {
+                PagedCacheType::Q4 => {
+                    let wpt = hanzo_paged_attn::kv_quant::q4_words_per_token(head_dim);
+                    return (num_kv_heads, block_size, wpt);
+                }
+                PagedCacheType::Q3 => {
+                    // Q3 Polar/TurboQuant Value (Polar-128, 3.5 bpe): [num_kv_heads, block_size, v_wpt] u32.
+                    let v_wpt = hanzo_paged_attn::kv_quant::q3_value_words_per_token(head_dim);
+                    return (num_kv_heads, block_size, v_wpt);
+                }
+                _ => {
+                    let wpt = head_dim / 4 + 1;
+                    return (num_kv_heads, block_size, wpt);
+                }
+            }
         }
-        (
-            num_kv_heads,
-            model_config.v_head_dim_for_layer(layer_idx),
-            block_size,
-        )
+        (num_kv_heads, head_dim, block_size)
     }
 
     fn calculate_flashinfer_block_shape(

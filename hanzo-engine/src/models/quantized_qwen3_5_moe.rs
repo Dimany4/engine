@@ -68,7 +68,7 @@ use crate::device_map::{DeviceMappedMask, DeviceMapper};
 use crate::gguf::Content;
 use crate::layers::{CausalMaskConfig, CausalMasker, QRmsNorm, Qwen3VLRotaryEmbedding, Sdpa};
 use crate::layers_masker::PastKvLenCache;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::models::gdn::forward_pooled_direct;
 use crate::models::gdn::{
     forward_pooled, l2_norm, sigmoid, GdnLayerCache, PoolSlots, RmsNormGated,
@@ -677,6 +677,8 @@ pub(crate) struct FusedMoe {
     shared_gate: Gemm,
     pub(crate) shared_gate_proj: Arc<dyn QuantMethod>,
     pub(crate) shared_up_proj: Arc<dyn QuantMethod>,
+    /// Optional load-time concatenation `[shared_gate_proj; shared_up_proj]` for dense weights.
+    shared_gate_up_proj: Option<Arc<dyn QuantMethod>>,
     pub(crate) shared_down_proj: Arc<dyn QuantMethod>,
     norm_topk_prob: bool,
     num_experts_per_tok: usize,
@@ -781,6 +783,7 @@ impl FusedMoe {
             }),
             shared_gate_proj,
             shared_up_proj,
+            shared_gate_up_proj: None,
             shared_down_proj,
             norm_topk_prob: true,
             num_experts_per_tok,
@@ -964,12 +967,33 @@ impl FusedMoe {
         } else {
             &None
         };
+        let shared_gate_proj = shared(h, sff, "shared_expert.gate_proj")?;
+        let shared_up_proj = shared(h, sff, "shared_expert.up_proj")?;
+        let shared_gate_up_proj = if !hanzo_quant::projection::training() {
+            match (
+                shared_gate_proj.unquant_weight_bias(),
+                shared_up_proj.unquant_weight_bias(),
+            ) {
+                (Some((gw, None)), Some((uw, None)))
+                    if gw.dtype() == uw.dtype() && gw.device().same_device(uw.device()) =>
+                {
+                    let merged = Tensor::cat(&[&gw, &uw], 0)?.contiguous()?;
+                    Some(Arc::new(hanzo_quant::UnquantLinear::new(
+                        QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(merged, None)),
+                    )?) as Arc<dyn QuantMethod>)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         Ok(Self {
             gate: Gemm::Quant(lin(h, e, gate_quant, "gate")?),
             banks,
             shared_gate: Gemm::Quant(lin(h, 1, sgate_quant, "shared_expert_gate")?),
-            shared_gate_proj: shared(h, sff, "shared_expert.gate_proj")?,
-            shared_up_proj: shared(h, sff, "shared_expert.up_proj")?,
+            shared_gate_proj,
+            shared_up_proj,
+            shared_gate_up_proj,
             shared_down_proj: shared(sff, h, "shared_expert.down_proj")?,
             norm_topk_prob: true,
             num_experts_per_tok: props.num_experts_per_tok,
@@ -1644,8 +1668,22 @@ impl FusedMoe {
         } else {
             xs
         };
-        let g = self.shared_gate_proj.forward(gate_in)?;
-        let u = self.shared_up_proj.forward(up_in)?;
+        let (g, u) = if let (Some(ref gate_up), true) = (
+            &self.shared_gate_up_proj,
+            self.shexp_gate_had.is_none() && self.shexp_up_had.is_none(),
+        ) {
+            let gu = gate_up.forward(xs)?;
+            let half = gu.dim(D::Minus1)? / 2;
+            (
+                gu.narrow(D::Minus1, 0, half)?.contiguous()?,
+                gu.narrow(D::Minus1, half, half)?.contiguous()?,
+            )
+        } else {
+            (
+                self.shared_gate_proj.forward(gate_in)?,
+                self.shared_up_proj.forward(up_in)?,
+            )
+        };
         let g = Self::apply_2d_batch_compressed_delta(
             xs,
             g,
@@ -1749,8 +1787,22 @@ impl FusedMoe {
         } else {
             &xs_2d
         };
-        let g = self.shared_gate_proj.forward(gate_in)?;
-        let u = self.shared_up_proj.forward(up_in)?;
+        let (g, u) = if let (Some(ref gate_up), true) = (
+            &self.shared_gate_up_proj,
+            self.shexp_gate_had.is_none() && self.shexp_up_had.is_none(),
+        ) {
+            let gu = gate_up.forward(xs)?;
+            let half = gu.dim(D::Minus1)? / 2;
+            (
+                gu.narrow(D::Minus1, 0, half)?.contiguous()?,
+                gu.narrow(D::Minus1, half, half)?.contiguous()?,
+            )
+        } else {
+            (
+                self.shared_gate_proj.forward(gate_in)?,
+                self.shared_up_proj.forward(up_in)?,
+            )
+        };
         if self.router_dtype == DType::F32 {
             let act_unrot =
                 crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?.detach();
@@ -3220,15 +3272,60 @@ impl QGatedDeltaNet {
             0,
         )?;
         let a_log = heads(&rows("A_log")?, 0, 0, 1)?;
-        Ok(Self {
-            qkv_gate: QkvGateProj::Split {
+        let qkv_gate = if !hanzo_quant::projection::training() {
+            match (
+                in_proj_qkv.unquant_weight_bias(),
+                in_proj_z.unquant_weight_bias(),
+            ) {
+                (Some((qkv_w, None)), Some((z_w, None)))
+                    if qkv_w.dtype() == z_w.dtype()
+                        && qkv_w.device().same_device(z_w.device()) =>
+                {
+                    let merged = Tensor::cat(&[&qkv_w, &z_w], 0)?.contiguous()?;
+                    QkvGateProj::Merged(Arc::new(hanzo_quant::UnquantLinear::new(
+                        QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(merged, None)),
+                    )?))
+                }
+                _ => QkvGateProj::Split {
+                    qkv: in_proj_qkv,
+                    z: in_proj_z,
+                },
+            }
+        } else {
+            QkvGateProj::Split {
                 qkv: in_proj_qkv,
                 z: in_proj_z,
-            },
-            beta_alpha: BetaAlphaProj::Split {
-                b: f32_lin("in_proj_b")?,
-                a: f32_lin("in_proj_a")?,
-            },
+            }
+        };
+        let in_proj_b = f32_lin("in_proj_b")?;
+        let in_proj_a = f32_lin("in_proj_a")?;
+        let beta_alpha = if !hanzo_quant::projection::training() {
+            match (
+                in_proj_b.unquant_weight_bias(),
+                in_proj_a.unquant_weight_bias(),
+            ) {
+                (Some((b_w, None)), Some((a_w, None)))
+                    if b_w.dtype() == a_w.dtype() && b_w.device().same_device(a_w.device()) =>
+                {
+                    let merged = Tensor::cat(&[&b_w, &a_w], 0)?.contiguous()?;
+                    BetaAlphaProj::Merged(Arc::new(hanzo_quant::UnquantLinear::new(
+                        QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(merged, None)),
+                    )?))
+                }
+                _ => BetaAlphaProj::Split {
+                    b: in_proj_b,
+                    a: in_proj_a,
+                },
+            }
+        } else {
+            BetaAlphaProj::Split {
+                b: in_proj_b,
+                a: in_proj_a,
+            }
+        };
+        Ok(Self {
+            qkv_gate,
+            beta_alpha,
             conv1d_weight: conv.to_device(&dev)?,
             dt_bias: heads(&rows("dt_bias")?, 0, 0, 1)?.to_device(&dev)?,
             a: a_log.exp()?.neg()?.to_device(&dev)?,
@@ -3326,13 +3423,25 @@ impl QGatedDeltaNet {
         &self,
         pool: &crate::kv_cache::RecurrentStatePool,
     ) -> bool {
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
         {
+            let supported_dev = {
+                #[cfg(feature = "cuda")]
+                let cuda_ok =
+                    pool.conv_state.device().is_cuda() && pool.recurrent_state.device().is_cuda();
+                #[cfg(not(feature = "cuda"))]
+                let cuda_ok = false;
+                #[cfg(feature = "rocm")]
+                let rocm_ok =
+                    pool.conv_state.device().is_rocm() && pool.recurrent_state.device().is_rocm();
+                #[cfg(not(feature = "rocm"))]
+                let rocm_ok = false;
+                cuda_ok || rocm_ok
+            };
             self.head_k_dim == 128
                 && self.head_v_dim == 128
                 && pool.is_materialized()
-                && pool.conv_state.device().is_cuda()
-                && pool.recurrent_state.device().is_cuda()
+                && supported_dev
                 && pool.conv_state.is_contiguous()
                 && pool.recurrent_state.is_contiguous()
                 && pool.recurrent_state.dtype() == DType::F32
@@ -3341,19 +3450,19 @@ impl QGatedDeltaNet {
                     DType::F16 | DType::BF16 | DType::F32
                 )
         }
-        #[cfg(not(feature = "cuda"))]
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
         {
             let _ = pool;
             false
         }
     }
 
-    /// Zero-gather / zero-scatter in-place pool-indexed CUDA decode forward (`seq_len == 1`).
+    /// Zero-gather / zero-scatter in-place pool-indexed CUDA/ROCm decode forward (`seq_len == 1`).
     ///
     /// Mutates `conv_state_pool[slot_indices[b], ..]` and `recurrent_state_pool[slot_indices[b], ..]`
-    /// directly in place, eliminating all gather/scatter VRAM traffic and keeping batched (`B > 1`)
-    /// decode 100% CUDA-graph-capturable across arbitrary slot permutations.
-    #[cfg(feature = "cuda")]
+    /// directly in place, eliminating all gather/scatter memory traffic and keeping batched (`B > 1`)
+    /// decode 100% graph-capturable across arbitrary slot permutations.
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_indexed_decode_with_deltas(
         &self,
@@ -3382,13 +3491,43 @@ impl QGatedDeltaNet {
         } else {
             self.conv1d_weight.to_dtype(cs_dtype)?.contiguous()?
         };
-        let mixed_qkv = crate::cuda::gdn::causal_conv1d_update_indexed_cuda(
-            &x_cs,
-            &weight,
-            conv_state_pool,
-            slot_indices,
-            self.conv_kernel_size,
-        )?;
+        let mixed_qkv = {
+            #[cfg(feature = "cuda")]
+            if conv_state_pool.device().is_cuda() {
+                crate::cuda::gdn::causal_conv1d_update_indexed_cuda(
+                    &x_cs,
+                    &weight,
+                    conv_state_pool,
+                    slot_indices,
+                    self.conv_kernel_size,
+                )?
+            } else {
+                #[cfg(feature = "rocm")]
+                {
+                    crate::rocm::gdn::causal_conv1d_update_indexed_rocm(
+                        &x_cs,
+                        &weight,
+                        conv_state_pool,
+                        slot_indices,
+                        self.conv_kernel_size,
+                    )?
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    hanzo_ml::bail!("indexed conv1d decode requires CUDA or ROCm device")
+                }
+            }
+            #[cfg(all(not(feature = "cuda"), feature = "rocm"))]
+            {
+                crate::rocm::gdn::causal_conv1d_update_indexed_rocm(
+                    &x_cs,
+                    &weight,
+                    conv_state_pool,
+                    slot_indices,
+                    self.conv_kernel_size,
+                )?
+            }
+        };
         let mixed_qkv = if mixed_qkv.dtype() == DType::F32 {
             mixed_qkv
         } else {
@@ -3400,22 +3539,70 @@ impl QGatedDeltaNet {
         } else {
             DType::F32
         };
-        let y = crate::cuda::gdn::gdn_decode_mixer_128_indexed_cuda(
-            &mixed_qkv,
-            &a,
-            &b,
-            &z,
-            &self.a,
-            &self.dt_bias,
-            &self.norm.weight,
-            recurrent_state_pool,
-            slot_indices,
-            self.num_k_heads,
-            self.num_v_heads,
-            self.norm.eps() as f32,
-            self.norm.gates_with_sigmoid(),
-            dsl_out_dtype,
-        )?;
+        let y = {
+            #[cfg(feature = "cuda")]
+            if recurrent_state_pool.device().is_cuda() {
+                crate::cuda::gdn::gdn_decode_mixer_128_indexed_cuda(
+                    &mixed_qkv,
+                    &a,
+                    &b,
+                    &z,
+                    &self.a,
+                    &self.dt_bias,
+                    &self.norm.weight,
+                    recurrent_state_pool,
+                    slot_indices,
+                    self.num_k_heads,
+                    self.num_v_heads,
+                    self.norm.eps() as f32,
+                    self.norm.gates_with_sigmoid(),
+                    dsl_out_dtype,
+                )?
+            } else {
+                #[cfg(feature = "rocm")]
+                {
+                    crate::rocm::gdn::gdn_decode_mixer_128_indexed_rocm(
+                        &mixed_qkv,
+                        &a,
+                        &b,
+                        &z,
+                        &self.a,
+                        &self.dt_bias,
+                        &self.norm.weight,
+                        recurrent_state_pool,
+                        slot_indices,
+                        self.num_k_heads,
+                        self.num_v_heads,
+                        self.norm.eps() as f32,
+                        self.norm.gates_with_sigmoid(),
+                        dsl_out_dtype,
+                    )?
+                }
+                #[cfg(not(feature = "rocm"))]
+                {
+                    hanzo_ml::bail!("indexed GDN mixer decode requires CUDA or ROCm device")
+                }
+            }
+            #[cfg(all(not(feature = "cuda"), feature = "rocm"))]
+            {
+                crate::rocm::gdn::gdn_decode_mixer_128_indexed_rocm(
+                    &mixed_qkv,
+                    &a,
+                    &b,
+                    &z,
+                    &self.a,
+                    &self.dt_bias,
+                    &self.norm.weight,
+                    recurrent_state_pool,
+                    slot_indices,
+                    self.num_k_heads,
+                    self.num_v_heads,
+                    self.norm.eps() as f32,
+                    self.norm.gates_with_sigmoid(),
+                    dsl_out_dtype,
+                )?
+            }
+        };
 
         self.finish_output(
             y,
@@ -5018,7 +5205,7 @@ impl ModelWeights {
                     } else {
                         let slots =
                             PoolSlots::many(state_indices.as_ref(), state_indices_host.as_deref())?;
-                        #[cfg(feature = "cuda")]
+                        #[cfg(any(feature = "cuda", feature = "rocm"))]
                         let use_direct = matches!(
                             slots,
                             PoolSlots::Many { host, .. }
@@ -5028,9 +5215,9 @@ impl ModelWeights {
                                     && gdn.supports_indexed_decode(pool)
                                     && host.iter().all(|&id| pool.get_seqlen_offset(id as usize) > 0)
                         );
-                        #[cfg(not(feature = "cuda"))]
+                        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
                         let use_direct = false;
-                        #[cfg(feature = "cuda")]
+                        #[cfg(any(feature = "cuda", feature = "rocm"))]
                         if use_direct {
                             if let PoolSlots::Many { device, host } = slots {
                                 forward_pooled_direct(
@@ -5052,7 +5239,7 @@ impl ModelWeights {
                                 gdn.forward(&normed, cache)
                             })?
                         }
-                        #[cfg(not(feature = "cuda"))]
+                        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
                         {
                             let _ = use_direct;
                             forward_pooled(pool, slots, layer_idx, trail, |cache| {
@@ -6632,6 +6819,7 @@ mod tests {
                 shared_gate: Gemm::Quant(dummy.clone()),
                 shared_gate_proj: dummy.clone(),
                 shared_up_proj: dummy.clone(),
+                shared_gate_up_proj: None,
                 shared_down_proj: dummy,
                 norm_topk_prob: true,
                 num_experts_per_tok: topk,
@@ -6785,6 +6973,7 @@ mod tests {
             shared_gate: Gemm::Quant(dummy.clone()),
             shared_gate_proj: dummy.clone(),
             shared_up_proj: dummy.clone(),
+            shared_gate_up_proj: None,
             shared_down_proj: dummy,
             norm_topk_prob: true,
             num_experts_per_tok: topk,
@@ -7066,6 +7255,7 @@ mod tests {
             shared_gate: Gemm::Quant(sh_gate.clone()),
             shared_gate_proj: sh_gate_proj.clone(),
             shared_up_proj: sh_up_proj.clone(),
+            shared_gate_up_proj: None,
             shared_down_proj: sh_down_proj.clone(),
             norm_topk_prob: true,
             num_experts_per_tok: topk,

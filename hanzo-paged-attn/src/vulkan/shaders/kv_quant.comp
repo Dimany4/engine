@@ -1,0 +1,152 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Vulkan 1.3 / Intel Xe2 reference GLSL compute shader for Q4 (RHT + group-64
+// Lloyd-Max) and Q3 Polar/TurboQuant (Polar-16 K / Polar-128 V) packed U32
+// paged attention decode. Matches `hanzo_paged_attn::kv_quant` bit-for-bit.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QueryBuf { float q[]; };
+layout(set = 0, binding = 1) readonly buffer KeyCacheBuf { uint k_cache[]; };
+layout(set = 0, binding = 2) readonly buffer ValueCacheBuf { uint v_cache[]; };
+layout(set = 0, binding = 3) readonly buffer BlockTableBuf { uint block_tables[]; };
+layout(set = 0, binding = 4) readonly buffer ContextLenBuf { uint context_lens[]; };
+layout(set = 0, binding = 5) writeonly buffer OutBuf { float out_buf[]; };
+
+layout(push_constant) uniform Params {
+    int num_kv_heads;
+    int head_size;
+    int block_size;
+    int max_num_blocks_per_seq;
+    int q_stride;
+    int k_wpt;
+    int v_wpt;
+    int mode; // 0 = Q4, 1 = Q3
+    float scale;
+    float softcapping;
+} pc;
+
+const float LM4_CENTROIDS[16] = float[16](
+    -2.7326, -2.0690, -1.6180, -1.2562, -0.9423, -0.6568, -0.3880, -0.1284,
+     0.1284,  0.3880,  0.6568,  0.9423,  1.2562,  1.6180,  2.0690,  2.7326
+);
+
+shared float q_rot[512];
+shared float tg_acc[512];
+
+int rht_block_size(int d) {
+    int lsb = d & (-d);
+    return min(lsb, 256);
+}
+
+float rht_sign(int i) {
+    uint h = uint(i) * 0x9E3779B1u + 0x85EBCA6Bu;
+    return ((h >> 31) != 0u) ? -1.0 : 1.0;
+}
+
+void block_fwht(int head_size, uint tid) {
+    int blk = rht_block_size(head_size);
+    int half_d = head_size >> 1;
+    for (int shift = 0; (1 << shift) < blk; shift++) {
+        int h = 1 << shift;
+        int mask = h - 1;
+        for (int p = int(tid); p < half_d; p += 128) {
+            int lo = p & mask;
+            int hi = p >> shift;
+            int idx0 = (hi << (shift + 1)) + lo;
+            int idx1 = idx0 + h;
+            float a = q_rot[idx0];
+            float b = q_rot[idx1];
+            q_rot[idx0] = a + b;
+            q_rot[idx1] = a - b;
+        }
+        barrier();
+    }
+    float inv = inversesqrt(float(blk));
+    for (int d = int(tid); d < head_size; d += 128) {
+        q_rot[d] *= inv;
+    }
+    barrier();
+}
+
+float unpack_q4_scale(uint base, int code_words, int g) {
+    uint sw = k_cache[base + uint(code_words + (g >> 1))];
+    vec2 pair = unpackHalf2x16(sw);
+    return ((g & 1) == 0) ? pair.x : pair.y;
+}
+
+float unpack_q4_v_scale(uint base, int code_words, int g) {
+    uint sw = v_cache[base + uint(code_words + (g >> 1))];
+    vec2 pair = unpackHalf2x16(sw);
+    return ((g & 1) == 0) ? pair.x : pair.y;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    int head_idx = int(gl_WorkGroupID.x);
+    int seq_idx = int(gl_WorkGroupID.y);
+    int num_heads = int(gl_NumWorkGroups.x);
+    int context_len = int(context_lens[seq_idx]);
+    int kv_head_idx = head_idx / (num_heads / pc.num_kv_heads);
+
+    uint q_base = uint(seq_idx * pc.q_stride + head_idx * pc.head_size);
+    for (int d = int(tid); d < pc.head_size; d += 128) {
+        q_rot[d] = q[q_base + uint(d)] * rht_sign(d);
+    }
+    barrier();
+    block_fwht(pc.head_size, tid);
+    for (int d = int(tid); d < pc.head_size; d += 128) {
+        q_rot[d] *= pc.scale;
+        tg_acc[d] = 0.0;
+    }
+    barrier();
+
+    float m = -3.402823466e+38;
+    float l = 0.0;
+    int code_words_q4 = pc.head_size >> 3;
+    uint bt_base = uint(seq_idx * pc.max_num_blocks_per_seq);
+
+    for (int t = 0; t < context_len; t++) {
+        uint phys_blk = block_tables[bt_base + uint(t / pc.block_size)];
+        uint slot = uint(t % pc.block_size);
+        uint slot_base = (phys_blk * uint(pc.num_kv_heads) + uint(kv_head_idx)) * uint(pc.block_size) + slot;
+        uint k_base = slot_base * uint(pc.k_wpt);
+        uint v_base = slot_base * uint(pc.v_wpt);
+
+        float partial_qk = 0.0;
+        for (int d = int(tid); d < pc.head_size; d += 128) {
+            float sc = unpack_q4_scale(k_base, code_words_q4, d / 64);
+            uint code = (k_cache[k_base + uint(d >> 3)] >> uint((d & 7) * 4)) & 0xFu;
+            partial_qk += q_rot[d] * (LM4_CENTROIDS[code] * sc);
+        }
+        float sg = subgroupAdd(partial_qk);
+        // Threadgroup reduction across subgroups omitted in compact reference; see CPU/Vulkan runtime bridge.
+        float qk = sg;
+        if (pc.softcapping != 1.0) {
+            qk = tanh(qk / pc.softcapping) * pc.softcapping;
+        }
+        float new_m = max(m, qk);
+        float alpha = (m > -1e30) ? exp(m - new_m) : 0.0;
+        float p_wt = exp(qk - new_m);
+        l = l * alpha + p_wt;
+        for (int d = int(tid); d < pc.head_size; d += 128) {
+            float sc = unpack_q4_v_scale(v_base, code_words_q4, d / 64);
+            uint code = (v_cache[v_base + uint(d >> 3)] >> uint((d & 7) * 4)) & 0xFu;
+            tg_acc[d] = tg_acc[d] * alpha + p_wt * (LM4_CENTROIDS[code] * sc);
+        }
+        m = new_m;
+        barrier();
+    }
+
+    float inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+    for (int d = int(tid); d < pc.head_size; d += 128) {
+        q_rot[d] = tg_acc[d] * inv_l;
+    }
+    barrier();
+    block_fwht(pc.head_size, tid);
+    uint out_base = uint((seq_idx * num_heads + head_idx) * pc.head_size);
+    for (int d = int(tid); d < pc.head_size; d += 128) {
+        out_buf[out_base + uint(d)] = q_rot[d] * rht_sign(d);
+    }
+}

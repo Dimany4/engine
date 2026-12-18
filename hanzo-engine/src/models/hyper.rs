@@ -121,6 +121,7 @@ pub(crate) struct Mixer {
     pub(crate) norm: Norm,
     down: Arc<dyn QuantMethod>,
     up: Arc<dyn QuantMethod>,
+    rank: usize,
 }
 
 impl Mixer {
@@ -147,10 +148,13 @@ impl Mixer {
                 Ok(qmm)
             }
         };
+        let down_q = ct.tensor(&format!("{prefix}_down.weight"), dev)?;
+        let (rank, _) = down_q.shape().dims2()?;
         Ok(Self {
             norm: Norm::from_gguf(ct, &format!("{prefix}_norm.weight"), n, eps, dev)?,
-            down: wrap("down", ct.tensor(&format!("{prefix}_down.weight"), dev)?)?,
+            down: wrap("down", down_q)?,
             up: wrap("up", ct.tensor(&format!("{prefix}_up.weight"), dev)?)?,
+            rank,
         })
     }
 
@@ -187,6 +191,7 @@ impl Mixer {
             norm: Norm::new(weight, eps)?,
             down: hanzo_quant::linear_no_bias(hn, rank, quant, vb.pp("input_mix_weight_down"))?,
             up: hanzo_quant::linear_no_bias(rank, hn, quant, vb.pp("input_mix_weight_up"))?,
+            rank,
         })
     }
 
@@ -234,6 +239,11 @@ impl Mixer {
     pub(crate) fn mix(&self, xn: &Tensor) -> Result<Tensor> {
         let (b, s, n, h) = xn.dims4()?;
         let r = self.down.forward(&xn.reshape((b, s, n * h))?)?;
+        let r = if r.dim(hanzo_ml::D::Minus1)? > self.rank {
+            r.narrow(hanzo_ml::D::Minus1, 0, self.rank)?.contiguous()?
+        } else {
+            r
+        };
         self.mix_from_r(xn, &r)
     }
 
@@ -245,6 +255,11 @@ impl Mixer {
         let down_q = crate::models::zen7_lora::LoraQuant::frozen(self.down.clone());
         let up_q = crate::models::zen7_lora::LoraQuant::frozen(self.up.clone());
         let r = down_q.forward(&flat)?;
+        let r = if r.dim(hanzo_ml::D::Minus1)? > self.rank {
+            r.narrow(hanzo_ml::D::Minus1, 0, self.rank)?.contiguous()?
+        } else {
+            r
+        };
         let g = up_q.forward(&silu(&r, n)?)?;
         mean(xn, &g.reshape((b, s, n, h))?)
     }
@@ -274,16 +289,36 @@ impl Branch {
         folded: bool,
     ) -> Result<Self> {
         if vb.contains_tensor("block_inject_weight.weight") {
-            let mixer = Mixer::new_with_quant(vb, n, eps, quant, folded)?;
+            let mut mixer = Mixer::new_with_quant(vb, n, eps, quant, folded)?;
             let hn = mixer.norm.width();
+            let inject =
+                hanzo_quant::linear_no_bias(hn, n, quant, vb.pp("block_inject_weight"))?;
+            // Fuse unquantized `input_mix_weight_down` [rank, n*h] + `block_inject_weight` [n, n*h]
+            // into one [rank + n, n*h] matrix so inference takes the fused
+            // `try_hyper_split_silu_inj` + `try_hyper_combine_gated` CUDA/Metal path (eliminating
+            // 80 tiny [4, 8192] GEMMs + 240+ unfused ops per decode step).
+            if !hanzo_quant::projection::training() {
+                if let (Some((down_w, None)), Some((inj_w, None))) =
+                    (mixer.down.unquant_weight_bias(), inject.unquant_weight_bias())
+                {
+                    if down_w.dtype() == inj_w.dtype() && down_w.device().same_device(inj_w.device())
+                    {
+                        let merged = Tensor::cat(&[&down_w, &inj_w], 0)?.contiguous()?;
+                        mixer.down = Arc::new(hanzo_quant::UnquantLinear::new(
+                            hanzo_quant::QuantMethodConfig::Unquantized(hanzo_nn::Linear::new(
+                                merged, None,
+                            )),
+                        )?);
+                        return Ok(Self {
+                            mixer,
+                            inject: None,
+                        });
+                    }
+                }
+            }
             return Ok(Self {
                 mixer,
-                inject: Some(hanzo_quant::linear_no_bias(
-                    hn,
-                    n,
-                    quant,
-                    vb.pp("block_inject_weight"),
-                )?),
+                inject: Some(inject),
             });
         }
         // Pre-merged MLX checkpoint: `input_mix_weight_down` holds `[rank + n, n * h]`
@@ -316,6 +351,7 @@ impl Branch {
                 vb.pp("input_mix_weight_down"),
             )?,
             up: hanzo_quant::linear_no_bias(rank, hn, quant, vb.pp("input_mix_weight_up"))?,
+            rank,
         };
         Ok(Self {
             mixer,
@@ -377,10 +413,13 @@ impl Branch {
         };
         let merged = format!("{prefix}_down_inject.weight");
         if ct.has_tensor(&merged) {
+            let up_q = ct.tensor(&format!("{prefix}_up.weight"), dev)?;
+            let (_, rank) = up_q.shape().dims2()?;
             let mixer = Mixer {
                 norm: Norm::from_gguf(ct, &format!("{prefix}_norm.weight"), n, eps, dev)?,
                 down: wrap("down_inject", ct.tensor(&merged, dev)?)?,
-                up: wrap("up", ct.tensor(&format!("{prefix}_up.weight"), dev)?)?,
+                up: wrap("up", up_q)?,
+                rank,
             };
             Ok(Self {
                 mixer,

@@ -89,14 +89,7 @@ const SUPPORTED_BLOCK_SIZE: &[usize] = &[8, 16, 32];
 
 const SIZE_IN_MB: usize = 1024 * 1024;
 
-// A token costs every cache entry its own layer's size (`kv_cache_elements_per_token` sums them),
-// so a hybrid whose side caches are narrower than its attention layers is not charged the widest.
-macro_rules! mb_to_blocks {
-    ($mb_size:expr, $dtype_size:expr, $block_size:expr, $config:expr) => {
-        $mb_size / $dtype_size / $block_size / $config.kv_cache_elements_per_token()
-    };
-}
-
+#[cfg(test)]
 macro_rules! ctxt_to_blocks {
     ($context_len:expr, $dtype_size:expr, $block_size:expr, $config:expr) => {
         $context_len * $dtype_size * $config.kv_cache_elements_per_token()
@@ -193,8 +186,12 @@ pub fn calculate_cache_config(
     if config.kv_layers().is_empty() {
         anyhow::bail!("Model has no layer that holds a KV cache; disable PagedAttention.");
     }
-    let dtype = cache_type.to_dtype(dtype);
-    let dtype_size = dtype.size_in_bytes();
+    let act_dtype = dtype;
+    let dtype = cache_type.to_dtype(act_dtype);
+    let per_token_bytes = cache_type.bytes_per_token(config, act_dtype);
+    if per_token_bytes == 0 {
+        anyhow::bail!("Model KV cache bytes per token is 0; disable PagedAttention.");
+    }
 
     // For tensor parallelism, each device holds a fraction of the model weights. Approximate it like this.
     let num_devices = layer_devices.len().max(1);
@@ -225,7 +222,7 @@ pub fn calculate_cache_config(
             }
             MemoryGpuConfig::ContextSize(toks) => {
                 // ContextSize is demand-driven (bytes needed for N tokens), not a memory budget, so model weight does not apply here.
-                ctxt_to_blocks!(toks, dtype_size, block_size, config) / SIZE_IN_MB
+                (toks * per_token_bytes) / SIZE_IN_MB
             }
         };
         min_mem_gpu = min_mem_gpu.min(mem_gpu);
@@ -238,17 +235,19 @@ pub fn calculate_cache_config(
     // AND integrated/coherent CUDA -- `is_integrated_gpu` reads CU_DEVICE_ATTRIBUTE_INTEGRATED, which
     // is 1 on Jetson and Grace-class parts (GB10/GH200). Discrete-VRAM CUDA keeps the ~90% path
     // (unused VRAM is otherwise wasted, so max request concurrency is the right default there).
+    // `is_integrated_gpu` covers Metal, integrated/coherent CUDA (GB10/GH200/Jetson), AND
+    // integrated/unified Vulkan iGPUs/APUs (Core Ultra Xe2/Xe3, AMD 8060S) while keeping discrete
+    // Vulkan VRAM cards (Intel Arc B580 12GB, Arc Pro B50 16GB, Arc Pro B60 24GB) on the discrete
+    // VRAM path.
     #[allow(unused_mut, unused_variables)]
     let mut mem_gpu = min_mem_gpu;
     let unified_memory = crate::utils::normal::is_integrated_gpu(device);
-    #[cfg(feature = "rocm")]
-    let unified_memory = unified_memory || device.is_rocm();
-    #[cfg(feature = "vulkan")]
-    let unified_memory = unified_memory || device.is_vulkan();
+    // `is_integrated_gpu` accurately distinguishes unified APUs/iGPUs (Metal, CUDA GB10/GH200,
+    // ROCm Strix Halo, Vulkan Core Ultra Xe2/Xe3 & AMD 8060S) from discrete VRAM GPUs.
     if unified_memory {
         // One pool holds the weights, the fixed working set and the KV, so the KV is planned
         // against the device budget (the fraction), sized to demand on the automatic path.
-        let per_token = dtype_size * config.kv_cache_elements_per_token();
+        let per_token = per_token_bytes;
         let mem = MemoryUsage.query(device)?;
         let (ceiling, weights) = match model_weight_size_in_bytes {
             Some(w) => (mem.total(), w / num_devices),
@@ -278,7 +277,7 @@ pub fn calculate_cache_config(
         mem_gpu = target;
     }
 
-    let num_gpu_blocks = mb_to_blocks!(mem_gpu * SIZE_IN_MB, dtype_size, block_size, config);
+    let num_gpu_blocks = (mem_gpu * SIZE_IN_MB) / (block_size * per_token_bytes);
     if num_gpu_blocks == 0 {
         anyhow::bail!("Num GPU blocks is 0. This means there is not enough memory. Either reduce the memory amount/utilization/context size or disable PagedAttention.");
     }
@@ -291,7 +290,7 @@ pub fn calculate_cache_config(
 
     if !silent {
         info!("Allocating {mem_gpu} MB for PagedAttention KV cache per GPU");
-        info!("PagedAttention KV cache type is {dtype:?}");
+        info!("PagedAttention KV cache type is {cache_type:?} (storage {dtype:?}, {per_token_bytes} B/tok)");
         info!("Using PagedAttention with block size {block_size} and {num_gpu_blocks} GPU blocks: available context length is {} tokens", num_gpu_blocks*block_size);
     }
     Ok(CacheConfig {
@@ -669,5 +668,80 @@ mod tests {
         )
         .expect("Auto unified plan must fit room instead of OOMing at 105 GiB");
         assert_eq!(kv_auto, ceiling - weights);
+    }
+
+    #[test]
+    fn zen7_q4_and_q3_cache_engine_allocate_exact_compressed_bytes() {
+        // Zen 7 full-attention KV: 10 layers x 2 kv_heads x 256 head_dim.
+        let zen7 = KvLayers::new(
+            ModelConfigMetadata {
+                max_seq_len: 1_048_576,
+                num_layers: 40,
+                hidden_size: 2048,
+                num_kv_heads: 2,
+                num_attn_heads: 16,
+                sliding_window: None,
+                k_head_dim: 256,
+                v_head_dim: 256,
+                kv_cache_layout: KvCacheLayout::Standard,
+            },
+            (0..40).filter(|i| (i + 1) % 4 == 0).collect(),
+        );
+        assert_eq!(zen7.kv_layers().len(), 10);
+
+        let bf16_bpt = PagedCacheType::Auto.bytes_per_token(&zen7, DType::BF16);
+        let fp8_bpt = PagedCacheType::F8E4M3.bytes_per_token(&zen7, DType::BF16);
+        let q4_bpt = PagedCacheType::Q4.bytes_per_token(&zen7, DType::BF16);
+        let q3_bpt = PagedCacheType::Q3.bytes_per_token(&zen7, DType::BF16);
+
+        assert_eq!(bf16_bpt, 20_480); // 20.00 GiB / 1M tokens
+        assert_eq!(fp8_bpt, 10_240); // 10.00 GiB / 1M tokens
+        assert_eq!(q4_bpt, 5_440); // 5.3125 GiB / 1M tokens
+        assert_eq!(q3_bpt, 3_680); // 3.59375 GiB / 1M tokens
+
+        assert!(fp8_bpt as f64 / q4_bpt as f64 >= 1.85);
+        assert!(bf16_bpt as f64 / q4_bpt as f64 >= 3.70);
+        assert!(fp8_bpt as f64 / q3_bpt as f64 >= 2.70);
+        assert!(bf16_bpt as f64 / q3_bpt as f64 >= 5.50);
+
+        // Verify CacheEngine allocates the exact byte counts predicted by bytes_per_token.
+        for (cache_type, expected_bpt) in [
+            (PagedCacheType::Q4, q4_bpt),
+            (PagedCacheType::Q3, q3_bpt),
+        ] {
+            let cfg = CacheConfig {
+                block_size: 32,
+                num_gpu_blocks: 4,
+                cache_type,
+            };
+            let engine = CacheEngine::new(&zen7, &cfg, DType::BF16, &Device::Cpu, vec![]).unwrap();
+            assert_eq!(engine.allocated_bytes(), 4 * 32 * expected_bpt);
+        }
+
+        // Verify calculate_cache_config yields >= 3.7x (Q4) and >= 5.5x (Q3) more blocks in same VRAM.
+        let blocks_for = |ct: PagedCacheType| {
+            calculate_cache_config(
+                MemoryGpuConfig::MbAmount(4096),
+                Some(32),
+                DType::BF16,
+                ct,
+                &zen7,
+                &Device::Cpu,
+                &[None],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+            .num_gpu_blocks
+        };
+        let b_bf16 = blocks_for(PagedCacheType::Auto);
+        let b_fp8 = blocks_for(PagedCacheType::F8E4M3);
+        let b_q4 = blocks_for(PagedCacheType::Q4);
+        let b_q3 = blocks_for(PagedCacheType::Q3);
+        assert!(b_q4 as f64 / b_fp8 as f64 >= 1.85);
+        assert!(b_q4 as f64 / b_bf16 as f64 >= 3.70);
+        assert!(b_q3 as f64 / b_fp8 as f64 >= 2.70);
+        assert!(b_q3 as f64 / b_bf16 as f64 >= 5.50);
     }
 }

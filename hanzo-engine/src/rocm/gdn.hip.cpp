@@ -28,9 +28,12 @@
 //   `rms_norm(y, norm_w, eps) * act(z)` in-place on `out` with zero extra allocations.
 
 #include "hip/hip_runtime.h"
+#include "hip/hip_bf16.h"
+#include "hip/hip_fp16.h"
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <type_traits>
 
 namespace gdn_wy {
 
@@ -656,5 +659,323 @@ extern "C" int chunked_wy_gdn_mixer_prefill_rocm(
         0,
         hip_stream,
         output, z, norm_w, seq_len, hv, eps, sigmoid_gate);
+    return static_cast<int>(hipGetLastError());
+}
+
+// ============================================================================
+// In-place pool-indexed GDN decode kernels for ROCm (B >= 1, zero gather/scatter)
+// Mirrors cuda/gdn.cu Kernels 4, 5, 6 with Wave32/Wave64-portable subwarp32.
+// ============================================================================
+
+namespace gdn_indexed {
+
+template <typename T> __device__ __forceinline__ float to_f32(T v);
+template <> __device__ __forceinline__ float to_f32<__half>(__half v) { return __half2float(v); }
+template <> __device__ __forceinline__ float to_f32<__hip_bfloat16>(__hip_bfloat16 v) {
+    return __bfloat162float(v);
+}
+template <> __device__ __forceinline__ float to_f32<float>(float v) { return v; }
+
+template <typename T> __device__ __forceinline__ T from_f32(float v);
+template <> __device__ __forceinline__ __half from_f32<__half>(float v) { return __float2half(v); }
+template <> __device__ __forceinline__ __hip_bfloat16 from_f32<__hip_bfloat16>(float v) {
+    return __float2bfloat16(v);
+}
+template <> __device__ __forceinline__ float from_f32<float>(float v) { return v; }
+
+__device__ __forceinline__ float subwarp32_sum(float v) {
+    v += __shfl_xor(v, 16, 32);
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    return v;
+}
+
+template <typename T>
+__global__ void causal_conv1d_update_indexed_rocm_kernel(
+    const T *__restrict__ x,
+    const T *__restrict__ weight,
+    T *__restrict__ conv_state_pool,
+    const uint32_t *__restrict__ slot_ids,
+    T *__restrict__ output,
+    int batch_size,
+    int pool_cap,
+    int conv_dim,
+    int kernel_size) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = blockIdx.y;
+    if (ch >= conv_dim || b >= batch_size) {
+        return;
+    }
+    const uint32_t slot = slot_ids[b];
+    if (slot >= static_cast<uint32_t>(pool_cap)) {
+        return;
+    }
+    T *cs = conv_state_pool + (static_cast<size_t>(slot) * conv_dim + ch) * kernel_size;
+    const T *w = weight + static_cast<size_t>(ch) * kernel_size;
+    for (int i = 0; i < kernel_size - 1; ++i) {
+        cs[i] = cs[i + 1];
+    }
+    cs[kernel_size - 1] = x[static_cast<size_t>(b) * conv_dim + ch];
+
+    float acc = 0.0f;
+    for (int i = 0; i < kernel_size; ++i) {
+        acc += to_f32(cs[i]) * to_f32(w[i]);
+    }
+    const float sig = 1.0f / (1.0f + expf(-acc));
+    output[static_cast<size_t>(b) * conv_dim + ch] = from_f32<T>(acc * sig);
+}
+
+template <typename OutT>
+__global__ void gdn_decode_mixer_128_indexed_rocm_kernel(
+    const float *__restrict__ mixed_qkv,
+    const float *__restrict__ a_in,
+    const float *__restrict__ b_in,
+    const float *__restrict__ z_in,
+    const float *__restrict__ neg_exp_a,
+    const float *__restrict__ dt_bias,
+    const float *__restrict__ norm_w,
+    float *__restrict__ state_pool,
+    const uint32_t *__restrict__ slot_ids,
+    OutT *__restrict__ out,
+    int pool_cap,
+    int num_k_heads,
+    int num_v_heads,
+    float eps,
+    int use_sigmoid) {
+    const int gvh = blockIdx.x;
+    const int b_idx = gvh / num_v_heads;
+    const int vh = gvh % num_v_heads;
+    const int tid = threadIdx.x; // 0..127
+    const int subwarp = tid >> 5;
+    const int lane = tid & 31;
+
+    const uint32_t slot = slot_ids[b_idx];
+    if (slot >= static_cast<uint32_t>(pool_cap)) {
+        return;
+    }
+    const int kh = vh % num_k_heads;
+    const int key_dim = num_k_heads * 128;
+    const int val_dim = num_v_heads * 128;
+    const size_t qkv_base = static_cast<size_t>(b_idx) * static_cast<size_t>(2 * key_dim + val_dim);
+
+    const float q_raw = mixed_qkv[qkv_base + static_cast<size_t>(kh) * 128 + tid];
+    const float k_raw = mixed_qkv[qkv_base + static_cast<size_t>(key_dim) + static_cast<size_t>(kh) * 128 + tid];
+    const float v_val = mixed_qkv[qkv_base + static_cast<size_t>(2 * key_dim) + static_cast<size_t>(vh) * 128 + tid];
+    const float zv = z_in[static_cast<size_t>(gvh) * 128 + tid];
+
+    __shared__ float q_buf[128];
+    __shared__ float k_buf[128];
+    __shared__ float sg_q[4];
+    __shared__ float sg_k[4];
+
+    const float q_w = subwarp32_sum(q_raw * q_raw);
+    const float k_w = subwarp32_sum(k_raw * k_raw);
+    if (lane == 0) {
+        sg_q[subwarp] = q_w;
+        sg_k[subwarp] = k_w;
+    }
+    __syncthreads();
+
+    const float q_tot = sg_q[0] + sg_q[1] + sg_q[2] + sg_q[3];
+    const float k_tot = sg_k[0] + sg_k[1] + sg_k[2] + sg_k[3];
+    const float q_scale = rsqrtf(q_tot + 1e-6f) * 0.08838834764831845f;
+    const float k_scale = rsqrtf(k_tot + 1e-6f);
+    q_buf[tid] = q_raw * q_scale;
+    k_buf[tid] = k_raw * k_scale;
+    __syncthreads();
+
+    const float a_val = a_in[gvh] + dt_bias[vh];
+    const float sp = (a_val > 20.0f) ? a_val : log1pf(expf(a_val));
+    const float decay = expf(neg_exp_a[vh] * sp);
+    const float beta = 1.0f / (1.0f + expf(-b_in[gvh]));
+
+    const size_t state_head = static_cast<size_t>(slot) * static_cast<size_t>(num_v_heads) + static_cast<size_t>(vh);
+    float *st_ptr = state_pool + state_head * 16384ull + tid;
+
+    float s[128];
+    float kv_mem = 0.0f;
+#pragma unroll 8
+    for (int j = 0; j < 128; ++j) {
+        const float sj = st_ptr[static_cast<size_t>(j) * 128] * decay;
+        s[j] = sj;
+        kv_mem = fmaf(sj, k_buf[j], kv_mem);
+    }
+    const float delta = (v_val - kv_mem) * beta;
+
+    float y_val = 0.0f;
+#pragma unroll 8
+    for (int j = 0; j < 128; ++j) {
+        const float sj = fmaf(k_buf[j], delta, s[j]);
+        st_ptr[static_cast<size_t>(j) * 128] = sj;
+        y_val = fmaf(sj, q_buf[j], y_val);
+    }
+
+    const float y_w = subwarp32_sum(y_val * y_val);
+    if (lane == 0) {
+        sg_q[subwarp] = y_w;
+    }
+    __syncthreads();
+
+    const float y_tot = sg_q[0] + sg_q[1] + sg_q[2] + sg_q[3];
+    const float inv_rms = rsqrtf(y_tot * (1.0f / 128.0f) + eps);
+    const float z_sig = 1.0f / (1.0f + expf(-zv));
+    const float gate = use_sigmoid ? z_sig : (zv * z_sig);
+    const float out_f32 = y_val * inv_rms * norm_w[tid] * gate;
+    out[static_cast<size_t>(gvh) * 128 + tid] = from_f32<OutT>(out_f32);
+}
+
+template <typename T>
+__global__ void scatter_rows_indexed_rocm_kernel(
+    const T *__restrict__ src,
+    T *__restrict__ dst_pool,
+    const uint32_t *__restrict__ slot_ids,
+    int batch_size,
+    int pool_cap,
+    size_t row_elems) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int b = blockIdx.y;
+    if (idx >= row_elems || b >= batch_size) {
+        return;
+    }
+    const uint32_t slot = slot_ids[b];
+    if (slot >= static_cast<uint32_t>(pool_cap)) {
+        return;
+    }
+    dst_pool[static_cast<size_t>(slot) * row_elems + idx] =
+        src[static_cast<size_t>(b) * row_elems + idx];
+}
+
+} // namespace gdn_indexed
+
+extern "C" int causal_conv1d_update_indexed_rocm(
+    const void *x,
+    const void *weight,
+    void *conv_state_pool,
+    const uint32_t *slot_ids,
+    void *output,
+    int batch_size,
+    int pool_cap,
+    int conv_dim,
+    int kernel_size,
+    int dtype,
+    int64_t stream) {
+    if (batch_size <= 0 || conv_dim <= 0 || kernel_size <= 0) {
+        return static_cast<int>(hipSuccess);
+    }
+    const hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+    const dim3 block(256u, 1u, 1u);
+    const dim3 grid(static_cast<unsigned>((conv_dim + 255) / 256), static_cast<unsigned>(batch_size), 1u);
+    if (dtype == 0) {
+        hipLaunchKernelGGL(
+            gdn_indexed::causal_conv1d_update_indexed_rocm_kernel<__half>,
+            grid, block, 0, st,
+            static_cast<const __half *>(x), static_cast<const __half *>(weight),
+            static_cast<__half *>(conv_state_pool), slot_ids, static_cast<__half *>(output),
+            batch_size, pool_cap, conv_dim, kernel_size);
+    } else if (dtype == 1) {
+        hipLaunchKernelGGL(
+            gdn_indexed::causal_conv1d_update_indexed_rocm_kernel<__hip_bfloat16>,
+            grid, block, 0, st,
+            static_cast<const __hip_bfloat16 *>(x), static_cast<const __hip_bfloat16 *>(weight),
+            static_cast<__hip_bfloat16 *>(conv_state_pool), slot_ids,
+            static_cast<__hip_bfloat16 *>(output), batch_size, pool_cap, conv_dim, kernel_size);
+    } else {
+        hipLaunchKernelGGL(
+            gdn_indexed::causal_conv1d_update_indexed_rocm_kernel<float>,
+            grid, block, 0, st,
+            static_cast<const float *>(x), static_cast<const float *>(weight),
+            static_cast<float *>(conv_state_pool), slot_ids, static_cast<float *>(output),
+            batch_size, pool_cap, conv_dim, kernel_size);
+    }
+    return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int gdn_decode_mixer_128_indexed_rocm(
+    const float *mixed_qkv,
+    const float *a_in,
+    const float *b_in,
+    const float *z_in,
+    const float *neg_exp_a,
+    const float *dt_bias,
+    const float *norm_w,
+    float *state_pool,
+    const uint32_t *slot_ids,
+    void *out,
+    int batch_size,
+    int pool_cap,
+    int num_k_heads,
+    int num_v_heads,
+    float eps,
+    int use_sigmoid,
+    int out_dtype,
+    int64_t stream) {
+    if (batch_size <= 0 || num_k_heads <= 0 || num_v_heads <= 0) {
+        return static_cast<int>(hipSuccess);
+    }
+    const hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>(batch_size * num_v_heads), 1u, 1u);
+    const dim3 block(128u, 1u, 1u);
+    if (out_dtype == 0) {
+        hipLaunchKernelGGL(
+            gdn_indexed::gdn_decode_mixer_128_indexed_rocm_kernel<__half>,
+            grid, block, 0, st,
+            mixed_qkv, a_in, b_in, z_in, neg_exp_a, dt_bias, norm_w, state_pool, slot_ids,
+            static_cast<__half *>(out), pool_cap, num_k_heads, num_v_heads, eps, use_sigmoid);
+    } else if (out_dtype == 1) {
+        hipLaunchKernelGGL(
+            gdn_indexed::gdn_decode_mixer_128_indexed_rocm_kernel<__hip_bfloat16>,
+            grid, block, 0, st,
+            mixed_qkv, a_in, b_in, z_in, neg_exp_a, dt_bias, norm_w, state_pool, slot_ids,
+            static_cast<__hip_bfloat16 *>(out), pool_cap, num_k_heads, num_v_heads, eps,
+            use_sigmoid);
+    } else {
+        hipLaunchKernelGGL(
+            gdn_indexed::gdn_decode_mixer_128_indexed_rocm_kernel<float>,
+            grid, block, 0, st,
+            mixed_qkv, a_in, b_in, z_in, neg_exp_a, dt_bias, norm_w, state_pool, slot_ids,
+            static_cast<float *>(out), pool_cap, num_k_heads, num_v_heads, eps, use_sigmoid);
+    }
+    return static_cast<int>(hipGetLastError());
+}
+
+extern "C" int scatter_rows_indexed_rocm(
+    const void *src,
+    void *dst_pool,
+    const uint32_t *slot_ids,
+    int batch_size,
+    int pool_cap,
+    size_t row_elems,
+    int elem_bytes,
+    int64_t stream) {
+    if (batch_size <= 0 || row_elems == 0) {
+        return static_cast<int>(hipSuccess);
+    }
+    const hipStream_t st = reinterpret_cast<hipStream_t>(stream);
+    const dim3 block(256u, 1u, 1u);
+    if (elem_bytes == 2) {
+        const dim3 grid(static_cast<unsigned>((row_elems + 255) / 256), static_cast<unsigned>(batch_size), 1u);
+        hipLaunchKernelGGL(
+            gdn_indexed::scatter_rows_indexed_rocm_kernel<uint16_t>,
+            grid, block, 0, st,
+            static_cast<const uint16_t *>(src), static_cast<uint16_t *>(dst_pool),
+            slot_ids, batch_size, pool_cap, row_elems);
+    } else if (elem_bytes == 4) {
+        const dim3 grid(static_cast<unsigned>((row_elems + 255) / 256), static_cast<unsigned>(batch_size), 1u);
+        hipLaunchKernelGGL(
+            gdn_indexed::scatter_rows_indexed_rocm_kernel<uint32_t>,
+            grid, block, 0, st,
+            static_cast<const uint32_t *>(src), static_cast<uint32_t *>(dst_pool),
+            slot_ids, batch_size, pool_cap, row_elems);
+    } else {
+        const size_t total_bytes = row_elems * static_cast<size_t>(elem_bytes);
+        const dim3 grid(static_cast<unsigned>((total_bytes + 255) / 256), static_cast<unsigned>(batch_size), 1u);
+        hipLaunchKernelGGL(
+            gdn_indexed::scatter_rows_indexed_rocm_kernel<uint8_t>,
+            grid, block, 0, st,
+            static_cast<const uint8_t *>(src), static_cast<uint8_t *>(dst_pool),
+            slot_ids, batch_size, pool_cap, total_bytes);
+    }
     return static_cast<int>(hipGetLastError());
 }

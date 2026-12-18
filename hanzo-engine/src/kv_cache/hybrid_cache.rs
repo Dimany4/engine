@@ -408,6 +408,20 @@ impl RecurrentStatePool {
                 values,
             );
         }
+        #[cfg(feature = "rocm")]
+        if self.conv_state.device().is_rocm()
+            && matches!(
+                self.conv_state.dtype(),
+                DType::F16 | DType::BF16 | DType::F32
+            )
+            && self.conv_state.is_contiguous()
+        {
+            return crate::rocm::gdn::scatter_rows_indexed_rocm(
+                &mut self.conv_state,
+                device_slots,
+                values,
+            );
+        }
         let _ = device_slots;
         self.scatter_conv_state(host_slots, values)
     }
@@ -430,6 +444,20 @@ impl RecurrentStatePool {
             && self.recurrent_state.is_contiguous()
         {
             return crate::cuda::gdn::scatter_rows_indexed_cuda(
+                &mut self.recurrent_state,
+                device_slots,
+                values,
+            );
+        }
+        #[cfg(feature = "rocm")]
+        if self.recurrent_state.device().is_rocm()
+            && matches!(
+                self.recurrent_state.dtype(),
+                DType::F16 | DType::BF16 | DType::F32
+            )
+            && self.recurrent_state.is_contiguous()
+        {
+            return crate::rocm::gdn::scatter_rows_indexed_rocm(
                 &mut self.recurrent_state,
                 device_slots,
                 values,
@@ -1052,6 +1080,57 @@ impl RecurrentStateSnapshot {
             .map(|t| t.elem_count() * t.dtype().size_in_bytes())
             .sum()
     }
+
+    /// Transfer this snapshot's conv and recurrent tensors onto `device` (no-op clone when empty
+    /// or already resident on `device`). Used for Host RAM ↔ GPU idle-session flexing and
+    /// host-tiered cross-user prefix sharing.
+    pub fn to_device(&self, device: &Device) -> Result<Self> {
+        if self.is_empty() {
+            return Ok(self.clone());
+        }
+        let conv_state = if self.conv_state.device().same_device(device) {
+            self.conv_state.contiguous()?
+        } else {
+            self.conv_state.to_device(device)?.contiguous()?
+        };
+        let recurrent_state = if self.recurrent_state.device().same_device(device) {
+            self.recurrent_state.contiguous()?
+        } else {
+            self.recurrent_state.to_device(device)?.contiguous()?
+        };
+        Ok(Self {
+            conv_state,
+            recurrent_state,
+            seqlen_offset: self.seqlen_offset,
+        })
+    }
+
+    /// Whether this snapshot's tensors reside on host CPU RAM (or hold 0 bytes).
+    pub fn is_on_cpu(&self) -> bool {
+        self.is_empty()
+            || (self.conv_state.device().is_cpu() && self.recurrent_state.device().is_cpu())
+    }
+
+    /// GPU accelerator VRAM bytes held by this snapshot (`0` when empty or host-resident).
+    pub fn gpu_bytes(&self) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+        let mut total = 0usize;
+        if !self.conv_state.device().is_cpu() {
+            total += self.conv_state.elem_count() * self.conv_state.dtype().size_in_bytes();
+        }
+        if !self.recurrent_state.device().is_cpu() {
+            total +=
+                self.recurrent_state.elem_count() * self.recurrent_state.dtype().size_in_bytes();
+        }
+        total
+    }
+
+    /// Host CPU RAM bytes held by this snapshot (`0` when empty or GPU-resident).
+    pub fn host_bytes(&self) -> usize {
+        self.bytes().saturating_sub(self.gpu_bytes())
+    }
 }
 
 impl HybridCache {
@@ -1081,6 +1160,44 @@ impl HybridCache {
             }
         }
         Ok(snapshots)
+    }
+
+    /// Snapshot the recurrent state for `slot_idx` directly into Host CPU RAM (`0` GPU bytes
+    /// retained by the returned snapshots).
+    pub fn snapshot_recurrent_state_to_host(
+        &self,
+        slot_idx: usize,
+    ) -> Result<Vec<RecurrentStateSnapshot>> {
+        let snaps = self.snapshot_recurrent_state(slot_idx)?;
+        let mut host_snaps = Vec::with_capacity(snaps.len());
+        for snap in &snaps {
+            host_snaps.push(snap.to_device(&Device::Cpu)?);
+        }
+        Ok(host_snaps)
+    }
+
+    /// Atomically flex an idle session's recurrent + Conv1D slot out of GPU VRAM into Host RAM
+    /// and release `slot_idx` back to the recurrent pool for actively decoding users.
+    pub fn flex_slot_to_host(&mut self, slot_idx: usize) -> Result<Vec<RecurrentStateSnapshot>> {
+        let host_snaps = self.snapshot_recurrent_state_to_host(slot_idx)?;
+        self.free_seq(slot_idx);
+        Ok(host_snaps)
+    }
+
+    /// Restore a previously flexed host-RAM recurrent snapshot back into a freshly allocated GPU
+    /// slot in this [`HybridCache`], rolling back the slot allocation if restoration fails.
+    pub fn restore_slot_from_host(
+        &mut self,
+        snapshots: &[RecurrentStateSnapshot],
+    ) -> Result<usize> {
+        let Some(slot_idx) = self.allocate_seq() else {
+            hanzo_ml::bail!("HybridCache::restore_slot_from_host: failed to allocate GPU pool slot");
+        };
+        if let Err(e) = self.restore_recurrent_state(slot_idx, snapshots) {
+            self.free_seq(slot_idx);
+            return Err(e);
+        }
+        Ok(slot_idx)
     }
 
     /// Restore recurrent state snapshots into the pool at the given slot index.

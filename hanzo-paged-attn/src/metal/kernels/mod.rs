@@ -122,6 +122,7 @@ impl Kernels {
             "gather_kv_cache.metal",
             include_str!("gather_kv_cache.metal"),
         );
+        file_system.insert("kv_quant.metal", include_str!("kv_quant.metal"));
         file_system.insert("utils.metal", include_str!("utils.metal"));
         file_system.insert("float8.metal", include_str!("float8.metal"));
         file_system.insert(
@@ -243,6 +244,7 @@ impl Kernels {
             "reshape_and_cache.metal",
             "kv_scale_update.metal",
             "gather_kv_cache.metal",
+            "kv_quant.metal",
         ];
 
         for file in main_files {
@@ -1014,5 +1016,392 @@ pub fn call_kv_scale_update(
         depth: 1,
     };
     encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_reshape_and_cache_packed(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    kv_ty: PagedAttentionDType,
+    is_q3: bool,
+    key: &Buffer,
+    key_offset: usize,
+    value: &Buffer,
+    value_offset: usize,
+    key_cache: &Buffer,
+    key_cache_offset: usize,
+    value_cache: &Buffer,
+    value_cache_offset: usize,
+    slot_mapping: &Buffer,
+    slot_mapping_offset: usize,
+    num_tokens: i32,
+    num_heads: i32,
+    head_size: i32,
+    block_size: i32,
+    key_stride: i32,
+    value_stride: i32,
+    k_wpt: i32,
+    v_wpt: i32,
+) -> Result<(), MetalKernelError> {
+    if num_tokens <= 0 {
+        return Ok(());
+    }
+    let prefix = if is_q3 {
+        "reshape_and_cache_q3"
+    } else {
+        "reshape_and_cache_q4"
+    };
+    let name = format!("{prefix}_{}", kv_ty.to_repr());
+    let pipeline = kernels.load_pipeline(device, name)?;
+
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+
+    encoder.set_input_buffer(0, Some(key), key_offset);
+    encoder.set_input_buffer(1, Some(value), value_offset);
+    encoder.set_output_buffer(2, Some(key_cache), key_cache_offset);
+    encoder.set_output_buffer(3, Some(value_cache), value_cache_offset);
+    encoder.set_input_buffer(4, Some(slot_mapping), slot_mapping_offset);
+    encoder.set_bytes_raw(
+        5,
+        core::mem::size_of_val(&key_stride),
+        &key_stride as *const _ as *const c_void,
+    );
+    encoder.set_bytes_raw(
+        6,
+        core::mem::size_of_val(&value_stride),
+        &value_stride as *const _ as *const c_void,
+    );
+    encoder.set_bytes_raw(
+        7,
+        core::mem::size_of_val(&num_heads),
+        &num_heads as *const _ as *const c_void,
+    );
+    encoder.set_bytes_raw(
+        8,
+        core::mem::size_of_val(&head_size),
+        &head_size as *const _ as *const c_void,
+    );
+    encoder.set_bytes_raw(
+        9,
+        core::mem::size_of_val(&block_size),
+        &block_size as *const _ as *const c_void,
+    );
+    encoder.set_bytes_raw(
+        10,
+        core::mem::size_of_val(&k_wpt),
+        &k_wpt as *const _ as *const c_void,
+    );
+    if is_q3 {
+        encoder.set_bytes_raw(
+            11,
+            core::mem::size_of_val(&v_wpt),
+            &v_wpt as *const _ as *const c_void,
+        );
+    }
+
+    let thread_groups_count = MTLSize {
+        width: num_tokens as usize,
+        height: num_heads as usize,
+        depth: 1,
+    };
+    let thread_group_size = MTLSize {
+        width: 128,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_gather_kv_cache_packed(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    out_ty: PagedAttentionDType,
+    is_q3: bool,
+    key_cache: &Buffer,
+    key_cache_offset: usize,
+    value_cache: &Buffer,
+    value_cache_offset: usize,
+    k_out: &Buffer,
+    k_out_offset: usize,
+    v_out: &Buffer,
+    v_out_offset: usize,
+    block_table: &Buffer,
+    block_table_offset: usize,
+    cu_seq_lens: &Buffer,
+    cu_seq_lens_offset: usize,
+    num_tokens: i32,
+    num_seqs: i32,
+    block_size: i32,
+    block_table_stride: i32,
+    num_kv_heads: i32,
+    head_size: i32,
+    k_wpt: i32,
+    v_wpt: i32,
+) -> Result<(), MetalKernelError> {
+    if num_tokens <= 0 {
+        return Ok(());
+    }
+    let prefix = if is_q3 {
+        "gather_kv_cache_q3"
+    } else {
+        "gather_kv_cache_q4"
+    };
+    let name = format!("{prefix}_{}", out_ty.to_repr());
+    let pipeline = kernels.load_pipeline(device, name)?;
+
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+
+    encoder.set_input_buffer(0, Some(key_cache), key_cache_offset);
+    encoder.set_input_buffer(1, Some(value_cache), value_cache_offset);
+    encoder.set_output_buffer(2, Some(k_out), k_out_offset);
+    encoder.set_output_buffer(3, Some(v_out), v_out_offset);
+    encoder.set_input_buffer(4, Some(block_table), block_table_offset);
+    encoder.set_input_buffer(5, Some(cu_seq_lens), cu_seq_lens_offset);
+    encoder.set_bytes_raw(
+        6,
+        core::mem::size_of_val(&num_tokens),
+        &num_tokens as *const _ as *const c_void,
+    );
+    encoder.set_bytes_raw(
+        7,
+        core::mem::size_of_val(&num_seqs),
+        &num_seqs as *const _ as *const c_void,
+    );
+    encoder.set_bytes_raw(
+        8,
+        core::mem::size_of_val(&block_size),
+        &block_size as *const _ as *const c_void,
+    );
+    encoder.set_bytes_raw(
+        9,
+        core::mem::size_of_val(&block_table_stride),
+        &block_table_stride as *const _ as *const c_void,
+    );
+    encoder.set_bytes_raw(
+        10,
+        core::mem::size_of_val(&num_kv_heads),
+        &num_kv_heads as *const _ as *const c_void,
+    );
+    encoder.set_bytes_raw(
+        11,
+        core::mem::size_of_val(&head_size),
+        &head_size as *const _ as *const c_void,
+    );
+    encoder.set_bytes_raw(
+        12,
+        core::mem::size_of_val(&k_wpt),
+        &k_wpt as *const _ as *const c_void,
+    );
+    if is_q3 {
+        encoder.set_bytes_raw(
+            13,
+            core::mem::size_of_val(&v_wpt),
+            &v_wpt as *const _ as *const c_void,
+        );
+    }
+
+    let thread_groups_count = MTLSize {
+        width: num_tokens as usize,
+        height: num_kv_heads as usize,
+        depth: 1,
+    };
+    let thread_group_size = MTLSize {
+        width: 128,
+        height: 1,
+        depth: 1,
+    };
+    encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn call_paged_attention_packed(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    ty: PagedAttentionDType,
+    is_q3: bool,
+    exp_sums: Option<&Buffer>,
+    max_logits: Option<&Buffer>,
+    tmp_out: Option<&Buffer>,
+    output: &Buffer,
+    query: &Buffer,
+    query_offset: usize,
+    key_cache: &Buffer,
+    key_cache_offset: usize,
+    value_cache: &Buffer,
+    value_cache_offset: usize,
+    block_tables: &Buffer,
+    block_tables_offset: usize,
+    context_lens: &Buffer,
+    context_lens_offset: usize,
+    alibi_slopes: Option<(MetalStorage, usize)>,
+    sinks: Option<(&Buffer, usize)>,
+    num_kv_heads: i32,
+    scale: f32,
+    softcapping: f32,
+    block_size: i32,
+    num_seqs: i32,
+    num_heads: i32,
+    head_size: i32,
+    max_num_blocks_per_seq: i32,
+    q_stride: i32,
+    k_wpt: i32,
+    v_wpt: i32,
+    partition_size: i32,
+    max_num_partitions: i32,
+) -> Result<(), MetalKernelError> {
+    let use_partitioning = max_num_partitions > 1;
+    let mode = if is_q3 { "q3" } else { "q4" };
+    let name = format!("paged_attention_{mode}_{}", ty.to_repr());
+    let constants = Some(ConstantValues::new(vec![
+        (10, Value::Bool(use_partitioning)),
+        (20, Value::Bool(alibi_slopes.is_some())),
+        (40, Value::Bool(sinks.is_some())),
+    ]));
+    let pipeline = kernels.load_pipeline_with_constants(device, name, constants)?;
+
+    {
+        let encoder = ep.encoder();
+        let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+        encoder.set_compute_pipeline_state(&pipeline);
+
+        if use_partitioning {
+            encoder.set_output_buffer(0, exp_sums, 0);
+            encoder.set_output_buffer(1, max_logits, 0);
+            encoder.set_output_buffer(2, tmp_out, 0);
+        }
+        encoder.set_output_buffer(3, Some(output), 0);
+        encoder.set_input_buffer(4, Some(query), query_offset);
+        encoder.set_input_buffer(5, Some(key_cache), key_cache_offset);
+        encoder.set_input_buffer(6, Some(value_cache), value_cache_offset);
+        encoder.set_input_buffer(7, Some(block_tables), block_tables_offset);
+        encoder.set_input_buffer(8, Some(context_lens), context_lens_offset);
+        if let Some((alibi_s, alibi_off)) = alibi_slopes {
+            encoder.set_input_buffer(9, Some(alibi_s.buffer()), alibi_off);
+        }
+        if let Some((sinks_buf, sinks_off)) = sinks {
+            encoder.set_input_buffer(10, Some(sinks_buf), sinks_off);
+        }
+        encoder.set_bytes_raw(
+            11,
+            core::mem::size_of_val(&num_kv_heads),
+            &num_kv_heads as *const _ as *const c_void,
+        );
+        encoder.set_bytes_raw(
+            12,
+            core::mem::size_of_val(&scale),
+            &scale as *const _ as *const c_void,
+        );
+        encoder.set_bytes_raw(
+            13,
+            core::mem::size_of_val(&softcapping),
+            &softcapping as *const _ as *const c_void,
+        );
+        encoder.set_bytes_raw(
+            14,
+            core::mem::size_of_val(&block_size),
+            &block_size as *const _ as *const c_void,
+        );
+        encoder.set_bytes_raw(
+            15,
+            core::mem::size_of_val(&head_size),
+            &head_size as *const _ as *const c_void,
+        );
+        encoder.set_bytes_raw(
+            16,
+            core::mem::size_of_val(&max_num_blocks_per_seq),
+            &max_num_blocks_per_seq as *const _ as *const c_void,
+        );
+        encoder.set_bytes_raw(
+            17,
+            core::mem::size_of_val(&q_stride),
+            &q_stride as *const _ as *const c_void,
+        );
+        encoder.set_bytes_raw(
+            18,
+            core::mem::size_of_val(&k_wpt),
+            &k_wpt as *const _ as *const c_void,
+        );
+        encoder.set_bytes_raw(
+            19,
+            core::mem::size_of_val(&v_wpt),
+            &v_wpt as *const _ as *const c_void,
+        );
+        encoder.set_bytes_raw(
+            20,
+            core::mem::size_of_val(&partition_size),
+            &partition_size as *const _ as *const c_void,
+        );
+
+        let thread_groups_count = MTLSize {
+            width: num_heads as usize,
+            height: num_seqs as usize,
+            depth: max_num_partitions.max(1) as usize,
+        };
+        let thread_group_size = MTLSize {
+            width: 128,
+            height: 1,
+            depth: 1,
+        };
+        encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
+    }
+
+    if use_partitioning {
+        let reduce_name = format!("paged_attention_packed_reduce_{}", ty.to_repr());
+        let reduce_constants = Some(ConstantValues::new(vec![(40, Value::Bool(sinks.is_some()))]));
+        let reduce_pipeline =
+            kernels.load_pipeline_with_constants(device, reduce_name, reduce_constants)?;
+
+        let encoder = ep.encoder();
+        let encoder: &ComputeCommandEncoderRef = encoder.as_ref();
+        encoder.set_compute_pipeline_state(&reduce_pipeline);
+
+        encoder.set_output_buffer(0, Some(output), 0);
+        encoder.set_input_buffer(1, exp_sums, 0);
+        encoder.set_input_buffer(2, max_logits, 0);
+        encoder.set_input_buffer(3, tmp_out, 0);
+        encoder.set_input_buffer(4, Some(context_lens), context_lens_offset);
+        if let Some((sinks_buf, sinks_off)) = sinks {
+            encoder.set_input_buffer(5, Some(sinks_buf), sinks_off);
+        }
+        encoder.set_bytes_raw(
+            6,
+            core::mem::size_of_val(&max_num_partitions),
+            &max_num_partitions as *const _ as *const c_void,
+        );
+        encoder.set_bytes_raw(
+            7,
+            core::mem::size_of_val(&partition_size),
+            &partition_size as *const _ as *const c_void,
+        );
+        encoder.set_bytes_raw(
+            8,
+            core::mem::size_of_val(&head_size),
+            &head_size as *const _ as *const c_void,
+        );
+
+        let thread_groups_count = MTLSize {
+            width: num_heads as usize,
+            height: num_seqs as usize,
+            depth: 1,
+        };
+        let thread_group_size = MTLSize {
+            width: 128,
+            height: 1,
+            depth: 1,
+        };
+        encoder.dispatch_thread_groups(thread_groups_count, thread_group_size);
+    }
+
     Ok(())
 }

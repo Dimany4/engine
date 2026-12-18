@@ -3,10 +3,83 @@
 
 use std::path::{Path, PathBuf};
 
-use hanzo_engine::{LsaConfig, PrefixMode, PrefixStats};
+use hanzo_engine::{
+    LsaConfig, PagedCacheType, PrefixMode, PrefixStats, SparseKvTierConfig, VulkanDeviceInfo,
+};
 use hanzo_ml::Device;
 use serde::{Deserialize, Serialize};
 use tracing::info;
+
+/// Resolved zero-config QSA/LSA sparse KV tiering & idle-session flexing summary exposed in
+/// `/health` and startup logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparseKvTierProfile {
+    pub enabled: bool,
+    pub page_size: usize,
+    pub hot_pages_per_session: usize,
+    pub gpu_hot_budget_mib: usize,
+    pub idle_flex_threshold_ms: u64,
+    pub min_offload_context_tokens: usize,
+    pub nvme_cold_tier: bool,
+    pub radix_prefix_sharing: bool,
+}
+
+impl SparseKvTierProfile {
+    pub fn from_config(cfg: &SparseKvTierConfig) -> Self {
+        Self {
+            enabled: cfg.enabled,
+            page_size: cfg.page_size,
+            hot_pages_per_session: cfg.hot_pages_per_session,
+            gpu_hot_budget_mib: cfg.gpu_hot_budget_bytes / (1024 * 1024),
+            idle_flex_threshold_ms: cfg.idle_flex_threshold_ms,
+            min_offload_context_tokens: cfg.min_offload_context_tokens,
+            nvme_cold_tier: cfg.nvme_cold_dir.is_some(),
+            radix_prefix_sharing: cfg.radix_prefix_sharing,
+        }
+    }
+}
+
+/// Vulkan adapter capability summary attached to [`AutoHardwareProfile`] on Vulkan devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VulkanHardwareSummary {
+    pub device_name: String,
+    pub vendor: String,
+    pub architecture: String,
+    pub unified_memory: bool,
+    pub vram_mib: u64,
+    pub subgroup_size: u32,
+    pub native_subgroup_size: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_subgroup_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coopmat_f16_tile: Option<(u32, u32, u32)>,
+    pub coopmat_bf16_ready: bool,
+    pub int_dot8: bool,
+    /// Storage float dtype used by `hanzo-ml` Vulkan buffers (`"F32"` until native F16/BF16 storage lands).
+    pub storage_dtype: String,
+    /// Active matrix-core / dot-product compute path (`f16->f32(16x16x16)`, `dp4a-int8`, `f32-scalar`).
+    pub matrix_core_dtype: String,
+}
+
+impl VulkanHardwareSummary {
+    pub fn from_device_info(info: &VulkanDeviceInfo) -> Self {
+        Self {
+            device_name: info.name.clone(),
+            vendor: info.vendor.as_str().to_string(),
+            architecture: info.architecture_tag().to_string(),
+            unified_memory: info.is_unified_memory(),
+            vram_mib: info.vram_mib(),
+            subgroup_size: info.subgroup_size,
+            native_subgroup_size: info.native_subgroup_size,
+            pinned_subgroup_size: info.required_subgroup_size,
+            coopmat_f16_tile: info.coopmat.active_f16_tile,
+            coopmat_bf16_ready: info.coopmat.bf16_16x16x16,
+            int_dot8: info.coopmat.int_dot8,
+            storage_dtype: "F32".to_string(),
+            matrix_core_dtype: info.matrix_core_summary().to_string(),
+        }
+    }
+}
 
 /// Active Latent Sparse Attention (Paged-LSA) summary for `/health` and startup logs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +96,7 @@ pub struct LsaProfile {
 pub struct SpeculativeEncodingStatus {
     pub qsa_sparse_prefill: bool,
     pub lsa: LsaProfile,
+    pub sparse_kv_tier: SparseKvTierProfile,
     pub prefix_cache_enabled: bool,
     pub prefix_cache_mode: String,
     pub prefix_cache_hit_rate: Option<f64>,
@@ -38,11 +112,14 @@ pub struct AutoHardwareProfile {
     pub paged_attn_default: bool,
     pub recommended_max_seqs: usize,
     pub lsa: LsaProfile,
+    pub sparse_kv_tier: SparseKvTierProfile,
     pub dflash_auto_discover: bool,
     pub decode_graphs: bool,
     pub chunked_wy_gdn: bool,
     pub qsa_sparse_prefill: bool,
     pub effort_loops: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vulkan: Option<VulkanHardwareSummary>,
 }
 
 /// Default long-context LSA activation threshold (tokens) when auto-enabled.
@@ -51,6 +128,36 @@ pub const DEFAULT_LSA_MIN_SEQ_LEN: usize = 16_384;
 pub const DEFAULT_LSA_TOP_K: usize = 4_096;
 /// Default bucket count `top_p` for LSA.
 pub const DEFAULT_LSA_TOP_P: usize = 1_024;
+
+/// Default context length threshold (tokens) above which zero-config auto-selection promotes
+/// KV cache precision to 4-bit `Q4` (`~5.31 GiB` per 1M tokens on Zen 7).
+pub const DEFAULT_AUTO_Q4_CONTEXT_LEN: usize = 131_072;
+/// Default aggregate concurrent token demand (`context_len * max_seqs`) above which zero-config
+/// auto-selection promotes KV cache precision to 4-bit `Q4`.
+pub const DEFAULT_AUTO_Q4_TOTAL_TOKENS: usize = 262_144;
+/// Default aggregate concurrent token demand (`context_len * max_seqs`) above which zero-config
+/// auto-selection promotes KV cache precision to 3-bit Polar/TurboQuant `Q3` (`~3.59 GiB` / 1M).
+pub const DEFAULT_AUTO_Q3_TOTAL_TOKENS: usize = 1_048_576;
+
+/// Parse an explicit `ENGINE_KV_CACHE_DTYPE` / `HANZO_KV_CACHE_DTYPE` override
+/// (`"q4" | "int4" | "q3" | "turboquant" | "polar" | "fp8" | "f8e4m3" | "int8" | "auto"`).
+pub fn kv_cache_dtype_env_override() -> Option<PagedCacheType> {
+    let raw = std::env::var("ENGINE_KV_CACHE_DTYPE")
+        .ok()
+        .or_else(|| std::env::var("HANZO_KV_CACHE_DTYPE").ok())?;
+    raw.parse::<PagedCacheType>().ok()
+}
+
+/// Format a [`PagedCacheType`] concisely for startup logs and `/health` hardware profiles.
+pub fn kv_cache_type_label(ct: PagedCacheType) -> &'static str {
+    match ct {
+        PagedCacheType::Auto => "Auto",
+        PagedCacheType::F8E4M3 => "F8E4M3",
+        PagedCacheType::Int8 => "Int8",
+        PagedCacheType::Q4 => "Q4",
+        PagedCacheType::Q3 => "Q3",
+    }
+}
 
 /// Returns `true` when `ENGINE_DFLASH` or `HANZO_DFLASH` explicitly disables DFlash auto-discovery.
 pub fn dflash_env_disabled() -> bool {
@@ -65,6 +172,32 @@ pub fn lsa_env_disabled() -> bool {
 /// Returns `true` when `ENGINE_ZEN6_CUDA_GRAPHS` or `HANZO_ZEN6_CUDA_GRAPHS` explicitly disables CUDA graphs.
 pub fn cuda_graphs_env_disabled() -> bool {
     env_is_explicitly_disabled("ENGINE_ZEN6_CUDA_GRAPHS", "HANZO_ZEN6_CUDA_GRAPHS")
+}
+
+/// Returns `true` when `ENGINE_SPARSE_KV_TIER` explicitly disables sparse KV cold-page tiering.
+pub fn sparse_kv_tier_env_disabled() -> bool {
+    SparseKvTierConfig::env_disabled()
+}
+
+/// Returns `true` when `ENGINE_VK_GRAPHS` / `VK_GRAPHS` / `HANZO_VK_GRAPHS` (or generic `GRAPHS`)
+/// explicitly disables Vulkan decode command graphs.
+pub fn vulkan_graphs_env_disabled() -> bool {
+    for key in [
+        "ENGINE_VK_GRAPHS",
+        "VK_GRAPHS",
+        "HANZO_VK_GRAPHS",
+        "ENGINE_GRAPHS",
+        "GRAPHS",
+        "HANZO_GRAPHS",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            return matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            );
+        }
+    }
+    false
 }
 
 fn env_is_explicitly_disabled(primary: &str, legacy: &str) -> bool {
@@ -234,6 +367,7 @@ pub fn speculative_encoding_summary(
     SpeculativeEncodingStatus {
         qsa_sparse_prefill: profile.qsa_sparse_prefill,
         lsa: active_lsa_profile(),
+        sparse_kv_tier: profile.sparse_kv_tier.clone(),
         prefix_cache_enabled,
         prefix_cache_mode,
         prefix_cache_hit_rate,
@@ -244,6 +378,11 @@ pub fn speculative_encoding_summary(
 impl AutoHardwareProfile {
     /// Detect the optimal hardware profile for a concrete runtime [`Device`].
     pub fn detect_for_device(device: &Device) -> Self {
+        if device.is_vulkan() {
+            if let Some(info) = hanzo_engine::vulkan_device_info(device) {
+                return Self::for_vulkan_device(&info);
+            }
+        }
         let backend = if device.is_cuda() {
             "cuda"
         } else if device.is_metal() {
@@ -261,6 +400,33 @@ impl AutoHardwareProfile {
                 .and_then(|v| v.trim().parse::<u32>().ok())
         });
         Self::for_backend(backend, sm_cap, cfg!(target_os = "ios"))
+    }
+
+    /// Build a tuned Vulkan hardware profile from probed adapter identity and `VK_KHR_cooperative_matrix`
+    /// capabilities (covers Intel Arc B580 / Arc Pro B50 / Arc Pro B60 discrete VRAM cards, Core Ultra
+    /// Xe2/Xe3 unified-memory iGPUs, AMD RDNA APUs/dGPUs, NVIDIA, and Apple/MoltenVK).
+    pub fn for_vulkan_device(info: &VulkanDeviceInfo) -> Self {
+        let lsa = active_lsa_profile();
+        let dflash_auto_discover = !dflash_env_disabled();
+        let effort_loops = hanzo_engine::recurrence::effort_loops_enabled();
+        let sparse_cfg = SparseKvTierConfig::for_backend("vulkan", None, false);
+        let sparse_kv_tier = SparseKvTierProfile::from_config(&sparse_cfg);
+
+        Self {
+            profile_name: info.recommended_profile_name().to_string(),
+            backend: "vulkan".to_string(),
+            kv_cache_dtype: "Auto".to_string(),
+            paged_attn_default: info.paged_attn_default(),
+            recommended_max_seqs: info.recommended_max_seqs(),
+            lsa,
+            sparse_kv_tier,
+            dflash_auto_discover,
+            decode_graphs: !vulkan_graphs_env_disabled(),
+            chunked_wy_gdn: true,
+            qsa_sparse_prefill: true,
+            effort_loops,
+            vulkan: Some(VulkanHardwareSummary::from_device_info(info)),
+        }
     }
 
     /// Detect the optimal hardware profile from compiled backend features and host platform.
@@ -287,6 +453,8 @@ impl AutoHardwareProfile {
         let lsa = active_lsa_profile();
         let dflash_auto_discover = !dflash_env_disabled();
         let effort_loops = hanzo_engine::recurrence::effort_loops_enabled();
+        let sparse_cfg = SparseKvTierConfig::for_backend(backend, cuda_sm_cap, is_ios);
+        let sparse_kv_tier = SparseKvTierProfile::from_config(&sparse_cfg);
 
         match backend {
             "cuda" => {
@@ -305,11 +473,13 @@ impl AutoHardwareProfile {
                     paged_attn_default: true,
                     recommended_max_seqs,
                     lsa,
+                    sparse_kv_tier,
                     dflash_auto_discover,
                     decode_graphs: !cuda_graphs_env_disabled(),
                     chunked_wy_gdn: true,
                     qsa_sparse_prefill: true,
                     effort_loops,
+                    vulkan: None,
                 }
             }
             "metal" if is_ios => Self {
@@ -319,11 +489,13 @@ impl AutoHardwareProfile {
                 paged_attn_default: true,
                 recommended_max_seqs: 2,
                 lsa,
+                sparse_kv_tier,
                 dflash_auto_discover,
                 decode_graphs: false,
                 chunked_wy_gdn: true,
                 qsa_sparse_prefill: true,
                 effort_loops,
+                vulkan: None,
             },
             "metal" => Self {
                 profile_name: "apple-silicon-metal".to_string(),
@@ -332,11 +504,13 @@ impl AutoHardwareProfile {
                 paged_attn_default: true,
                 recommended_max_seqs: 8,
                 lsa,
+                sparse_kv_tier,
                 dflash_auto_discover,
                 decode_graphs: false,
                 chunked_wy_gdn: true,
                 qsa_sparse_prefill: true,
                 effort_loops,
+                vulkan: None,
             },
             "rocm" => Self {
                 profile_name: "amd-strix-halo-rocm".to_string(),
@@ -345,11 +519,13 @@ impl AutoHardwareProfile {
                 paged_attn_default: true,
                 recommended_max_seqs: 16,
                 lsa,
+                sparse_kv_tier,
                 dflash_auto_discover,
                 decode_graphs: true,
                 chunked_wy_gdn: true,
                 qsa_sparse_prefill: true,
                 effort_loops,
+                vulkan: None,
             },
             "vulkan" => Self {
                 profile_name: "intel-arc-xe2-vulkan".to_string(),
@@ -358,11 +534,13 @@ impl AutoHardwareProfile {
                 paged_attn_default: true,
                 recommended_max_seqs: 8,
                 lsa,
+                sparse_kv_tier,
                 dflash_auto_discover,
-                decode_graphs: false,
-                chunked_wy_gdn: false,
+                decode_graphs: !vulkan_graphs_env_disabled(),
+                chunked_wy_gdn: true,
                 qsa_sparse_prefill: true,
                 effort_loops,
+                vulkan: None,
             },
             _ => Self {
                 profile_name: "cpu-portable".to_string(),
@@ -371,21 +549,111 @@ impl AutoHardwareProfile {
                 paged_attn_default: false,
                 recommended_max_seqs: 4,
                 lsa,
+                sparse_kv_tier,
                 dflash_auto_discover,
                 decode_graphs: false,
                 chunked_wy_gdn: false,
                 qsa_sparse_prefill: false,
                 effort_loops,
+                vulkan: None,
             },
         }
     }
 
+    /// Resolve the effective [`PagedCacheType`] for this hardware profile and workload:
+    /// 1. Explicit non-`Auto` CLI/API `requested` (`--pa-cache-type q4|q3|fp8|int8`) always wins.
+    /// 2. Explicit `ENGINE_KV_CACHE_DTYPE` / `HANZO_KV_CACHE_DTYPE` env override wins next.
+    /// 3. Zero-config auto-selection for high-concurrency / long-context workloads:
+    ///    - `total_tokens >= 1M` (e.g. multi-session 512K+ or 1M+ aggregate) -> `Q3` (3-bit Polar/TurboQuant)
+    ///    - `context_len >= 128K` or `total_tokens >= 256K` -> `Q4` (4-bit RHT + group-64 LM4)
+    ///    - Otherwise preserves `Auto` (full precision / backend default).
+    pub fn resolve_kv_cache_type(
+        &self,
+        requested: PagedCacheType,
+        target_context_len: Option<usize>,
+        max_seqs: usize,
+    ) -> PagedCacheType {
+        self.resolve_kv_cache_type_with_env(
+            requested,
+            kv_cache_dtype_env_override(),
+            target_context_len,
+            max_seqs,
+        )
+    }
+
+    /// Deterministic testable core of [`Self::resolve_kv_cache_type`].
+    pub fn resolve_kv_cache_type_with_env(
+        &self,
+        requested: PagedCacheType,
+        env_override: Option<PagedCacheType>,
+        target_context_len: Option<usize>,
+        max_seqs: usize,
+    ) -> PagedCacheType {
+        if requested != PagedCacheType::Auto {
+            return requested;
+        }
+        if let Some(ov) = env_override {
+            return ov;
+        }
+        let ctx = target_context_len.unwrap_or(0);
+        let seqs = max_seqs.max(1);
+        let total_tokens = ctx.saturating_mul(seqs);
+
+        if ctx >= 524_288 && seqs >= 2 || total_tokens >= DEFAULT_AUTO_Q3_TOTAL_TOKENS {
+            return PagedCacheType::Q3;
+        }
+        if ctx >= DEFAULT_AUTO_Q4_CONTEXT_LEN || total_tokens >= DEFAULT_AUTO_Q4_TOTAL_TOKENS {
+            return PagedCacheType::Q4;
+        }
+        PagedCacheType::Auto
+    }
+
+    /// Install the zero-config [`SparseKvTierConfig`] resolved for this hardware profile into
+    /// the engine-wide active config slot (unless explicitly opted out via
+    /// `ENGINE_SPARSE_KV_TIER=0`).
+    pub fn apply_runtime_defaults(&self, device: &Device) {
+        let sm_cap = hanzo_engine::cuda_device_compute_cap(device).or_else(|| {
+            std::env::var("CUDA_COMPUTE_CAP")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+        });
+        let cfg = SparseKvTierConfig::for_backend(&self.backend, sm_cap, cfg!(target_os = "ios"));
+        SparseKvTierConfig::set_global(cfg);
+    }
+
     /// Log a concise one-line startup banner summarizing all active zero-env-var optimizations.
     pub fn log_startup(&self) {
+        if let Some(vk) = &self.vulkan {
+            info!(
+                "AutoHardwareProfile [{}] backend={} arch={} vram_mib={} unified={} sg={} coopmat={} \
+                 kv_cache={} paged_attn_default={} max_seqs={} lsa={}(min_seq={},k={},p={}) \
+                 dflash_auto={} graphs={} chunked_wy={} qsa_sparse={} effort_loops={}",
+                self.profile_name,
+                self.backend,
+                vk.architecture,
+                vk.vram_mib,
+                vk.unified_memory,
+                vk.subgroup_size,
+                vk.matrix_core_dtype,
+                self.kv_cache_dtype,
+                self.paged_attn_default,
+                self.recommended_max_seqs,
+                self.lsa.enabled,
+                self.lsa.min_seq_len,
+                self.lsa.top_k,
+                self.lsa.top_p,
+                self.dflash_auto_discover,
+                self.decode_graphs,
+                self.chunked_wy_gdn,
+                self.qsa_sparse_prefill,
+                self.effort_loops,
+            );
+            return;
+        }
         info!(
             "AutoHardwareProfile [{}] backend={} kv_cache={} paged_attn_default={} max_seqs={} \
-             lsa={}(min_seq={},k={},p={}) dflash_auto={} graphs={} chunked_wy={} qsa_sparse={} \
-             effort_loops={}",
+             lsa={}(min_seq={},k={},p={}) sparse_kv_tier={}(page={},hot={},idle_flex_ms={},radix={}) \
+             dflash_auto={} graphs={} chunked_wy={} qsa_sparse={} effort_loops={}",
             self.profile_name,
             self.backend,
             self.kv_cache_dtype,
@@ -395,6 +663,11 @@ impl AutoHardwareProfile {
             self.lsa.min_seq_len,
             self.lsa.top_k,
             self.lsa.top_p,
+            self.sparse_kv_tier.enabled,
+            self.sparse_kv_tier.page_size,
+            self.sparse_kv_tier.hot_pages_per_session,
+            self.sparse_kv_tier.idle_flex_threshold_ms,
+            self.sparse_kv_tier.radix_prefix_sharing,
             self.dflash_auto_discover,
             self.decode_graphs,
             self.chunked_wy_gdn,
@@ -505,5 +778,258 @@ mod tests {
         assert!(enc.prefix_cache_enabled);
         assert_eq!(enc.prefix_cache_mode, "blocks(16)");
         assert_eq!(enc.prefix_cache_hit_rate, Some(0.95));
+        assert!(enc.sparse_kv_tier.enabled);
+        assert_eq!(enc.sparse_kv_tier.page_size, 64);
+        assert_eq!(enc.sparse_kv_tier.hot_pages_per_session, 128);
+        assert!(enc.sparse_kv_tier.radix_prefix_sharing);
+    }
+
+    #[test]
+    fn sparse_kv_tier_zero_config_defaults_cover_all_backends() {
+        for (backend, sm, is_ios, expected_hot) in [
+            ("cuda", Some(121), false, 128usize),
+            ("cuda", Some(89), false, 128),
+            ("cuda", Some(80), false, 64),
+            ("metal", None, false, 128),
+            ("metal", None, true, 32),
+            ("rocm", None, false, 128),
+            ("vulkan", None, false, 96),
+            ("cpu", None, false, 64),
+        ] {
+            let profile = AutoHardwareProfile::for_backend(backend, sm, is_ios);
+            assert!(profile.sparse_kv_tier.enabled);
+            assert_eq!(profile.sparse_kv_tier.page_size, 64);
+            assert_eq!(profile.sparse_kv_tier.hot_pages_per_session, expected_hot);
+            assert!(profile.sparse_kv_tier.idle_flex_threshold_ms > 0);
+            assert!(profile.sparse_kv_tier.radix_prefix_sharing);
+        }
+
+        let cpu_profile = AutoHardwareProfile::for_backend("cpu", None, false);
+        cpu_profile.apply_runtime_defaults(&Device::Cpu);
+        let global = SparseKvTierConfig::global().expect("global sparse kv tier config set");
+        assert!(global.enabled);
+        assert_eq!(global.page_size, 64);
+    }
+
+    #[test]
+    fn auto_profile_selects_q4_and_q3_for_long_context_and_respects_overrides() {
+        let metal = AutoHardwareProfile::for_backend("metal", None, false);
+        let blackwell = AutoHardwareProfile::for_backend("cuda", Some(121), false);
+        let rocm = AutoHardwareProfile::for_backend("rocm", None, false);
+        let vulkan = AutoHardwareProfile::for_backend("vulkan", None, false);
+
+        for profile in [&metal, &blackwell, &rocm, &vulkan] {
+            // Short context / default -> Auto
+            assert_eq!(
+                profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(32_768), 4),
+                PagedCacheType::Auto
+            );
+            // High-concurrency / >=128K context -> Q4
+            assert_eq!(
+                profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(131_072), 1),
+                PagedCacheType::Q4
+            );
+            assert_eq!(
+                profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(65_536), 4),
+                PagedCacheType::Q4
+            );
+            // Ultra-long / 1M+ aggregate token demand -> Q3 Polar/TurboQuant
+            assert_eq!(
+                profile.resolve_kv_cache_type_with_env(
+                    PagedCacheType::Auto,
+                    None,
+                    Some(1_048_576),
+                    1
+                ),
+                PagedCacheType::Q3
+            );
+            assert_eq!(
+                profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(524_288), 2),
+                PagedCacheType::Q3
+            );
+            // Explicit CLI override always wins over env and auto heuristics
+            assert_eq!(
+                profile.resolve_kv_cache_type_with_env(
+                    PagedCacheType::F8E4M3,
+                    Some(PagedCacheType::Q3),
+                    Some(1_048_576),
+                    4
+                ),
+                PagedCacheType::F8E4M3
+            );
+            // Env override wins when CLI is Auto
+            assert_eq!(
+                profile.resolve_kv_cache_type_with_env(
+                    PagedCacheType::Auto,
+                    Some(PagedCacheType::Q4),
+                    Some(4_096),
+                    1
+                ),
+                PagedCacheType::Q4
+            );
+            assert_eq!(
+                profile.resolve_kv_cache_type_with_env(
+                    PagedCacheType::Auto,
+                    Some(PagedCacheType::Auto),
+                    Some(1_048_576),
+                    4
+                ),
+                PagedCacheType::Auto
+            );
+        }
+    }
+
+    #[test]
+    fn vulkan_auto_profile_distinguishes_intel_battlemage_core_ultra_and_amd() {
+        use hanzo_engine::{
+            classify_intel_arch, VulkanCoopMatCaps, VulkanDeviceType, VulkanVendor,
+            VENDOR_ID_AMD, VENDOR_ID_INTEL,
+        };
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let xmx = VulkanCoopMatCaps {
+            f16_16x16x16: true,
+            f16_8x16x16: true,
+            bf16_16x16x16: true,
+            i8_16x16x16: false,
+            active_f16_tile: Some((16, 16, 16)),
+            shader_float16: true,
+            shader_bfloat16: true,
+            int_dot8: true,
+        };
+
+        let mk_info = |name: &str,
+                       vendor_id: u32,
+                       device_id: u32,
+                       device_type: VulkanDeviceType,
+                       vram_gib: u64,
+                       sg: u32,
+                       native_sg: u32,
+                       pin: Option<u32>,
+                       cm: VulkanCoopMatCaps| VulkanDeviceInfo {
+            ordinal: 0,
+            name: name.to_string(),
+            vendor_id,
+            device_id,
+            vendor: VulkanVendor::from_vendor_id(vendor_id),
+            device_type,
+            intel_arch: classify_intel_arch(vendor_id, device_id, name, device_type),
+            api_version_major: 1,
+            api_version_minor: 3,
+            api_version_patch: 281,
+            device_local_bytes: vram_gib * GIB,
+            available_memory_bytes: Some(vram_gib * GIB),
+            has_memory_budget: true,
+            subgroup_size: sg,
+            native_subgroup_size: native_sg,
+            required_subgroup_size: pin,
+            coopmat: cm,
+            supports_mmq_q4k_wave64: sg == 64 && cm.i8_16x16x16,
+        };
+
+        let b60 = AutoHardwareProfile::for_vulkan_device(&mk_info(
+            "Intel(R) Arc(TM) Pro B60 Graphics",
+            VENDOR_ID_INTEL,
+            0xe211,
+            VulkanDeviceType::DiscreteGpu,
+            24,
+            32,
+            16,
+            Some(32),
+            xmx,
+        ));
+        assert_eq!(b60.profile_name, "intel-arc-pro-b60-vulkan");
+        assert!(b60.paged_attn_default);
+        assert_eq!(b60.recommended_max_seqs, 16);
+        assert!(b60.decode_graphs);
+        assert!(b60.chunked_wy_gdn);
+        let b60_vk = b60.vulkan.as_ref().expect("vulkan summary");
+        assert!(!b60_vk.unified_memory);
+        assert_eq!(b60_vk.vram_mib, 24 * 1024);
+        assert_eq!(b60_vk.coopmat_f16_tile, Some((16, 16, 16)));
+        assert!(b60_vk.coopmat_bf16_ready);
+
+        let b50 = AutoHardwareProfile::for_vulkan_device(&mk_info(
+            "Intel(R) Arc(TM) Pro B50 Graphics",
+            VENDOR_ID_INTEL,
+            0xe210,
+            VulkanDeviceType::DiscreteGpu,
+            16,
+            32,
+            16,
+            Some(32),
+            xmx,
+        ));
+        assert_eq!(b50.profile_name, "intel-arc-pro-b50-vulkan");
+        assert!(b50.paged_attn_default);
+        assert_eq!(b50.recommended_max_seqs, 12);
+
+        let b580 = AutoHardwareProfile::for_vulkan_device(&mk_info(
+            "Intel(R) Arc(TM) B580 Graphics",
+            VENDOR_ID_INTEL,
+            0xe20b,
+            VulkanDeviceType::DiscreteGpu,
+            12,
+            32,
+            16,
+            Some(32),
+            xmx,
+        ));
+        assert_eq!(b580.profile_name, "intel-arc-b580-vulkan");
+        assert!(b580.paged_attn_default);
+        assert_eq!(b580.recommended_max_seqs, 8);
+
+        let xe2_igpu = AutoHardwareProfile::for_vulkan_device(&mk_info(
+            "Intel(R) Arc(TM) 140V GPU (LNL)",
+            VENDOR_ID_INTEL,
+            0x64a0,
+            VulkanDeviceType::IntegratedGpu,
+            32,
+            32,
+            16,
+            Some(32),
+            xmx,
+        ));
+        assert_eq!(xe2_igpu.profile_name, "intel-core-ultra-xe2-vulkan");
+        assert!(!xe2_igpu.paged_attn_default);
+        assert_eq!(xe2_igpu.recommended_max_seqs, 8);
+        assert!(xe2_igpu.vulkan.as_ref().unwrap().unified_memory);
+
+        let xe3_igpu = AutoHardwareProfile::for_vulkan_device(&mk_info(
+            "Intel(R) Arc(TM) B390 Graphics (PTL Xe3)",
+            VENDOR_ID_INTEL,
+            0xb080,
+            VulkanDeviceType::IntegratedGpu,
+            16,
+            32,
+            16,
+            Some(32),
+            xmx,
+        ));
+        assert_eq!(xe3_igpu.profile_name, "intel-core-ultra-xe3-vulkan");
+        assert!(!xe3_igpu.paged_attn_default);
+        assert_eq!(xe3_igpu.recommended_max_seqs, 4);
+
+        let amd_apu = AutoHardwareProfile::for_vulkan_device(&mk_info(
+            "AMD Radeon 8060S Graphics (RADV GFX1151)",
+            VENDOR_ID_AMD,
+            0x1586,
+            VulkanDeviceType::IntegratedGpu,
+            96,
+            64,
+            64,
+            None,
+            VulkanCoopMatCaps {
+                f16_16x16x16: true,
+                i8_16x16x16: true,
+                active_f16_tile: Some((16, 16, 16)),
+                shader_float16: true,
+                int_dot8: true,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(amd_apu.profile_name, "amd-radeon-apu-vulkan");
+        assert!(!amd_apu.paged_attn_default);
+        assert_eq!(amd_apu.recommended_max_seqs, 8);
     }
 }

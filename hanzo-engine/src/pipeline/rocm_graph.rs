@@ -178,8 +178,13 @@ type RocmGraphVarMap = HashMap<DeviceLocation, Var>;
 struct QsaDecodeGraphBuffers {
     cfg: qsa::Config,
     mode: qsa::DecodeGraphMode,
-    step_words: RocmGraphVarMap,
+    batch_size: usize,
+    table_stride: usize,
+    step_words: Option<RocmGraphVarMap>,
     ends: Option<HashMap<DeviceLocation, Tensor>>,
+    batch_prior_tokens: Option<RocmGraphVarMap>,
+    batch_group_start_pos: Option<RocmGraphVarMap>,
+    batch_close_mask: Option<RocmGraphVarMap>,
 }
 
 /// Stable device buffers backing a captured decode graph. The graph's kernels
@@ -199,6 +204,7 @@ pub(crate) struct RocmDecodeGraphMetadataBuffers {
     full_block_tables: Option<RocmGraphVarMap>,
     full_context_lens: Option<RocmGraphVarMap>,
     rope_positions: RocmGraphVarMap,
+    recurrent_state_indices: Option<RocmGraphVarMap>,
     qsa: Option<QsaDecodeGraphBuffers>,
     /// Last-seen block-table contents; block tables only change when the paging
     /// layout shifts, so we skip the copy otherwise (mirrors CUDA's signature).
@@ -296,6 +302,11 @@ impl RocmDecodeGraphKey {
                     block_size,
                 ))
             }
+            (Some(cfg), offsets)
+                if offsets.len() > 1 && offsets.iter().all(|&o| o + 1 <= cfg.width()) =>
+            {
+                Some(qsa::DecodeGraphMode::DenseBatched)
+            }
             _ => None,
         };
         self
@@ -307,22 +318,38 @@ impl RocmDecodeGraphMetadataBuffers {
     /// [`PagedAttentionInputMetadata`] whose tensors point at those buffers, so the
     /// captured forward reads the stable allocations. Mirrors
     /// `CudaDecodeGraphMetadataBuffers::new`.
+    #[allow(dead_code)]
     pub(crate) fn new(
         metadata: &PagedAttentionInputMetadata,
         seqlen_offsets: &[usize],
         block_size: usize,
     ) -> hanzo_ml::Result<(Self, PagedAttentionInputMetadata)> {
-        Self::new_with_qsa(metadata, seqlen_offsets, block_size, None)
+        Self::new_with_qsa_and_recurrent(metadata, seqlen_offsets, block_size, None, None)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn new_with_qsa(
         metadata: &PagedAttentionInputMetadata,
         seqlen_offsets: &[usize],
         block_size: usize,
         qsa_cfg: Option<qsa::Config>,
     ) -> hanzo_ml::Result<(Self, PagedAttentionInputMetadata)> {
+        Self::new_with_qsa_and_recurrent(metadata, seqlen_offsets, block_size, qsa_cfg, None)
+    }
+
+    pub(crate) fn new_with_qsa_and_recurrent(
+        metadata: &PagedAttentionInputMetadata,
+        seqlen_offsets: &[usize],
+        block_size: usize,
+        qsa_cfg: Option<qsa::Config>,
+        recurrent_state_indices: Option<&Tensor>,
+    ) -> hanzo_ml::Result<(Self, PagedAttentionInputMetadata)> {
         let slot_mappings = var_map_from_tensor_map(&metadata.slot_mappings)?;
         let rope_positions = rope_positions_var_map(&metadata.slot_mappings, seqlen_offsets)?;
+        let recurrent_state_indices = match recurrent_state_indices {
+            Some(idx) => Some(recurrent_indices_var_map(&metadata.slot_mappings, idx)?),
+            None => None,
+        };
         let block_tables = option_var_map_from_tensor_map(metadata.block_tables.as_ref())?;
         let full_block_tables =
             option_var_map_from_tensor_map(metadata.full_block_tables.as_ref())?;
@@ -338,8 +365,32 @@ impl RocmDecodeGraphMetadataBuffers {
                 Some(QsaDecodeGraphBuffers {
                     cfg,
                     mode,
-                    step_words,
+                    batch_size: 1,
+                    table_stride: table_blocks,
+                    step_words: Some(step_words),
                     ends,
+                    batch_prior_tokens: None,
+                    batch_group_start_pos: None,
+                    batch_close_mask: None,
+                })
+            }
+            (Some(cfg), offsets)
+                if offsets.len() > 1 && offsets.iter().all(|&o| o + 1 <= cfg.width()) =>
+            {
+                let b_sz = offsets.len();
+                let table_stride = qsa_table_blocks_from_metadata(metadata);
+                let (batch_prior_tokens, batch_group_start_pos, batch_close_mask) =
+                    qsa_batched_dense_var_maps(&metadata.slot_mappings, cfg, offsets)?;
+                Some(QsaDecodeGraphBuffers {
+                    cfg,
+                    mode: qsa::DecodeGraphMode::DenseBatched,
+                    batch_size: b_sz,
+                    table_stride,
+                    step_words: None,
+                    ends: None,
+                    batch_prior_tokens: Some(batch_prior_tokens),
+                    batch_group_start_pos: Some(batch_group_start_pos),
+                    batch_close_mask: Some(batch_close_mask),
                 })
             }
             _ => None,
@@ -351,6 +402,7 @@ impl RocmDecodeGraphMetadataBuffers {
             full_block_tables,
             full_context_lens: option_var_map_from_tensor_map(metadata.full_context_lens.as_ref())?,
             rope_positions,
+            recurrent_state_indices,
             qsa,
             block_table_signature: metadata.block_table_signature.clone(),
             full_block_table_signature: metadata.full_block_table_signature.clone(),
@@ -361,10 +413,20 @@ impl RocmDecodeGraphMetadataBuffers {
 
     /// Refreshes the stable buffers in place with the contents for the current
     /// token before replaying. Mirrors `CudaDecodeGraphMetadataBuffers::copy_from`.
+    #[allow(dead_code)]
     pub(crate) fn copy_from(
         &mut self,
         metadata: &PagedAttentionInputMetadata,
         seqlen_offsets: &[usize],
+    ) -> hanzo_ml::Result<()> {
+        self.copy_from_with_recurrent(metadata, seqlen_offsets, None)
+    }
+
+    pub(crate) fn copy_from_with_recurrent(
+        &mut self,
+        metadata: &PagedAttentionInputMetadata,
+        seqlen_offsets: &[usize],
+        recurrent_state_indices: Option<&Tensor>,
     ) -> hanzo_ml::Result<()> {
         let block_tables_changed =
             signature_changed(&self.block_table_signature, &metadata.block_table_signature);
@@ -414,9 +476,32 @@ impl RocmDecodeGraphMetadataBuffers {
         }
         // RoPE position advances by one per token; recompute on device in place.
         copy_rope_positions(&self.rope_positions, seqlen_offsets)?;
-        if let (Some(qsa), &[offset]) = (&self.qsa, seqlen_offsets) {
-            if qsa.mode.closes_group() || qsa.mode.sparse_out_width(qsa.cfg).is_some() {
-                copy_qsa_step_words(&qsa.step_words, qsa.cfg, offset)?;
+        match (&self.recurrent_state_indices, recurrent_state_indices) {
+            (Some(dst), Some(src)) => copy_recurrent_indices(dst, src)?,
+            (None, None) => {}
+            _ => hanzo_ml::bail!(
+                "recurrent_state_indices changed optional state during ROCm graph replay"
+            ),
+        }
+        if let Some(qsa) = &self.qsa {
+            match (qsa.mode, seqlen_offsets) {
+                (qsa::DecodeGraphMode::DenseBatched, offsets) if offsets.len() == qsa.batch_size => {
+                    if let (Some(pt), Some(gp), Some(cm)) = (
+                        qsa.batch_prior_tokens.as_ref(),
+                        qsa.batch_group_start_pos.as_ref(),
+                        qsa.batch_close_mask.as_ref(),
+                    ) {
+                        copy_qsa_batched_dense_controls(pt, gp, cm, qsa.cfg, offsets)?;
+                    }
+                }
+                (_, &[offset]) => {
+                    if let Some(sw) = qsa.step_words.as_ref() {
+                        if qsa.mode.closes_group() || qsa.mode.sparse_out_width(qsa.cfg).is_some() {
+                            copy_qsa_step_words(sw, qsa.cfg, offset)?;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -445,17 +530,24 @@ impl RocmDecodeGraphMetadataBuffers {
                 Some(QsaDecodeGraphMetadata {
                     closes_group: qsa.mode.closes_group(),
                     sparse_out_width: qsa.mode.sparse_out_width(qsa.cfg),
-                    batch_size: 1,
-                    block_table_stride: block_table
-                        .values()
-                        .next()
-                        .map_or(0, |t| t.elem_count()),
+                    batch_size: qsa.batch_size,
+                    block_table_stride: qsa.table_stride,
                     block_table,
-                    step_words: tensor_map_from_var_map(&qsa.step_words),
+                    step_words: qsa
+                        .step_words
+                        .as_ref()
+                        .map(tensor_map_from_var_map)
+                        .unwrap_or_default(),
                     ends: qsa.ends.clone(),
-                    batch_prior_tokens: None,
-                    batch_group_start_pos: None,
-                    batch_close_mask: None,
+                    batch_prior_tokens: qsa
+                        .batch_prior_tokens
+                        .as_ref()
+                        .map(tensor_map_from_var_map),
+                    batch_group_start_pos: qsa
+                        .batch_group_start_pos
+                        .as_ref()
+                        .map(tensor_map_from_var_map),
+                    batch_close_mask: qsa.batch_close_mask.as_ref().map(tensor_map_from_var_map),
                 })
             }
             None => None,
@@ -510,7 +602,7 @@ impl RocmDecodeGraphMetadataBuffers {
             block_tables_cpu: metadata.block_tables_cpu.clone(),
             full_block_tables_cpu: metadata.full_block_tables_cpu.clone(),
             decode_tokens_cpu: metadata.decode_tokens_cpu.clone(),
-            recurrent_state_indices: None,
+            recurrent_state_indices: option_tensor_map_from_var_map(&self.recurrent_state_indices),
             qsa_decode_graph,
         })
     }
@@ -727,6 +819,95 @@ fn copy_rope_positions(dst: &RocmGraphVarMap, seqlen_offsets: &[usize]) -> hanzo
     for dst in dst.values() {
         let positions = rope_positions_tensor(seqlen_offsets, dst.device())?;
         dst.set(&positions)?;
+    }
+    Ok(())
+}
+
+fn recurrent_indices_var_map(
+    slot_mappings: &HashMap<DeviceLocation, Tensor>,
+    indices: &Tensor,
+) -> hanzo_ml::Result<RocmGraphVarMap> {
+    let indices = if indices.dtype() == DType::U32 {
+        indices.contiguous()?
+    } else {
+        indices.to_dtype(DType::U32)?.contiguous()?
+    };
+    slot_mappings
+        .iter()
+        .map(|(location, tensor)| {
+            let t = if indices.device().same_device(tensor.device()) {
+                indices.clone()
+            } else {
+                indices.to_device(tensor.device())?
+            };
+            Ok((*location, Var::from_tensor(&t)?))
+        })
+        .collect()
+}
+
+fn copy_recurrent_indices(dst: &RocmGraphVarMap, indices: &Tensor) -> hanzo_ml::Result<()> {
+    let indices = if indices.dtype() == DType::U32 {
+        indices.contiguous()?
+    } else {
+        indices.to_dtype(DType::U32)?.contiguous()?
+    };
+    for var in dst.values() {
+        let t = if indices.device().same_device(var.device()) {
+            indices.clone()
+        } else {
+            indices.to_device(var.device())?
+        };
+        var.set(&t)?;
+    }
+    Ok(())
+}
+
+fn qsa_batched_dense_var_maps(
+    slot_mappings: &HashMap<DeviceLocation, Tensor>,
+    cfg: qsa::Config,
+    offsets: &[usize],
+) -> hanzo_ml::Result<(RocmGraphVarMap, RocmGraphVarMap, RocmGraphVarMap)> {
+    let b_sz = offsets.len();
+    let num_prior = (cfg.ratio() - 1).max(1);
+    let (prior_tokens, group_start_pos, close_mask) =
+        qsa::decode_graph_batched_dense_controls(cfg, offsets);
+    let mut pt_map = HashMap::with_capacity(slot_mappings.len());
+    let mut gp_map = HashMap::with_capacity(slot_mappings.len());
+    let mut cm_map = HashMap::with_capacity(slot_mappings.len());
+    for (location, tensor) in slot_mappings {
+        let dev = tensor.device();
+        let pt = Tensor::from_vec(prior_tokens.clone(), (b_sz, num_prior), dev)?;
+        let gp = Tensor::from_vec(group_start_pos.clone(), (b_sz,), dev)?;
+        let cm = Tensor::from_vec(close_mask.clone(), (b_sz,), dev)?;
+        pt_map.insert(*location, Var::from_tensor(&pt)?);
+        gp_map.insert(*location, Var::from_tensor(&gp)?);
+        cm_map.insert(*location, Var::from_tensor(&cm)?);
+    }
+    Ok((pt_map, gp_map, cm_map))
+}
+
+fn copy_qsa_batched_dense_controls(
+    pt_dst: &RocmGraphVarMap,
+    gp_dst: &RocmGraphVarMap,
+    cm_dst: &RocmGraphVarMap,
+    cfg: qsa::Config,
+    offsets: &[usize],
+) -> hanzo_ml::Result<()> {
+    let b_sz = offsets.len();
+    let num_prior = (cfg.ratio() - 1).max(1);
+    let (prior_tokens, group_start_pos, close_mask) =
+        qsa::decode_graph_batched_dense_controls(cfg, offsets);
+    for var in pt_dst.values() {
+        let t = Tensor::from_vec(prior_tokens.clone(), (b_sz, num_prior), var.device())?;
+        var.set(&t)?;
+    }
+    for var in gp_dst.values() {
+        let t = Tensor::from_vec(group_start_pos.clone(), (b_sz,), var.device())?;
+        var.set(&t)?;
+    }
+    for var in cm_dst.values() {
+        let t = Tensor::from_vec(close_mask.clone(), (b_sz,), var.device())?;
+        var.set(&t)?;
     }
     Ok(())
 }

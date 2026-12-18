@@ -3,6 +3,7 @@ use hanzo_ml::{
     Tensor,
 };
 
+use crate::kv_quant::PackedKvFormat;
 use crate::metal::kernels::{self, PagedAttentionDType};
 
 struct PagedAttention {
@@ -37,6 +38,163 @@ impl hanzo_ml::CustomOp1 for PagedAttention {
             DType::F32 => PagedAttentionDType::F32,
             dtype => hanzo_ml::bail!("dtype {dtype:?} is not supported"),
         };
+
+        if self.key_cache.dtype() == DType::U32 {
+            let dev = q.device();
+            let out_shape = q_l.shape().clone();
+            let (num_seqs, num_heads, head_size) = q_l.shape().dims3()?;
+            let (kc, kc_l) = self.key_cache.storage_and_layout();
+            let kc = match &*kc {
+                Storage::Metal(kc) => kc,
+                _ => hanzo_ml::bail!("key_cache must be a metal tensor"),
+            };
+            let (vc, vc_l) = self.value_cache.storage_and_layout();
+            let vc = match &*vc {
+                Storage::Metal(vc) => vc,
+                _ => hanzo_ml::bail!("value_cache must be a metal tensor"),
+            };
+            let (bt, bt_l) = self.block_tables.storage_and_layout();
+            let bt = match &*bt {
+                Storage::Metal(bt) => bt,
+                _ => hanzo_ml::bail!("block_tables must be a metal tensor"),
+            };
+            let (cl, cl_l) = self.context_lens.storage_and_layout();
+            let cl = match &*cl {
+                Storage::Metal(cl) => cl,
+                _ => hanzo_ml::bail!("context_lens must be a metal tensor"),
+            };
+
+            let k_dims5 = kc_l.shape().dims5()?;
+            let v_dims4 = vc_l.shape().dims4()?;
+            let fmt = PackedKvFormat::from_cache_shapes(k_dims5, v_dims4).ok_or_else(|| {
+                hanzo_ml::Error::Msg(format!(
+                    "unrecognized packed U32 KV cache shapes: key_cache={k_dims5:?}, value_cache={v_dims4:?}"
+                ))
+            })?;
+            let is_q3 = match fmt {
+                PackedKvFormat::Q4 { .. } => false,
+                PackedKvFormat::Q3 { .. } => true,
+                PackedKvFormat::Int8 { .. } => {
+                    hanzo_ml::bail!("Int8 U32 KV cache is not supported on Metal; use Q4, Q3, or F8E4M3")
+                }
+            };
+            if head_size != fmt.head_size() {
+                hanzo_ml::bail!(
+                    "packed paged-attention head_size mismatch: q={head_size}, cache={}",
+                    fmt.head_size()
+                );
+            }
+            let (_num_blocks, num_kv_heads, block_size, _, _) = k_dims5;
+            let (num_seqs_bt, max_num_blocks_per_seq) = bt_l.shape().dims2()?;
+            if num_seqs_bt != num_seqs {
+                hanzo_ml::bail!(
+                    "shape mismatch block_tables {:?}, expected ({num_seqs}, {max_num_blocks_per_seq})",
+                    bt_l.shape()
+                );
+            }
+            if num_seqs != cl_l.shape().dims1()? {
+                hanzo_ml::bail!(
+                    "shape mismatch context_lens {:?}, expected ({num_seqs})",
+                    cl_l.shape()
+                );
+            }
+
+            let alibi_storage_and_offset = if let Some(alibi_slopes) = self.alibi_slopes.as_ref() {
+                let (alibi_s, alibi_s_l) = alibi_slopes.storage_and_layout();
+                let alibi_s = match &*alibi_s {
+                    Storage::Metal(alibi_s) => alibi_s,
+                    _ => hanzo_ml::bail!("alibi_slopes must be a metal tensor"),
+                };
+                Some((
+                    alibi_s.clone(),
+                    alibi_s_l.start_offset() * alibi_s.dtype().size_in_bytes(),
+                ))
+            } else {
+                None
+            };
+            let sinks_storage_and_offset = if let Some(sinks) = self.sinks.as_ref() {
+                let (s, s_l) = sinks.storage_and_layout();
+                let s = match &*s {
+                    Storage::Metal(s) => s,
+                    _ => hanzo_ml::bail!("sinks must be a metal tensor"),
+                };
+                Some((
+                    s.buffer().clone(),
+                    s_l.start_offset() * s.dtype().size_in_bytes(),
+                ))
+            } else {
+                None
+            };
+
+            let partition_size = 256usize;
+            let effective_max_ctx = (max_num_blocks_per_seq * block_size).min(self.max_context_len).max(1);
+            let max_num_partitions = if num_seqs * num_heads > 512 {
+                1
+            } else {
+                effective_max_ctx.div_ceil(partition_size)
+            };
+
+            let elem_count = out_shape.elem_count();
+            let encoder = dev.command_encoder()?;
+            encoder.set_label("paged-attention-packed");
+            let out = dev.new_buffer(elem_count, q.dtype(), "paged-attention-packed-out")?;
+
+            let (exp_sums, max_logits, tmp_out) = if max_num_partitions > 1 {
+                let stat_elems = num_seqs * num_heads * max_num_partitions;
+                (
+                    Some(dev.new_buffer(stat_elems, DType::F32, "pa-packed-expsums")?),
+                    Some(dev.new_buffer(stat_elems, DType::F32, "pa-packed-maxlogits")?),
+                    Some(dev.new_buffer(stat_elems * head_size, DType::F32, "pa-packed-tmpout")?),
+                )
+            } else {
+                (None, None, None)
+            };
+
+            kernels::call_paged_attention_packed(
+                dev.device(),
+                &encoder,
+                &kernels::Kernels::new(),
+                ty,
+                is_q3,
+                exp_sums.as_deref(),
+                max_logits.as_deref(),
+                tmp_out.as_deref(),
+                &out,
+                q.buffer(),
+                q_l.start_offset() * q.dtype().size_in_bytes(),
+                kc.buffer(),
+                kc_l.start_offset() * kc.dtype().size_in_bytes(),
+                vc.buffer(),
+                vc_l.start_offset() * vc.dtype().size_in_bytes(),
+                bt.buffer(),
+                bt_l.start_offset() * bt.dtype().size_in_bytes(),
+                cl.buffer(),
+                cl_l.start_offset() * cl.dtype().size_in_bytes(),
+                alibi_storage_and_offset,
+                sinks_storage_and_offset
+                    .as_ref()
+                    .map(|(b, o)| (b as &_, *o)),
+                num_kv_heads as i32,
+                self.softmax_scale,
+                self.softcapping,
+                block_size as i32,
+                num_seqs as i32,
+                num_heads as i32,
+                head_size as i32,
+                max_num_blocks_per_seq as i32,
+                q_l.stride()[0] as i32,
+                fmt.key_words_per_token() as i32,
+                fmt.value_words_per_token() as i32,
+                partition_size as i32,
+                max_num_partitions as i32,
+            )
+            .map_err(hanzo_ml::Error::wrap)?;
+
+            let newstorage =
+                hanzo_ml::MetalStorage::new(out, q.device().clone(), elem_count, q.dtype());
+            return Ok((newstorage, out_shape));
+        }
+
         let cache_ty = match self.key_cache.dtype() {
             DType::F16 => PagedAttentionDType::F16,
             DType::BF16 => PagedAttentionDType::BF16,
@@ -352,6 +510,19 @@ pub fn paged_attention(
     softcapping: f32,
     sinks: Option<&Tensor>,
 ) -> Result<Tensor> {
+    if q.device().is_cpu() && key_cache.dtype() == DType::U32 {
+        return crate::kv_quant::paged_attention_packed_cpu(
+            q,
+            key_cache,
+            value_cache,
+            block_tables,
+            context_lens,
+            alibi_slopes,
+            softmax_scale,
+            softcapping,
+            sinks,
+        );
+    }
     let op = PagedAttention {
         softmax_scale,
         key_cache: key_cache.clone(),
@@ -389,12 +560,112 @@ pub fn reshape_and_cache(
     value_cache: &Tensor,
     slot_mapping: &Tensor,
 ) -> Result<()> {
+    if key.device().is_cpu() && key_cache.dtype() == DType::U32 {
+        return crate::kv_quant::reshape_and_cache_packed_in_place(
+            key,
+            value,
+            key_cache,
+            value_cache,
+            slot_mapping,
+        );
+    }
     let kv_ty = match key.dtype() {
         DType::F16 => PagedAttentionDType::F16,
         DType::BF16 => PagedAttentionDType::BF16,
         DType::F32 => PagedAttentionDType::F32,
         dtype => hanzo_ml::bail!("dtype {dtype:?} is not supported"),
     };
+
+    if key_cache.dtype() == DType::U32 {
+        let (k, k_l) = key.storage_and_layout();
+        let k = match &*k {
+            Storage::Metal(k) => k,
+            _ => hanzo_ml::bail!("key must be a metal tensor"),
+        };
+        let (v, v_l) = value.storage_and_layout();
+        let v = match &*v {
+            Storage::Metal(v) => v,
+            _ => hanzo_ml::bail!("value must be a metal tensor"),
+        };
+        let (kc, kc_l) = key_cache.storage_and_layout();
+        let kc = match &*kc {
+            Storage::Metal(kc) => kc,
+            _ => hanzo_ml::bail!("key_cache must be a metal tensor"),
+        };
+        let (vc, vc_l) = value_cache.storage_and_layout();
+        let vc = match &*vc {
+            Storage::Metal(vc) => vc,
+            _ => hanzo_ml::bail!("value_cache must be a metal tensor"),
+        };
+        let (s, s_l) = slot_mapping.storage_and_layout();
+        let s = match &*s {
+            Storage::Metal(s) => s,
+            _ => hanzo_ml::bail!("slot_mapping must be a metal tensor"),
+        };
+
+        let (num_tokens, num_heads, head_size) = k_l.shape().dims3()?;
+        if (num_tokens, num_heads, head_size) != v_l.shape().dims3()? {
+            hanzo_ml::bail!("shape mismatch k {:?} and v {:?}", k_l.shape(), v_l.shape());
+        }
+        let k_dims5 = kc_l.shape().dims5()?;
+        let v_dims4 = vc_l.shape().dims4()?;
+        let fmt = PackedKvFormat::from_cache_shapes(k_dims5, v_dims4).ok_or_else(|| {
+            hanzo_ml::Error::Msg(format!(
+                "unrecognized packed U32 KV cache shapes: key_cache={k_dims5:?}, value_cache={v_dims4:?}"
+            ))
+        })?;
+        let is_q3 = match fmt {
+            PackedKvFormat::Q4 { .. } => false,
+            PackedKvFormat::Q3 { .. } => true,
+            PackedKvFormat::Int8 { .. } => {
+                hanzo_ml::bail!("Int8 U32 KV cache is not supported on Metal; use Q4, Q3, or F8E4M3")
+            }
+        };
+        if head_size != fmt.head_size() || num_heads != k_dims5.1 {
+            hanzo_ml::bail!(
+                "packed reshape_and_cache shape mismatch: k={:?}, key_cache={k_dims5:?}",
+                k_l.shape()
+            );
+        }
+        if num_tokens != s_l.shape().dims1()? {
+            hanzo_ml::bail!(
+                "shape mismatch slot_mapping {:?}, expected ({num_tokens})",
+                s_l.shape()
+            );
+        }
+
+        let dev = key.device().as_metal_device()?;
+        let encoder = dev.command_encoder()?;
+        encoder.set_label("reshape-and-cache-packed");
+        kernels::call_reshape_and_cache_packed(
+            dev.device(),
+            &encoder,
+            &kernels::Kernels::new(),
+            kv_ty,
+            is_q3,
+            k.buffer(),
+            k_l.start_offset() * key.dtype().size_in_bytes(),
+            v.buffer(),
+            v_l.start_offset() * value.dtype().size_in_bytes(),
+            kc.buffer(),
+            kc_l.start_offset() * key_cache.dtype().size_in_bytes(),
+            vc.buffer(),
+            vc_l.start_offset() * value_cache.dtype().size_in_bytes(),
+            s.buffer(),
+            s_l.start_offset() * slot_mapping.dtype().size_in_bytes(),
+            num_tokens as i32,
+            num_heads as i32,
+            head_size as i32,
+            k_dims5.2 as i32,
+            k_l.stride()[0] as i32,
+            v_l.stride()[0] as i32,
+            fmt.key_words_per_token() as i32,
+            fmt.value_words_per_token() as i32,
+        )
+        .map_err(hanzo_ml::Error::wrap)?;
+        return Ok(());
+    }
+
     let cache_ty = match key_cache.dtype() {
         DType::F16 => PagedAttentionDType::F16,
         DType::BF16 => PagedAttentionDType::BF16,

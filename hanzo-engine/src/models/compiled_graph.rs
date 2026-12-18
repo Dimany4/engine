@@ -54,6 +54,18 @@ pub fn compiled_graph_enabled() -> bool {
     })
 }
 
+/// Map a probed [`crate::VulkanDeviceInfo`] to its compiler [`HwProfile`] and plan-cache tag.
+pub fn detect_hw_profile_for_vulkan_info(
+    info: &crate::VulkanDeviceInfo,
+) -> (HwProfile, &'static str) {
+    let profile = if info.subgroup_size == 64 {
+        HwProfile::VulkanWave64
+    } else {
+        HwProfile::VulkanWave32
+    };
+    (profile, info.compiled_graph_driver_tag())
+}
+
 /// Detect the compiler [`HwProfile`] and static driver capability tag for a live runtime [`Device`].
 pub fn detect_hw_profile(device: &Device) -> (HwProfile, &'static str) {
     if device.is_cuda() {
@@ -70,7 +82,17 @@ pub fn detect_hw_profile(device: &Device) -> (HwProfile, &'static str) {
     } else if device.is_rocm() {
         (HwProfile::AmdRadeon8060S, "rocm-hip-w64")
     } else if device.is_vulkan() {
-        (HwProfile::VulkanWave32, "vulkan-spirv")
+        if let Some(info) = crate::vulkan_device_info(device) {
+            detect_hw_profile_for_vulkan_info(&info)
+        } else {
+            #[cfg(feature = "vulkan")]
+            if let Device::Vulkan(vk) = device {
+                if vk.subgroup_size() == 64 {
+                    return (HwProfile::VulkanWave64, "vulkan-spirv-w64");
+                }
+            }
+            (HwProfile::VulkanWave32, "vulkan-spirv-w32")
+        }
     } else if device.is_cpu() {
         #[cfg(target_arch = "aarch64")]
         {

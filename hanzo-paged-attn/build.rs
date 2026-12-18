@@ -63,6 +63,7 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=src/cuda/flashinfer_mla_decode.cu");
     println!("cargo:rerun-if-changed=src/cuda/update_kvscales.cu");
     println!("cargo:rerun-if-changed=src/cuda/flash_attn_sinks.cu");
+    println!("cargo:rerun-if-changed=src/cuda/kv_quant_kernels.cu");
     println!("cargo:rerun-if-changed=src/cuda/flashinfer/cp_async.cuh");
     println!("cargo:rerun-if-changed=src/cuda/flashinfer/exception.h");
     println!("cargo:rerun-if-changed=src/cuda/flashinfer/fastdiv.cuh");
@@ -166,12 +167,13 @@ fn main() -> Result<(), String> {
     // Declare expected cfg values for check-cfg lint
     println!("cargo::rustc-check-cfg=cfg(has_fp8)");
 
-    const METAL_SOURCES: [&str; 5] = [
+    const METAL_SOURCES: [&str; 6] = [
         "copy_blocks",
         "pagedattention",
         "reshape_and_cache",
         "kv_scale_update",
         "gather_kv_cache",
+        "kv_quant",
     ];
     for src in METAL_SOURCES {
         println!("cargo::rerun-if-changed=src/metal/kernels/{src}.metal");
@@ -360,6 +362,7 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/rocm/paged_attention.hip.cpp");
     println!("cargo:rerun-if-changed=src/rocm/reshape_and_cache.hip.cpp");
+    println!("cargo:rerun-if-changed=src/rocm/kv_quant.hip.cpp");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     println!("cargo:rerun-if-env-changed=ROCM_GFX_ARCH");
 
@@ -380,12 +383,22 @@ fn main() -> Result<()> {
             .unwrap_or_else(|| "hipcc".to_string())
     };
     let gfx = std::env::var("ROCM_GFX_ARCH").unwrap_or_else(|_| "gfx1151".to_string());
+    let gfx_arches: Vec<&str> = gfx
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let gfx_arches = if gfx_arches.is_empty() {
+        vec!["gfx1151"]
+    } else {
+        gfx_arches
+    };
 
     let is_windows = std::env::var("CARGO_CFG_TARGET_OS")
         .map(|s| s == "windows")
         .unwrap_or(cfg!(windows));
 
-    let sources = ["paged_attention", "reshape_and_cache"];
+    let sources = ["paged_attention", "reshape_and_cache", "kv_quant"];
     let mut objs: Vec<PathBuf> = Vec::new();
     for src in sources {
         // `-fPIC` is rejected by the windows-msvc clang target ("unsupported
@@ -396,8 +409,10 @@ fn main() -> Result<()> {
         if !is_windows {
             cmd.arg("-fPIC");
         }
+        for arch in &gfx_arches {
+            cmd.arg(format!("--offload-arch={arch}"));
+        }
         let status = cmd
-            .arg(format!("--offload-arch={gfx}"))
             .arg(format!("src/rocm/{src}.hip.cpp"))
             .arg("-o")
             .arg(&obj)

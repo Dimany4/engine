@@ -34,6 +34,16 @@ extern "C" {
         v_scale: *const f32,
     );
 
+    pub fn kv_scale_update_rocm(
+        k: *const c_void,
+        v: *const c_void,
+        k_scale: *mut f32,
+        v_scale: *mut f32,
+        num_elements: i64,
+        dtype: u32,
+        stream: i64,
+    );
+
     pub fn paged_attention_v1_f16(
         out: *const c_void,
         query: *const c_void,
@@ -117,6 +127,8 @@ extern "C" {
         kv_head_stride: c_int,
         stream: i64,
         cache_dtype: u32,
+        k_scale: *const f32,
+        v_scale: *const f32,
         sinks: *const f32,
     ) -> c_int;
 
@@ -145,6 +157,77 @@ extern "C" {
         kv_head_stride: c_int,
         stream: i64,
         cache_dtype: u32,
+        k_scale: *const f32,
+        v_scale: *const f32,
         sinks: *const f32,
+    ) -> c_int;
+
+    pub fn rocm_reshape_and_cache_packed(
+        key: *const c_void,
+        value: *const c_void,
+        key_cache: *const c_void,
+        value_cache: *const c_void,
+        slot_mapping: *const c_long,
+        num_tokens: c_int,
+        num_heads: c_int,
+        head_size: c_int,
+        block_size: c_int,
+        key_stride: c_int,
+        value_stride: c_int,
+        k_wpt: c_int,
+        v_wpt: c_int,
+        is_q3: u32,
+        dtype: u32,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn rocm_gather_kv_cache_packed(
+        key_cache: *const c_void,
+        value_cache: *const c_void,
+        k_out: *const c_void,
+        v_out: *const c_void,
+        block_table: *const c_int,
+        cu_seq_lens: *const c_int,
+        num_tokens: c_int,
+        num_seqs: c_int,
+        block_size: c_int,
+        block_table_stride: c_int,
+        num_kv_heads: c_int,
+        head_size: c_int,
+        k_wpt: c_int,
+        v_wpt: c_int,
+        is_q3: u32,
+        out_dtype: u32,
+        stream: i64,
+    ) -> c_int;
+
+    pub fn rocm_paged_attention_packed(
+        out: *const c_void,
+        exp_sums: *mut f32,
+        max_logits: *mut f32,
+        tmp_out: *mut f32,
+        query: *const c_void,
+        key_cache: *const c_void,
+        value_cache: *const c_void,
+        alibi_slopes: *const f32,
+        sinks: *const f32,
+        num_kv_heads: c_int,
+        scale: f32,
+        softcapping: f32,
+        block_tables: *const c_int,
+        context_lens: *const c_int,
+        block_size: c_int,
+        head_size: c_int,
+        num_seqs: c_int,
+        num_heads: c_int,
+        max_num_blocks_per_seq: c_int,
+        q_stride: c_int,
+        k_wpt: c_int,
+        v_wpt: c_int,
+        partition_size: c_int,
+        max_num_partitions: c_int,
+        is_q3: u32,
+        dtype: u32,
+        stream: i64,
     ) -> c_int;
 }

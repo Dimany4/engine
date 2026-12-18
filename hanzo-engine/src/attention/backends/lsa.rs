@@ -2081,6 +2081,10 @@ pub struct LsaGpuSessionCache {
     closed_v_buckets: Option<Tensor>,
     centroids: Option<Tensor>,
     sink_bias: Option<Tensor>,
+    /// When enabled, closed K/V bucket payloads reside in Host CPU RAM (`Device::Cpu`) while
+    /// `centroids` and `sink_bias` stay GPU-hot; only the QSA/LSA top-`k` winning buckets are
+    /// promoted to GPU for SDPA. Cuts long-context LSA bucket VRAM by >95%.
+    offload_cold_buckets: bool,
 }
 
 impl LsaGpuSessionCache {
@@ -2092,7 +2096,78 @@ impl LsaGpuSessionCache {
             closed_v_buckets: None,
             centroids: None,
             sink_bias: None,
+            offload_cold_buckets: false,
         }
+    }
+
+    /// Enable or disable host-RAM offloading for closed cold KV buckets while keeping centroids
+    /// GPU-hot. Enabling immediately demotes any existing closed buckets to `Device::Cpu`.
+    pub fn set_host_offload(&mut self, enabled: bool) -> Result<()> {
+        self.offload_cold_buckets = enabled;
+        if enabled {
+            let _ = self.demote_buckets_to_host()?;
+        }
+        Ok(())
+    }
+
+    pub fn host_offload_enabled(&self) -> bool {
+        self.offload_cold_buckets
+    }
+
+    /// Explicitly demote GPU-resident closed KV buckets to Host CPU RAM while keeping `centroids`
+    /// and `sink_bias` GPU-resident. Returns GPU VRAM bytes freed.
+    pub fn demote_buckets_to_host(&mut self) -> Result<usize> {
+        let mut freed = 0usize;
+        if let Some(k) = self.closed_k_buckets.as_ref() {
+            if !k.device().is_cpu() {
+                freed += k.elem_count() * k.dtype().size_in_bytes();
+                self.closed_k_buckets = Some(k.to_device(&Device::Cpu)?.contiguous()?);
+            }
+        }
+        if let Some(v) = self.closed_v_buckets.as_ref() {
+            if !v.device().is_cpu() {
+                freed += v.elem_count() * v.dtype().size_in_bytes();
+                self.closed_v_buckets = Some(v.to_device(&Device::Cpu)?.contiguous()?);
+            }
+        }
+        self.offload_cold_buckets = true;
+        Ok(freed)
+    }
+
+    /// Accelerator GPU VRAM bytes currently held by this LSA session cache.
+    pub fn gpu_vram_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for t in [
+            self.closed_k_buckets.as_ref(),
+            self.closed_v_buckets.as_ref(),
+            self.centroids.as_ref(),
+            self.sink_bias.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !t.device().is_cpu() {
+                total += t.elem_count() * t.dtype().size_in_bytes();
+            }
+        }
+        total
+    }
+
+    /// Host CPU RAM bytes currently held by offloaded cold KV buckets.
+    pub fn host_ram_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for t in [
+            self.closed_k_buckets.as_ref(),
+            self.closed_v_buckets.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if t.device().is_cpu() {
+                total += t.elem_count() * t.dtype().size_in_bytes();
+            }
+        }
+        total
     }
 
     pub fn reset(&mut self) {
@@ -2154,10 +2229,10 @@ impl LsaGpuSessionCache {
         }
         let new_m = new_blocks * buckets_per_block;
 
-        let k_new_buckets = k_slice
+        let mut k_new_buckets = k_slice
             .contiguous()?
             .reshape((h_kv, new_m, bucket_size * d_h))?;
-        let v_new_buckets = v_slice
+        let mut v_new_buckets = v_slice
             .contiguous()?
             .reshape((h_kv, new_m, bucket_size * d_v))?;
 
@@ -2171,12 +2246,31 @@ impl LsaGpuSessionCache {
             .reshape((1, new_m, h_kv * d_free))?;
         let c_norm = rownorm(&c_raw)?.contiguous()?;
 
+        if self.offload_cold_buckets && !device.is_cpu() {
+            k_new_buckets = k_new_buckets.to_device(&Device::Cpu)?.contiguous()?;
+            v_new_buckets = v_new_buckets.to_device(&Device::Cpu)?.contiguous()?;
+        }
+
         self.closed_k_buckets = Some(match self.closed_k_buckets.take() {
-            Some(prev) => Tensor::cat(&[&prev, &k_new_buckets], 1)?,
+            Some(prev) => {
+                let prev = if prev.device().same_device(k_new_buckets.device()) {
+                    prev
+                } else {
+                    prev.to_device(k_new_buckets.device())?.contiguous()?
+                };
+                Tensor::cat(&[&prev, &k_new_buckets], 1)?
+            }
             None => k_new_buckets,
         });
         self.closed_v_buckets = Some(match self.closed_v_buckets.take() {
-            Some(prev) => Tensor::cat(&[&prev, &v_new_buckets], 1)?,
+            Some(prev) => {
+                let prev = if prev.device().same_device(v_new_buckets.device()) {
+                    prev
+                } else {
+                    prev.to_device(v_new_buckets.device())?.contiguous()?
+                };
+                Tensor::cat(&[&prev, &v_new_buckets], 1)?
+            }
             None => v_new_buckets,
         });
         self.centroids = Some(match self.centroids.take() {
@@ -2248,6 +2342,7 @@ impl LsaGpuSessionCache {
                     .unwrap()
                     .narrow(1, 0, valid_m)?
                     .contiguous()?
+                    .to_device(device)?
                     .reshape((1, h_kv, prefix_len, d_h))?;
                 let v_pre = self
                     .closed_v_buckets
@@ -2255,6 +2350,7 @@ impl LsaGpuSessionCache {
                     .unwrap()
                     .narrow(1, 0, valid_m)?
                     .contiguous()?
+                    .to_device(device)?
                     .reshape((1, h_kv, prefix_len, d_v))?;
                 (
                     Tensor::cat(&[&k_pre, k_win], 2)?,
@@ -2326,17 +2422,20 @@ impl LsaGpuSessionCache {
 
             let sub_out = if sub_q == 1 {
                 let idx = top_buckets.squeeze(0)?;
-                let k_long = self
-                    .closed_k_buckets
-                    .as_ref()
-                    .unwrap()
-                    .index_select(&idx, 1)?
+                let k_store = self.closed_k_buckets.as_ref().unwrap();
+                let v_store = self.closed_v_buckets.as_ref().unwrap();
+                let idx_for_store = if k_store.device().same_device(idx.device()) {
+                    idx
+                } else {
+                    idx.to_device(k_store.device())?
+                };
+                let k_long = k_store
+                    .index_select(&idx_for_store, 1)?
+                    .to_device(device)?
                     .reshape((1, h_kv, m_long, d_h))?;
-                let v_long = self
-                    .closed_v_buckets
-                    .as_ref()
-                    .unwrap()
-                    .index_select(&idx, 1)?
+                let v_long = v_store
+                    .index_select(&idx_for_store, 1)?
+                    .to_device(device)?
                     .reshape((1, h_kv, m_long, d_v))?;
 
                 let q_g = q_sub.contiguous()?.reshape((1, h_kv, group_size, d_h))?;
@@ -2366,18 +2465,21 @@ impl LsaGpuSessionCache {
                     .reshape((1, h_q, 1, d_v))?
             } else {
                 let flat_idx = top_buckets.reshape((sub_q * take,))?;
-                let k_long = self
-                    .closed_k_buckets
-                    .as_ref()
-                    .unwrap()
-                    .index_select(&flat_idx, 1)?
+                let k_store = self.closed_k_buckets.as_ref().unwrap();
+                let v_store = self.closed_v_buckets.as_ref().unwrap();
+                let idx_for_store = if k_store.device().same_device(flat_idx.device()) {
+                    flat_idx
+                } else {
+                    flat_idx.to_device(k_store.device())?
+                };
+                let k_long = k_store
+                    .index_select(&idx_for_store, 1)?
+                    .to_device(device)?
                     .reshape((h_kv, sub_q, m_long, d_h))?
                     .reshape((h_kv * sub_q, m_long, d_h))?;
-                let v_long = self
-                    .closed_v_buckets
-                    .as_ref()
-                    .unwrap()
-                    .index_select(&flat_idx, 1)?
+                let v_long = v_store
+                    .index_select(&idx_for_store, 1)?
+                    .to_device(device)?
                     .reshape((h_kv, sub_q, m_long, d_v))?
                     .reshape((h_kv * sub_q, m_long, d_v))?;
 

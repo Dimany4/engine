@@ -439,7 +439,7 @@ pub fn forward_pooled(
 /// Hands the full `pool.conv_state` / `pool.recurrent_state` tensors plus GPU `slot_indices`
 /// directly to `forward`, eliminating all gather/scatter VRAM traffic (~1–2 GB/tok at `B=8` across
 /// 30 GDN layers) and keeping the step 100% CUDA-graph-capturable across arbitrary slot permutations.
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
 pub fn forward_pooled_direct(
     pool: &mut RecurrentStatePool,
     device_slots: &Tensor,
@@ -498,9 +498,28 @@ fn shares_storage(a: &Tensor, b: &Tensor) -> bool {
 pub fn l2_norm(x: &Tensor, eps: f64) -> Result<Tensor> {
     // x * rsqrt(sum(x^2) + eps), expressed via the fused rms_norm kernel
     // (x * rsqrt(mean(x^2) + e) * w): w = 1/sqrt(n), e = eps/n makes it exact.
+    // Cache the constant `1/sqrt(n)` weight per `(n, dtype, device)` so multi-token
+    // GDN decode / speculative verify doesn't allocate 60 GPU buffers + 60 affine
+    // kernels per forward pass (and stays CUDA-graph safe).
+    static WEIGHT_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(usize, DType, hanzo_ml::DeviceLocation), Tensor>>,
+    > = std::sync::OnceLock::new();
     let n = x.dim(D::Minus1)?;
-    let scale = (n as f64).sqrt().recip();
-    let weight = Tensor::ones(n, x.dtype(), x.device())?.affine(scale, 0.0)?;
+    let dtype = x.dtype();
+    let dev = x.device();
+    let key = (n, dtype, dev.location());
+    let weight = {
+        let cache = WEIGHT_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = guard.get(&key) {
+            w.clone()
+        } else {
+            let scale = (n as f64).sqrt().recip();
+            let w = Tensor::ones(n, dtype, dev)?.affine(scale, 0.0)?;
+            guard.insert(key, w.clone());
+            w
+        }
+    };
     hanzo_nn::ops::rms_norm(&x.contiguous()?, &weight, (eps / n as f64) as f32)
 }
 
@@ -573,9 +592,14 @@ pub fn gated_delta_rule_recurrence(
     if state.device().is_rocm() {
         return recurrence_rocm(q, k, v, g, beta, state);
     }
-    // The Vulkan single-step kernel (gdn_step_vulkan) isn't ported to canonical hanzo-ml yet, so
-    // don't intercept the Vulkan decode path -- fall through to recurrence_portable, which is
-    // documented to "serve CPU, Vulkan, and any backend without a fused kernel".
+    #[cfg(feature = "vulkan")]
+    if state.device().is_vulkan()
+        && q.dim(1)? == 1
+        && state.dtype() == DType::F32
+        && q.dim(3)? <= crate::vulkan::gdn::VULKAN_GDN_STEP_MAX_K
+    {
+        return recurrence_vulkan_step(q, k, v, g, beta, state);
+    }
     recurrence_portable(q, k, v, g, beta, state)
 }
 
@@ -1417,7 +1441,13 @@ impl GatedDeltaNet {
         }
 
         // Native Vulkan single decode step: conv_state stays in VRAM, no per-token readback.
-        if x.device().is_vulkan() && x.dtype() == DType::F32 && x.dim(0)? == 1 && x.dim(1)? == 1 {
+        #[cfg(feature = "vulkan")]
+        if x.device().is_vulkan()
+            && x.dtype() == DType::F32
+            && x.dim(0)? == 1
+            && x.dim(1)? == 1
+            && self.conv_kernel_size <= crate::vulkan::gdn::VULKAN_GDN_CONV_MAX_K
+        {
             let weight = self
                 .conv1d_weight
                 .squeeze(1)?

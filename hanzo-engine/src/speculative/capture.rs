@@ -2,9 +2,15 @@
 //! (DSpark, DFlash) fuses into its context.
 
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Mutex,
 };
+
+static NEXT_CAPTURE_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_capture_stream_id() -> u64 {
+    NEXT_CAPTURE_STREAM_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 use hanzo_ml::{DType, Result, Tensor};
 
@@ -15,6 +21,9 @@ use hanzo_ml::{DType, Result, Tensor};
 pub struct HiddenWindow {
     pub start: usize,
     pub layers: Vec<Tensor>,
+    /// Monotonic identity for a contiguous monotonic prefix owned by `HiddenPrefixCapture`.
+    /// `0` for standalone/synthetic windows (e.g. unit tests) that should fall back to value probes.
+    pub stream_id: u64,
 }
 
 impl HiddenWindow {
@@ -28,7 +37,11 @@ impl HiddenWindow {
                 other => hanzo_ml::bail!("unexpected hidden capture shape {other:?}"),
             })
             .collect::<Result<_>>()?;
-        Ok(Self { start, layers })
+        Ok(Self {
+            start,
+            layers,
+            stream_id: 0,
+        })
     }
 
     /// One past the last position held.
@@ -101,6 +114,11 @@ struct CaptureState {
     owner: Option<usize>,
     /// The single sequence the next forward runs; `None` when it runs several.
     forward: Option<usize>,
+    /// Monotonic identity bumped whenever rows are dropped, reseeded, or overwritten at or before
+    /// the previous fold's start position.
+    stream_id: u64,
+    /// `first` of the previous `fold` for the current `stream_id`.
+    last_fold_start: Option<usize>,
 }
 
 impl CaptureState {
@@ -109,6 +127,8 @@ impl CaptureState {
         self.start = 0;
         self.len = 0;
         self.owner = None;
+        self.stream_id = 0;
+        self.last_fold_start = None;
     }
 }
 
@@ -186,6 +206,7 @@ impl HiddenPrefixCapture {
         let HiddenWindow {
             start: mut first,
             layers: mut rows,
+            ..
         } = HiddenWindow::new(start_pos, this_forward)?;
         let Some(mut added) = rows.first().map(|t| t.dim(0)).transpose()? else {
             return Ok(());
@@ -230,10 +251,19 @@ impl HiddenPrefixCapture {
             && first <= state.start + state.len;
         if reachable {
             state.len = first - state.start;
+            if state.stream_id == 0
+                || state
+                    .last_fold_start
+                    .is_some_and(|prev_first| first <= prev_first)
+            {
+                state.stream_id = next_capture_stream_id();
+            }
         } else {
             state.start = first;
             state.len = 0;
+            state.stream_id = next_capture_stream_id();
         }
+        state.last_fold_start = Some(first);
 
         let capacity = state.bufs.first().map(|b| b.dim(0)).transpose()?;
         let needed = state.len + added;
@@ -293,6 +323,7 @@ impl HiddenPrefixCapture {
         Some(HiddenWindow {
             start: state.start,
             layers,
+            stream_id: state.stream_id,
         })
     }
 }

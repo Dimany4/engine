@@ -312,3 +312,171 @@ fn rocm_paged_attention_long_capacity_short_context() -> Result<(), Box<dyn std:
     }
     Ok(())
 }
+
+/// End-to-end ROCm GPU test for OCP FP8 E4M3FN paged KV cache:
+/// `kv_scale_update` -> `reshape_and_cache` (F16 -> F8E4M3, x=16) -> `paged_attention` (v1)
+/// AND `gather_kv_cache` (F8E4M3 -> F16), compared against F16 unquantized reference.
+#[test]
+fn rocm_paged_attention_fp8_v1_and_gather_parity() -> Result<(), Box<dyn std::error::Error>> {
+    let dev = Device::new_rocm(0)?;
+    let num_seqs = 2usize;
+    let num_heads = 4usize;
+    let num_kv_heads = 2usize;
+    let head_size = 64usize;
+    let block_size = 16usize;
+    let ctx_len = 24usize;
+    let num_blocks = 6usize;
+    let x_f16 = 8usize;
+    let x_fp8 = 16usize;
+    let scale = 1.0f32 / (head_size as f32).sqrt();
+
+    let mut seed: u32 = 0x9e37_79b9;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((seed >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0 // [-1.0, 1.0)
+    };
+    let total_tokens = num_seqs * ctx_len;
+    let k_host: Vec<f32> = (0..total_tokens * num_kv_heads * head_size)
+        .map(|_| rnd())
+        .collect();
+    let v_host: Vec<f32> = (0..total_tokens * num_kv_heads * head_size)
+        .map(|_| rnd())
+        .collect();
+    let q_host: Vec<f32> = (0..num_seqs * num_heads * head_size)
+        .map(|_| rnd())
+        .collect();
+
+    let k_in = Tensor::from_vec(k_host, (total_tokens, num_kv_heads, head_size), &dev)?
+        .to_dtype(DType::F16)?;
+    let v_in = Tensor::from_vec(v_host, (total_tokens, num_kv_heads, head_size), &dev)?
+        .to_dtype(DType::F16)?;
+    let q_in = Tensor::from_vec(q_host, (num_seqs, num_heads, head_size), &dev)?
+        .to_dtype(DType::F16)?;
+
+    // Non-identity block mapping across 2 sequences (2 blocks per seq).
+    let bt_host: Vec<i32> = vec![3, 1, 5, 0];
+    let mut slot_host = Vec::with_capacity(total_tokens);
+    for s in 0..num_seqs {
+        for t in 0..ctx_len {
+            let blk = bt_host[s * 2 + (t / block_size)] as i64;
+            slot_host.push(blk * block_size as i64 + (t % block_size) as i64);
+        }
+    }
+    let slots = Tensor::from_vec(slot_host, (total_tokens,), &dev)?;
+    let bt = Tensor::from_vec(bt_host, (num_seqs, 2), &dev)?;
+    let ctx_lens = Tensor::from_vec(vec![ctx_len as i32; num_seqs], (num_seqs,), &dev)?;
+
+    // F16 baseline cache
+    let k_cache_f16 = Tensor::zeros(
+        (num_blocks, num_kv_heads, head_size / x_f16, block_size, x_f16),
+        DType::F16,
+        &dev,
+    )?;
+    let v_cache_f16 = Tensor::zeros(
+        (num_blocks, num_kv_heads, head_size, block_size),
+        DType::F16,
+        &dev,
+    )?;
+    hanzo_paged_attn::reshape_and_cache(
+        &k_in,
+        &v_in,
+        None,
+        None,
+        &k_cache_f16,
+        &v_cache_f16,
+        &slots,
+    )?;
+    let out_f16 = hanzo_paged_attn::paged_attention(
+        &q_in,
+        None,
+        None,
+        &k_cache_f16,
+        &v_cache_f16,
+        &bt,
+        &ctx_lens,
+        None,
+        ctx_len,
+        scale,
+        1.0,
+        None,
+    )?
+    .to_dtype(DType::F32)?
+    .to_vec3::<f32>()?;
+
+    // FP8 E4M3FN cache + kv_scale_update
+    let k_scale = Tensor::from_vec(vec![1.0f32 / 240.0f32], (1,), &dev)?;
+    let v_scale = Tensor::from_vec(vec![1.0f32 / 240.0f32], (1,), &dev)?;
+    hanzo_paged_attn::kv_scale_update(&k_in, &v_in, &k_scale, &v_scale)?;
+    let k_cache_fp8 = Tensor::zeros(
+        (num_blocks, num_kv_heads, head_size / x_fp8, block_size, x_fp8),
+        DType::F8E4M3,
+        &dev,
+    )?;
+    let v_cache_fp8 = Tensor::zeros(
+        (num_blocks, num_kv_heads, head_size, block_size),
+        DType::F8E4M3,
+        &dev,
+    )?;
+    hanzo_paged_attn::reshape_and_cache(
+        &k_in,
+        &v_in,
+        Some(&k_scale),
+        Some(&v_scale),
+        &k_cache_fp8,
+        &v_cache_fp8,
+        &slots,
+    )?;
+    let out_fp8 = hanzo_paged_attn::paged_attention(
+        &q_in,
+        Some(&k_scale),
+        Some(&v_scale),
+        &k_cache_fp8,
+        &v_cache_fp8,
+        &bt,
+        &ctx_lens,
+        None,
+        ctx_len,
+        scale,
+        1.0,
+        None,
+    )?
+    .to_dtype(DType::F32)?
+    .to_vec3::<f32>()?;
+
+    let mut max_pa_err = 0.0f32;
+    for s in 0..num_seqs {
+        for h in 0..num_heads {
+            for d in 0..head_size {
+                max_pa_err = max_pa_err.max((out_fp8[s][h][d] - out_f16[s][h][d]).abs());
+            }
+        }
+    }
+    eprintln!("rocm fp8 paged_attention max_err={max_pa_err}");
+    assert!(
+        max_pa_err < 0.05,
+        "ROCm FP8 paged_attention diverged from F16 ref: max_err={max_pa_err}"
+    );
+
+    // Also verify FP8 gather_kv_cache roundtrip parity.
+    let cu = Tensor::from_vec(vec![0i32, ctx_len as i32, total_tokens as i32], (3,), &dev)?;
+    let (kg, vg) = hanzo_paged_attn::gather_kv_cache(
+        &k_cache_fp8,
+        &v_cache_fp8,
+        Some(&k_scale),
+        Some(&v_scale),
+        &bt,
+        &cu,
+        DType::F16,
+    )?;
+    let k_diff = (kg.to_dtype(DType::F32)? - k_in.to_dtype(DType::F32)?)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    let v_diff = (vg.to_dtype(DType::F32)? - v_in.to_dtype(DType::F32)?)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    eprintln!("rocm fp8 gather_kv_cache max_k_err={k_diff} max_v_err={v_diff}");
+    assert!(k_diff < 0.08 && v_diff < 0.08, "k_diff={k_diff} v_diff={v_diff}");
+    Ok(())
+}

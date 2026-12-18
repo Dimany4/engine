@@ -935,6 +935,8 @@ impl Engine {
                                         Some(
                                             crate::paged_attention::PagedCacheType::F8E4M3
                                                 | crate::paged_attention::PagedCacheType::Int8
+                                                | crate::paged_attention::PagedCacheType::Q4
+                                                | crate::paged_attention::PagedCacheType::Q3
                                         )
                                     ) {
                                         crate::paged_attention::AttentionBackendKind::Standard
