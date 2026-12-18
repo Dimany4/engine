@@ -289,13 +289,24 @@ pub const fn paged_attn_supported() -> bool {
 /// the bench all take this answer, so a benchmark measures what is served.
 ///
 /// On CUDA and ROCm a paged KV cache is position-invariant, which is what lets a decode step
-/// replay as a captured graph. Metal keeps its contiguous cache. Vulkan has a paged path
-/// (`VulkanDevice::paged_attention_vk`), but its v1 scalar attention kernel costs more per
-/// dispatch than the layout copies it removes, a decode regression on the APU, so it stays
-/// opt-in until that kernel is partitioned.
+/// replay as a captured graph. Metal keeps its contiguous cache. On Vulkan, discrete high-VRAM
+/// cards (e.g. Intel Arc B580 12GB, Arc Pro B50 16GB, Arc Pro B60 24GB) default PagedAttention ON
+/// to avoid contiguous KV fragmentation across concurrent sequences; unified-memory APUs / iGPUs
+/// (Core Ultra Xe2/Xe3, AMD Radeon 8060S) stay opt-in until the partitioned paged kernel is wired
+/// unless DFlash 2 enables it.
 pub fn paged_attn_default(device: &hanzo_ml::Device) -> bool {
-    paged_attn_supported()
-        && (device.is_cuda() || device.is_rocm() || crate::distributed::use_nccl())
+    if !paged_attn_supported() {
+        return false;
+    }
+    if device.is_cuda() || device.is_rocm() || crate::distributed::use_nccl() {
+        return true;
+    }
+    #[cfg(feature = "vulkan")]
+    if device.is_vulkan() {
+        return crate::vulkan::device_info::vulkan_device_info(device)
+            .is_some_and(|info| info.paged_attn_default());
+    }
+    false
 }
 
 /// `true` if built with the `flash-attn` or `flash-attn-v3` features, false otherwise.

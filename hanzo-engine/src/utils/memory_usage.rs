@@ -34,7 +34,7 @@ impl DeviceMemory {
 
 /// `(total, available)` system RAM in bytes via a memory-only `sysinfo` refresh.
 /// `System::new_all()` also scans every process/CPU (~110ms on GB10); we only need memory.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 fn system_memory_bytes() -> Result<(usize, usize)> {
     use sysinfo::{MemoryRefreshKind, RefreshKind};
     let sys = System::new_with_specifics(
@@ -92,11 +92,51 @@ impl MemoryUsage {
             }
             #[cfg(feature = "vulkan")]
             Device::Vulkan(_) => {
-                // 8060S APU: unified memory shared with system RAM
-                let sys = System::new_all();
-                Ok(DeviceMemory::Discrete {
-                    total: usize::try_from(sys.total_memory())?,
-                    free: usize::try_from(sys.available_memory())?,
+                // Distinguish discrete Vulkan GPUs (e.g. Intel Arc B580 12GB, Arc Pro B50 16GB,
+                // Arc Pro B60 24GB) from unified-memory iGPUs/APUs (Core Ultra Xe2/Xe3, AMD 8060S).
+                if let Some(info) = crate::vulkan::device_info::vulkan_device_info(device) {
+                    if !info.is_unified_memory() && info.device_local_bytes > 0 {
+                        let total = usize::try_from(info.device_local_bytes)
+                            .unwrap_or(usize::MAX);
+                        let free = info
+                            .available_memory_bytes
+                            .and_then(|b| usize::try_from(b).ok())
+                            .map(|b| b.min(total))
+                            .unwrap_or(total);
+                        return Ok(DeviceMemory::Discrete { total, free });
+                    }
+                    // Integrated/unified Vulkan GPU: share host RAM with OS/CPU using the same
+                    // unified-pool budget fraction as CUDA integrated GPUs (GB10), bounded by the
+                    // driver's DEVICE_LOCAL aperture when reported.
+                    let (total_bytes, avail_bytes) = system_memory_bytes()?;
+                    let fraction = igpu_memory_fraction();
+                    let mut budget = (total_bytes as f64 * fraction) as usize;
+                    let mut free = (avail_bytes as f64 * fraction) as usize;
+                    if info.device_local_bytes > 0 {
+                        let vk_cap = usize::try_from(info.device_local_bytes)
+                            .unwrap_or(usize::MAX);
+                        budget = budget.min(vk_cap);
+                        if let Some(vk_avail) = info
+                            .available_memory_bytes
+                            .and_then(|b| usize::try_from(b).ok())
+                        {
+                            free = free.min(vk_avail);
+                        }
+                        free = free.min(budget);
+                    }
+                    return Ok(DeviceMemory::Unified {
+                        budget,
+                        allocated: budget.saturating_sub(free),
+                    });
+                }
+                // Fallback when physical-device probe is unavailable: assume unified APU pool.
+                let (total_bytes, avail_bytes) = system_memory_bytes()?;
+                let fraction = igpu_memory_fraction();
+                let budget = (total_bytes as f64 * fraction) as usize;
+                let free = (avail_bytes as f64 * fraction) as usize;
+                Ok(DeviceMemory::Unified {
+                    budget,
+                    allocated: budget.saturating_sub(free),
                 })
             }
             #[cfg(feature = "rocm")]
@@ -161,7 +201,7 @@ impl MemoryUsage {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 fn igpu_memory_fraction() -> f64 {
     // Fraction of the unified pool the GPU may use on an integrated/UMA device
     // (NVIDIA GB10/DGX Spark, Apple Silicon, Strix Halo). On true unified memory

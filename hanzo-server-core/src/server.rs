@@ -892,6 +892,7 @@ impl ServerBuilder {
 
         let device = if let Some(device) = self.device {
             hanzo_engine::log_selected_cuda_device(&device);
+            hanzo_engine::log_selected_vulkan_device(&device);
             device
         } else {
             init_device(self.cpu, self.seed)?
@@ -1094,6 +1095,7 @@ impl ServerBuilder {
 
         let device = if let Some(device) = self.device {
             hanzo_engine::log_selected_cuda_device(&device);
+            hanzo_engine::log_selected_vulkan_device(&device);
             device
         } else {
             init_device(self.cpu, self.seed)?
@@ -1743,9 +1745,9 @@ fn init_device(force_cpu: bool, seed: Option<u64>) -> Result<hanzo_ml::Device> {
         Device::cuda_if_available(0)?
     };
 
-    // Log resolved CUDA device identity (ordinal, name, PCI bus ID, compute_cap) BEFORE
-    // set_seed() or model loading triggers any PTX / CUTLASS JIT.
+    // Log resolved GPU identity (CUDA or Vulkan) BEFORE set_seed() or model loading triggers JIT.
     hanzo_engine::log_selected_cuda_device(&device);
+    hanzo_engine::log_selected_vulkan_device(&device);
 
     if let Some(seed) = seed {
         device.set_seed(seed)?;

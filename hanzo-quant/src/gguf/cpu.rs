@@ -58,6 +58,7 @@ pub fn cpu_indexed_moe_forward(qmatmul: &QMatMul, x: &Tensor, ids: &Tensor) -> R
         QMatMul::QTensor(qtensor)
             if qtensor.device().is_metal()
                 || qtensor.device().is_rocm()
+                || qtensor.device().is_vulkan()
                 || !matches!(
                     qtensor.dtype(),
                     hanzo_ml::quantized::GgmlDType::F32
@@ -71,7 +72,7 @@ pub fn cpu_indexed_moe_forward(qmatmul: &QMatMul, x: &Tensor, ids: &Tensor) -> R
         #[cfg(feature = "rocm")]
         QMatMul::RocmQuant { qtensor, .. } => qtensor_indexed_moe_forward(qtensor, x, ids),
         #[cfg(feature = "vulkan")]
-        QMatMul::VulkanQuant { qtensor, .. } => qtensor_indexed_moe_forward(qtensor, x, ids),
+        QMatMul::VulkanQuant { .. } => qmatmul.indexed_moe_forward(x, ids),
         QMatMul::Tensor(t) | QMatMul::TensorF16(t) => {
             // For non-quantized tensors, use UnquantLinear directly
             let unquant =
