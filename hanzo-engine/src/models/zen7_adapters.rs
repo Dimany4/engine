@@ -899,7 +899,11 @@ impl AdapterPin {
 impl Drop for AdapterPin {
     fn drop(&mut self) {
         let mut state = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = state.resident.get_mut(&self.key) {
+        if let Some(entry) = state
+            .resident
+            .get_mut(&self.key)
+            .filter(|e| Arc::ptr_eq(&e.adapter, &self.adapter))
+        {
             entry.pins = entry.pins.saturating_sub(1);
         }
     }
@@ -933,14 +937,29 @@ impl LazyAdapterPool {
         spec: SwitchLinearAdapterSpec,
     ) -> std::result::Result<(), AdapterLineageError> {
         let mut reg = self.registry.write().unwrap_or_else(|e| e.into_inner());
-        reg.register_verified(spec)
+        let key = normalize_sku(&spec.sku);
+        reg.register_verified(spec)?;
+        self.invalidate_resident(&key);
+        Ok(())
+    }
+
+    fn invalidate_resident(&self, key: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = state.resident.remove(key) {
+            state.resident_bytes = state
+                .resident_bytes
+                .saturating_sub(prev.adapter.resident_bytes());
+            state.lru.retain(|k| k != key);
+        }
     }
 
     /// Registers an adapter spec onto a live pool without re-checking lineage (used only when
     /// the registry is configured with `allow_unverified` for unstamped local dev adapters).
     pub fn register(&self, spec: SwitchLinearAdapterSpec) {
         let mut reg = self.registry.write().unwrap_or_else(|e| e.into_inner());
+        let key = normalize_sku(&spec.sku);
         reg.register(spec);
+        self.invalidate_resident(&key);
     }
 
     pub fn has_adapter(&self, sku: &str) -> bool {
@@ -998,6 +1017,10 @@ impl LazyAdapterPool {
         }
 
         let loaded = Arc::new(loader(&spec)?);
+        let reg = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        if reg.resolve(&key) != Some(&spec) {
+            hanzo_ml::bail!("SwitchLinear revision changed during load");
+        }
         let need_bytes = loaded.resident_bytes();
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1219,6 +1242,10 @@ pub struct CompressedDeltaPin {
 }
 
 impl CompressedDeltaPin {
+    pub fn sku(&self) -> &str {
+        &self.key
+    }
+
     pub fn bundle(&self) -> &hanzo_quant::CompressedDeltaBundle {
         &self.bundle
     }
@@ -1231,7 +1258,11 @@ impl CompressedDeltaPin {
 impl Drop for CompressedDeltaPin {
     fn drop(&mut self) {
         let mut st = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = st.resident.get_mut(&self.key) {
+        if let Some(entry) = st
+            .resident
+            .get_mut(&self.key)
+            .filter(|e| Arc::ptr_eq(&e.bundle, &self.bundle))
+        {
             entry.pins = entry.pins.saturating_sub(1);
         }
     }
@@ -1311,6 +1342,13 @@ impl CompressedDeltaPool {
         self.verify_spec(&spec)?;
         let key = normalize_sku(&spec.sku);
         let mut specs = self.specs.write().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = st.resident.remove(&key) {
+            st.resident_bytes = st
+                .resident_bytes
+                .saturating_sub(prev.bundle.resident_bytes());
+            st.lru.retain(|k| k != &key);
+        }
         specs.insert(key, spec);
         Ok(())
     }
@@ -1326,6 +1364,9 @@ impl CompressedDeltaPool {
         let key = normalize_sku(sku);
         let digest = content_sha256.unwrap_or_else(|| compute_in_memory_bundle_digest(&bundle));
         let bytes = bundle.resident_bytes();
+        // The in-memory revision replaces, rather than shadows, a file-backed spec.
+        let mut specs = self.specs.write().unwrap_or_else(|e| e.into_inner());
+        specs.remove(&key);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prev) = st.resident.remove(&key) {
             st.resident_bytes = st
@@ -1350,12 +1391,8 @@ impl CompressedDeltaPool {
     /// zero-delta base execution for future requests.
     pub fn unmount(&self, sku: &str) -> bool {
         let key = normalize_sku(sku);
-        let removed_spec = self
-            .specs
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key)
-            .is_some();
+        let mut specs = self.specs.write().unwrap_or_else(|e| e.into_inner());
+        let removed_spec = specs.remove(&key).is_some();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.lru.retain(|k| k != &key);
         let removed_res = if let Some(prev) = st.resident.remove(&key) {
@@ -1457,12 +1494,19 @@ impl CompressedDeltaPool {
             spec
         };
 
-        let loaded = Arc::new(hanzo_quant::CompressedDeltaBundle::load(
-            &spec.safetensors_path,
-            device,
+        let bytes = std::fs::read(&spec.safetensors_path).map_err(hanzo_ml::Error::msg)?;
+        if hex::encode(Sha256::digest(&bytes)) != spec.content_sha256 {
+            hanzo_ml::bail!("Compressed delta file changed since registration");
+        }
+        let loaded = Arc::new(hanzo_quant::CompressedDeltaBundle::from_safetensors_bytes(
+            &bytes, device,
         )?);
         let need_bytes = loaded.resident_bytes();
 
+        let specs = self.specs.read().unwrap_or_else(|e| e.into_inner());
+        if specs.get(&key) != Some(&spec) {
+            hanzo_ml::bail!("Compressed delta revision changed during load");
+        }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = st.resident.get_mut(&key) {
             entry.pins += 1;
@@ -1533,7 +1577,7 @@ impl CompressedDeltaPool {
 
 fn compute_in_memory_bundle_digest(bundle: &hanzo_quant::CompressedDeltaBundle) -> String {
     let mut h = Sha256::new();
-    h.update(b"hanzo-compressed-delta-v1\0");
+    h.update(b"hanzo-compressed-delta-v2\0");
     h.update((bundle.len() as u64).to_le_bytes());
     for name in bundle.module_names() {
         if let Some(m) = bundle.get(name) {
@@ -1543,6 +1587,7 @@ fn compute_in_memory_bundle_digest(bundle: &hanzo_quant::CompressedDeltaBundle) 
             h.update((m.k_in as u64).to_le_bytes());
             h.update((m.rank as u64).to_le_bytes());
             h.update((m.nnz as u64).to_le_bytes());
+            h.update(m.low_rank.gain.to_le_bytes());
             if let Ok(u_vals) = m
                 .low_rank
                 .u_t
@@ -1552,6 +1597,9 @@ fn compute_in_memory_bundle_digest(bundle: &hanzo_quant::CompressedDeltaBundle) 
                 for v in u_vals {
                     h.update(v.to_le_bytes());
                 }
+            } else {
+                // A failed tensor read cannot establish equivalence to another revision.
+                h.update(uuid::Uuid::new_v4().as_bytes());
             }
             if let Ok(v_vals) = m
                 .low_rank
@@ -1562,8 +1610,11 @@ fn compute_in_memory_bundle_digest(bundle: &hanzo_quant::CompressedDeltaBundle) 
                 for v in v_vals {
                     h.update(v.to_le_bytes());
                 }
+            } else {
+                h.update(uuid::Uuid::new_v4().as_bytes());
             }
             if let Some(sp) = &m.sparse {
+                h.update(sp.gain.to_le_bytes());
                 for &rp in &sp.row_ptr {
                     h.update(rp.to_le_bytes());
                 }
@@ -1579,67 +1630,194 @@ fn compute_in_memory_bundle_digest(bundle: &hanzo_quant::CompressedDeltaBundle) 
     hex::encode(h.finalize())
 }
 
+/// Ordered additive stack of zero-materialization [`hanzo_quant::CompressedDeltaBundle`] layers
+/// with per-layer gains applied to a single batch row (e.g. `[(domain_expert, 1.0),
+/// (project_delta, 1.0)]`). An empty stack incurs zero overhead on the frozen base backbone.
+pub type RowDeltaStack = Vec<(Arc<hanzo_quant::CompressedDeltaBundle>, f32)>;
+
+/// Opt-in until GPU parity and latency qualify each backend. Read once per process.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub(crate) fn personalized_graphs_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("HANZO_ZEN7_PERSONALIZED_GRAPHS").as_deref() == Ok("1"))
+}
+
+/// RAII pin holding every device-resident adapter and compressed delta bundle referenced by a
+/// captured CUDA/ROCm decode graph, together with a lookup hash (`sig`) and
+/// monotonic model personalization generation (`gen`).
+///
+/// Storing this pin inside `CudaDecodeGraphEntry` / `RocmDecodeGraphEntry` guarantees that LRU
+/// eviction can never free GPU weights baked into a captured graph, while bumping `gen` on mount,
+/// unmount, revision update, or rollback retires stale entries before the next replay.
+#[derive(Default)]
+pub struct Zen7PersonalizationPin {
+    _adapter_pin: Option<AdapterPin>,
+    _delta_pins: Vec<CompressedDeltaPin>,
+    pub personalization_sig: u64,
+    pub personalization_gen: u64,
+    pub is_personalized: bool,
+}
+
+impl Zen7PersonalizationPin {
+    /// The compact graph key is only a lookup hint. Always compare object identity,
+    /// order and revision before replaying the captured device pointers.
+    pub fn same_bindings(&self, other: &Self) -> bool {
+        self.personalization_gen == other.personalization_gen
+            && match (&self._adapter_pin, &other._adapter_pin) {
+                (Some(a), Some(b)) => Arc::ptr_eq(&a.adapter, &b.adapter),
+                (None, None) => true,
+                _ => false,
+            }
+            && self._delta_pins.len() == other._delta_pins.len()
+            && self
+                ._delta_pins
+                .iter()
+                .zip(&other._delta_pins)
+                .all(|(a, b)| a.key == b.key && Arc::ptr_eq(&a.bundle, &b.bundle))
+    }
+
+    pub fn none(personalization_gen: u64) -> Self {
+        Self {
+            _adapter_pin: None,
+            _delta_pins: Vec::new(),
+            personalization_sig: 0,
+            personalization_gen,
+            is_personalized: false,
+        }
+    }
+
+    pub fn from_pins(
+        adapter_pin: Option<AdapterPin>,
+        delta_pins: Vec<CompressedDeltaPin>,
+        personalization_gen: u64,
+    ) -> Self {
+        use std::hash::{Hash, Hasher};
+        let is_personalized = adapter_pin.is_some() || !delta_pins.is_empty();
+        let personalization_sig = if !is_personalized {
+            0
+        } else {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            0x7e27_a0a9_u64.hash(&mut h);
+            if let Some(ref ap) = adapter_pin {
+                ap.adapter().spec.sku.hash(&mut h);
+                (Arc::as_ptr(&ap.adapter) as usize).hash(&mut h);
+            }
+            delta_pins.len().hash(&mut h);
+            for dp in &delta_pins {
+                dp.sku().hash(&mut h);
+                (Arc::as_ptr(&dp.bundle) as usize).hash(&mut h);
+            }
+            // Guarantee non-zero signature when personalized.
+            h.finish().max(1)
+        };
+        Self {
+            _adapter_pin: adapter_pin,
+            _delta_pins: delta_pins,
+            personalization_sig,
+            personalization_gen,
+            is_personalized,
+        }
+    }
+}
+
 /// Returns `true` if any batch row carries a [`hanzo_quant::CompressedDeltaBundle`] with a module
 /// targeting `(layer_idx, target)`.
 #[inline]
 pub(crate) fn any_compressed_delta_target(
-    deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    deltas: &[RowDeltaStack],
     layer_idx: usize,
     target: hanzo_quant::CompressedDeltaTarget,
 ) -> bool {
-    deltas.iter().any(|d| {
-        d.as_ref()
-            .is_some_and(|b| b.get_target(layer_idx, target).is_some())
+    deltas.iter().any(|stack| {
+        stack
+            .iter()
+            .any(|(b, gain)| *gain != 0.0 && b.get_target(layer_idx, target).is_some())
     })
 }
 
-/// Applies per-batch-row [`hanzo_quant::CompressedDeltaBundle`] residuals for `(layer_idx, target)`
-/// onto `y_base` (`[batch, ..., n_out]`) using unrotated input `x` (`[batch, ..., k_in]`).
+#[inline]
+fn stacks_equal(a: &RowDeltaStack, b: &RowDeltaStack) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|((ba, ga), (bb, gb))| Arc::ptr_eq(ba, bb) && ga.to_bits() == gb.to_bits())
+}
+
+fn apply_stack_to_tensor(
+    x: &Tensor,
+    y_base: Tensor,
+    layer_idx: usize,
+    target: hanzo_quant::CompressedDeltaTarget,
+    stack: &RowDeltaStack,
+) -> Result<Tensor> {
+    let mut matching: Vec<(&hanzo_quant::CompressedDeltaModule, f32)> = Vec::new();
+    for (bundle, gain) in stack {
+        if *gain == 0.0 {
+            continue;
+        }
+        if let Some(m) = bundle.get_target(layer_idx, target) {
+            matching.push((m, *gain));
+        }
+    }
+    if matching.is_empty() {
+        return Ok(y_base);
+    }
+    if matching.len() == 1 && matching[0].1 == 1.0 {
+        return matching[0].0.apply_residual_into(x, &y_base);
+    }
+    let out_dtype = y_base.dtype();
+    let mut acc = y_base.to_dtype(DType::F32)?;
+    for (m, gain) in matching {
+        let mut r = m.apply_residual(x, DType::F32)?;
+        if gain != 1.0 {
+            r = (r * f64::from(gain))?;
+        }
+        acc = (acc + r)?;
+    }
+    if acc.dtype() == out_dtype {
+        Ok(acc)
+    } else {
+        acc.to_dtype(out_dtype)
+    }
+}
+
+/// Applies per-batch-row [`RowDeltaStack`] residuals for `(layer_idx, target)` onto `y_base`
+/// (`[batch, ..., n_out]`) using unrotated input `x` (`[batch, ..., k_in]`).
 ///
 /// Zero overhead when `deltas` is empty or has no module for `(layer_idx, target)`.
 /// Supports both uniform batches (single fused GPU call) and mixed-SKU batches (preserving bit-exact
-/// base output on rows where `deltas[b]` is `None` or lacks `target`).
+/// base output on rows where `deltas[b]` is empty or lacks `target`).
 pub(crate) fn apply_batch_compressed_delta(
     x: &Tensor,
     y_base: Tensor,
     layer_idx: usize,
     target: hanzo_quant::CompressedDeltaTarget,
-    deltas: &[Option<Arc<hanzo_quant::CompressedDeltaBundle>>],
+    deltas: &[RowDeltaStack],
 ) -> Result<Tensor> {
     if !any_compressed_delta_target(deltas, layer_idx, target) {
         return Ok(y_base);
     }
     let batch = x.dim(0)?;
-    if deltas.len() == 1
-        || deltas.windows(2).all(|w| match (&w[0], &w[1]) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        })
-    {
-        if let Some(m) = deltas[0]
-            .as_deref()
-            .and_then(|b| b.get_target(layer_idx, target))
-        {
-            return m.apply_residual_into(x, &y_base);
-        }
-        return Ok(y_base);
-    }
-    if deltas.len() != batch {
+    if deltas.len() != batch || y_base.dim(0)? != batch {
         hanzo_ml::bail!(
-            "CompressedDeltaBundle batch mismatch: {} bundles for batch size {batch}",
+            "CompressedDeltaBundle batch mismatch: {} stacks for batch size {batch}",
             deltas.len()
         );
     }
+    if deltas.windows(2).all(|w| stacks_equal(&w[0], &w[1])) {
+        return apply_stack_to_tensor(x, y_base, layer_idx, target, &deltas[0]);
+    }
     let mut rows = Vec::with_capacity(batch);
-    for (b, entry) in deltas.iter().enumerate() {
+    for (b, stack) in deltas.iter().enumerate() {
         let y_row = y_base.narrow(0, b, 1)?;
-        if let Some(m) = entry
-            .as_deref()
-            .and_then(|bundle| bundle.get_target(layer_idx, target))
+        if stack
+            .iter()
+            .any(|(bundle, gain)| *gain != 0.0 && bundle.get_target(layer_idx, target).is_some())
         {
             let x_row = x.narrow(0, b, 1)?;
-            rows.push(m.apply_residual_into(&x_row, &y_row)?);
+            rows.push(apply_stack_to_tensor(
+                &x_row, y_row, layer_idx, target, stack,
+            )?);
         } else {
             rows.push(y_row);
         }
@@ -1667,6 +1845,94 @@ mod tests {
         let mut map = HashMap::new();
         map.insert((*spec.layers.start(), SwitchLinearProjection::Down), delta);
         Ok(LoadedSwitchLinearAdapter::from_deltas(spec, map))
+    }
+
+    #[test]
+    fn stale_graph_pins_do_not_release_replacements() -> Result<()> {
+        let pool = LazyAdapterPool::new(
+            SwitchLinearAdapterRegistry::new().with_allow_unverified(true),
+            4096,
+        );
+        let load =
+            |s: &SwitchLinearAdapterSpec| synthetic_adapter(s.clone(), 4, 8, 8, 4, 0.5, 0.25);
+        pool.register(SwitchLinearAdapterSpec::zen7_coder("v1"));
+        let old = pool.acquire_with("zen7-coder", load)?.unwrap();
+        pool.register(SwitchLinearAdapterSpec::zen7_coder("v2"));
+        let new = pool.acquire_with("zen7-coder", load)?.unwrap();
+        assert_ne!(
+            old.adapter().spec.safetensors_path,
+            new.adapter().spec.safetensors_path
+        );
+        drop(old);
+        assert_eq!(pool.state.lock().unwrap().resident["zen7-coder"].pins, 1);
+        drop(new);
+
+        let pool = CompressedDeltaPool::new(None, true, 4096);
+        let empty = || {
+            Arc::new(hanzo_quant::CompressedDeltaBundle::from_modules(
+                BTreeMap::new(),
+                0,
+            ))
+        };
+        pool.mount_in_memory("project", empty(), None);
+        let old = pool.acquire("project", &Device::Cpu)?.unwrap();
+        pool.mount_in_memory("project", empty(), None);
+        let new = pool.acquire("project", &Device::Cpu)?.unwrap();
+        let old_graph = Zen7PersonalizationPin::from_pins(None, vec![old], 1);
+        let new_graph = Zen7PersonalizationPin::from_pins(None, vec![new], 1);
+        assert!(!old_graph.same_bindings(&new_graph));
+        drop(old_graph);
+        assert_eq!(pool.state.lock().unwrap().resident["project"].pins, 1);
+        drop(new_graph);
+        assert_eq!(pool.state.lock().unwrap().resident["project"].pins, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_stack_rows_preserve_base_and_reject_implicit_broadcast() -> Result<()> {
+        use hanzo_quant::{
+            CompressedDeltaBundle, CompressedDeltaModule, CompressedDeltaTarget, FactorEncoding,
+            LowRankResidual,
+        };
+        let d = &Device::Cpu;
+        let name = "layers.0.self_attn.o_proj".to_string();
+        let make = |gain| -> Result<Arc<CompressedDeltaBundle>> {
+            let module = CompressedDeltaModule {
+                module_name: name.clone(),
+                n_out: 1,
+                k_in: 1,
+                rank: 1,
+                nnz: 0,
+                factor_encoding: FactorEncoding::Bf16,
+                low_rank: LowRankResidual::from_slices(&[1.], &[1.], 1, 1, 1, gain, d)?,
+                sparse: None,
+            };
+            Ok(Arc::new(CompressedDeltaBundle::from_modules(
+                BTreeMap::from([(name.clone(), module)]),
+                0,
+            )))
+        };
+        let a = make(1.)?;
+        let b = make(-2.)?;
+        assert_ne!(
+            compute_in_memory_bundle_digest(&a),
+            compute_in_memory_bundle_digest(&b)
+        );
+        let stack = vec![(a, 1.), (b, 0.25)];
+        let x = Tensor::from_vec(vec![2f32, 4.], (2, 1, 1), d)?;
+        let y = Tensor::from_vec(vec![5f32, 7.], (2, 1, 1), d)?;
+        let target = CompressedDeltaTarget::AttnO;
+        assert!(apply_batch_compressed_delta(
+            &x,
+            y.clone(),
+            0,
+            target,
+            std::slice::from_ref(&stack)
+        )
+        .is_err());
+        let z = apply_batch_compressed_delta(&x, y, 0, target, &[Vec::new(), stack])?;
+        assert_eq!(z.flatten_all()?.to_vec1::<f32>()?, vec![5., 9.]);
+        Ok(())
     }
 
     #[test]

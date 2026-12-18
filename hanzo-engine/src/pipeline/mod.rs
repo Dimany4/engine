@@ -1410,6 +1410,13 @@ pub trait Pipeline:
     ) -> anyhow::Result<()> {
         anyhow::bail!("This pipeline does not support CompressedDeltaBundle dense residuals")
     }
+    fn register_compressed_delta_stack(
+        &mut self,
+        _sku: &str,
+        _members: &[&str],
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("This pipeline does not support compressed delta stacks")
+    }
     fn unmount_compressed_delta_bundle(&mut self, _sku: &str) -> bool {
         false
     }

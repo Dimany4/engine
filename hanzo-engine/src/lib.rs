@@ -124,7 +124,9 @@ pub use models::zen7_loop::{
     MeasurableEscalationSignal, DEFAULT_ADAPTIVE_PASSES, ENV_ZEN7_ADAPTIVE_L2,
     ENV_ZEN7_ADAPTIVE_L3_EXPERIMENTAL, MAX_ADAPTIVE_EXPERIMENTAL_PASSES,
 };
-pub use models::{zen5, zen7, zen7_lora, zen7_merge, zen7_tier2, zen7_train, zen_family};
+pub use models::{
+    zen5, zen7, zen7_lora, zen7_merge, zen7_telemetry, zen7_tier2, zen7_train, zen_family,
+};
 
 /// Load a Zen 7 GGUF model (optionally split across main + PLE GGUF files) with an
 /// eager single-slot hybrid cache for offline Stage-1/Stage-2 programmable memory compilation.
@@ -1957,6 +1959,49 @@ impl Hanzo {
                 adapters.insert(sku, resolved_base);
             }
         }
+        Ok(())
+    }
+
+    /// Register an exact, ordered stack alias on one backbone. Composite names have no
+    /// special meaning until explicitly registered by the owner of this engine.
+    pub async fn register_compressed_delta_stack_model(
+        &self,
+        sku: impl Into<String>,
+        base_model_id: &str,
+        members: &[&str],
+    ) -> Result<(), String> {
+        let sku = sku.into();
+        let base = self
+            .resolve_alias(base_model_id)
+            .map_err(|e| e.to_string())?;
+        let pipeline = {
+            let engines = self.engines.read().map_err(|_| "engines lock poisoned")?;
+            if engines.contains_key(&sku) {
+                return Err(format!("Stack '{sku}' conflicts with a loaded model ID"));
+            }
+            engines
+                .get(&base)
+                .ok_or_else(|| format!("Base '{base}' not found"))?
+                .reboot_state
+                .pipeline
+                .clone()
+        };
+        let mut pipeline = pipeline.lock().await;
+        let mut aliases = self
+            .adapter_models
+            .write()
+            .map_err(|_| "adapter aliases lock poisoned")?;
+        if aliases.get(&sku).is_some_and(|id| id != &base)
+            || members
+                .iter()
+                .any(|member| aliases.get(*member) != Some(&base))
+        {
+            return Err("All stack members must be explicitly registered on the same base".into());
+        }
+        pipeline
+            .register_compressed_delta_stack(&sku, members)
+            .map_err(|e| e.to_string())?;
+        aliases.insert(sku, base);
         Ok(())
     }
 

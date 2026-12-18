@@ -576,6 +576,8 @@ pub struct Sequence {
     auto_passes: bool,
     /// Active SwitchLinear MoE LoRA adapter SKU for this request (e.g. `"zen7-coder"`), if any.
     adapter_sku: Option<String>,
+    /// Identity used to salt prefix KV and recurrent state at admission.
+    pub(crate) admitted_personalization: Option<String>,
     /// Optional block-aligned prefix length where a hybrid model's paged prefill should
     /// split and capture a recurrent prefix snapshot (set when a KV prefix cache hit
     /// misses or partially hits the recurrent snapshot cache so subsequent requests reuse it).
@@ -718,6 +720,7 @@ impl Sequence {
             passes: 1,
             auto_passes: false,
             adapter_sku: None,
+            admitted_personalization: None,
             recurrent_snapshot_target: None,
             suffix,
             prefix,

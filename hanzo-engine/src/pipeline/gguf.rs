@@ -325,6 +325,8 @@ struct RocmDecodeGraphEntry {
     /// Owns the rebound metadata referencing the stable device buffers so the
     /// cached tensors outlive the entry (mirrors the CUDA `_metadata` field).
     _metadata: PagedAttentionInputMetadata,
+    /// RAII pins for any SwitchLinear adapter / CompressedDeltaBundle baked into this graph.
+    _personalization_pin: crate::models::zen7_adapters::Zen7PersonalizationPin,
     /// The warmup logits tensor. Because the graph writes its output into this
     /// tensor's (stable) storage every replay, cloning it after a launch yields
     /// the current token's logits.
@@ -539,6 +541,7 @@ struct CudaDecodeGraphEntry {
     ngram_embed: Option<Var>,
     metadata_buffers: CudaDecodeGraphMetadataBuffers,
     _metadata: PagedAttentionInputMetadata,
+    _personalization_pin: crate::models::zen7_adapters::Zen7PersonalizationPin,
     logits: Tensor,
 }
 
@@ -1648,6 +1651,7 @@ impl GGUFPipeline {
         context_lens: Vec<(usize, usize)>,
         paged_attn_meta: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
         passes: &[usize],
+        adapter_skus: &[Option<String>],
     ) -> Result<Tensor, hanzo_ml::Error> {
         match self.model {
             Model::Llama(ref model) => {
@@ -1673,13 +1677,14 @@ impl GGUFPipeline {
                 let ngram_embed = ngram_embed.ok_or_else(|| {
                     hanzo_ml::Error::msg("decode graph: missing precomputed Zen6 n-gram embed")
                 })?;
-                model.forward_decode_graph_with_passes(
+                model.forward_decode_graph_with_passes_and_adapters(
                     input_ids,
                     ngram_embed,
                     seqlen_offsets,
                     context_lens,
                     paged_attn_meta,
                     passes,
+                    adapter_skus,
                 )
             }
             Model::Deepseek2(ref model) => {
@@ -1721,15 +1726,39 @@ impl GGUFPipeline {
         pinned_snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
         memory_scope: &crate::memory::RequestMemoryScope,
         passes: &[usize],
+        adapter_skus: &[Option<String>],
     ) -> Result<Option<Tensor>, hanzo_ml::Error> {
-        if !cuda_decode_graphs_enabled() || !self.model_supports_decode_graph() {
+        use crate::models::zen7_telemetry::{self, DecodeGraphFallbackReason as FallbackReason};
+        let (batch, q_len) = input_ids.dims2()?;
+        // Only steady-state single-token decode with paged metadata present and no
+        // prefix-cache prefill in flight.
+        if q_len != 1 || metadata.is_first_prompt_chunk || metadata.num_cached_tokens.is_some() {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::PrefillOrCachedTokens);
+            return Ok(None);
+        }
+        if !cuda_decode_graphs_enabled()
+            || !self.model_supports_decode_graph()
+            || metadata.disable_cuda_graphs
+            || !input_ids.device().is_cuda()
+        {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::DisabledOrUnsupported);
             return Ok(None);
         }
         if self.draft_needs_target_hiddens() {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::DraftNeedsTargetHiddens);
+            return Ok(None);
+        }
+        if self.model_decode_graph_single_seq_only() && batch != 1 {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::BatchGtOne);
+            return Ok(None);
+        }
+        if seqlen_offsets.len() != batch || context_lens.len() != batch {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::Other);
             return Ok(None);
         }
         if let Model::Zen6(ref model) = self.model {
-            if !model.can_use_decode_graph(seqlen_offsets) {
+            if let Some(reason) = model.decode_graph_ineligible_reason(seqlen_offsets) {
+                zen7_telemetry::record_decode_graph_fallback(reason);
                 return Ok(None);
             }
         }
@@ -1738,29 +1767,12 @@ impl GGUFPipeline {
             .unwrap_or_else(|| seqlen_offsets.iter().copied().max().unwrap_or(0) + 1);
         if let Some(ref lsa_cfg) = crate::attention::LsaConfig::global() {
             if lsa_cfg.active_for_seq_len(max_kv_len) {
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::LsaActive);
                 return Ok(None);
             }
         }
-        // Only steady-state single-token decode with paged metadata present and no
-        // prefix-cache prefill in flight. Prefill stays eager: its causal mask and
-        // data-dependent grouped-MoE routing are not graph-capturable, so prefill
-        // parity is a kernel-fusion problem, not a graph-capture one.
-        if metadata.is_first_prompt_chunk
-            || metadata.disable_cuda_graphs
-            || metadata.num_cached_tokens.is_some()
-        {
-            return Ok(None);
-        }
-        let (batch, q_len) = input_ids.dims2()?;
-        if q_len != 1
-            || seqlen_offsets.len() != batch
-            || context_lens.len() != batch
-            || !input_ids.device().is_cuda()
-            || (self.model_decode_graph_single_seq_only() && batch != 1)
-        {
-            return Ok(None);
-        }
         let Some(cache_config) = self.metadata.cache_config.as_ref() else {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::Other);
             return Ok(None);
         };
         let block_size = cache_config.block_size;
@@ -1770,7 +1782,12 @@ impl GGUFPipeline {
             _ => None,
         };
         if let Some(ref snap) = overlay_snap {
-            if snap.has_contextual_gate || snap.has_value_proj_delta {
+            if snap.has_contextual_gate {
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::ContextualMemoryGate);
+                return Ok(None);
+            }
+            if snap.has_value_proj_delta {
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::ValueProjDelta);
                 return Ok(None);
             }
         }
@@ -1783,27 +1800,45 @@ impl GGUFPipeline {
             Model::Zen6(ref model) => model.qsa_config(),
             _ => None,
         };
+        let pers_pin = match self.model {
+            Model::Zen6(ref model) => model.pin_decode_personalization(adapter_skus)?,
+            _ => crate::models::zen7_adapters::Zen7PersonalizationPin::none(0),
+        };
         let pool_gen = self.model.recurrent_pool_generation();
+        let pers_gen = pers_pin.personalization_gen;
+        let is_personalized = pers_pin.is_personalized;
+        if is_personalized && !crate::models::zen7_adapters::personalized_graphs_enabled() {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::AdapterOrDelta);
+            return Ok(None);
+        }
         let key = CudaDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
             .with_recurrent_pool_gen(pool_gen)
             .with_overlay_rev(overlay_rev)
             .with_passes(effective_passes)
+            .with_personalization(pers_pin.personalization_sig, pers_gen)
             .with_qsa_mode(qsa_cfg, seqlen_offsets, metadata, block_size);
 
         let mut state = self
             .cuda_decode_graph
             .lock()
             .expect("CUDA graph mutex poisoned");
-        // Drop any graphs captured against an older recurrent pool allocation before
-        // checking the cache so freed device pointers are never replayed.
-        state
-            .entries
-            .retain(|entry| entry.key.recurrent_pool_gen() == pool_gen);
-        state
-            .denied
-            .retain(|denied| denied.recurrent_pool_gen() == pool_gen);
-        if state.disabled || state.denied.contains(&key) {
+        // Drop any graphs captured against an older recurrent pool allocation or older
+        // personalization generation before checking the cache so freed device pointers are
+        // never replayed and unmounted adapters/deltas release their pins immediately.
+        state.entries.retain(|entry| {
+            entry.key.recurrent_pool_gen() == pool_gen
+                && entry.key.personalization_gen() == pers_gen
+        });
+        state.denied.retain(|denied| {
+            denied.recurrent_pool_gen() == pool_gen && denied.personalization_gen() == pers_gen
+        });
+        if state.disabled {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::DisabledOrUnsupported);
+            return Ok(None);
+        }
+        if state.denied.contains(&key) {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::CaptureDenied);
             return Ok(None);
         }
 
@@ -1817,6 +1852,7 @@ impl GGUFPipeline {
                 < crate::paged_attention::layers::paged_attention::KV_SCALE_UPDATE_ITERATION as u64
         {
             state.eager_steps += 1;
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::Fp8KvWarmup);
             return Ok(None);
         }
 
@@ -1832,7 +1868,9 @@ impl GGUFPipeline {
         };
 
         // Cache hit: refresh the stable buffers in place and replay in one launch.
-        if let Some(pos) = state.entries.iter().position(|entry| entry.key == key) {
+        if let Some(pos) = state.entries.iter().position(|entry| {
+            entry.key == key && entry._personalization_pin.same_bindings(&pers_pin)
+        }) {
             let mut entry = state.entries.remove(pos);
             entry.input_ids.set(input_ids)?;
             if let (Some(var), Some(embed)) = (&entry.ngram_embed, &ngram_embed) {
@@ -1842,6 +1880,7 @@ impl GGUFPipeline {
             entry.graph.launch()?;
             self.model.advance_hybrid_seqlen_offset(seqlen_offsets);
             self.forward_telemetry.record_decode_replay();
+            zen7_telemetry::record_decode_graph_replay(is_personalized);
             state.replays += 1;
             let logits = entry.logits.clone();
             state.entries.push(entry);
@@ -1852,6 +1891,7 @@ impl GGUFPipeline {
         // before enabling the capture HtoD cache so warmup and capture run the exact same kernels
         // and warm up every DSL/FlashAttention cache before `cuStreamBeginCapture`.
         let Device::Cuda(cuda_device) = input_ids.device() else {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::DisabledOrUnsupported);
             return Ok(None);
         };
         let (metadata_buffers, rebound_metadata) = CudaDecodeGraphMetadataBuffers::new_with_qsa(
@@ -1869,6 +1909,7 @@ impl GGUFPipeline {
             context_lens.to_vec(),
             Some((kv_cache.to_vec(), &rebound_metadata)),
             passes,
+            adapter_skus,
         )?;
         input_ids.device().synchronize()?;
 
@@ -1885,7 +1926,9 @@ impl GGUFPipeline {
                 kv_cache,
                 metadata_buffers,
                 rebound_metadata,
+                pers_pin,
                 passes,
+                adapter_skus,
             )
         };
         match capture_res {
@@ -1893,15 +1936,18 @@ impl GGUFPipeline {
                 if state.entries.len() >= CUDA_DECODE_GRAPH_CACHE_CAPACITY {
                     state.entries.remove(0);
                     state.evictions += 1;
+                    zen7_telemetry::record_decode_graph_eviction();
                 }
                 state.entries.push(entry);
                 state.captures += 1;
                 // Graph capture also executes an eager warmup forward.
                 state.eager_steps += 1;
                 self.forward_telemetry.record_decode_capture();
+                zen7_telemetry::record_decode_graph_capture();
             }
             Err(err) => {
                 warn!("CUDA decode graph capture failed (passes={effective_passes}): {err}");
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::CaptureFailed);
                 let state = &mut *state;
                 crate::pipeline::record_capture_failure(
                     &mut state.denied,
@@ -1931,7 +1977,9 @@ impl GGUFPipeline {
         kv_cache: &[(Tensor, Tensor)],
         metadata_buffers: CudaDecodeGraphMetadataBuffers,
         rebound_metadata: PagedAttentionInputMetadata,
+        personalization_pin: crate::models::zen7_adapters::Zen7PersonalizationPin,
         passes: &[usize],
+        adapter_skus: &[Option<String>],
     ) -> Result<CudaDecodeGraphEntry, hanzo_ml::Error> {
         let input_ids_var = Var::from_tensor(input_ids)?;
         let ngram_embed_var = ngram_embed.map(Var::from_tensor).transpose()?;
@@ -1947,6 +1995,7 @@ impl GGUFPipeline {
                     context_lens.to_vec(),
                     Some((kv_cache.to_vec(), &rebound_metadata)),
                     passes,
+                    adapter_skus,
                 )
             })?;
 
@@ -1957,6 +2006,7 @@ impl GGUFPipeline {
             ngram_embed: ngram_embed_var,
             metadata_buffers,
             _metadata: rebound_metadata,
+            _personalization_pin: personalization_pin,
             logits,
         })
     }
@@ -2244,20 +2294,36 @@ impl GGUFPipeline {
         pinned_snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
         memory_scope: &crate::memory::RequestMemoryScope,
         passes: &[usize],
+        adapter_skus: &[Option<String>],
     ) -> Result<Option<Tensor>, hanzo_ml::Error> {
-        if !rocm_decode_graphs_enabled() || !self.model_supports_decode_graph() {
+        use crate::models::zen7_telemetry::{self, DecodeGraphFallbackReason as FallbackReason};
+        let (batch, q_len) = input_ids.dims2()?;
+        if q_len != 1 || metadata.is_first_prompt_chunk || metadata.num_cached_tokens.is_some() {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::PrefillOrCachedTokens);
+            return Ok(None);
+        }
+        if !rocm_decode_graphs_enabled()
+            || !self.model_supports_decode_graph()
+            || metadata.disable_cuda_graphs
+            || !input_ids.device().is_rocm()
+        {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::DisabledOrUnsupported);
+            return Ok(None);
+        }
+        if self.model_decode_graph_single_seq_only() && batch != 1 {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::BatchGtOne);
+            return Ok(None);
+        }
+        if seqlen_offsets.len() != batch || context_lens.len() != batch {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::Other);
             return Ok(None);
         }
         if let Model::Zen6(ref model) = self.model {
-            if !model.can_use_decode_graph(seqlen_offsets) {
+            if let Some(reason) = model.decode_graph_ineligible_reason(seqlen_offsets) {
+                zen7_telemetry::record_decode_graph_fallback(reason);
                 return Ok(None);
             }
         }
-        // A draft reads what the target's layer loop records as it runs (`spec_capture`):
-        // host-side code that truncates, appends and keys rows per sequence. A graph replay
-        // re-issues only the recorded kernels, so none of that runs and the draft reads rows
-        // that were never written. The CUDA and Vulkan paths stay eager under speculation for
-        // this reason; this one claimed to mirror the CUDA gate and had not.
         let lsa_active = crate::attention::LsaConfig::global().is_some_and(|lsa_cfg| {
             let max_kv_len = metadata.max_context_len.unwrap_or_else(|| {
                 seqlen_offsets
@@ -2269,27 +2335,16 @@ impl GGUFPipeline {
             });
             lsa_cfg.active_for_seq_len(max_kv_len)
         });
-        if self.draft_needs_target_hiddens() || lsa_active {
+        if self.draft_needs_target_hiddens() {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::DraftNeedsTargetHiddens);
             return Ok(None);
         }
-        // Mirror the CUDA gate: only steady-state single-token decode with paged
-        // metadata present and no prefix-cache prefill in flight.
-        if metadata.is_first_prompt_chunk
-            || metadata.disable_cuda_graphs
-            || metadata.num_cached_tokens.is_some()
-        {
-            return Ok(None);
-        }
-        let (batch, q_len) = input_ids.dims2()?;
-        if q_len != 1
-            || seqlen_offsets.len() != batch
-            || context_lens.len() != batch
-            || !input_ids.device().is_rocm()
-            || (self.model_decode_graph_single_seq_only() && batch != 1)
-        {
+        if lsa_active {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::LsaActive);
             return Ok(None);
         }
         let Some(cache_config) = self.metadata.cache_config.as_ref() else {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::Other);
             return Ok(None);
         };
         let block_size = cache_config.block_size;
@@ -2299,7 +2354,12 @@ impl GGUFPipeline {
             _ => None,
         };
         if let Some(ref snap) = overlay_snap {
-            if snap.has_contextual_gate || snap.has_value_proj_delta {
+            if snap.has_contextual_gate {
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::ContextualMemoryGate);
+                return Ok(None);
+            }
+            if snap.has_value_proj_delta {
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::ValueProjDelta);
                 return Ok(None);
             }
         }
@@ -2312,25 +2372,43 @@ impl GGUFPipeline {
             Model::Zen6(ref model) => model.qsa_config(),
             _ => None,
         };
+        let pers_pin = match self.model {
+            Model::Zen6(ref model) => model.pin_decode_personalization(adapter_skus)?,
+            _ => crate::models::zen7_adapters::Zen7PersonalizationPin::none(0),
+        };
         let pool_gen = self.model.recurrent_pool_generation();
+        let pers_gen = pers_pin.personalization_gen;
+        let is_personalized = pers_pin.is_personalized;
+        if is_personalized && !crate::models::zen7_adapters::personalized_graphs_enabled() {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::AdapterOrDelta);
+            return Ok(None);
+        }
         let key = RocmDecodeGraphKey::new(input_ids, metadata, block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
             .with_recurrent_pool_gen(pool_gen)
             .with_overlay_rev(overlay_rev)
             .with_passes(effective_passes)
+            .with_personalization(pers_pin.personalization_sig, pers_gen)
             .with_qsa_mode(qsa_cfg, seqlen_offsets, metadata, block_size);
 
         let mut state = self
             .rocm_decode_graph
             .lock()
             .expect("ROCm graph mutex poisoned");
-        state
-            .entries
-            .retain(|entry| entry.key.recurrent_pool_gen() == pool_gen);
-        state
-            .denied
-            .retain(|denied_key| denied_key.recurrent_pool_gen() == pool_gen);
-        if state.disabled || state.denied.contains(&key) {
+        state.entries.retain(|entry| {
+            entry.key.recurrent_pool_gen() == pool_gen
+                && entry.key.personalization_gen() == pers_gen
+        });
+        state.denied.retain(|denied_key| {
+            denied_key.recurrent_pool_gen() == pool_gen
+                && denied_key.personalization_gen() == pers_gen
+        });
+        if state.disabled {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::DisabledOrUnsupported);
+            return Ok(None);
+        }
+        if state.denied.contains(&key) {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::CaptureDenied);
             return Ok(None);
         }
 
@@ -2346,7 +2424,9 @@ impl GGUFPipeline {
         };
 
         // Cache hit: refresh the stable buffers in place and replay in one launch.
-        if let Some(pos) = state.entries.iter().position(|entry| entry.key == key) {
+        if let Some(pos) = state.entries.iter().position(|entry| {
+            entry.key == key && entry._personalization_pin.same_bindings(&pers_pin)
+        }) {
             let mut entry = state.entries.remove(pos);
             entry.input_ids.set(input_ids)?;
             if let (Some(var), Some(embed)) = (&entry.ngram_embed, &ngram_embed) {
@@ -2356,12 +2436,9 @@ impl GGUFPipeline {
             entry.graph.launch()?;
             self.model.advance_hybrid_seqlen_offset(seqlen_offsets);
             self.forward_telemetry.record_decode_replay();
+            zen7_telemetry::record_decode_graph_replay(is_personalized);
             state.replays += 1;
             let logits = entry.logits.clone();
-            // Env-gated replay diagnostic: confirm the replayed logits advance
-            // (argmax != fixed 0) — the AutoFreeOnLaunch stale-buffer signature
-            // is a constant argmax=0. Reads to host force a stream sync, so this
-            // is debug-only and off the hot path.
             if std::env::var("ROCM_GRAPH_DEBUG").is_ok() {
                 let flat = logits.flatten_all().ok();
                 let amax = flat
@@ -2381,8 +2458,6 @@ impl GGUFPipeline {
             return Ok(Some(logits));
         }
 
-        // Cache miss: allocate stable rebound metadata buffers (including QSA control buffers)
-        // before warmup so warmup and capture run the exact same kernels.
         let (metadata_buffers, rebound_metadata) = RocmDecodeGraphMetadataBuffers::new_with_qsa(
             metadata,
             seqlen_offsets,
@@ -2396,12 +2471,10 @@ impl GGUFPipeline {
             context_lens.to_vec(),
             Some((kv_cache.to_vec(), &rebound_metadata)),
             passes,
+            adapter_skus,
         )?;
         input_ids.device().synchronize()?;
 
-        // The warmup logits are a fully valid result for this token. If capture
-        // fails we must NOT lose them: record the failure (denying only the failed
-        // multi-pass key or disabling graphs on 1-pass failure) and return warmup logits.
         let capture_key = key.clone();
         let capture_res = {
             let _no_obs = crate::recurrence::suppress_observation_for_capture();
@@ -2414,7 +2487,9 @@ impl GGUFPipeline {
                 kv_cache,
                 metadata_buffers,
                 rebound_metadata,
+                pers_pin,
                 passes,
+                adapter_skus,
             )
         };
         match capture_res {
@@ -2422,14 +2497,17 @@ impl GGUFPipeline {
                 if state.entries.len() >= ROCM_DECODE_GRAPH_CACHE_CAPACITY {
                     state.entries.remove(0);
                     state.evictions += 1;
+                    zen7_telemetry::record_decode_graph_eviction();
                 }
                 state.entries.push(entry);
                 state.captures += 1;
                 state.eager_steps += 1;
                 self.forward_telemetry.record_decode_capture();
+                zen7_telemetry::record_decode_graph_capture();
             }
             Err(err) => {
                 warn!("ROCm decode graph capture failed (passes={effective_passes}): {err}");
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::CaptureFailed);
                 let state = &mut *state;
                 crate::pipeline::record_capture_failure(
                     &mut state.denied,
@@ -2456,7 +2534,9 @@ impl GGUFPipeline {
         kv_cache: &[(Tensor, Tensor)],
         metadata_buffers: RocmDecodeGraphMetadataBuffers,
         rebound_metadata: PagedAttentionInputMetadata,
+        personalization_pin: crate::models::zen7_adapters::Zen7PersonalizationPin,
         passes: &[usize],
+        adapter_skus: &[Option<String>],
     ) -> Result<RocmDecodeGraphEntry, hanzo_ml::Error> {
         use crate::pipeline::rocm_graph::{
             begin_rocm_capture, end_rocm_capture_discard, rocm_device,
@@ -2468,13 +2548,6 @@ impl GGUFPipeline {
         let graph_ngram_embed = ngram_embed_var.as_ref().map(Var::as_detached_tensor);
         let device = rocm_device(graph_input_ids.device())?;
 
-        // Open the caching-pool reservation scope BEFORE capture begins and keep
-        // it open until capture ends. Every output buffer the captured forward
-        // allocates (including the final `logits` tensor) is then reserved out of
-        // the pool for good, so no later eager allocation can reuse a device
-        // pointer baked into the graph and corrupt a replay. Without this the
-        // graph replays against recycled scratch and the logits never advance
-        // (the fluent-but-stale single-token loop). See `wrappers::PoolInner`.
         device.begin_graph_capture_scope();
 
         begin_rocm_capture(&device)?;
@@ -2485,6 +2558,7 @@ impl GGUFPipeline {
             context_lens.to_vec(),
             Some((kv_cache.to_vec(), &rebound_metadata)),
             passes,
+            adapter_skus,
         ) {
             Ok(logits) => logits,
             Err(err) => {
@@ -2497,8 +2571,6 @@ impl GGUFPipeline {
         let graph = match RocmGraphHandle::end_capture(&device) {
             Ok(Some(graph)) => graph,
             Ok(None) => {
-                // Capture began but produced no graph; drain so the stream is
-                // usable for the eager fallback.
                 let _ = device.synchronize();
                 device.end_graph_capture_scope();
                 return Err(hanzo_ml::Error::msg("ROCm graph capture returned no graph"));
@@ -2509,9 +2581,6 @@ impl GGUFPipeline {
                 return Err(err);
             }
         };
-        // Capture is finished; the graph now owns the reserved pointers. Close the
-        // reservation scope so steady-state eager allocations (sampling, next
-        // token prep) recycle from the pool as usual.
         device.end_graph_capture_scope();
 
         graph.upload()?;
@@ -2523,6 +2592,7 @@ impl GGUFPipeline {
             ngram_embed: ngram_embed_var,
             metadata_buffers,
             _metadata: rebound_metadata,
+            _personalization_pin: personalization_pin,
             logits,
         })
     }
@@ -2944,7 +3014,7 @@ impl Pipeline for GGUFPipeline {
             passes,
             adapter_skus,
         } = *inputs.downcast().expect("Downcast failed.");
-        #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
+        #[cfg(any(feature = "cuda", feature = "vulkan"))]
         let adapter_active = match &self.model {
             Model::Zen6(m) => {
                 m.has_default_switch_linear_adapter()
@@ -3014,7 +3084,7 @@ impl Pipeline for GGUFPipeline {
         // stale-state replay can never silently corrupt tokens. Other devices and
         // non-decode steps skip straight to the eager dispatch below.
         #[cfg(feature = "rocm")]
-        if !adapter_active {
+        {
             if let Some((ref kv_cache, meta)) = paged_attn_meta {
                 match self.try_rocm_decode_graph_forward(
                     &input_ids,
@@ -3026,6 +3096,7 @@ impl Pipeline for GGUFPipeline {
                     graph_pinned_snapshot,
                     graph_memory_scope,
                     &passes,
+                    &adapter_skus,
                 ) {
                     Ok(Some(logits)) => {
                         return if return_raw_logits {
@@ -3042,10 +3113,10 @@ impl Pipeline for GGUFPipeline {
         // CUDA decode graph fast path. Same contract as the ROCm block above: on a
         // steady-state single-token decode with paged metadata present, replay (or
         // capture) the graph instead of re-launching ~hundreds of kernels eagerly.
-        // On any capture/replay error, disable the path and fall through to eager so
-        // a stale-state replay can never silently corrupt tokens.
+        // Active SwitchLinear adapters, CompressedDeltaBundles, and DeltaStacks are
+        // graph-safe via RAII `Zen7PersonalizationPin` and keyed by `(sig, gen)`.
         #[cfg(feature = "cuda")]
-        if !adapter_active {
+        {
             if let Some((ref kv_cache, meta)) = paged_attn_meta {
                 match self.try_cuda_decode_graph_forward(
                     &input_ids,
@@ -3057,6 +3128,7 @@ impl Pipeline for GGUFPipeline {
                     graph_pinned_snapshot,
                     graph_memory_scope,
                     &passes,
+                    &adapter_skus,
                 ) {
                     Ok(Some(logits)) => {
                         return if return_raw_logits {
@@ -3236,6 +3308,16 @@ impl Pipeline for GGUFPipeline {
                 "GGUF model `{}` does not support CompressedDeltaBundle dense residuals",
                 self.name()
             ),
+        }
+    }
+    fn register_compressed_delta_stack(
+        &mut self,
+        sku: &str,
+        members: &[&str],
+    ) -> anyhow::Result<()> {
+        match &mut self.model {
+            Model::Zen6(model) => model.register_compressed_delta_stack(sku, members),
+            _ => anyhow::bail!("This model does not support compressed delta stacks"),
         }
     }
     fn unmount_compressed_delta_bundle(&mut self, sku: &str) -> bool {

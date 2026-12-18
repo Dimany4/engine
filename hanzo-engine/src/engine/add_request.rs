@@ -809,6 +809,7 @@ impl Engine {
             seq.set_auto_passes(auto_passes);
             seq.set_execution_admission(exec_backend, passes, auto_passes);
             seq.set_adapter_sku(active_adapter_sku.clone());
+            seq.admitted_personalization = delta_salt_tag.clone();
             // A prefix block holds the KV of the passes, SwitchLinear adapter, and
             // CompressedDeltaBundle that wrote it, so only equal pass counts, equal adapter SKUs,
             // and equal content-addressed delta bundles share prefix/KV/recurrent cache.

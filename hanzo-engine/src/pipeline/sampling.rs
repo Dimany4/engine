@@ -154,6 +154,8 @@ pub(crate) async fn finish_or_add_toks_to_seq(
         is_done = Some(stop);
     }
 
+    crate::zen7_telemetry::sampled_tokens::record(seq, logprobs.token);
+
     // If we can have a tool and a post-reasoning tool call ends the turn, stop early.
     // Skip while still inside `<think>` so thinking text mentioning `<tool_call>` cannot
     // terminate generation mid-reasoning; streaming handles tool-call turn boundaries via

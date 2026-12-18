@@ -14,6 +14,7 @@ pub mod client;
 pub mod config;
 pub mod data;
 pub mod distill;
+pub mod hindsight;
 pub mod loader;
 pub mod lora;
 pub mod loss;

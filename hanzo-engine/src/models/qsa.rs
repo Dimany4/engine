@@ -260,6 +260,11 @@ impl Config {
         self.blocks * self.ratio + self.ratio - 1
     }
 
+    /// Number of queries in this span that require sparse selection.
+    fn sparse_count(&self, offset: usize, count: usize) -> usize {
+        count.saturating_sub(self.width().saturating_sub(offset))
+    }
+
     /// Tokens per compressed key group.
     pub(crate) fn ratio(&self) -> usize {
         self.ratio
@@ -725,7 +730,10 @@ fn try_dense_prefix_gpu(
                 main.try_rows_by_tokens(&tokens_gpu, true)?,
                 main.try_rows_by_tokens(&tokens_gpu, false)?,
             ) {
-                Some((k_rows.unsqueeze(0)?.contiguous()?, v_rows.unsqueeze(0)?.contiguous()?))
+                Some((
+                    k_rows.unsqueeze(0)?.contiguous()?,
+                    v_rows.unsqueeze(0)?.contiguous()?,
+                ))
             } else {
                 let toks: Vec<u32> = (0..kv_len as u32).collect();
                 let at = main.at(&toks)?;
@@ -747,8 +755,9 @@ fn try_dense_prefix_gpu(
         && matches!(q_seq.dtype(), DType::BF16 | DType::F16)
         && matches!(head_dim, 32 | 64 | 72 | 80 | 96 | 128 | 256)
     {
-        let y_dense =
-            hanzo_nn::ops::sdpa(&q_dense, &k_dense, &v_dense, None, true, scale, 1.0)?.squeeze(0)?;
+        let y_dense = hanzo_nn::ops::sdpa(&q_dense, &k_dense, &v_dense, None, true, scale, 1.0)?
+            .squeeze(0)?;
+        crate::models::zen7_telemetry::record_qsa_dense_prefix_gpu(dense_n);
         return Ok(Some(y_dense));
     }
 
@@ -757,6 +766,7 @@ fn try_dense_prefix_gpu(
         if let Some(y_dense) =
             hanzo_ml::flash_attn::try_flash_attn_contiguous(&q_dense, &k_dense, &v_dense, fa_cfg)?
         {
+            crate::models::zen7_telemetry::record_qsa_dense_prefix_gpu(dense_n);
             return Ok(Some(y_dense.squeeze(0)?));
         }
         #[cfg(feature = "cuda")]
@@ -782,6 +792,7 @@ fn try_dense_prefix_gpu(
                 crate::attention::flash_attn(&q_fa, &k_fa, &v_fa, Some(&flash), &sdpa_params)?
                     .transpose(1, 2)?
                     .squeeze(0)?;
+            crate::models::zen7_telemetry::record_qsa_dense_prefix_gpu(dense_n);
             return Ok(Some(y_dense));
         }
     }
@@ -802,8 +813,16 @@ fn try_dense_prefix_gpu(
         sinks: None,
     };
     let y_dense = crate::attention::Sdpa
-        .run_attention_noflash(&q_dense, &k_dense, &v_dense, Some(&mask), &sdpa_params, true)?
+        .run_attention_noflash(
+            &q_dense,
+            &k_dense,
+            &v_dense,
+            Some(&mask),
+            &sdpa_params,
+            true,
+        )?
         .squeeze(0)?;
+    crate::models::zen7_telemetry::record_qsa_dense_prefix_gpu(dense_n);
     Ok(Some(y_dense))
 }
 
@@ -841,6 +860,9 @@ fn try_sparse_prefill_gpu(
                     cfg.ratio,
                     pos_start,
                 )? {
+                    crate::models::zen7_telemetry::record_qsa_sparse_prefill_metal(
+                        cfg.sparse_count(pos_start, sparse_n),
+                    );
                     return Ok(Some(y));
                 }
             }
@@ -894,6 +916,9 @@ fn try_sparse_prefill_gpu(
                     cfg.ratio,
                     pos_start,
                 )? {
+                    crate::models::zen7_telemetry::record_qsa_sparse_prefill_metal(
+                        cfg.sparse_count(pos_start, sparse_n),
+                    );
                     return Ok(Some(y));
                 }
             }
@@ -901,7 +926,7 @@ fn try_sparse_prefill_gpu(
     }
 
     // Cross-backend GPU DSL fallback (Vulkan Intel Xe2/AMD, CUDA, Metal F32 / non-256 head_dim).
-    match main {
+    let out = match main {
         Pair::Eager(k_cache, v_cache) => {
             let (_, kv_heads, kv_stride, _) = k_cache.dims4()?;
             hanzo_ml::dflash2_qsa::try_qsa_sparse_prefill(
@@ -917,7 +942,7 @@ fn try_sparse_prefill_gpu(
                 0,
                 1,
                 1,
-            )
+            )?
         }
         Pair::Paged {
             k,
@@ -964,9 +989,15 @@ fn try_sparse_prefill_gpu(
                 kv_layout,
                 *size,
                 x_vec,
-            )
+            )?
         }
+    };
+    if out.is_some() {
+        crate::models::zen7_telemetry::record_qsa_sparse_prefill_dsl(
+            cfg.sparse_count(pos_start, sparse_n),
+        );
     }
+    Ok(out)
 }
 
 /// Fused zero-sync ROCm/HIP QSA prefill & DFlash verify over `[pos_start..pos_start + n)`.
@@ -1041,6 +1072,7 @@ fn try_sparse_prefill_rocm(
             return Ok(None);
         };
         if dense_n == n {
+            crate::models::zen7_telemetry::record_qsa_dense_prefix_gpu(dense_n);
             return Ok(Some(y));
         }
         Some(y)
@@ -1067,6 +1099,10 @@ fn try_sparse_prefill_rocm(
     let Some(y_sparse) = dispatch(&q_sparse, Some(&top_groups), pos_start + dense_n)? else {
         return Ok(None);
     };
+    if dense_n > 0 {
+        crate::models::zen7_telemetry::record_qsa_dense_prefix_gpu(dense_n);
+    }
+    crate::models::zen7_telemetry::record_qsa_sparse_prefill_rocm(sparse_n);
     match y_dense {
         Some(yd) => Ok(Some(Tensor::cat(&[&yd, &y_sparse], 1)?)),
         None => Ok(Some(y_sparse)),
@@ -1095,7 +1131,7 @@ fn try_sparse_prefill_cuda(
     let Some(top_groups) = select_top_groups_gpu(iq_sparse, kc, pos_start, sparse_n, cfg)? else {
         return Ok(None);
     };
-    match main {
+    let out = match main {
         Pair::Eager(k_cache, v_cache) => crate::cuda::qsa::try_qsa_sparse_prefill_eager_cuda(
             q_sparse,
             k_cache,
@@ -1103,7 +1139,7 @@ fn try_sparse_prefill_cuda(
             &top_groups,
             cfg.ratio,
             pos_start,
-        ),
+        )?,
         Pair::Paged {
             k,
             v,
@@ -1151,9 +1187,15 @@ fn try_sparse_prefill_cuda(
                 *v_scale,
                 cfg.ratio,
                 pos_start,
-            )
+            )?
         }
+    };
+    if out.is_some() {
+        crate::models::zen7_telemetry::record_qsa_sparse_prefill_cuda(
+            cfg.sparse_count(pos_start, sparse_n),
+        );
     }
+    Ok(out)
 }
 
 /// Tokens each query attends, ascending: the tokens of its best `blocks` visible groups, then its
@@ -1227,6 +1269,7 @@ pub(crate) fn select(
             if let Some(top_ids) = hanzo_ml::dflash2_qsa::try_qsa_topk_expand(
                 &s_gpu, &meta_t, cfg.blocks, 1, cfg.blocks,
             )? {
+                crate::models::zen7_telemetry::record_qsa_gpu_to_cpu_sync();
                 let top_rows = top_ids.to_vec2::<u32>()?;
                 for (&i, top_row) in chunk.iter().zip(top_rows) {
                     let kept: Vec<usize> = top_row
@@ -1238,6 +1281,9 @@ pub(crate) fn select(
                 }
                 continue;
             }
+        }
+        if !q.device().is_cpu() {
+            crate::models::zen7_telemetry::record_qsa_gpu_to_cpu_sync();
         }
         let s = s_gpu.to_vec2::<f32>()?;
         let rows: Vec<Vec<u32>> = chunk
@@ -1407,6 +1453,9 @@ impl Layout {
             // its block.
             let n = block.dim(0)?;
             let gathered_blocks = cache.index_select(block, 0)?;
+            if !offset.device().is_cpu() {
+                crate::models::zen7_telemetry::record_qsa_gpu_to_cpu_sync();
+            }
             let offsets = offset.to_vec1::<u32>()?;
             let mut per_token = Vec::with_capacity(n);
             match self {
@@ -1909,9 +1958,11 @@ impl Batch {
                     vec![1]
                 } else {
                     let slots_t = pick(&meta.slot_mappings)
-                        .ok_or_else(|| hanzo_ml::Error::msg("QSA: no slot mapping"))?
-                        .to_device(&Device::Cpu)?
-                        .flatten_all()?;
+                        .ok_or_else(|| hanzo_ml::Error::msg("QSA: no slot mapping"))?;
+                    if !slots_t.device().is_cpu() {
+                        crate::models::zen7_telemetry::record_qsa_gpu_to_cpu_sync();
+                    }
+                    let slots_t = slots_t.to_device(&Device::Cpu)?.flatten_all()?;
                     let slots: Vec<i64> = match slots_t.dtype() {
                         DType::I64 => slots_t.to_vec1::<i64>()?,
                         DType::I32 => slots_t
@@ -1952,6 +2003,9 @@ impl Batch {
                             .or(meta.block_tables.as_ref())
                             .and_then(pick)
                         {
+                            if !tables.device().is_cpu() {
+                                crate::models::zen7_telemetry::record_qsa_gpu_to_cpu_sync();
+                            }
                             let tables = tables.to_device(&Device::Cpu)?.to_vec2::<u32>()?;
                             // A decode forward repeats each sequence's table once per query row.
                             let per = (tables.len() / b_sz.max(1)).max(1);
@@ -1968,6 +2022,9 @@ impl Batch {
                         ) {
                             // FlashInfer CUDA decode omits dense `block_tables` (`use_standard_metadata=false`)
                             // and supplies CSR `paged_kv_indptr` + `paged_kv_indices` instead.
+                            if !indptr.device().is_cpu() {
+                                crate::models::zen7_telemetry::record_qsa_gpu_to_cpu_sync();
+                            }
                             let indptr_t = indptr.to_device(&Device::Cpu)?;
                             let indptr: Vec<i32> = match indptr_t.dtype() {
                                 DType::I32 => indptr_t.to_vec1::<i32>()?,
@@ -1978,6 +2035,9 @@ impl Batch {
                                     .collect(),
                                 other => hanzo_ml::bail!("QSA: unexpected indptr dtype {other:?}"),
                             };
+                            if !indices.device().is_cpu() {
+                                crate::models::zen7_telemetry::record_qsa_gpu_to_cpu_sync();
+                            }
                             let indices_t = indices.to_device(&Device::Cpu)?;
                             let indices: Vec<i32> = match indices_t.dtype() {
                                 DType::I32 => indices_t.to_vec1::<i32>()?,
@@ -2197,7 +2257,7 @@ pub(crate) fn forward_with_deltas(
     batch: &Batch,
     store: Store<'_>,
     layer_idx: usize,
-    deltas: &[Option<std::sync::Arc<hanzo_quant::CompressedDeltaBundle>>],
+    deltas: &[crate::models::zen7_adapters::RowDeltaStack],
 ) -> Result<Tensor> {
     let (b_sz, seq, _) = u.dims3()?;
     let cfg = indexer.cfg;
@@ -2214,6 +2274,7 @@ pub(crate) fn forward_with_deltas(
     // reads every per-step parameter from fixed-address device buffers (`step_words`, `table_gpu`,
     // immutable `ends_gpu`) with zero host syncs, zero `Tensor::from_vec`, and fixed tensor shapes.
     if let Some(gs) = batch.graph_state.as_ref() {
+        crate::models::zen7_telemetry::record_qsa_decode_graph_step();
         let (Some(main), Some(index), Some(meta)) = (main_paged, index_paged, meta) else {
             hanzo_ml::bail!("QSA graph decode requires paged KV and index caches");
         };
@@ -2317,6 +2378,9 @@ pub(crate) fn forward_with_deltas(
         return attn.output_with_deltas(&y_out, &gate, u.dtype(), layer_idx, deltas);
     }
 
+    if seq == 1 {
+        crate::models::zen7_telemetry::record_qsa_decode_eager_step();
+    }
     // When `batch.ends.is_none()` (context <= indexer_budget), QSA takes the dense attention arm
     // and never reads `iq`; skip `indexer.q` projection, q_norm, and RoPE (10 layers/token).
     let (iq_opt, raw) = if batch.ends.is_some() {
@@ -2373,6 +2437,11 @@ pub(crate) fn forward_with_deltas(
     let Some(ends) = batch.ends.as_ref() else {
         let paged = main_paged.zip(meta).map(|(c, m)| (c.clone(), m));
         let y = attn.attend(&q, &k, &v, mask, store.kv, paged)?;
+        if seq > 1 && !q.device().is_cpu() {
+            crate::models::zen7_telemetry::record_qsa_dense_prefix_gpu(
+                batch.spans.iter().map(|&(_, n)| n).sum(),
+            );
+        }
         return attn.output_with_deltas(&y, &gate, u.dtype(), layer_idx, deltas);
     };
 
@@ -2455,25 +2524,25 @@ pub(crate) fn forward_with_deltas(
                 // Queries at positions `p < cfg.width()` see at most `cfg.blocks` groups, so
                 // their QSA selection is 100% standard causal dense attention (`0..=p`). Split
                 // that dense prefix off on ALL GPUs instead of running CPU `select()` + union/mask.
-                let dense_prefix_out: Option<(usize, Tensor)> =
-                    if n > 1 && a < cfg.width() && !q.device().is_cpu() {
-                        #[cfg(feature = "cuda")]
-                        let cuda_disabled =
-                            q.device().is_cuda() && !crate::cuda::qsa::qsa_cuda_prefill_enabled();
-                        #[cfg(not(feature = "cuda"))]
-                        let cuda_disabled = false;
-                        if cuda_disabled {
-                            None
-                        } else {
-                            let dense_n = (cfg.width() - a).min(n);
-                            try_dense_prefix_gpu(
-                                &q_seq, &main, a, dense_n, heads, kv_heads, head_dim,
-                            )?
-                            .map(|y| (dense_n, y))
-                        }
-                    } else {
+                let dense_prefix_out: Option<(usize, Tensor)> = if n > 1
+                    && a < cfg.width()
+                    && !q.device().is_cpu()
+                {
+                    #[cfg(feature = "cuda")]
+                    let cuda_disabled =
+                        q.device().is_cuda() && !crate::cuda::qsa::qsa_cuda_prefill_enabled();
+                    #[cfg(not(feature = "cuda"))]
+                    let cuda_disabled = false;
+                    if cuda_disabled {
                         None
-                    };
+                    } else {
+                        let dense_n = (cfg.width() - a).min(n);
+                        try_dense_prefix_gpu(&q_seq, &main, a, dense_n, heads, kv_heads, head_dim)?
+                            .map(|y| (dense_n, y))
+                    }
+                } else {
+                    None
+                };
                 match dense_prefix_out {
                     Some((dense_n, y_dense)) if dense_n == n => y_dense,
                     Some((dense_n, y_dense)) => {
@@ -2505,6 +2574,7 @@ pub(crate) fn forward_with_deltas(
                         let y_sparse = match gpu_sparse {
                             Some(y) => y,
                             None => {
+                                crate::models::zen7_telemetry::record_qsa_sparse_prefill_cpu_fallback(sparse_n);
                                 let pos: Vec<usize> = (a + dense_n..a + n).collect();
                                 let sel = select(&iq_sparse, &kc, &pos, &cfg)?;
                                 sparse(&q_sparse, &sel, &main, kv_heads)?
@@ -2527,6 +2597,12 @@ pub(crate) fn forward_with_deltas(
                         match gpu_sparse {
                             Some(y) => y,
                             None => {
+                                if n > 1 {
+                                    let sparse = cfg.sparse_count(a, n);
+                                    if sparse > 0 {
+                                        crate::models::zen7_telemetry::record_qsa_sparse_prefill_cpu_fallback(sparse);
+                                    }
+                                }
                                 let pos: Vec<usize> = (a..a + n).collect();
                                 let sel = select(&iq_seq, &kc, &pos, &cfg)?;
                                 sparse(&q_seq, &sel, &main, kv_heads)?
@@ -5199,8 +5275,8 @@ mod tests {
                     .to_dtype(q_dt)?;
                 let kc =
                     Tensor::from_vec(kc_f32.clone(), (groups, cfg.dim), &dev)?.to_dtype(q_dt)?;
-                let q_seq = Tensor::from_vec(q_f32.clone(), (heads, n, head_dim), &dev)?
-                    .to_dtype(q_dt)?;
+                let q_seq =
+                    Tensor::from_vec(q_f32.clone(), (heads, n, head_dim), &dev)?.to_dtype(q_dt)?;
                 let (k_p, v_p, table, table_gpu) = pack_paged(&k_f32, &v_f32, total, kv_dt, hnd)?;
                 let k_scale = (kv_dt == DType::F8E4M3)
                     .then(|| Tensor::from_vec(vec![0.75f32], (1,), &dev))
@@ -5443,6 +5519,190 @@ mod tests {
         assert_eq!(ends[0], 3);
         assert_eq!(ends[512], 2051);
         assert_eq!(ends[575], 2303);
+        Ok(())
+    }
+
+    #[test]
+    fn zen7_sparse_count_agrees_with_visible_groups() -> Result<()> {
+        let cfg = Config::new(4, 128, 4, 2048)?;
+        for (start, count) in [
+            (0, 512),
+            (0, 2048),
+            (0, 2051),
+            (0, 2052),
+            (2048, 4),
+            (4096, 2048),
+            (0, 4617),
+            (0, 10537),
+            (0, 32768),
+            (0, 131072),
+        ] {
+            let expected = (start..start + count)
+                .filter(|&p| cfg.visible(p) > cfg.blocks)
+                .count();
+            assert_eq!(cfg.sparse_count(start, count), expected);
+        }
+        Ok(())
+    }
+
+    /// Track 2 — QSA boundary coverage (`W = 512 * 4 + 4 - 1 = 2051`) on CUDA:
+    /// Exercises 512, 2048, 2051, 2052 (first sparse token), 2048@offset=4096 (incremental
+    /// sparse prefill), 4617, 10537, and 32768, verifying exact dense/sparse token counts,
+    /// zero GPU->CPU syncs on the fused CUDA path, numerical parity, and elapsed latency.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_qsa_boundary_sweep_512_to_32768_zero_sync_and_parity() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        dev.set_seed(0x715a)?;
+        // Production Zen 7 QSA geometry: heads=16, kv_heads=2, head_dim=256; indexer heads=4, dim=128, ratio=4, top_k=2048 -> W=2051.
+        let cfg = Config::new(4, 128, 4, 2048)?;
+        assert_eq!(cfg.width(), 2051);
+        let heads = 16usize;
+        let kv_heads = 2usize;
+        let head_dim = 256usize;
+        let max_ctx = 32768usize;
+        let max_groups = max_ctx / cfg.ratio;
+
+        // Allocate one shared deterministic BF16 K/V/kc buffer up to 32768 tokens (~192 MiB total).
+        let k_all = Tensor::randn(0.0f32, 0.25, (1, kv_heads, max_ctx, head_dim), &dev)?
+            .to_dtype(DType::BF16)?;
+        let v_all = Tensor::randn(0.0f32, 0.25, (1, kv_heads, max_ctx, head_dim), &dev)?
+            .to_dtype(DType::BF16)?;
+        let kc_all =
+            Tensor::randn(0.0f32, 0.25, (max_groups, cfg.dim), &dev)?.to_dtype(DType::BF16)?;
+
+        let cases: &[(&str, usize, usize, bool)] = &[
+            ("512_short_dense", 0, 512, true),
+            ("2048_dense", 0, 2048, true),
+            ("2051_exact_boundary", 0, 2051, true),
+            ("2052_first_sparse", 0, 2052, true),
+            ("2048_at_offset_4096", 4096, 2048, true),
+            ("4617_sparse_prefill", 0, 4617, true),
+            ("10537_long_parity", 0, 10537, true),
+            ("32768_sustained_sparse", 0, 32768, true),
+        ];
+
+        for &(label, a, n, check_parity) in cases {
+            let total_len = a + n;
+            let k_slice = k_all.narrow(2, 0, total_len)?.contiguous()?;
+            let v_slice = v_all.narrow(2, 0, total_len)?.contiguous()?;
+            let kc = kc_all.narrow(0, 0, total_len / cfg.ratio)?.contiguous()?;
+            let q_seq =
+                Tensor::randn(0.0f32, 0.25, (heads, n, head_dim), &dev)?.to_dtype(DType::BF16)?;
+            let iq = Tensor::randn(0.0f32, 0.25, (n, cfg.heads, cfg.dim), &dev)?
+                .to_dtype(DType::BF16)?;
+            let main = Pair::Eager(&k_slice, &v_slice);
+
+            let dense_expected = if a < cfg.width() {
+                (cfg.width() - a).min(n)
+            } else {
+                0
+            };
+            let sparse_expected = n - dense_expected;
+
+            let run_fused = || -> Result<Tensor> {
+                if dense_expected == n {
+                    Ok(try_dense_prefix_gpu(
+                        &q_seq,
+                        &main,
+                        a,
+                        dense_expected,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                    )?
+                    .expect("CUDA dense prefix"))
+                } else if dense_expected > 0 {
+                    let y_dense = try_dense_prefix_gpu(
+                        &q_seq,
+                        &main,
+                        a,
+                        dense_expected,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                    )?
+                    .expect("CUDA dense prefix");
+                    let y_sparse = try_sparse_prefill_cuda(
+                        &q_seq.narrow(1, dense_expected, sparse_expected)?,
+                        &iq.narrow(0, dense_expected, sparse_expected)?,
+                        &kc,
+                        &main,
+                        a + dense_expected,
+                        &cfg,
+                    )?
+                    .expect("CUDA fused sparse prefill");
+                    Tensor::cat(&[&y_dense, &y_sparse], 1)
+                } else {
+                    Ok(try_sparse_prefill_cuda(&q_seq, &iq, &kc, &main, a, &cfg)?
+                        .expect("CUDA fused sparse prefill"))
+                }
+            };
+
+            // Warmup once
+            let _ = run_fused()?;
+            dev.synchronize()?;
+
+            let before = crate::models::zen7_telemetry::snapshot();
+            let t0 = std::time::Instant::now();
+            let y_fast = run_fused()?;
+            dev.synchronize()?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let diff_c = crate::models::zen7_telemetry::snapshot().delta_since(&before);
+
+            assert_eq!(
+                diff_c.qsa_gpu_to_cpu_syncs, 0,
+                "{label}: fused CUDA QSA path must have 0 GPU->CPU syncs, got {}",
+                diff_c.qsa_gpu_to_cpu_syncs
+            );
+            assert_eq!(
+                diff_c.qsa_dense_prefix_tokens, dense_expected as u64,
+                "{label}: dense token mismatch"
+            );
+            assert_eq!(
+                diff_c.qsa_sparse_prefill_tokens, sparse_expected as u64,
+                "{label}: sparse token mismatch"
+            );
+            if sparse_expected > 0 {
+                assert_eq!(
+                    diff_c.qsa_sparse_prefill_cuda_calls, 1,
+                    "{label}: expected 1 fused CUDA sparse prefill dispatch"
+                );
+            } else {
+                assert_eq!(
+                    diff_c.qsa_sparse_prefill_cuda_calls, 0,
+                    "{label}: dense-only geometry should not dispatch sparse kernel"
+                );
+            }
+
+            let mut max_diff = f32::NAN;
+            if check_parity {
+                // Verify tail slice (up to 64 sparse positions) against reference select()+sparse().
+                let sample_n = n.min(64);
+                let tail_off = n - sample_n;
+                let pos: Vec<usize> = (a + tail_off..a + n).collect();
+                let sel = select(&iq.narrow(0, tail_off, sample_n)?, &kc, &pos, &cfg)?;
+                let y_ref_tail =
+                    sparse(&q_seq.narrow(1, tail_off, sample_n)?, &sel, &main, kv_heads)?;
+                let y_fast_tail = y_fast.narrow(1, tail_off, sample_n)?;
+                max_diff = (&y_ref_tail.to_dtype(DType::F32)?
+                    - &y_fast_tail.to_dtype(DType::F32)?)?
+                    .abs()?
+                    .max_all()?
+                    .to_scalar::<f32>()?;
+                assert!(
+                    max_diff < 2e-2,
+                    "{label}: CUDA fused QSA sparse parity diff={max_diff}"
+                );
+            }
+
+            eprintln!(
+                "[Track2 QSA CUDA {label}] offset={a} n={n} dense={dense_expected} sparse={sparse_expected} cuda_sparse_calls={} gpu_cpu_syncs={} elapsed_ms={elapsed_ms:.2} max_diff={max_diff:.5}",
+                diff_c.qsa_sparse_prefill_cuda_calls,
+                diff_c.qsa_gpu_to_cpu_syncs,
+
+            );
+        }
         Ok(())
     }
 }

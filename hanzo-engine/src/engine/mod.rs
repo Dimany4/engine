@@ -192,6 +192,30 @@ fn model_fingerprint(meta: &crate::pipeline::GeneralMetadata) -> u64 {
     h
 }
 
+/// A remount must never write new logits or KV under an old revision's cache salt.
+/// Check under the same pipeline lock as the forward. Only retire affected requests.
+async fn reject_stale_personalization(
+    seqs: &mut [&mut crate::sequence::Sequence],
+    current_tag: impl Fn(Option<&str>) -> Option<String>,
+) -> bool {
+    let mut rejected = false;
+    for seq in seqs {
+        if seq.admitted_personalization != current_tag(seq.adapter_sku()) {
+            let _ = seq
+                .responder()
+                .send(crate::Response::ValidationError(
+                    "Model personalization changed during this request. Retry on the new revision."
+                        .into(),
+                ))
+                .await;
+            seq.record_error_terminal_trace();
+            seq.set_state(SequenceState::Error);
+            rejected = true;
+        }
+    }
+    rejected
+}
+
 /// Move a sequence on after its prompt step. A one-shot sequence (an image) is done. A sequence
 /// the prompt step itself finished (a one-token budget, or EOS first) stays finished; only a
 /// running one goes on to decode.
@@ -199,9 +223,7 @@ fn after_prompt_step(seq: &crate::sequence::Sequence) {
     match seq.sequence_stepping_type() {
         SeqStepType::OneShot => seq.set_state(SequenceState::Done(StopReason::GeneratedImage)),
         SeqStepType::PromptAndDecode => {
-            if seq.is_running()
-                || matches!(seq.getstate(), SequenceState::RunningPrefillPrompt)
-            {
+            if seq.is_running() || matches!(seq.getstate(), SequenceState::RunningPrefillPrompt) {
                 seq.set_state(SequenceState::RunningCompletion)
             }
         }
@@ -486,11 +508,26 @@ impl Engine {
                     output: mut scheduled,
                 } => {
                     if !scheduled.completion.is_empty() {
-                        let current_completion_ids: Vec<usize> =
-                            scheduled.completion.iter().map(|seq| *seq.id()).collect();
+                        let current_completion_ids: Vec<usize>;
                         self.logger.beat(Phase::Decode);
                         let res = {
                             let mut pipeline = get_mut_arcmutex!(self.pipeline);
+                            if reject_stale_personalization(&mut scheduled.completion, |sku| {
+                                pipeline.compressed_delta_cache_tag(sku)
+                            })
+                            .await
+                            {
+                                scheduled.completion = std::mem::take(&mut scheduled.completion)
+                                    .into_vec()
+                                    .into_iter()
+                                    .filter(|seq| !matches!(seq.getstate(), SequenceState::Error))
+                                    .collect();
+                                if scheduled.completion.is_empty() {
+                                    continue 'lp;
+                                }
+                            }
+                            current_completion_ids =
+                                scheduled.completion.iter().map(|seq| *seq.id()).collect();
                             let pre_op = if !self.no_kv_cache
                                 && last_completion_ids != current_completion_ids
                             {
@@ -560,6 +597,20 @@ impl Engine {
                         let prompt_exec_time = {
                             let mut pipeline = get_mut_arcmutex!(self.pipeline);
 
+                            if reject_stale_personalization(&mut scheduled.prompt, |sku| {
+                                pipeline.compressed_delta_cache_tag(sku)
+                            })
+                            .await
+                            {
+                                scheduled.prompt = std::mem::take(&mut scheduled.prompt)
+                                    .into_vec()
+                                    .into_iter()
+                                    .filter(|seq| !matches!(seq.getstate(), SequenceState::Error))
+                                    .collect();
+                                if scheduled.prompt.is_empty() {
+                                    continue 'lp;
+                                }
+                            }
                             // Run the prompt seqs
                             let post_op = if !self.no_kv_cache {
                                 CacheInstruction::Out
@@ -704,6 +755,14 @@ impl Engine {
                         let res = {
                             let mut pipeline = get_mut_arcmutex!(self.pipeline);
 
+                            if reject_stale_personalization(&mut guards_mut, |sku| {
+                                pipeline.compressed_delta_cache_tag(sku)
+                            })
+                            .await
+                            {
+                                guards_mut
+                                    .retain(|seq| !matches!(seq.getstate(), SequenceState::Error));
+                            }
                             let block_size = scheduler.block_size().unwrap();
 
                             // For hybrid models under paged attention, restore recurrent state
@@ -1183,6 +1242,30 @@ impl Engine {
 mod tests {
     use super::after_prompt_step;
     use crate::sequence::{test_sequence, SequenceState, StopReason};
+
+    #[tokio::test]
+    async fn personalized_revision_change_only_retires_affected_sequence() {
+        let mut a = test_sequence(vec![1], None);
+        let mut b = test_sequence(vec![1], None);
+        a.set_adapter_sku(Some("project".into()));
+        a.admitted_personalization = Some("v1".into());
+        a.set_state(SequenceState::RunningCompletion);
+        b.set_state(SequenceState::RunningCompletion);
+        assert!(
+            !super::reject_stale_personalization(&mut [&mut a, &mut b], |sku| {
+                sku.map(|_| "v1".to_string())
+            })
+            .await
+        );
+        assert!(
+            super::reject_stale_personalization(&mut [&mut a, &mut b], |sku| {
+                sku.map(|_| "v2".to_string())
+            })
+            .await
+        );
+        assert!(matches!(a.getstate(), SequenceState::Error));
+        assert!(b.is_completion());
+    }
 
     /// A running sequence goes on to decode; one its prompt step finished stays finished, so it is
     /// never decoded again nor finished twice.

@@ -124,6 +124,13 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     ) -> anyhow::Result<()> {
         anyhow::bail!("This model does not support CompressedDeltaBundle dense residuals")
     }
+    fn register_compressed_delta_stack(
+        &mut self,
+        _sku: &str,
+        _members: &[&str],
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("This model does not support compressed delta stacks")
+    }
     fn unmount_compressed_delta_bundle(&mut self, _sku: &str) -> bool {
         false
     }
@@ -151,10 +158,33 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
         None
     }
     /// Dynamic per-step eligibility check for CUDA decode graphs (e.g. hybrid recurrent/QSA
-    /// models such as Zen 7 NVFP4 skip group-close boundary steps).
+    /// models such as Zen 7 NVFP4 skip offset==0 or contextual-gate steps).
     #[cfg(feature = "cuda")]
     fn can_use_cuda_decode_graph(&self, _seqlen_offsets: &[usize]) -> bool {
         true
+    }
+    /// Exact reason a decode step is ineligible for CUDA decode graphs, or `None` when eligible.
+    #[cfg(feature = "cuda")]
+    fn decode_graph_ineligible_reason(
+        &self,
+        seqlen_offsets: &[usize],
+    ) -> Option<crate::models::zen7_telemetry::DecodeGraphFallbackReason> {
+        if self.can_use_cuda_decode_graph(seqlen_offsets) {
+            None
+        } else {
+            Some(crate::models::zen7_telemetry::DecodeGraphFallbackReason::Other)
+        }
+    }
+    /// Pins any device-resident adapters and compressed delta bundles active for a single-sequence
+    /// decode step so CUDA decode graphs can safely capture and replay personalized inference.
+    #[cfg(feature = "cuda")]
+    fn pin_decode_personalization(
+        &self,
+        _adapter_skus: &[Option<String>],
+    ) -> hanzo_ml::Result<crate::models::zen7_adapters::Zen7PersonalizationPin> {
+        Ok(crate::models::zen7_adapters::Zen7PersonalizationPin::none(
+            0,
+        ))
     }
     /// Whether CUDA decode graph capture/replay is restricted to batch size 1.
     #[cfg(feature = "cuda")]
