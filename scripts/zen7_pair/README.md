@@ -45,3 +45,9 @@ python3 scripts/zen7_pair/burst.py --tokenizer "$MODEL/tokenizer.json" --long "$
 ```
 
 The first LONG records are long prompts. The next 16 are short. This is a synthetic availability check. The exit code covers transport, stream completion and long prompt truncation. Inspect visible replies separately because reasoning can consume the 128-token budget.
+
+## Local science accuracy check
+
+With an authorized local JSON dataset containing an items array of id, question (including choices) and answer (A through D), run
+`python3 scripts/zen7_pair/science.py questions.json results.jsonl --port 18987 --passes 1`.
+The client sends only the question and fixed instruction along with generation settings. It records a dataset digest, requested settings, finish reasons and item-level correctness. Request failures stop the run without a summary. Unparseable completed responses count as misses. Use the same parser on every arm. This stricter parser supersedes an exploratory runner that could mistake a letter in reasoning for an answer.

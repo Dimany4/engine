@@ -320,7 +320,7 @@ impl<'a> PoolSlots<'a> {
 pub fn forward_pooled(
     pool: &mut RecurrentStatePool,
     slots: PoolSlots<'_>,
-    layer_idx: usize,
+    _layer_idx: usize,
     trail: bool,
     forward: impl FnOnce(&mut GdnLayerCache) -> Result<Tensor>,
 ) -> Result<Tensor> {
@@ -334,20 +334,20 @@ pub fn forward_pooled(
             (host.to_vec(), offsets)
         }
     };
-    let Some(&first_offset) = start_offsets.first() else {
+    let Some(carried_offset) = start_offsets.iter().copied().max() else {
         hanzo_ml::bail!("Hybrid recurrent state indices are empty.");
     };
     pool.ensure_materialized()?;
-    // A layer forward asks one thing of the offset: is this the start of a sequence, which
-    // zero-pads the conv, or a continuation, which carries its state. Sequences of different
-    // lengths batch freely; a new one cannot share a forward with a continuing one.
-    if start_offsets
-        .iter()
-        .any(|&o| (o == 0) != (first_offset == 0))
-    {
-        hanzo_ml::bail!(
-            "Hybrid layer {layer_idx}: a new sequence shares a forward with a continuing one."
-        );
+    // A newly activated loop layer can see fresh and continuing slots in
+    // the same decode batch. The carried convolution over zero history is
+    // identical to left padding. Reset only the fresh rows before gather,
+    // and keep the original per-row offsets for advancement and rollback.
+    if carried_offset > 0 && start_offsets.contains(&0) {
+        for (&slot, &offset) in slot_ids.iter().zip(&start_offsets) {
+            if offset == 0 {
+                pool.reset_slot(slot as usize)?;
+            }
+        }
     }
     let contiguous_range = match &slots {
         PoolSlots::Many { host, .. } if !pool.conv_state.device().is_cuda() => {
@@ -372,7 +372,7 @@ pub fn forward_pooled(
     let mut cache = GdnLayerCache {
         conv_state,
         recurrent_state,
-        seqlen_offset: first_offset,
+        seqlen_offset: carried_offset,
         trail: trail.then(GdnTrail::default),
     };
     let out = forward(&mut cache)?;
@@ -419,7 +419,7 @@ pub fn forward_pooled(
             }
         }
     }
-    let advanced = cache.seqlen_offset.saturating_sub(first_offset);
+    let advanced = cache.seqlen_offset.saturating_sub(carried_offset);
     for (&id, &offset) in slot_ids.iter().zip(&start_offsets) {
         pool.set_seqlen_offset(id as usize, offset + advanced);
     }
@@ -1642,6 +1642,55 @@ mod tests {
 
     use crate::kv_cache::RecurrentLayerConfig;
     use hanzo_quant::{QuantMethodConfig, UnquantLinear};
+
+    #[test]
+    fn mixed_loop_slots_preserve_history_and_per_row_offsets() -> Result<()> {
+        let dev = Device::Cpu;
+        for host in [[0u32, 1], [1, 0]] {
+            let mut pool = RecurrentStatePool::new_with_capacity(
+                RecurrentLayerConfig {
+                    conv_dim: 1,
+                    conv_width: 2,
+                    state_dims: vec![2],
+                    conv_dtype: DType::F32,
+                    state_dtype: DType::F32,
+                },
+                &dev,
+                2,
+            )?;
+            pool.conv_state = Tensor::ones((2, 1, 2), DType::F32, &dev)?;
+            pool.recurrent_state = Tensor::full(2f32, (2, 2), &dev)?;
+            pool.set_seqlen_offset(1, 7);
+            let device = Tensor::from_slice(&host, 2, &dev)?;
+            let _ = forward_pooled(
+                &mut pool,
+                PoolSlots::Many {
+                    device: &device,
+                    host: &host,
+                },
+                40,
+                false,
+                |cache| {
+                    assert_eq!(cache.seqlen_offset, 7);
+                    for (i, &slot) in host.iter().enumerate() {
+                        assert_eq!(
+                            cache.conv_state.to_vec3::<f32>()?[i][0],
+                            vec![slot as f32; 2]
+                        );
+                        assert_eq!(
+                            cache.recurrent_state.to_vec2::<f32>()?[i],
+                            vec![2. * slot as f32; 2]
+                        );
+                    }
+                    cache.seqlen_offset += 1;
+                    Ok(cache.conv_state.clone())
+                },
+            )?;
+            assert_eq!(pool.get_seqlen_offset(0), 1);
+            assert_eq!(pool.get_seqlen_offset(1), 8);
+        }
+        Ok(())
+    }
 
     // A kernel may write its state back into the tensor it was given; on the one-slot path that
     // tensor is a view of the pool, so there is nothing left to copy (the ROCm scan does this).

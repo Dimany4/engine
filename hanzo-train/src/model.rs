@@ -550,6 +550,60 @@ mod tests {
     }
 
     #[test]
+    fn project_adapters_can_disagree_without_mutating_shared_weights() -> anyhow::Result<()> {
+        let dev = Device::Cpu;
+        let cfg = tiny_config();
+        let weights = tiny_weights(&cfg, &dev);
+        let adapter = LoraConfig {
+            rank: 8,
+            alpha: 16.0,
+            target_modules: LoraConfig::default_target_modules(),
+        };
+        let input = Tensor::from_slice(&[1u32, 2, 3, 4], (1, 4), &dev)?;
+        let mask = Tensor::from_slice(&[0f32, 0., 0., 1.], 4, &dev)?;
+        let fresh = || {
+            let vars = VarMap::new();
+            let model = LoraModel::new(&cfg, &weights, &adapter, &vars)?;
+            Ok::<_, anyhow::Error>((model, vars))
+        };
+        let logits = |m: &LoraModel| m.forward(&input)?.reshape((4, cfg.vocab_size));
+        let baseline = logits(&fresh()?.0)?.to_vec2::<f32>()?;
+        let train = |label: u32| -> anyhow::Result<LoraModel> {
+            let (model, vars) = fresh()?;
+            let targets = Tensor::from_slice(&[2u32, 3, 4, label], 4, &dev)?;
+            let mut opt = AdamW::new(
+                vars.all_vars(),
+                ParamsAdamW {
+                    lr: 0.01,
+                    beta1: 0.9,
+                    beta2: 0.95,
+                    eps: 1e-8,
+                    weight_decay: 0.0,
+                },
+            )?;
+            for step in 0..150 {
+                let scores = logits(&model)?;
+                let loss = masked_nll_sum(&scores, &targets, &mask)?;
+                if loss.to_scalar::<f32>()? < 0.25 {
+                    eprintln!("project target {label} reached loss < 0.25 in {step} steps");
+                    break;
+                }
+                opt.backward_step(&loss)?;
+            }
+            Ok(model)
+        };
+        let a = train(5)?;
+        let before = logits(&a)?.to_vec2::<f32>()?;
+        let b = train(6)?;
+        assert_eq!(before, logits(&a)?.to_vec2::<f32>()?);
+        assert_eq!(baseline, logits(&fresh()?.0)?.to_vec2::<f32>()?);
+        for (model, label) in [(&a, 5), (&b, 6), (&a, 5)] {
+            assert_eq!(logits(model)?.argmax(1)?.to_vec1::<u32>()?[3], label);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn lora_training_reduces_loss_on_a_toy_sequence() {
         let device = Device::Cpu;
         let cfg = tiny_config();
