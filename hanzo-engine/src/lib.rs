@@ -505,6 +505,11 @@ pub use utils::normal::{
     CudaDeviceSelectionInfo, ModelDType, TryIntoDType,
 };
 pub use utils::{paged_attn_default, paged_attn_supported, using_flash_attn};
+pub use vulkan::device_info::{
+    classify_intel_arch, log_selected_vulkan_device, vulkan_device_info, IntelGpuArch,
+    VulkanCoopMatCaps, VulkanDeviceInfo, VulkanDeviceType, VulkanVendor, VENDOR_ID_AMD,
+    VENDOR_ID_APPLE, VENDOR_ID_INTEL, VENDOR_ID_NVIDIA,
+};
 
 // re-export llguidance for easier LlguidanceGrammar construction
 pub use llguidance;

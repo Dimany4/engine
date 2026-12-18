@@ -234,11 +234,15 @@ pub fn calculate_cache_config(
     // AND integrated/coherent CUDA -- `is_integrated_gpu` reads CU_DEVICE_ATTRIBUTE_INTEGRATED, which
     // is 1 on Jetson and Grace-class parts (GB10/GH200). Discrete-VRAM CUDA keeps the ~90% path
     // (unused VRAM is otherwise wasted, so max request concurrency is the right default there).
+    // `is_integrated_gpu` covers Metal, integrated/coherent CUDA (GB10/GH200/Jetson), AND
+    // integrated/unified Vulkan iGPUs/APUs (Core Ultra Xe2/Xe3, AMD 8060S) while keeping discrete
+    // Vulkan VRAM cards (Intel Arc B580 12GB, Arc Pro B50 16GB, Arc Pro B60 24GB) on the discrete
+    // VRAM path.
     #[allow(unused_mut, unused_variables)]
     let mut mem_gpu = min_mem_gpu;
     let unified_memory = crate::utils::normal::is_integrated_gpu(device);
-    #[cfg(feature = "vulkan")]
-    let unified_memory = unified_memory || device.is_vulkan();
+    // `is_integrated_gpu` accurately distinguishes unified APUs/iGPUs (Metal, CUDA GB10/GH200,
+    // ROCm Strix Halo, Vulkan Core Ultra Xe2/Xe3 & AMD 8060S) from discrete VRAM GPUs.
     if unified_memory {
         // One pool holds the weights, the fixed working set and the KV, so the KV is planned
         // against the device budget (the fraction), sized to demand on the automatic path.

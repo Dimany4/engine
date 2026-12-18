@@ -3300,6 +3300,7 @@ dependencies = [
  "anyhow",
  "apodize",
  "as-any",
+ "ash",
  "async-trait",
  "base64 0.22.1",
  "bm25",

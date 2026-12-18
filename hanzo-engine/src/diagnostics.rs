@@ -5,9 +5,9 @@ use hf_hub::{api::sync::ApiBuilder, Cache};
 use serde::{Deserialize, Serialize};
 use sysinfo::{Disks, System};
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 use crate::MemoryUsage;
-#[cfg(any(feature = "cuda", feature = "metal"))]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "vulkan"))]
 use hanzo_ml::Device;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +193,40 @@ fn collect_devices(sys: &System) -> Vec<DeviceInfo> {
                     unified_memory: Some(true),        // Apple Silicon always uses unified memory
                 });
             }
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    {
+        let mut ord = 0;
+        while let Ok(dev) = Device::new_vulkan(ord) {
+            let info = crate::vulkan_device_info(&dev);
+            let mem = MemoryUsage.query(&dev).ok();
+            let total = mem
+                .map(|m| m.total() as u64)
+                .or_else(|| info.as_ref().map(|i| i.device_local_bytes));
+            let avail = mem
+                .map(|m| m.available() as u64)
+                .or_else(|| info.as_ref().and_then(|i| i.available_memory_bytes));
+            let unified = info
+                .as_ref()
+                .map(|i| i.is_unified_memory())
+                .unwrap_or_else(|| crate::utils::normal::is_integrated_gpu(&dev));
+            let coopmat_ok = info
+                .as_ref()
+                .map(|i| i.coopmat.active_f16_tile.is_some());
+            devices.push(DeviceInfo {
+                kind: "vulkan".to_string(),
+                ordinal: Some(ord),
+                name: info.map(|i| i.name),
+                total_memory_bytes: total,
+                available_memory_bytes: avail,
+                compute_capability: None,
+                flash_attn_compatible: coopmat_ok,
+                flash_attn_v3_compatible: None,
+                unified_memory: Some(unified),
+            });
+            ord += 1;
         }
     }
 

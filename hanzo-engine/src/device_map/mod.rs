@@ -261,7 +261,9 @@ fn mapped_device_for_ordinal(
         #[cfg(feature = "rocm")]
         DeviceLocation::Rocm { .. } => Ok(device.clone()),
         #[cfg(feature = "vulkan")]
-        DeviceLocation::Vulkan { .. } => Ok(device.clone()),
+        DeviceLocation::Vulkan { gpu_id } if gpu_id == ordinal => Ok(device.clone()),
+        #[cfg(feature = "vulkan")]
+        DeviceLocation::Vulkan { .. } => Device::new_vulkan(ordinal),
     }
 }
 
@@ -370,7 +372,25 @@ pub fn get_all_similar_devices(base: &Device) -> Result<Vec<Device>> {
             }
         }
         #[cfg(feature = "vulkan")]
-        Device::Vulkan(_) => return Ok(vec![base.clone()]),
+        Device::Vulkan(_) => {
+            let mut ord = 0;
+            let DeviceLocation::Vulkan { gpu_id: base_ord } = base.location() else {
+                hanzo_ml::bail!("location and device do not match");
+            };
+            loop {
+                if base_ord == ord {
+                    devices.push(base.clone());
+                    ord += 1;
+                    continue;
+                }
+                if let Ok(dev) = Device::new_vulkan(ord) {
+                    devices.push(dev);
+                    ord += 1;
+                } else {
+                    break;
+                }
+            }
+        }
     }
     Ok(devices)
 }

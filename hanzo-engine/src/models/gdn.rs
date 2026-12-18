@@ -592,9 +592,14 @@ pub fn gated_delta_rule_recurrence(
     if state.device().is_rocm() {
         return recurrence_rocm(q, k, v, g, beta, state);
     }
-    // The Vulkan single-step kernel (gdn_step_vulkan) isn't ported to canonical hanzo-ml yet, so
-    // don't intercept the Vulkan decode path -- fall through to recurrence_portable, which is
-    // documented to "serve CPU, Vulkan, and any backend without a fused kernel".
+    #[cfg(feature = "vulkan")]
+    if state.device().is_vulkan()
+        && q.dim(1)? == 1
+        && state.dtype() == DType::F32
+        && q.dim(3)? <= crate::vulkan::gdn::VULKAN_GDN_STEP_MAX_K
+    {
+        return recurrence_vulkan_step(q, k, v, g, beta, state);
+    }
     recurrence_portable(q, k, v, g, beta, state)
 }
 
@@ -1436,7 +1441,13 @@ impl GatedDeltaNet {
         }
 
         // Native Vulkan single decode step: conv_state stays in VRAM, no per-token readback.
-        if x.device().is_vulkan() && x.dtype() == DType::F32 && x.dim(0)? == 1 && x.dim(1)? == 1 {
+        #[cfg(feature = "vulkan")]
+        if x.device().is_vulkan()
+            && x.dtype() == DType::F32
+            && x.dim(0)? == 1
+            && x.dim(1)? == 1
+            && self.conv_kernel_size <= crate::vulkan::gdn::VULKAN_GDN_CONV_MAX_K
+        {
             let weight = self
                 .conv1d_weight
                 .squeeze(1)?

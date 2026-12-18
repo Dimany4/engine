@@ -55,6 +55,7 @@ mod scalar_fp8;
 mod unquantized;
 mod utils;
 mod vector_fp8;
+pub mod vulkan;
 
 pub use gguf_export::{export_gguf, GgufOutputType};
 use gptq::gptq_linear;

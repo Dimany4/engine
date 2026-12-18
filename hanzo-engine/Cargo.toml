@@ -125,6 +125,7 @@ hanzo-code-exec = { workspace = true, optional = true }
 hanzo-sandbox.workspace = true
 statrs.workspace = true
 openai-harmony = "0.0.8"
+ash = { version = "0.38", optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))'.dependencies]
 objc = { workspace = true, optional = true }
@@ -155,6 +156,7 @@ cuda = [
 cudnn = ["hanzo-ml/cudnn"]
 cutile = ["cuda", "hanzo-quant/cutile"]
 vulkan = [
+    "dep:ash",
     "hanzo-ml/vulkan",
     "hanzo-nn/vulkan",
     "hanzo-quant/vulkan",

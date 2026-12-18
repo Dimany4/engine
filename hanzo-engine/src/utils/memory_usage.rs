@@ -35,7 +35,6 @@ impl DeviceMemory {
 /// `(total, available)` system RAM in bytes via a memory-only `sysinfo` refresh.
 /// `System::new_all()` also scans every process/CPU (~110ms on GB10); we only need memory.
 #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
-#[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
 fn system_memory_bytes() -> Result<(usize, usize)> {
     use sysinfo::{MemoryRefreshKind, RefreshKind};
     let sys = System::new_with_specifics(
@@ -203,8 +202,53 @@ impl MemoryUsage {
             }
             #[cfg(feature = "vulkan")]
             Device::Vulkan(_) => {
-                // Unified APU (e.g. Strix Halo 8060S / Intel Xe2 iGPU) or Linux DRM host:
-                // bound by both IGPU_MEMORY_FRACTION of physical RAM and live DRM GTT+VRAM ceiling.
+                // Distinguish discrete Vulkan GPUs (e.g. Intel Arc B580 12GB, Arc Pro B50 16GB,
+                // Arc Pro B60 24GB) from unified-memory iGPUs/APUs (Core Ultra Xe2/Xe3, AMD 8060S).
+                if let Some(info) = crate::vulkan::device_info::vulkan_device_info(device) {
+                    if !info.is_unified_memory() && info.device_local_bytes > 0 {
+                        let total = usize::try_from(info.device_local_bytes)
+                            .unwrap_or(usize::MAX);
+                        let free = info
+                            .available_memory_bytes
+                            .and_then(|b| usize::try_from(b).ok())
+                            .map(|b| b.min(total))
+                            .unwrap_or(total);
+                        return Ok(DeviceMemory::Discrete { total, free });
+                    }
+                    // Integrated/unified Vulkan GPU: share host RAM with OS/CPU using the same
+                    // unified-pool budget fraction, bounded by both driver DEVICE_LOCAL aperture
+                    // and live Linux DRM GTT+VRAM headroom when available.
+                    let (total_bytes, avail_bytes) = system_memory_bytes()?;
+                    let fraction = igpu_memory_fraction();
+                    #[cfg(target_os = "linux")]
+                    let drm = read_linux_drm_gpu_memory();
+                    #[cfg(not(target_os = "linux"))]
+                    let drm = None;
+                    let DeviceMemory::Unified { mut budget, allocated } =
+                        unified_apu_device_memory(drm, total_bytes, avail_bytes, fraction)
+                    else {
+                        unreachable!()
+                    };
+                    let mut free = budget.saturating_sub(allocated);
+                    if info.device_local_bytes > 0 {
+                        let vk_cap = usize::try_from(info.device_local_bytes)
+                            .unwrap_or(usize::MAX);
+                        budget = budget.min(vk_cap);
+                        if let Some(vk_avail) = info
+                            .available_memory_bytes
+                            .and_then(|b| usize::try_from(b).ok())
+                        {
+                            free = free.min(vk_avail);
+                        }
+                        free = free.min(budget);
+                    }
+                    return Ok(DeviceMemory::Unified {
+                        budget,
+                        allocated: budget.saturating_sub(free),
+                    });
+                }
+                // Fallback when physical-device probe is unavailable: assume unified APU pool
+                // bounded by IGPU_MEMORY_FRACTION and live DRM GTT+VRAM ceiling.
                 let (total_bytes, avail_bytes) = system_memory_bytes()?;
                 let fraction = igpu_memory_fraction();
                 #[cfg(target_os = "linux")]
@@ -315,7 +359,6 @@ impl MemoryUsage {
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
 #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
 fn igpu_memory_fraction() -> f64 {
     // Fraction of the unified pool the GPU may use on an integrated/UMA device
