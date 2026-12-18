@@ -139,9 +139,19 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn compile_tier2_alphaedit(
         &self,
         _tokenizer: &tokenizers::Tokenizer,
+        _chat_template: Option<&crate::pipeline::chat_template::ChatTemplate>,
         _spec: &crate::models::zen7_tier2::InProcessTier2CompileSpec,
     ) -> anyhow::Result<crate::models::zen7_tier2::Tier2AlphaEditReport> {
         anyhow::bail!("This model does not support in-process Tier 2 AlphaEdit compilation")
+    }
+    /// Evaluates a compiled Tier 2 `CompressedDeltaBundle` directly on the resident model weights.
+    fn evaluate_tier2_delta(
+        &self,
+        _tokenizer: &tokenizers::Tokenizer,
+        _chat_template: Option<&crate::pipeline::chat_template::ChatTemplate>,
+        _spec: &crate::models::zen7_tier2::Tier2DeltaEvalSpec,
+    ) -> anyhow::Result<crate::models::zen7_tier2::Tier2DeltaEvalReport> {
+        anyhow::bail!("This model does not support in-process Tier 2 delta evaluation")
     }
     #[allow(dead_code)]
     fn has_default_compressed_delta_bundle(&self) -> bool {

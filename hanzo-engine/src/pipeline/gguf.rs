@@ -3309,11 +3309,36 @@ impl Pipeline for GGUFPipeline {
     ) -> anyhow::Result<crate::models::zen7_tier2::Tier2AlphaEditReport> {
         match self.model {
             Model::Zen6(ref model) => {
-                crate::models::zen7_tier2::compile_tier2_in_process(model, &self.tokenizer, spec)
-                    .map_err(|e| anyhow::anyhow!("GGUF in-process Tier 2 AlphaEdit failed: {e}"))
+                crate::models::zen7_tier2::compile_tier2_in_process_with_template(
+                    model,
+                    &self.tokenizer,
+                    Some(self.chat_template.as_ref()),
+                    spec,
+                )
+                .map_err(|e| anyhow::anyhow!("GGUF in-process Tier 2 AlphaEdit failed: {e}"))
             }
             _ => anyhow::bail!(
                 "GGUF model `{}` does not support in-process Tier 2 AlphaEdit compilation",
+                self.name()
+            ),
+        }
+    }
+    fn evaluate_tier2_delta(
+        &self,
+        spec: &crate::models::zen7_tier2::Tier2DeltaEvalSpec,
+    ) -> anyhow::Result<crate::models::zen7_tier2::Tier2DeltaEvalReport> {
+        match self.model {
+            Model::Zen6(ref model) => {
+                crate::models::zen7_tier2::evaluate_tier2_delta_in_process(
+                    model,
+                    &self.tokenizer,
+                    Some(self.chat_template.as_ref()),
+                    spec,
+                )
+                .map_err(|e| anyhow::anyhow!("GGUF in-process Tier 2 delta evaluation failed: {e}"))
+            }
+            _ => anyhow::bail!(
+                "GGUF model `{}` does not support in-process Tier 2 delta evaluation",
                 self.name()
             ),
         }
