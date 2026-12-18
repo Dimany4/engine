@@ -34,16 +34,13 @@
 #include "cutlass/util/packed_stride.hpp"
 
 // sm_120a requires CUDA >= 12.8; sm_121a (GB10) requires CUDA >= 13.0.
-#ifndef HANZO_BLOCKWISE_FP8_TARGET_SM_MINOR
-#define HANZO_BLOCKWISE_FP8_TARGET_SM_MINOR 1
-#endif
 #if HANZO_BLOCKWISE_FP8_TARGET_SM_MINOR >= 1
 static_assert(CUDART_VERSION >= 13000);
 #else
 static_assert(CUDART_VERSION >= 12080);
 #endif
 
-namespace hanzo_blockwise_fp8 {
+namespace HANZO_BLOCKWISE_FP8_NS {
 using namespace cute;
 
 constexpr int kBlock = 128;
@@ -273,10 +270,10 @@ int prepare_cooperative(const hanzo_blockwise_fp8_context &, const cudaDevicePro
 int workspace_cooperative(const hanzo_blockwise_fp8_context &,
                           const hanzo_blockwise_fp8_shape &, size_t *);
 int gemm_cooperative(const hanzo_blockwise_fp8_launch &);
-} // namespace hanzo_blockwise_fp8
+} // namespace HANZO_BLOCKWISE_FP8_NS
 
 #define HANZO_BLOCKWISE_FP8_TILE(name, G)                                      \
-  namespace hanzo_blockwise_fp8 {                                              \
+  namespace HANZO_BLOCKWISE_FP8_NS {                                           \
   int prepare_##name(const hanzo_blockwise_fp8_context &context,               \
                      const cudaDeviceProp &props,                              \
                      hanzo_blockwise_fp8_resources *resources) {               \

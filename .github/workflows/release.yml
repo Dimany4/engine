@@ -1,13 +1,12 @@
 name: Release Binaries
 
-# Release artifact naming policy for Blackwell CUDA builds:
-#   CUTLASS block-scaled NVFP4/FP8 kernels compile for architecture-specific
-#   `sm_120a` (RTX PRO 6000 / RTX 5090, CUDA_COMPUTE_CAP=120, CUDA >= 12.8) vs
-#   `sm_121a` (NVIDIA GB10 / DGX Spark, CUDA_COMPUTE_CAP=121, CUDA >= 13.0).
-#   They are NOT mutually binary-compatible; NEVER publish an `sm_121a`-only
-#   binary labeled generically as `linux-arm64-cuda`.
-#   Always ship explicit `linux-arm64-cuda-sm120` and `linux-arm64-cuda-sm121`
-#   assets (via `build_cuda_arm64: true` below or `scripts/build-cuda-release.sh`).
+# Universal CUDA fat binary release policy:
+#   One single `hanzo-engine-linux-<arch>-cuda.tar.gz` embeds cubins + PTX for
+#   every NVIDIA generation (sm_80 + compute_80 PTX, sm_89, sm_90a, sm_100a,
+#   sm_103a, sm_110, sm_120a, sm_121a) AND compiles BOTH Blackwell SM12x CUTLASS libs
+#   (`sm_120a` for RTX PRO 6000 / RTX 5090 AND `sm_121a` for DGX Spark GB10)
+#   with distinct C ABI symbols, dispatching once per device by `(major, minor)`.
+#   No per-GPU-card split tarballs are needed.
 
 on:
   push:
@@ -20,7 +19,7 @@ on:
         required: true
         type: string
       build_cuda_arm64:
-        description: 'Also build explicit linux-arm64-cuda-sm120 & linux-arm64-cuda-sm121 on the self-hosted CUDA runner'
+        description: 'Also build universal linux-arm64-cuda fat binary (sm_80..sm_121a + dual SM12x CUTLASS) on the self-hosted CUDA runner'
         required: false
         default: false
         type: boolean
@@ -110,14 +109,10 @@ jobs:
           gh release upload "$TAG" "$ASSET" "$ASSET.sha256" --clobber
 
   build-cuda-arm64:
-    name: hanzo-engine-linux-arm64-cuda-sm${{ matrix.cuda_compute_cap }}
+    name: hanzo-engine-linux-arm64-cuda
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_cuda_arm64 }}
     runs-on: [cuda]
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        cuda_compute_cap: ["120", "121"]
+    timeout-minutes: 150
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -127,14 +122,14 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build, package, and upload linux-arm64-cuda-sm${{ matrix.cuda_compute_cap }}
+      - name: Build, verify (cuobjdump), package, and upload universal linux-arm64-cuda
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           UPLOAD_TAG: ${{ inputs.tag || github.ref_name }}
           OUT_DIR: dist
         run: |
           set -euo pipefail
-          bash scripts/build-cuda-release.sh "${{ matrix.cuda_compute_cap }}"
+          bash scripts/build-cuda-release.sh --universal
 
   build-rocm-amd64:
     name: hanzo-engine-linux-amd64-rocm

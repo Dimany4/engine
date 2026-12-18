@@ -273,10 +273,32 @@ pub struct CompilerReceipt {
     pub fitted_solver: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fitted_kept_protected_dims: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted_target_final_ce: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted_target_min_margin: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted_applied_token_accuracy: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fitted_applied_min_margin: Option<f32>,
     #[serde(default)]
     pub actual_optimization_steps: usize,
     #[serde(default = "default_inference_recurrence_passes")]
     pub inference_recurrence_passes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_receipt_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_manifest_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_train_token_accuracy: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_control_retention: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_max_control_logit_drift: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_decision: Option<hanzo_engine::memory::TierDecisionReceipt>,
     pub elapsed_ms: u64,
@@ -902,11 +924,19 @@ pub(crate) fn resolve_request_project_binding(
 ) -> Result<Option<Arc<ActiveProjectBinding>>, (StatusCode, String)> {
     let headers = sanitize_ingress_headers(headers);
     let caller_org = header_org(&headers);
+    let requested_probe = header_eval_probe(&headers);
     let Some(caller_project) = authorized_project(&headers) else {
+        if requested_probe.is_some() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "eval_probe routing requires authenticated admin, x-project-id, and verified project membership (x-hanzo-authorized-projects, or ENGINE_ALLOW_LOCAL_PROJECT_HEADER=1 in local single-user mode)"
+                    .to_string(),
+            ));
+        }
         return Ok(None);
     };
 
-    if let Some(probe_id) = header_eval_probe(&headers) {
+    if let Some(probe_id) = requested_probe {
         // EvalProbe traffic requires explicit admin + project principal authorization!
         if authorize_project_admin_cached(&headers, caller_org.as_deref(), &caller_project).is_err()
         {
@@ -2787,8 +2817,6 @@ pub(crate) async fn run_compile_job_with_engine(
     let mut changed_memory_rows = 0usize;
     let mut changed_memory_row_bytes = 0u64;
     let mut tier2_artifacts = None;
-    // Closed-form supplied targets need no iterative optimization.
-    let mut actual_optimization_steps = 0usize;
 
     let tier_used = match req.tier {
         CompilerTier::Auto => {
@@ -2875,17 +2903,19 @@ pub(crate) async fn run_compile_job_with_engine(
                     .filter(|s| !s.trim().is_empty())
                     .collect();
                 let spec = hanzo_engine::zen7_tier2::InProcessTier2CompileSpec {
-                    examples,
+                    examples: examples.clone(),
                     anchor_prompts,
                     out_bundle: delta_out.clone(),
                     woodbury_state: woodbury_state.clone(),
                     max_rank: req.rank.unwrap_or(16),
                     encoding: hanzo_quant::FactorEncoding::Int8PerRow,
-                    ridge_mu: req.ridge_mu.unwrap_or(0.25),
+                    ridge_mu: req.ridge_mu.unwrap_or(1e-3),
                     null_threshold: 1e-3,
                     parent_base_sha256: identity.base_model_sha256.clone(),
                     base_model: Some(identity.model_id.clone()),
                     edit_layers: req.edit_layers,
+                    target_opt_steps: req.steps,
+                    target_margin: None,
                 };
                 let rep = engine_state
                     .compile_tier2_alphaedit(req.model.as_deref(), &spec)
@@ -2910,8 +2940,6 @@ pub(crate) async fn run_compile_job_with_engine(
                             .to_string(),
                     );
                 }
-                // In-process fits solve the target first, then fit the closed-form delta.
-                actual_optimization_steps = rep.target_opt_steps_run;
                 tier2_artifacts = Some(crate::learning_compiler::Tier2FitArtifacts {
                     low_rank: None,
                     delta_path: delta_out.display().to_string(),
@@ -2927,6 +2955,11 @@ pub(crate) async fn run_compile_job_with_engine(
                     solver_used: hanzo_engine::NEURAL_EDIT_ID.to_string(),
                     kept_protected_dims: rep.kept_protected_dims,
                     rank: rep.effective_rank,
+                    optimization_steps: rep.target_opt_steps_run,
+                    target_final_ce: Some(rep.target_final_ce),
+                    target_min_margin: Some(rep.target_min_margin),
+                    applied_token_accuracy: Some(rep.applied_token_accuracy),
+                    applied_min_margin: Some(rep.applied_min_margin),
                 });
                 CompilerTier::Tier2Fitted
             } else {
@@ -2957,6 +2990,11 @@ pub(crate) async fn run_compile_job_with_engine(
     let mut fitted_rank = None;
     let mut fitted_solver = None;
     let mut fitted_kept_protected_dims = None;
+    let mut fitted_target_final_ce = None;
+    let mut fitted_target_min_margin = None;
+    let mut fitted_applied_token_accuracy = None;
+    let mut fitted_applied_min_margin = None;
+    let mut actual_optimization_steps = 0usize;
 
     let (delta_path_str, delta_sha256, delta_bytes, changed_tensors) = match tier_used {
         CompilerTier::Tier0Evidence | CompilerTier::Tier1Hmem => (None, None, 0u64, Vec::new()),
@@ -2971,6 +3009,11 @@ pub(crate) async fn run_compile_job_with_engine(
             fitted_rank = Some(art.rank);
             fitted_solver = Some(art.solver_used);
             fitted_kept_protected_dims = Some(art.kept_protected_dims);
+            fitted_target_final_ce = art.target_final_ce;
+            fitted_target_min_margin = art.target_min_margin;
+            fitted_applied_token_accuracy = art.applied_token_accuracy;
+            fitted_applied_min_margin = art.applied_min_margin;
+            actual_optimization_steps = art.optimization_steps;
             checksums.insert(DELTA_SAFETENSORS_FILE.to_string(), art.delta_sha256.clone());
             (
                 Some(art.delta_path),
@@ -3106,6 +3149,91 @@ pub(crate) async fn run_compile_job_with_engine(
     let hmem_sha256 = sha256_file_hex(&hmem_path)?;
     checksums.insert(PROJECT_HMEM_FILE.to_string(), hmem_sha256.clone());
 
+    let compiler_version = format!("hanzo-engine-{}", identity.engine_version);
+    let mut eval_receipt_path = None;
+    let mut eval_manifest_path = None;
+    let mut eval_passed = None;
+    let mut eval_train_token_accuracy = None;
+    let mut eval_control_retention = None;
+    let mut eval_max_control_logit_drift = None;
+    let mut eval_note = None;
+
+    // For live in-process Neural Edit (`Tier2Fitted` with a resident engine), immediately run
+    // real isolated forward-pass verification on the exported `delta.safetensors` and — when
+    // `ENGINE_EVALUATOR_SECRET` is configured and verification passes — issue an authenticated
+    // `eval_dataset_manifest.json` + `eval_receipt.json` so production activation succeeds cleanly.
+    if tier_used == CompilerTier::Tier2Fitted {
+        if let (Some(ref engine_state), Some(ref d_path_str), Some(ref d_sha)) = (
+            engine.as_ref(),
+            delta_path_str.as_ref(),
+            delta_sha256.as_ref(),
+        ) {
+            let train_examples = extract_in_process_tier2_examples(&project_id, &req);
+            let (heldout_prompts, control_prompts) =
+                build_disjoint_eval_prompts(&project_id, &req, &bank);
+            let eval_spec = hanzo_engine::zen7_tier2::Tier2DeltaEvalSpec {
+                bundle_path: PathBuf::from(d_path_str),
+                train_examples,
+                heldout_prompts: heldout_prompts.clone(),
+                control_prompts: control_prompts.clone(),
+            };
+            match engine_state
+                .evaluate_tier2_delta(req.model.as_deref(), &eval_spec)
+                .await
+            {
+                Ok(eval_rep) => {
+                    eval_passed = Some(eval_rep.passed);
+                    eval_train_token_accuracy = Some(eval_rep.train_token_accuracy);
+                    eval_control_retention = Some(eval_rep.control_argmax_retention);
+                    eval_max_control_logit_drift = Some(eval_rep.control_max_logit_drift);
+                    if eval_rep.passed {
+                        match issue_and_write_engine_eval_receipt(
+                            &out_dir,
+                            &req.revision,
+                            &project_id,
+                            org_id.as_deref(),
+                            &namespace,
+                            &identity,
+                            &compiler_version,
+                            &hmem_sha256,
+                            Some(d_sha.as_str()),
+                            Some(&corpus_digest),
+                            &heldout_prompts,
+                            &control_prompts,
+                            &bank,
+                            Some(eval_rep.train_token_accuracy),
+                            true,
+                        ) {
+                            Ok((manifest_p, manifest_sha, receipt_p, receipt_sha)) => {
+                                checksums.insert(
+                                    EVAL_DATASET_MANIFEST_FILE.to_string(),
+                                    manifest_sha,
+                                );
+                                checksums.insert(EVAL_RECEIPT_FILE.to_string(), receipt_sha);
+                                eval_manifest_path = Some(manifest_p.display().to_string());
+                                eval_receipt_path = Some(receipt_p.display().to_string());
+                            }
+                            Err(reason) => {
+                                eval_note = Some(reason);
+                            }
+                        }
+                    } else {
+                        eval_note = Some(format!(
+                            "live engine verification did not pass activation gate (train_token_accuracy={:.3}, train_min_margin={:.3}, control_retention={:.3}, control_max_logit_drift={:.4}); eval_receipt.json not issued",
+                            eval_rep.train_token_accuracy,
+                            eval_rep.train_min_margin,
+                            eval_rep.control_argmax_retention,
+                            eval_rep.control_max_logit_drift
+                        ));
+                    }
+                }
+                Err(err) => {
+                    eval_note = Some(format!("in-engine evaluation skipped: {err}"));
+                }
+            }
+        }
+    }
+
     let receipt = CompilerReceipt {
         schema_version: 1,
         job_id,
@@ -3119,7 +3247,7 @@ pub(crate) async fn run_compile_job_with_engine(
         base_model_sha256: identity.base_model_sha256,
         tokenizer_sha256: identity.tokenizer_sha256,
         ple_hash_fingerprint: identity.ple_hash_fingerprint,
-        compiler_version: format!("hanzo-engine-{}", identity.engine_version),
+        compiler_version,
         compiler_git_rev: identity.git_rev,
         fact_count: req.facts.len(),
         experience_count: req.experiences.len(),
@@ -3140,8 +3268,19 @@ pub(crate) async fn run_compile_job_with_engine(
         fitted_rank,
         fitted_solver,
         fitted_kept_protected_dims,
+        fitted_target_final_ce,
+        fitted_target_min_margin,
+        fitted_applied_token_accuracy,
+        fitted_applied_min_margin,
         actual_optimization_steps,
         inference_recurrence_passes: 1,
+        eval_receipt_path,
+        eval_manifest_path,
+        eval_passed,
+        eval_train_token_accuracy,
+        eval_control_retention,
+        eval_max_control_logit_drift,
+        eval_note,
         tier_decision,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         created_at,
@@ -3189,6 +3328,420 @@ pub async fn get_compile_job(
 
     authorize_project_admin(&headers, job.org_id.as_deref(), &job.project_id).await?;
     Ok(Json(job))
+}
+
+/// Build strictly disjoint held-out prompts and control prompts for live in-engine evaluation,
+/// guaranteeing zero content-hash overlap with training facts (`bank.symbol_index`) or
+/// `train_prompts`.
+fn build_disjoint_eval_prompts(
+    project_id: &str,
+    req: &CompileProjectRequest,
+    bank: &MemoryBank,
+) -> (Vec<String>, Vec<String>) {
+    let mut forbidden: BTreeSet<String> = bank
+        .symbol_index
+        .values()
+        .map(|v| example_content_sha256(v))
+        .collect();
+    for f in &req.facts {
+        forbidden.insert(example_content_sha256(&f.text));
+        for tp in &f.train_prompts {
+            forbidden.insert(example_content_sha256(tp));
+        }
+    }
+    for e in &req.experiences {
+        forbidden.insert(example_content_sha256(&e.summary));
+    }
+
+    let mut heldout = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_disjoint = |bucket: &mut Vec<String>, text: String| {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let h = example_content_sha256(trimmed);
+        if !forbidden.contains(&h) && seen.insert(h) {
+            bucket.push(trimmed.to_string());
+        }
+    };
+
+    for f in &req.facts {
+        for hp in f.heldout_en.iter().chain(f.heldout_multilingual.iter()) {
+            push_disjoint(&mut heldout, hp.clone());
+        }
+    }
+    for p in &req.selection_probes {
+        push_disjoint(&mut heldout, p.prompt.clone());
+    }
+    if heldout.is_empty() {
+        for f in &req.facts {
+            push_disjoint(
+                &mut heldout,
+                format!(
+                    "In project {project_id}, what verified rule is recorded under reference {}?",
+                    f.id
+                ),
+            );
+        }
+    }
+
+    let mut controls = Vec::new();
+    for c in &req.controls {
+        push_disjoint(&mut controls, c.prompt.clone());
+    }
+    if controls.is_empty() {
+        for anchor in hanzo_engine::zen7_tier2::EXPANDED_ANCHOR_PROMPTS
+            .iter()
+            .take(4)
+        {
+            push_disjoint(&mut controls, (*anchor).to_string());
+        }
+    }
+    (heldout, controls)
+}
+
+/// Write an immutable `eval_dataset_manifest.json` (with 0 training-example overlap) and an
+/// HMAC-SHA256-authenticated `eval_receipt.json` (`engine_evaluated = true`) into `out_dir`.
+/// Fails closed with a clear actionable reason when `ENGINE_EVALUATOR_SECRET` is unconfigured or
+/// compatibility hashes are missing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn issue_and_write_engine_eval_receipt(
+    out_dir: &Path,
+    revision: &str,
+    project_id: &str,
+    org_id: Option<&str>,
+    namespace: &str,
+    identity: &hanzo_engine::LearningModelIdentity,
+    compiler_id: &str,
+    hmem_sha256: &str,
+    delta_sha256: Option<&str>,
+    train_corpus_sha256: Option<&str>,
+    heldout_prompts: &[String],
+    control_prompts: &[String],
+    bank: &MemoryBank,
+    dev_recall_score: Option<f64>,
+    passed: bool,
+) -> Result<(PathBuf, String, PathBuf, String), String> {
+    let signing_key = evaluator_signing_key().map_err(|_| {
+        "in-engine evaluation passed, but eval_receipt.json was not written because ENGINE_EVALUATOR_SECRET is not configured; set ENGINE_EVALUATOR_SECRET and re-run /v1/neural-edit or POST /v1/learning/evaluate to issue a signed receipt for production activation".to_string()
+    })?;
+    let base_sha = identity
+        .base_model_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_valid_sha256_hex(s))
+        .ok_or_else(|| {
+            "eval_receipt.json not written: live engine identity has no verified 64-hex base_model_sha256"
+                .to_string()
+        })?;
+    let tok_sha = identity
+        .tokenizer_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_valid_sha256_hex(s))
+        .ok_or_else(|| {
+            "eval_receipt.json not written: live engine identity has no verified 64-hex tokenizer_sha256"
+                .to_string()
+        })?;
+
+    let train_hashes: BTreeSet<String> = bank
+        .symbol_index
+        .values()
+        .map(|v| example_content_sha256(v))
+        .collect();
+    let mut example_sha256s: Vec<String> = heldout_prompts
+        .iter()
+        .chain(control_prompts.iter())
+        .map(|s| example_content_sha256(s))
+        .filter(|h| !train_hashes.contains(h))
+        .collect();
+    example_sha256s.sort();
+    example_sha256s.dedup();
+    if example_sha256s.is_empty() {
+        return Err(
+            "eval_receipt.json not written: zero disjoint held-out or control evaluation examples available"
+                .to_string(),
+        );
+    }
+    let example_lineage_sha256 = compute_example_lineage_sha256(&example_sha256s);
+    let manifest = EvalDatasetManifest {
+        schema_version: 1,
+        dataset_id: format!("neural-edit-{project_id}-{revision}"),
+        classification: "project_independent".to_string(),
+        example_sha256s,
+        disjoint_from_train_corpus_sha256: train_corpus_sha256.map(|s| s.to_ascii_lowercase()),
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| format!("serializing eval_dataset_manifest.json: {e}"))?;
+    let manifest_path = out_dir.join(EVAL_DATASET_MANIFEST_FILE);
+    std::fs::write(&manifest_path, &manifest_bytes)
+        .map_err(|e| format!("writing {}: {e}", manifest_path.display()))?;
+    let manifest_sha256 = sha256_bytes_hex(&manifest_bytes);
+
+    let decision = if passed { "passed" } else { "failed" };
+    let receipt = issue_authenticated_eval_receipt(
+        &signing_key,
+        revision,
+        project_id,
+        org_id,
+        namespace,
+        &identity.model_id,
+        base_sha,
+        tok_sha,
+        compiler_id,
+        hmem_sha256,
+        delta_sha256,
+        "project_independent_neural_edit",
+        &manifest_sha256,
+        &example_lineage_sha256,
+        train_corpus_sha256,
+        0,
+        dev_recall_score,
+        decision,
+        passed,
+        true,
+        false,
+    );
+    let receipt_bytes = serde_json::to_vec_pretty(&receipt)
+        .map_err(|e| format!("serializing eval_receipt.json: {e}"))?;
+    let receipt_path = out_dir.join(EVAL_RECEIPT_FILE);
+    std::fs::write(&receipt_path, &receipt_bytes)
+        .map_err(|e| format!("writing {}: {e}", receipt_path.display()))?;
+    let receipt_sha256 = sha256_bytes_hex(&receipt_bytes);
+    Ok((manifest_path, manifest_sha256, receipt_path, receipt_sha256))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EvaluateProjectRequest {
+    pub project_id: String,
+    #[serde(default)]
+    pub org_id: Option<String>,
+    pub revision: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Artifact directory containing `delta.safetensors` and `project.hmem` (or `out_dir`).
+    pub out_dir: String,
+    /// Supervised `(prompt, answer)` training pairs to verify recall against the mounted delta.
+    #[serde(default)]
+    pub facts: Vec<CompileFactInput>,
+    /// Optional explicit disjoint held-out prompts (falls back to `facts[*].heldout_en` or derived).
+    #[serde(default)]
+    pub heldout_prompts: Vec<String>,
+    /// Optional explicit disjoint control prompts (defaults to representative anchor prompts).
+    #[serde(default)]
+    pub controls: Vec<CompileControlInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvaluateProjectResponse {
+    pub passed: bool,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    pub revision: String,
+    pub model_id: String,
+    pub train_token_accuracy: f64,
+    pub train_min_margin: f32,
+    pub train_positions_evaluated: usize,
+    pub heldout_prompts_evaluated: usize,
+    pub heldout_mean_logit_shift: f64,
+    pub control_prompts_evaluated: usize,
+    pub control_argmax_retention: f64,
+    pub control_max_logit_drift: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_receipt_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_manifest_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// POST `/v1/learning/evaluate` — run live in-engine behavioral verification of a compiled Neural
+/// Edit artifact (`delta.safetensors` + `project.hmem`) and issue an HMAC-signed `eval_receipt.json`
+/// + `eval_dataset_manifest.json` (when `ENGINE_EVALUATOR_SECRET` is configured and gates pass).
+pub async fn evaluate_project_revision(
+    State(state): ExtractedState,
+    headers: HeaderMap,
+    Json(req): Json<EvaluateProjectRequest>,
+) -> Result<Json<EvaluateProjectResponse>, (StatusCode, Json<Value>)> {
+    let headers = sanitize_ingress_headers(&headers);
+    let project_id = req.project_id.trim().to_string();
+    if !is_valid_project_id(&project_id) {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "project_id must match [A-Za-z0-9._-] (1..=64 chars, no '..')",
+        ));
+    }
+    if req.revision.trim().is_empty() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "revision must be non-empty",
+        ));
+    }
+    let org_id = req
+        .org_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| header_org(&headers));
+    authorize_project_admin(&headers, org_id.as_deref(), &project_id).await?;
+
+    let out_dir = validate_out_dir(&req.out_dir)?;
+    let delta_path = out_dir.join(DELTA_SAFETENSORS_FILE);
+    let hmem_path = out_dir.join(PROJECT_HMEM_FILE);
+    if !delta_path.is_file() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("missing delta artifact '{}'", delta_path.display()),
+        ));
+    }
+    if !hmem_path.is_file() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("missing .hmem artifact '{}'", hmem_path.display()),
+        ));
+    }
+    let bank = MemoryBank::load_hmem(&hmem_path).map_err(|e| {
+        err_resp(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("invalid .hmem bank '{}': {e}", hmem_path.display()),
+        )
+    })?;
+    let namespace = project_namespace(org_id.as_deref(), &project_id);
+    if bank.namespace != namespace {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!(
+                "bank namespace '{}' does not match authorized project namespace '{namespace}'",
+                bank.namespace
+            ),
+        ));
+    }
+
+    let identity = state
+        .learning_identity(req.model.as_deref())
+        .await
+        .map_err(|msg| err_resp(StatusCode::NOT_FOUND, "not_found", msg))?;
+
+    let mut synth_compile = CompileProjectRequest {
+        project_id: project_id.clone(),
+        org_id: org_id.clone(),
+        revision: req.revision.clone(),
+        facts: req.facts.clone(),
+        controls: req.controls.clone(),
+        ..Default::default()
+    };
+    if synth_compile.facts.is_empty() {
+        for (k, v) in &bank.symbol_index {
+            synth_compile.facts.push(CompileFactInput {
+                id: k.trim_start_matches("fact:").to_string(),
+                text: v.clone(),
+                ..Default::default()
+            });
+        }
+    }
+    let train_examples = extract_in_process_tier2_examples(&project_id, &synth_compile);
+    let (mut heldout_prompts, control_prompts) =
+        build_disjoint_eval_prompts(&project_id, &synth_compile, &bank);
+    if !req.heldout_prompts.is_empty() {
+        let train_hashes: BTreeSet<String> = bank
+            .symbol_index
+            .values()
+            .map(|v| example_content_sha256(v))
+            .collect();
+        heldout_prompts = req
+            .heldout_prompts
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !train_hashes.contains(&example_content_sha256(s)))
+            .collect();
+    }
+
+    let eval_spec = hanzo_engine::zen7_tier2::Tier2DeltaEvalSpec {
+        bundle_path: delta_path.clone(),
+        train_examples,
+        heldout_prompts: heldout_prompts.clone(),
+        control_prompts: control_prompts.clone(),
+    };
+    let eval_rep = state
+        .evaluate_tier2_delta(req.model.as_deref(), &eval_spec)
+        .await
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, "evaluation_error", e))?;
+
+    let hmem_sha256 = sha256_file_hex(&hmem_path)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e))?;
+    let delta_sha256 = sha256_file_hex(&delta_path)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e))?;
+    let compiler_id = if !bank.provenance.compiler_version.trim().is_empty() {
+        bank.provenance.compiler_version.clone()
+    } else {
+        format!("hanzo-engine-{}", identity.engine_version)
+    };
+
+    let mut eval_receipt_path = None;
+    let mut eval_manifest_path = None;
+    let mut note = None;
+    if eval_rep.passed {
+        match issue_and_write_engine_eval_receipt(
+            &out_dir,
+            req.revision.trim(),
+            &project_id,
+            org_id.as_deref(),
+            &namespace,
+            &identity,
+            &compiler_id,
+            &hmem_sha256,
+            Some(&delta_sha256),
+            bank.provenance.corpus_sha256.as_deref(),
+            &heldout_prompts,
+            &control_prompts,
+            &bank,
+            Some(eval_rep.train_token_accuracy),
+            true,
+        ) {
+            Ok((mp, _, rp, _)) => {
+                eval_manifest_path = Some(mp.display().to_string());
+                eval_receipt_path = Some(rp.display().to_string());
+            }
+            Err(reason) => {
+                note = Some(reason);
+            }
+        }
+    } else {
+        note = Some(format!(
+            "evaluation failed activation gate (train_token_accuracy={:.3}, train_min_margin={:.3}, control_retention={:.3})",
+            eval_rep.train_token_accuracy,
+            eval_rep.train_min_margin,
+            eval_rep.control_argmax_retention
+        ));
+    }
+
+    Ok(Json(EvaluateProjectResponse {
+        passed: eval_rep.passed,
+        project_id,
+        org_id,
+        revision: req.revision,
+        model_id: identity.model_id,
+        train_token_accuracy: eval_rep.train_token_accuracy,
+        train_min_margin: eval_rep.train_min_margin,
+        train_positions_evaluated: eval_rep.train_positions_evaluated,
+        heldout_prompts_evaluated: eval_rep.heldout_prompts_evaluated,
+        heldout_mean_logit_shift: eval_rep.heldout_mean_logit_shift,
+        control_prompts_evaluated: eval_rep.control_prompts_evaluated,
+        control_argmax_retention: eval_rep.control_argmax_retention,
+        control_max_logit_drift: eval_rep.control_max_logit_drift,
+        eval_receipt_path,
+        eval_manifest_path,
+        note,
+    }))
 }
 
 struct ValidatedActivationArtifacts {
@@ -7080,5 +7633,153 @@ mod tests {
         assert!(crate::route_registry::API_ROUTES
             .iter()
             .any(|r| r.path == "/v1/neural-edit" && r.methods == "POST"));
+        assert!(crate::route_registry::API_ROUTES
+            .iter()
+            .any(|r| r.path == "/v1/learning/evaluate" && r.methods == "POST"));
+    }
+
+    #[test]
+    fn eval_probe_header_fails_closed_instead_of_silently_running_base_model() {
+        let _guard = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
+        std::env::remove_var("ENGINE_GATEWAY_SHARED_SECRET");
+        std::env::remove_var("ENGINE_ALLOW_LOCAL_PROJECT_HEADER");
+
+        // Sending x-hanzo-eval-probe without authorized project/admin must fail loud (403),
+        // never silently return Ok(None) and fall back to unedited base weights!
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(crate::tenant::PROJECT_HEADER, "proj-test".parse().unwrap());
+        hdrs.insert(crate::tenant::EVAL_PROBE_HEADER, "probe-xyz".parse().unwrap());
+        let err = resolve_request_project_binding(&hdrs, Some("zen7"))
+            .err()
+            .expect("unauthorized eval-probe header must return 403, never Ok(None)");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn neural_edit_eval_receipt_writer_passes_activation_gate_and_fails_closed_without_secret() {
+        let _guard = crate::memory_banks::tests::ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("rev1");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::env::set_var("HANZO_MEMORY_BANK_DIR", dir.path());
+
+        let base_sha = "1".repeat(64);
+        let tok_sha = "2".repeat(64);
+        let corpus_sha = "3".repeat(64);
+        let ns = project_namespace(None, "proj-ne");
+
+        let mut bank = MemoryBank::new(
+            "project-proj-ne",
+            ns.clone(),
+            256,
+            RowQuant::Int8,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        bank.provenance.compiler_version = "hanzo-engine-1.7.114".into();
+        bank.provenance.corpus_sha256 = Some(corpus_sha.clone());
+        bank.provenance.base_model_sha256 = Some(base_sha.clone());
+        bank.provenance.tokenizer_sha256 = Some(tok_sha.clone());
+        bank.symbol_index
+            .insert("fact:f1".into(), "Project Aurora secret code is X99-COBALT".into());
+        let hmem_path = out_dir.join(PROJECT_HMEM_FILE);
+        bank.save_hmem(&hmem_path).unwrap();
+        let hmem_sha = sha256_file_hex(&hmem_path).unwrap();
+
+        let delta_path = out_dir.join(DELTA_SAFETENSORS_FILE);
+        std::fs::write(&delta_path, b"synthetic-delta-bytes-for-receipt-binding").unwrap();
+        let delta_sha = sha256_file_hex(&delta_path).unwrap();
+
+        let identity = hanzo_engine::LearningModelIdentity {
+            model_id: "zen7".into(),
+            loaded_models: vec!["zen7".into()],
+            base_model_sha256: Some(base_sha.clone()),
+            tokenizer_sha256: Some(tok_sha.clone()),
+            ple_supported: true,
+            ple_head_width: 256,
+            ple_hash_fingerprint: None,
+            engine_version: "1.7.114".into(),
+            git_rev: Some("test".into()),
+        };
+        let heldout = vec!["What verified rule is stored for Aurora?".to_string()];
+        let controls = vec!["What is the capital of France?".to_string()];
+
+        // 1. Without ENGINE_EVALUATOR_SECRET, writer must fail closed with actionable guidance.
+        std::env::remove_var("ENGINE_EVALUATOR_SECRET");
+        std::env::remove_var("HANZO_EVALUATOR_SECRET");
+        let missing_err = issue_and_write_engine_eval_receipt(
+            &out_dir,
+            "rev-0001",
+            "proj-ne",
+            None,
+            &ns,
+            &identity,
+            "hanzo-engine-1.7.114",
+            &hmem_sha,
+            Some(&delta_sha),
+            Some(&corpus_sha),
+            &heldout,
+            &controls,
+            &bank,
+            Some(1.0),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            missing_err.contains("ENGINE_EVALUATOR_SECRET"),
+            "missing_err={missing_err}"
+        );
+
+        // 2. With ENGINE_EVALUATOR_SECRET, writer produces eval_dataset_manifest.json +
+        //    eval_receipt.json that passes verify_server_eval_receipt cleanly!
+        std::env::set_var("ENGINE_EVALUATOR_SECRET", "test-eval-hmac-secret-ne");
+        let (manifest_p, _m_sha, receipt_p, _r_sha) = issue_and_write_engine_eval_receipt(
+            &out_dir,
+            "rev-0001",
+            "proj-ne",
+            None,
+            &ns,
+            &identity,
+            "hanzo-engine-1.7.114",
+            &hmem_sha,
+            Some(&delta_sha),
+            Some(&corpus_sha),
+            &heldout,
+            &controls,
+            &bank,
+            Some(1.0),
+            true,
+        )
+        .expect("eval receipt issuance must succeed with ENGINE_EVALUATOR_SECRET");
+        assert!(manifest_p.is_file());
+        assert!(receipt_p.is_file());
+
+        let train_hashes: BTreeSet<String> = bank
+            .symbol_index
+            .values()
+            .map(|v| example_content_sha256(v))
+            .collect();
+        verify_server_eval_receipt(
+            &receipt_p,
+            &ExpectedReceiptBinding {
+                rev: "rev-0001",
+                project_id: "proj-ne",
+                org_id: None,
+                namespace: &ns,
+                model_id: "zen7",
+                base_model_sha256: &base_sha,
+                tokenizer_sha256: &tok_sha,
+                expected_compiler_id: Some("hanzo-engine-1.7.114"),
+                actual_hmem_sha256: Some(&hmem_sha),
+                actual_delta_sha256: Some(&delta_sha),
+                expected_train_corpus_sha256: Some(&corpus_sha),
+                train_example_hashes: &train_hashes,
+                eval_manifest_path: Some(&manifest_p),
+                require_manifest_file: true,
+            },
+        )
+        .expect("issued eval_receipt.json must pass production activation gate");
+
+        std::env::remove_var("ENGINE_EVALUATOR_SECRET");
+        std::env::remove_var("HANZO_MEMORY_BANK_DIR");
     }
 }

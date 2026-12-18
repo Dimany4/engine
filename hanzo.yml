@@ -44,5 +44,5 @@ images:
   - name: engine
     context: .
     dockerfile: Dockerfile
-    repo: ghcr.io/hanzoai/engine
+    repo: oci.hanzo.ai/hanzoai/engine
     platforms: [linux/amd64]

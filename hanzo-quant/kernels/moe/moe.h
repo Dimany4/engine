@@ -14,6 +14,25 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Dual-SM compilation support for CUTLASS grouped-GEMM MoE launchers (sm_120a
+ * vs sm_121a). Non-CUTLASS helpers (route, combine) stay unsuffixed and are
+ * compiled once across all target SMs. */
+#ifndef HANZO_NVFP4_TARGET_SM_MINOR
+#define HANZO_NVFP4_TARGET_SM_MINOR 1
+#endif
+
+#if HANZO_NVFP4_TARGET_SM_MINOR == 0
+#define HANZO_MOE_SM_SYM(name) name##_sm120a
+#define HANZO_MOE_NVFP4_NS moe_nvfp4_sm120a
+#define HANZO_MOE_FP8_NS moe_fp8_sm120a
+#elif HANZO_NVFP4_TARGET_SM_MINOR == 1
+#define HANZO_MOE_SM_SYM(name) name##_sm121a
+#define HANZO_MOE_NVFP4_NS moe_nvfp4_sm121a
+#define HANZO_MOE_FP8_NS moe_fp8_sm121a
+#else
+#error "Unsupported HANZO_NVFP4_TARGET_SM_MINOR (expected 0 or 1)"
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -129,10 +148,12 @@ typedef struct {
   cudaStream_t stream;
 } hanzo_moe_nvfp4_launch;
 
-int hanzo_moe_nvfp4_prepare(int device);
-int hanzo_moe_nvfp4_layout(const hanzo_moe_shape *shape, hanzo_moe_layout *layout);
+int HANZO_MOE_SM_SYM(hanzo_moe_nvfp4_prepare)(int device);
+int HANZO_MOE_SM_SYM(hanzo_moe_nvfp4_layout)(const hanzo_moe_shape *shape,
+                                             hanzo_moe_layout *layout);
 /* Runs stages first..last (inclusive). */
-int hanzo_moe_nvfp4_run(const hanzo_moe_nvfp4_launch *launch, int first, int last);
+int HANZO_MOE_SM_SYM(hanzo_moe_nvfp4_run)(const hanzo_moe_nvfp4_launch *launch,
+                                          int first, int last);
 
 /* ---------------------------------------------------------------------------------------- */
 /* Block-FP8 experts (E4, the MTP drafter): E4M3 weights with a scale per 128x128 block,      */
@@ -155,9 +176,11 @@ typedef struct {
   cudaStream_t stream;
 } hanzo_moe_fp8_launch;
 
-int hanzo_moe_fp8_prepare(int device);
-int hanzo_moe_fp8_layout(const hanzo_moe_shape *shape, hanzo_moe_layout *layout);
-int hanzo_moe_fp8_run(const hanzo_moe_fp8_launch *launch, int first, int last);
+int HANZO_MOE_SM_SYM(hanzo_moe_fp8_prepare)(int device);
+int HANZO_MOE_SM_SYM(hanzo_moe_fp8_layout)(const hanzo_moe_shape *shape,
+                                           hanzo_moe_layout *layout);
+int HANZO_MOE_SM_SYM(hanzo_moe_fp8_run)(const hanzo_moe_fp8_launch *launch,
+                                        int first, int last);
 
 #ifdef __cplusplus
 }

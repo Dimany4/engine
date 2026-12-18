@@ -5,7 +5,7 @@
  */
 #include "gemm.cuh"
 
-using namespace hanzo_blockwise_fp8;
+using namespace HANZO_BLOCKWISE_FP8_NS;
 
 namespace {
 bool valid_tile(int32_t tile) {
@@ -30,13 +30,14 @@ bool aligned(const void *pointer, uintptr_t alignment) {
 constexpr int invalid() { return -static_cast<int>(cudaErrorInvalidValue); }
 } // namespace
 
-extern "C" const char *hanzo_blockwise_fp8_error_string(int status) {
+extern "C" const char *
+HANZO_BLOCKWISE_FP8_SYM(hanzo_blockwise_fp8_error_string)(int status) {
   return status < 0 ? cudaGetErrorString(static_cast<cudaError_t>(-status))
                     : cutlass::cutlassGetStatusString(static_cast<cutlass::Status>(status));
 }
 
-extern "C" int hanzo_blockwise_fp8_prepare(int32_t device, int32_t tile,
-                                           hanzo_blockwise_fp8_resources *resources) {
+extern "C" int HANZO_BLOCKWISE_FP8_SYM(hanzo_blockwise_fp8_prepare)(
+    int32_t device, int32_t tile, hanzo_blockwise_fp8_resources *resources) {
   if (!resources || device < 0 || !valid_tile(tile))
     return invalid();
   int current = 0;
@@ -62,9 +63,9 @@ extern "C" int hanzo_blockwise_fp8_prepare(int32_t device, int32_t tile,
   }
 }
 
-extern "C" int hanzo_blockwise_fp8_workspace_size(const hanzo_blockwise_fp8_context *context,
-                                                  const hanzo_blockwise_fp8_shape *shape,
-                                                  size_t *bytes) {
+extern "C" int HANZO_BLOCKWISE_FP8_SYM(hanzo_blockwise_fp8_workspace_size)(
+    const hanzo_blockwise_fp8_context *context,
+    const hanzo_blockwise_fp8_shape *shape, size_t *bytes) {
   if (!valid_context(context) || !valid_shape(shape) || !bytes)
     return invalid();
   switch (context->tile) {
@@ -77,7 +78,8 @@ extern "C" int hanzo_blockwise_fp8_workspace_size(const hanzo_blockwise_fp8_cont
   }
 }
 
-extern "C" int hanzo_blockwise_fp8_gemm(const hanzo_blockwise_fp8_launch *launch) {
+extern "C" int HANZO_BLOCKWISE_FP8_SYM(hanzo_blockwise_fp8_gemm)(
+    const hanzo_blockwise_fp8_launch *launch) {
   if (!launch || !valid_context(&launch->context) || !valid_shape(&launch->shape) ||
       !aligned(launch->a, kOperandAlignment) || !aligned(launch->w, kOperandAlignment) ||
       !aligned(launch->output, kOperandAlignment) ||

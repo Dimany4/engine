@@ -370,5 +370,10 @@ pub(crate) fn run_tier2_constrained_fit(
         solver_used: solver_name.to_string(),
         kept_protected_dims,
         rank: eff_rank,
+        optimization_steps: 0,
+        target_final_ce: None,
+        target_min_margin: None,
+        applied_token_accuracy: None,
+        applied_min_margin: None,
     })
 }

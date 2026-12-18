@@ -6,6 +6,9 @@ use std::ffi::c_void;
 use half::bf16;
 use hanzo_ml::{DType, Result, Tensor};
 
+use crate::dispatch::CutlassSm12x;
+use crate::nvfp4::cutlass::require_target;
+
 use super::ffi::{self, check, Stream};
 use super::nvfp4::Stage;
 use super::{Layout, Shape, Tile};
@@ -31,10 +34,21 @@ struct Launch {
     stream: Stream,
 }
 
+#[cfg(has_nvfp4_cutlass_sm120)]
 extern "C" {
-    fn hanzo_moe_fp8_prepare(device: i32) -> i32;
-    fn hanzo_moe_fp8_layout(shape: *const Shape, layout: *mut Layout) -> i32;
-    fn hanzo_moe_fp8_run(launch: *const Launch, first: i32, last: i32) -> i32;
+    fn hanzo_moe_fp8_prepare_sm120a(device: i32) -> i32;
+    fn hanzo_moe_fp8_layout_sm120a(shape: *const Shape, layout: *mut Layout) -> i32;
+    fn hanzo_moe_fp8_run_sm120a(launch: *const Launch, first: i32, last: i32) -> i32;
+}
+
+#[cfg(has_nvfp4_cutlass_sm121)]
+extern "C" {
+    fn hanzo_moe_fp8_prepare_sm121a(device: i32) -> i32;
+    fn hanzo_moe_fp8_layout_sm121a(shape: *const Shape, layout: *mut Layout) -> i32;
+    fn hanzo_moe_fp8_run_sm121a(launch: *const Launch, first: i32, last: i32) -> i32;
+}
+
+extern "C" {
     fn hanzo_quantize_fp8_bf16(
         x: *const bf16,
         q: *mut u8,
@@ -44,6 +58,48 @@ extern "C" {
         mode: i32,
         stream: Stream,
     );
+}
+
+#[inline]
+unsafe fn ffi_prepare(target: CutlassSm12x, device: i32) -> i32 {
+    match target {
+        #[cfg(has_nvfp4_cutlass_sm120)]
+        CutlassSm12x::Sm120a => hanzo_moe_fp8_prepare_sm120a(device),
+        #[cfg(not(has_nvfp4_cutlass_sm120))]
+        CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS FP8 MoE cubin not compiled"),
+        #[cfg(has_nvfp4_cutlass_sm121)]
+        CutlassSm12x::Sm121a => hanzo_moe_fp8_prepare_sm121a(device),
+        #[cfg(not(has_nvfp4_cutlass_sm121))]
+        CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS FP8 MoE cubin not compiled"),
+    }
+}
+
+#[inline]
+unsafe fn ffi_layout(target: CutlassSm12x, shape: *const Shape, layout: *mut Layout) -> i32 {
+    match target {
+        #[cfg(has_nvfp4_cutlass_sm120)]
+        CutlassSm12x::Sm120a => hanzo_moe_fp8_layout_sm120a(shape, layout),
+        #[cfg(not(has_nvfp4_cutlass_sm120))]
+        CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS FP8 MoE cubin not compiled"),
+        #[cfg(has_nvfp4_cutlass_sm121)]
+        CutlassSm12x::Sm121a => hanzo_moe_fp8_layout_sm121a(shape, layout),
+        #[cfg(not(has_nvfp4_cutlass_sm121))]
+        CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS FP8 MoE cubin not compiled"),
+    }
+}
+
+#[inline]
+unsafe fn ffi_run(target: CutlassSm12x, launch: *const Launch, first: i32, last: i32) -> i32 {
+    match target {
+        #[cfg(has_nvfp4_cutlass_sm120)]
+        CutlassSm12x::Sm120a => hanzo_moe_fp8_run_sm120a(launch, first, last),
+        #[cfg(not(has_nvfp4_cutlass_sm120))]
+        CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS FP8 MoE cubin not compiled"),
+        #[cfg(has_nvfp4_cutlass_sm121)]
+        CutlassSm12x::Sm121a => hanzo_moe_fp8_run_sm121a(launch, first, last),
+        #[cfg(not(has_nvfp4_cutlass_sm121))]
+        CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS FP8 MoE cubin not compiled"),
+    }
 }
 
 /// One layer's block-FP8 routed experts, prepared once at load.
@@ -57,6 +113,7 @@ pub struct Experts {
     hidden: usize,
     inter: usize,
     sm_count: i32,
+    target: CutlassSm12x,
 }
 
 fn widen(s: &Tensor, dims: (usize, usize, usize), what: &str) -> Result<Tensor> {
@@ -76,8 +133,9 @@ impl Experts {
     /// `weight_scale_inv`) or F32, widened to F32 once.
     pub fn new(w13: &Tensor, w13_scale: &Tensor, w2: &Tensor, w2_scale: &Tensor) -> Result<Self> {
         let dev = ffi::cuda(w13.device())?;
+        let target = require_target(&dev)?;
         ffi::prepare(&dev)?;
-        prepare(&dev)?;
+        prepare(&dev, target)?;
         let (e, n13, hidden) = w13.dims3()?;
         if n13 % 2 != 0 {
             hanzo_ml::bail!("w13 rows {n13} are not gate + up");
@@ -106,7 +164,13 @@ impl Experts {
             hidden,
             inter,
             sm_count: ffi::sm_count(&dev)?,
+            target,
         })
+    }
+
+    /// Family-specific SM architecture selected for these experts (`"sm_120a"` or `"sm_121a"`).
+    pub fn arch_name(&self) -> &'static str {
+        self.target.as_str()
     }
 
     pub fn experts(&self) -> usize {
@@ -138,7 +202,7 @@ impl Experts {
         let shape = self.shape(m, k);
         let mut l = Layout::default();
         check(
-            unsafe { hanzo_moe_fp8_layout(&shape, &mut l) },
+            unsafe { ffi_layout(self.target, &shape, &mut l) },
             "fp8 layout",
         )?;
         Ok(l)
@@ -242,7 +306,10 @@ impl Experts {
                     )
                 };
             }
-            check(unsafe { hanzo_moe_fp8_run(l, stage, stage) }, "fp8 forward")?;
+            check(
+                unsafe { ffi_run(self.target, l, stage, stage) },
+                "fp8 forward",
+            )?;
         }
         Ok(())
     }
@@ -254,14 +321,14 @@ pub struct Bound {
     x: *const bf16,
 }
 
-fn prepare(dev: &hanzo_ml::CudaDevice) -> Result<()> {
+fn prepare(dev: &hanzo_ml::CudaDevice, target: CutlassSm12x) -> Result<()> {
     use std::sync::{Mutex, OnceLock};
     static DONE: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
     let ordinal = dev.cuda_stream().context().ordinal();
     let mut done = DONE.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
     if !done.contains(&ordinal) {
         check(
-            unsafe { hanzo_moe_fp8_prepare(ordinal as i32) },
+            unsafe { ffi_prepare(target, ordinal as i32) },
             "fp8 prepare",
         )?;
         done.push(ordinal);

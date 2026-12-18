@@ -40,16 +40,13 @@
 #include "cutlass/numeric_types.h"
 #include "cutlass/util/packed_stride.hpp"
 
-#ifndef HANZO_NVFP4_TARGET_SM_MINOR
-#define HANZO_NVFP4_TARGET_SM_MINOR 1
-#endif
 #if HANZO_NVFP4_TARGET_SM_MINOR >= 1
 static_assert(CUDART_VERSION >= 13000);
 #else
 static_assert(CUDART_VERSION >= 12080);
 #endif
 
-namespace moe_nvfp4 {
+namespace HANZO_MOE_NVFP4_NS {
 using namespace cute;
 
 constexpr int VEC = 16;       // values per E4M3 block scale
@@ -87,8 +84,11 @@ template <class TileShape, bool Swap> struct Gemm {
       cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(
           sizeof(typename Epilogue::SharedStorage))>,
       cutlass::gemm::collective::KernelScheduleAuto>::CollectiveOp;
-  using Kernel =
+  using KernelBase =
       cutlass::gemm::kernel::GemmUniversal<ProblemShape, Mainloop, Epilogue, void, void>;
+  // Distinct nominal type per SM namespace so cutlass::device_kernel<Kernel>
+  // gets distinct mangled symbols for sm_120a vs sm_121a (no linker dedup).
+  struct Kernel : public KernelBase {};
   using Adapter = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
   using Shape3 = typename ProblemShape::UnderlyingProblemShape;
   using StrideA = typename Kernel::InternalStrideA;
@@ -515,14 +515,20 @@ template <class G> int run(const hanzo_moe_nvfp4_launch &L, int first, int last)
   return rc;
 }
 
-} // namespace moe_nvfp4
+} // namespace HANZO_MOE_NVFP4_NS
 
-using namespace moe_nvfp4;
+using namespace HANZO_MOE_NVFP4_NS;
 
-extern "C" int hanzo_moe_nvfp4_prepare(int device) {
+extern "C" int HANZO_MOE_SM_SYM(hanzo_moe_nvfp4_prepare)(int device) {
   auto e = cudaSetDevice(device);
   if (e != cudaSuccess)
     return status(e);
+  cudaDeviceProp props{};
+  e = cudaGetDeviceProperties(&props, device);
+  if (e != cudaSuccess)
+    return status(e);
+  if (props.major != 12 || props.minor != HANZO_NVFP4_TARGET_SM_MINOR)
+    return -static_cast<int>(cudaErrorNotSupported);
   int rc = prepare_tile<TileP>();
   if (!rc)
     rc = prepare_tile<TileD32>();
@@ -531,13 +537,15 @@ extern "C" int hanzo_moe_nvfp4_prepare(int device) {
   return rc;
 }
 
-extern "C" int hanzo_moe_nvfp4_layout(const hanzo_moe_shape *shape, hanzo_moe_layout *layout) {
+extern "C" int HANZO_MOE_SM_SYM(hanzo_moe_nvfp4_layout)(
+    const hanzo_moe_shape *shape, hanzo_moe_layout *layout) {
   if (!shape || !layout || !valid(*shape))
     return HANZO_MOE_BAD_ARGUMENT;
-  return moe_nvfp4::layout(*shape, layout);
+  return HANZO_MOE_NVFP4_NS::layout(*shape, layout);
 }
 
-extern "C" int hanzo_moe_nvfp4_run(const hanzo_moe_nvfp4_launch *launch, int first, int last) {
+extern "C" int HANZO_MOE_SM_SYM(hanzo_moe_nvfp4_run)(
+    const hanzo_moe_nvfp4_launch *launch, int first, int last) {
   if (!launch || !valid(launch->shape) || first < 0 || last > HANZO_MOE_COMBINE || first > last)
     return HANZO_MOE_BAD_ARGUMENT;
   if (reinterpret_cast<uintptr_t>(launch->workspace) % ALIGN != 0)

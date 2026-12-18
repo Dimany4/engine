@@ -27,16 +27,13 @@
 #include "cutlass/util/packed_stride.hpp"
 
 // sm_120a requires CUDA >= 12.8; sm_121a (GB10) requires CUDA >= 13.0.
-#ifndef HANZO_NVFP4_TARGET_SM_MINOR
-#define HANZO_NVFP4_TARGET_SM_MINOR 1
-#endif
 #if HANZO_NVFP4_TARGET_SM_MINOR >= 1
 static_assert(CUDART_VERSION >= 13000);
 #else
 static_assert(CUDART_VERSION >= 12080);
 #endif
 
-namespace hanzo_nvfp4 {
+namespace HANZO_NVFP4_NS {
 using namespace cute;
 namespace fusion = cutlass::epilogue::fusion;
 
@@ -365,18 +362,18 @@ template <class Kernel> int gemm(const hanzo_nvfp4_launch &launch) {
   auto params = Kernel::to_underlying_arguments(arguments, launch.workspace);
   return static_cast<int>(Adapter::run(params, stream, nullptr, false));
 }
-} // namespace hanzo_nvfp4
-using namespace hanzo_nvfp4;
+} // namespace HANZO_NVFP4_NS
+using namespace HANZO_NVFP4_NS;
 
-extern "C" const char *hanzo_nvfp4_error_string(int status) {
+extern "C" const char *HANZO_NVFP4_SYM(hanzo_nvfp4_error_string)(int status) {
   return status < 0 ? cudaGetErrorString(static_cast<cudaError_t>(-status))
                     : cutlass::cutlassGetStatusString(
                           static_cast<cutlass::Status>(status));
 }
 
-extern "C" int hanzo_nvfp4_prepare(int32_t device, int32_t dtype,
-                                       int32_t kernel,
-                                       hanzo_nvfp4_resources *resources) {
+extern "C" int HANZO_NVFP4_SYM(hanzo_nvfp4_prepare)(
+    int32_t device, int32_t dtype, int32_t kernel,
+    hanzo_nvfp4_resources *resources) {
   if (!resources || device < 0 || !valid_dtype(dtype) || !valid_kernel(kernel))
     return -static_cast<int>(cudaErrorInvalidValue);
   int current = 0;
@@ -403,9 +400,9 @@ extern "C" int hanzo_nvfp4_prepare(int32_t device, int32_t dtype,
 }
 
 extern "C" int
-hanzo_nvfp4_workspace_size(const hanzo_nvfp4_context *context,
-                               const hanzo_nvfp4_shape *shape,
-                               size_t *bytes) {
+HANZO_NVFP4_SYM(hanzo_nvfp4_workspace_size)(const hanzo_nvfp4_context *context,
+                                            const hanzo_nvfp4_shape *shape,
+                                            size_t *bytes) {
   if (!valid_context(context) || !valid_shape(shape) || !bytes)
     return -static_cast<int>(cudaErrorInvalidValue);
   if (context->kernel == HANZO_NVFP4_DECODE_DP32)
@@ -417,7 +414,8 @@ hanzo_nvfp4_workspace_size(const hanzo_nvfp4_context *context,
              : workspace_size<F16Kernel>(*context, *shape, bytes);
 }
 
-extern "C" int hanzo_nvfp4_gemm(const hanzo_nvfp4_launch *launch) {
+extern "C" int HANZO_NVFP4_SYM(hanzo_nvfp4_gemm)(
+    const hanzo_nvfp4_launch *launch) {
   if (!launch || !valid_context(&launch->context) ||
       !valid_shape(&launch->shape) || !aligned(launch->a_packed) ||
       !aligned(launch->w_packed) || !aligned(launch->a_scale_swizzled) ||
@@ -434,15 +432,15 @@ extern "C" int hanzo_nvfp4_gemm(const hanzo_nvfp4_launch *launch) {
              : gemm<F16Kernel>(*launch);
 }
 
-extern "C" int hanzo_nvfp4_scale_bytes(int32_t rows, int32_t k,
-                                           size_t *bytes) {
+extern "C" int HANZO_NVFP4_SYM(hanzo_nvfp4_scale_bytes)(int32_t rows, int32_t k,
+                                                        size_t *bytes) {
   size_t cols = 0, padded_cols = 0;
   return scale_sizes(rows, k, &cols, &padded_cols, bytes);
 }
 
-extern "C" int hanzo_nvfp4_swizzle_host(const void *source, void *dest,
-                                            int32_t rows, int32_t k,
-                                            size_t dest_bytes) {
+extern "C" int HANZO_NVFP4_SYM(hanzo_nvfp4_swizzle_host)(
+    const void *source, void *dest, int32_t rows, int32_t k,
+    size_t dest_bytes) {
   size_t cols = 0, padded_cols = 0, bytes = 0;
   int status = scale_sizes(rows, k, &cols, &padded_cols, &bytes);
   if (status)
@@ -458,9 +456,9 @@ extern "C" int hanzo_nvfp4_swizzle_host(const void *source, void *dest,
   return 0;
 }
 
-extern "C" int hanzo_nvfp4_swizzle_cuda(const void *source, void *dest,
-                                            int32_t rows, int32_t k,
-                                            size_t dest_bytes, void *stream) {
+extern "C" int HANZO_NVFP4_SYM(hanzo_nvfp4_swizzle_cuda)(
+    const void *source, void *dest, int32_t rows, int32_t k,
+    size_t dest_bytes, void *stream) {
   size_t cols = 0, padded_cols = 0, bytes = 0;
   int status = scale_sizes(rows, k, &cols, &padded_cols, &bytes);
   if (status)

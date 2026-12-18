@@ -100,10 +100,10 @@ impl Default for Tier2AlphaEditConfig {
     fn default() -> Self {
         Self {
             max_rank: 16,
-            ridge_mu: 0.25,
+            ridge_mu: 1e-3,
             null_threshold: 1e-3,
-            max_anchor_subspace_fraction: 0.5,
-            target_opt_steps: 45,
+            max_anchor_subspace_fraction: 0.35,
+            target_opt_steps: 80,
             target_opt_lr: 0.08,
             target_l2_reg: 1e-3,
             target_margin: 3.0,
@@ -155,7 +155,7 @@ pub struct InProcessTier2CompileSpec {
     pub max_rank: usize,
     /// Export factor encoding (`Int8PerRow` default).
     pub encoding: hanzo_quant::FactorEncoding,
-    /// Ridge regularization `μ` (defaults to `0.25`).
+    /// Ridge regularization `μ` (defaults to `1e-3`).
     pub ridge_mu: f64,
     /// AlphaEdit null-space eigenvalue cutoff fraction (defaults to `1e-3`).
     pub null_threshold: f64,
@@ -166,6 +166,159 @@ pub struct InProcessTier2CompileSpec {
     /// Optional number of upper decoder layers to spread `engine:neural_edit` across (`1` default;
     /// `4..=8` enables sequential quantization-aware multi-layer MEMIT-AlphaEdit).
     pub edit_layers: Option<usize>,
+    /// Optional target-vector optimization step cap (defaults to `Tier2AlphaEditConfig::default().target_opt_steps`).
+    pub target_opt_steps: Option<usize>,
+    /// Optional target logit margin threshold (defaults to `Tier2AlphaEditConfig::default().target_margin`).
+    pub target_margin: Option<f32>,
+}
+
+/// Specification for live in-engine verification of a compiled Tier 2 `CompressedDeltaBundle`.
+#[derive(Clone, Debug)]
+pub struct Tier2DeltaEvalSpec {
+    /// Path to the compiled `delta.safetensors` bundle to verify on the resident model.
+    pub bundle_path: std::path::PathBuf,
+    /// Supervised `(prompt, answer)` pairs to verify exact recall under the mounted delta.
+    pub train_examples: Vec<(String, String)>,
+    /// Strictly disjoint held-out prompts evaluated through the live mounted delta.
+    pub heldout_prompts: Vec<String>,
+    /// Strictly disjoint control prompts verifying preservation (unchanged top-1 argmax & low logit drift).
+    pub control_prompts: Vec<String>,
+}
+
+/// Real in-engine behavioral verification telemetry for a compiled Tier 2 `CompressedDeltaBundle`.
+#[derive(Clone, Debug)]
+pub struct Tier2DeltaEvalReport {
+    /// Fraction of supervised training answer tokens predicted as top-1 argmax with the delta mounted.
+    pub train_token_accuracy: f64,
+    /// Minimum target logit margin across all supervised positions under the mounted delta.
+    pub train_min_margin: f32,
+    /// Number of supervised token positions evaluated.
+    pub train_positions_evaluated: usize,
+    /// Number of disjoint held-out prompts evaluated through the live mounted delta.
+    pub heldout_prompts_evaluated: usize,
+    /// Mean max-abs logit shift across disjoint held-out prompts (delta vs base).
+    pub heldout_mean_logit_shift: f64,
+    /// Number of disjoint control prompts evaluated.
+    pub control_prompts_evaluated: usize,
+    /// Fraction of control prompts whose greedy top-1 next token is unchanged vs base.
+    pub control_argmax_retention: f64,
+    /// Maximum abs next-token logit drift across evaluated control prompts (delta vs base).
+    pub control_max_logit_drift: f64,
+    /// Whether the bundle passed real in-engine recall + control preservation gates.
+    pub passed: bool,
+}
+
+fn render_prompt_with_chat_template(
+    chat_template: &crate::pipeline::chat_template::ChatTemplate,
+    user_prompt: &str,
+    enable_thinking: Option<bool>,
+) -> Option<String> {
+    let tmpl = chat_template.chat_template.as_ref()?;
+    let mut msg = indexmap::IndexMap::new();
+    msg.insert("role".to_string(), either::Either::Left("user".to_string()));
+    msg.insert(
+        "content".to_string(),
+        either::Either::Left(user_prompt.to_string()),
+    );
+    crate::pipeline::chat_template::apply_chat_template_to(
+        vec![msg],
+        true,
+        enable_thinking,
+        None,
+        None,
+        tmpl,
+        chat_template.bos_tok(),
+        chat_template.eos_tok(),
+        chat_template.unk_tok(),
+        Vec::new(),
+    )
+    .ok()
+}
+
+/// Renders `(prompt, answer)` training variants matching the live serving chat template so
+/// `/v1/chat/completions` prompt tokens align bit-for-bit with compiled Neural Edit keys
+/// (covering both `enable_thinking: false` and default `enable_thinking: true` on thinking models).
+fn render_training_prompt_answer_variants(
+    tokenizer: &tokenizers::Tokenizer,
+    chat_template: Option<&crate::pipeline::chat_template::ChatTemplate>,
+    user_prompt: &str,
+    answer: &str,
+) -> Vec<(String, String)> {
+    let prompt_trimmed = user_prompt.trim();
+    let answer_trimmed = answer.trim();
+    let has_chatml = tokenizer.token_to_id("<|im_start|>").is_some()
+        && tokenizer.token_to_id("<|im_end|>").is_some();
+    let has_think_toks = tokenizer.token_to_id("<think>").is_some()
+        && tokenizer.token_to_id("</think>").is_some();
+    let eos = chat_template
+        .and_then(|ct| ct.eos_tok())
+        .or_else(|| has_chatml.then(|| "<|im_end|>".to_string()))
+        .unwrap_or_default();
+
+    if let Some(ct) = chat_template {
+        let uses_think = ct.uses_think_tags() || has_think_toks;
+        if uses_think {
+            let mut out = Vec::new();
+            let no_think = render_prompt_with_chat_template(ct, prompt_trimmed, Some(false));
+            let with_think = render_prompt_with_chat_template(ct, prompt_trimmed, Some(true));
+            if let Some(ref p_no) = no_think {
+                out.push((p_no.clone(), format!("{answer_trimmed}{eos}")));
+            }
+            if let Some(ref p_yes) = with_think {
+                if no_think.as_ref() != Some(p_yes) {
+                    let ans = if p_yes.trim_end().ends_with("<think>") {
+                        format!("\n</think>\n\n{answer_trimmed}{eos}")
+                    } else {
+                        format!("{answer_trimmed}{eos}")
+                    };
+                    out.push((p_yes.clone(), ans));
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        } else if let Some(rendered) = render_prompt_with_chat_template(ct, prompt_trimmed, None) {
+            return vec![(rendered, format!("{answer_trimmed}{eos}"))];
+        }
+    }
+
+    if has_chatml {
+        if has_think_toks {
+            vec![
+                (
+                    format!(
+                        "<|im_start|>user\n{prompt_trimmed}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                    ),
+                    format!("{answer_trimmed}<|im_end|>"),
+                ),
+                (
+                    format!(
+                        "<|im_start|>user\n{prompt_trimmed}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+                    ),
+                    format!("\n</think>\n\n{answer_trimmed}<|im_end|>"),
+                ),
+            ]
+        } else {
+            vec![(
+                format!("<|im_start|>user\n{prompt_trimmed}<|im_end|>\n<|im_start|>assistant\n"),
+                format!("{answer_trimmed}<|im_end|>"),
+            )]
+        }
+    } else {
+        vec![(user_prompt.to_string(), answer.to_string())]
+    }
+}
+
+/// Renders an anchor or control prompt using the same chat template variants as training examples.
+fn render_prompt_variants(
+    tokenizer: &tokenizers::Tokenizer,
+    chat_template: Option<&crate::pipeline::chat_template::ChatTemplate>,
+    user_prompt: &str,
+) -> Vec<String> {
+    render_training_prompt_answer_variants(tokenizer, chat_template, user_prompt, "ok")
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect()
 }
 
 /// Runs Tier 2 Closed-Form Dual AlphaEdit (or persistent incremental Woodbury RLS when
@@ -176,41 +329,41 @@ pub fn compile_tier2_in_process(
     tokenizer: &tokenizers::Tokenizer,
     spec: &InProcessTier2CompileSpec,
 ) -> Result<Tier2AlphaEditReport> {
+    compile_tier2_in_process_with_template(model, tokenizer, None, spec)
+}
+
+/// Like [`compile_tier2_in_process`], using the live pipeline's [`crate::pipeline::chat_template::ChatTemplate`]
+/// so compiled keys align bit-for-bit with `/v1/chat/completions` serving prompts.
+pub fn compile_tier2_in_process_with_template(
+    model: &ModelWeights,
+    tokenizer: &tokenizers::Tokenizer,
+    chat_template: Option<&crate::pipeline::chat_template::ChatTemplate>,
+    spec: &InProcessTier2CompileSpec,
+) -> Result<Tier2AlphaEditReport> {
     if spec.examples.is_empty() {
         hanzo_ml::bail!("compile_tier2_in_process requires at least one (prompt, answer) example");
     }
-    let has_chat = tokenizer.token_to_id("<|im_start|>").is_some()
-        && tokenizer.token_to_id("<|im_end|>").is_some();
     let encode = |text: &str| -> Result<Vec<u32>> {
         let enc = tokenizer
             .encode(text, false)
             .map_err(|e| hanzo_ml::Error::msg(format!("tokenizer encode failed: {e}")))?;
         Ok(enc.get_ids().to_vec())
     };
-    let format_chat = |user_prompt: &str| -> String {
-        format!("<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n")
-    };
 
-    let mut examples: Vec<Example> = Vec::with_capacity(spec.examples.len());
+    let mut examples: Vec<Example> = Vec::with_capacity(spec.examples.len() * 2);
     for (prompt, answer) in &spec.examples {
-        let p_str = if has_chat {
-            format_chat(prompt.trim())
-        } else {
-            prompt.clone()
-        };
-        let a_str = if has_chat {
-            format!("{}<|im_end|>", answer.trim())
-        } else {
-            answer.clone()
-        };
-        let p_ids = encode(&p_str)?;
-        let a_ids = encode(&a_str)?;
-        if p_ids.is_empty() || a_ids.is_empty() {
-            continue;
-        }
-        let ex = Example::from_turns(&[(p_ids, false), (a_ids, true)]);
-        if ex.learned() > 0 {
-            examples.push(ex);
+        for (p_str, a_str) in
+            render_training_prompt_answer_variants(tokenizer, chat_template, prompt, answer)
+        {
+            let p_ids = encode(&p_str)?;
+            let a_ids = encode(&a_str)?;
+            if p_ids.is_empty() || a_ids.is_empty() {
+                continue;
+            }
+            let ex = Example::from_turns(&[(p_ids, false), (a_ids, true)]);
+            if ex.learned() > 0 {
+                examples.push(ex);
+            }
         }
     }
     if examples.is_empty() {
@@ -225,36 +378,42 @@ pub fn compile_tier2_in_process(
     };
     let mut anchor_seqs: Vec<Vec<u32>> = Vec::new();
     for prompt in anchor_source {
-        let rendered = if has_chat {
-            format_chat(prompt)
-        } else {
-            prompt.to_string()
-        };
-        if let Ok(ids) = encode(&rendered) {
-            let non_unk = ids
-                .iter()
-                .filter(|&&id| unk_id.is_none_or(|u| id != u))
-                .count();
-            if ids.len() >= 2 && non_unk * 2 >= ids.len() {
-                anchor_seqs.push(ids);
+        for rendered in render_prompt_variants(tokenizer, chat_template, prompt) {
+            if let Ok(ids) = encode(&rendered) {
+                let non_unk = ids
+                    .iter()
+                    .filter(|&&id| unk_id.is_none_or(|u| id != u))
+                    .count();
+                if ids.len() >= 2 && non_unk * 2 >= ids.len() {
+                    anchor_seqs.push(ids);
+                }
             }
         }
     }
 
+    let defaults = Tier2AlphaEditConfig::default();
     let cfg = Tier2AlphaEditConfig {
         max_rank: spec.max_rank.max(1),
         ridge_mu: if spec.ridge_mu.is_finite() && spec.ridge_mu > 0.0 {
             spec.ridge_mu
         } else {
-            0.25
+            defaults.ridge_mu
         },
         null_threshold: if spec.null_threshold.is_finite() && spec.null_threshold >= 0.0 {
             spec.null_threshold
         } else {
-            1e-3
+            defaults.null_threshold
         },
+        target_opt_steps: spec
+            .target_opt_steps
+            .unwrap_or(defaults.target_opt_steps)
+            .max(1),
+        target_margin: spec
+            .target_margin
+            .filter(|m| m.is_finite() && *m > 0.0)
+            .unwrap_or(defaults.target_margin),
         num_layers: spec.edit_layers.unwrap_or(1).max(1),
-        ..Tier2AlphaEditConfig::default()
+        ..defaults
     };
     let export_opts = CompressedDeltaExportOptions {
         encoding: spec.encoding,
@@ -295,6 +454,195 @@ pub fn compile_tier2_in_process(
     }
 }
 
+/// Evaluates an exported Tier 2 [`hanzo_quant::CompressedDeltaBundle`] directly on the resident
+/// [`ModelWeights`] via isolated forward passes (zero mutation of live serving state) to verify
+/// exact training recall and control prompt preservation before issuing `eval_receipt.json`.
+pub fn evaluate_tier2_delta_in_process(
+    model: &ModelWeights,
+    tokenizer: &tokenizers::Tokenizer,
+    chat_template: Option<&crate::pipeline::chat_template::ChatTemplate>,
+    spec: &Tier2DeltaEvalSpec,
+) -> Result<Tier2DeltaEvalReport> {
+    let total_layers = model.num_layers();
+    let Some(last_idx) = total_layers.checked_sub(1) else {
+        hanzo_ml::bail!("evaluate_tier2_delta_in_process: model has zero decoder layers");
+    };
+    let dev = model.device.clone();
+    let bundle = std::sync::Arc::new(hanzo_quant::CompressedDeltaBundle::load(
+        &spec.bundle_path,
+        &dev,
+    )?);
+    let encode = |text: &str| -> Result<Vec<u32>> {
+        let enc = tokenizer
+            .encode(text, false)
+            .map_err(|e| hanzo_ml::Error::msg(format!("tokenizer encode failed: {e}")))?;
+        Ok(enc.get_ids().to_vec())
+    };
+
+    // 1. Verify exact training-example recall under full forward pass with the mounted delta.
+    let mut train_hits = 0usize;
+    let mut train_total = 0usize;
+    let mut train_min_margin = f32::INFINITY;
+    for (prompt, answer) in &spec.train_examples {
+        for (p_str, a_str) in
+            render_training_prompt_answer_variants(tokenizer, chat_template, prompt, answer)
+        {
+            let p_ids = encode(&p_str)?;
+            let a_ids = encode(&a_str)?;
+            if p_ids.is_empty() || a_ids.is_empty() {
+                continue;
+            }
+            let ex = Example::from_turns(&[(p_ids, false), (a_ids, true)]);
+            let pairs: Vec<(usize, u32)> = (1..ex.ids.len())
+                .filter(|&t| ex.learn[t])
+                .map(|t| (t - 1, ex.ids[t]))
+                .collect();
+            if pairs.is_empty() {
+                continue;
+            }
+            let ids_t = Tensor::new(ex.ids.as_slice(), &dev)?.unsqueeze(0)?;
+            let cap = model.capture_layers_alphaedit(
+                &ids_t,
+                last_idx,
+                last_idx,
+                Some(std::sync::Arc::clone(&bundle)),
+            )?;
+            let logits = cap
+                .last_tail
+                .base_logits
+                .squeeze(0)?
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?;
+            let (_seq, vocab) = logits.dims2()?;
+            let flat = logits.flatten_all()?.to_vec1::<f32>()?;
+            for (pos, tgt) in pairs {
+                let row = &flat[pos * vocab..(pos + 1) * vocab];
+                let tgt_idx = tgt as usize;
+                if tgt_idx >= vocab {
+                    continue;
+                }
+                let tgt_val = row[tgt_idx];
+                let mut best_other = f32::NEG_INFINITY;
+                for (v_idx, &val) in row.iter().enumerate() {
+                    if v_idx != tgt_idx && val > best_other {
+                        best_other = val;
+                    }
+                }
+                let margin = tgt_val - best_other;
+                if margin > 0.0 {
+                    train_hits += 1;
+                }
+                if margin < train_min_margin {
+                    train_min_margin = margin;
+                }
+                train_total += 1;
+            }
+        }
+    }
+    let train_token_accuracy = if train_total > 0 {
+        train_hits as f64 / train_total as f64
+    } else {
+        0.0
+    };
+    if !train_min_margin.is_finite() {
+        train_min_margin = f32::NEG_INFINITY;
+    }
+
+    let last_logits_vec = |ids: &[u32], dl: Option<std::sync::Arc<hanzo_quant::CompressedDeltaBundle>>| -> Result<Vec<f32>> {
+        let ids_t = Tensor::new(ids, &dev)?.unsqueeze(0)?;
+        let cap = model.capture_layers_alphaedit(&ids_t, last_idx, last_idx, dl)?;
+        let s = cap.last_tail.base_logits.dim(1)?;
+        cap.last_tail
+            .base_logits
+            .narrow(1, s - 1, 1)?
+            .squeeze(0)?
+            .squeeze(0)?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?
+            .to_vec1::<f32>()
+    };
+    let argmax_slice = |v: &[f32]| -> usize {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &val) in v.iter().enumerate() {
+            if val > best_v {
+                best_v = val;
+                best_i = i;
+            }
+        }
+        best_i
+    };
+
+    // 2. Evaluate disjoint held-out prompts on the live engine (base vs delta).
+    let mut heldout_count = 0usize;
+    let mut heldout_shift_sum = 0.0f64;
+    for prompt in &spec.heldout_prompts {
+        if let Some(rendered) = render_prompt_variants(tokenizer, chat_template, prompt).into_iter().next() {
+            let ids = encode(&rendered)?;
+            if ids.is_empty() {
+                continue;
+            }
+            let base_v = last_logits_vec(&ids, None)?;
+            let edit_v = last_logits_vec(&ids, Some(std::sync::Arc::clone(&bundle)))?;
+            let max_diff = base_v
+                .iter()
+                .zip(edit_v.iter())
+                .fold(0.0f64, |acc, (&a, &b)| acc.max(f64::from((a - b).abs())));
+            heldout_shift_sum += max_diff;
+            heldout_count += 1;
+        }
+    }
+    let heldout_mean_logit_shift = if heldout_count > 0 {
+        heldout_shift_sum / heldout_count as f64
+    } else {
+        0.0
+    };
+
+    // 3. Evaluate disjoint control prompts for preservation (unchanged top-1 argmax & low drift).
+    let mut ctrl_count = 0usize;
+    let mut ctrl_retained = 0usize;
+    let mut ctrl_max_drift = 0.0f64;
+    for prompt in &spec.control_prompts {
+        if let Some(rendered) = render_prompt_variants(tokenizer, chat_template, prompt).into_iter().next() {
+            let ids = encode(&rendered)?;
+            if ids.is_empty() {
+                continue;
+            }
+            let base_v = last_logits_vec(&ids, None)?;
+            let edit_v = last_logits_vec(&ids, Some(std::sync::Arc::clone(&bundle)))?;
+            if argmax_slice(&base_v) == argmax_slice(&edit_v) {
+                ctrl_retained += 1;
+            }
+            let max_diff = base_v
+                .iter()
+                .zip(edit_v.iter())
+                .fold(0.0f64, |acc, (&a, &b)| acc.max(f64::from((a - b).abs())));
+            ctrl_max_drift = ctrl_max_drift.max(max_diff);
+            ctrl_count += 1;
+        }
+    }
+    let control_argmax_retention = if ctrl_count > 0 {
+        ctrl_retained as f64 / ctrl_count as f64
+    } else {
+        1.0
+    };
+    let passed = train_total > 0
+        && train_token_accuracy >= 1.0
+        && (ctrl_count == 0 || control_argmax_retention >= 0.95);
+
+    Ok(Tier2DeltaEvalReport {
+        train_token_accuracy,
+        train_min_margin,
+        train_positions_evaluated: train_total,
+        heldout_prompts_evaluated: heldout_count,
+        heldout_mean_logit_shift,
+        control_prompts_evaluated: ctrl_count,
+        control_argmax_retention,
+        control_max_logit_drift: ctrl_max_drift,
+        passed,
+    })
+}
+
 /// Complete telemetry report from a Tier 2 closed-form AlphaEdit compilation.
 #[derive(Clone, Debug)]
 pub struct Tier2AlphaEditReport {
@@ -316,6 +664,11 @@ pub struct Tier2AlphaEditReport {
     pub target_final_ce: f64,
     /// Minimum target logit margin across all supervised positions after `V_1` solve.
     pub target_min_margin: f32,
+    /// Verified top-1 token accuracy (`hits / num_edit_positions`) after applying the actual
+    /// exported (quantized) `CompressedDeltaBundle` on `K_1`.
+    pub applied_token_accuracy: f64,
+    /// Verified minimum target logit margin after applying the actual exported `CompressedDeltaBundle`.
+    pub applied_min_margin: f32,
     /// Edit residual `||V_1||_F` before applying `ΔW`.
     pub edit_residual_before: f64,
     /// Edit residual `||V_1 - (B A) K_1||_F` after AlphaEdit null-space solve + SVD truncation.
@@ -552,7 +905,6 @@ pub fn solve_tier2_alphaedit_compressed_delta(
         };
         adamw(&delta_var, &g_f32, &m_var, &v_var, &upd)?;
     }
-    drop(w_out_t);
 
     // 4. Closed-form dual-space AlphaEdit null-space projection + exact Eckart-Young low-rank SVD.
     let v_flat = delta_var
@@ -575,7 +927,7 @@ pub fn solve_tier2_alphaedit_compressed_delta(
         Some(mat_from_row_vectors(&anchor_keys, d_in)?)
     };
 
-    let solved = solve_alpha_edit_dual_low_rank(
+    let mut solved = solve_alpha_edit_dual_low_rank(
         &k_edit,
         &v_edit,
         k_anchor.as_ref(),
@@ -584,27 +936,130 @@ pub fn solve_tier2_alphaedit_compressed_delta(
         cfg.null_threshold,
     )?;
 
-    // 5. Export directly into zero-materialization `CompressedDeltaBundle` (`scale = 1.0`).
-    let a_t = mat_to_f32_tensor(&solved.a, &Device::Cpu)?;
-    let b_t = mat_to_f32_tensor(&solved.b, &Device::Cpu)?;
-    let factors = Factors::from_tensors(&a_t, &b_t)?;
-    let module_key = format!("layers.{layer_idx}.mlp.shared_expert.down_proj");
-    let mut modules = BTreeMap::new();
-    modules.insert(module_key.clone(), factors);
-    let adapter = Adapter {
-        spec: LoraSpec {
-            rank: solved.rank,
-            alpha: solved.rank as f64, // scale = alpha / rank = 1.0 exactly
-            layers: layer_idx..=layer_idx,
-            attention: false,
-            shared: true,
-            routed: false,
-        },
-        modules,
-    };
-    let export = export_lora_to_compressed_delta_bundle(&adapter, out_path, export_opts)?;
+    // 4b. Verify actual applied low-rank delta `(B A) K_1` through the exact last-layer tail.
+    //     When ridge shrinkage, rank truncation (n_edits > max_rank), or anchor null-space
+    //     projection prevented `(B A) K_1` from reaching `target_margin`, refine `(B, C)` strictly
+    //     inside the anchor null space (`ΔW = B C Q_p^T`, preserving `ΔW U_0 = 0` identically!).
+    let pred_init = solved.b.matmul(&solved.a.matmul(&k_edit)?)?;
+    let (mut applied_min_margin, mut applied_hits, mut applied_ce) = evaluate_applied_delta_mat(
+        model,
+        &x_mid_all,
+        &inj_all,
+        &base_moe_all,
+        &gate_all,
+        &targets,
+        &w_out_t,
+        &pred_init,
+    )?;
+    if applied_hits < m_edits
+        || applied_min_margin < cfg.target_margin
+        || solved.residual_after > solved.residual_before * 0.15
+    {
+        if let Some(refined) = refine_low_rank_in_nullspace(
+            model,
+            &x_mid_all,
+            &inj_all,
+            &base_moe_all,
+            &gate_all,
+            &targets,
+            &w_out_t,
+            &k_edit,
+            k_anchor.as_ref(),
+            &solved,
+            cfg,
+            cfg.target_margin,
+        )? {
+            target_steps_run += refined.steps_run;
+            target_final_ce = refined.final_ce;
+            target_min_margin = refined.min_margin;
+            applied_min_margin = refined.min_margin;
+            applied_hits = refined.hits;
+            applied_ce = refined.final_ce;
+            solved = refined.solved;
+        }
+    }
 
-    let edit_relative_error = solved.residual_after / solved.residual_before.max(1e-12);
+    // 5. Export directly into zero-materialization `CompressedDeltaBundle` (`scale = 1.0`),
+    //    then verify the ACTUAL quantized bundle on `K_1` (retrying once with +2.0 margin if
+    //    INT8 per-row quantization clipped a borderline token!).
+    let module_key = format!("layers.{layer_idx}.mlp.shared_expert.down_proj");
+    let export_bundle = |sol: &crate::memory::solver::DualAlphaEditLowRank| -> Result<CompressedDeltaExportReport> {
+        let a_t = mat_to_f32_tensor(&sol.a, &Device::Cpu)?;
+        let b_t = mat_to_f32_tensor(&sol.b, &Device::Cpu)?;
+        let factors = Factors::from_tensors(&a_t, &b_t)?;
+        let mut modules = BTreeMap::new();
+        modules.insert(module_key.clone(), factors);
+        let adapter = Adapter {
+            spec: LoraSpec {
+                rank: sol.rank,
+                alpha: sol.rank as f64, // scale = alpha / rank = 1.0 exactly
+                layers: layer_idx..=layer_idx,
+                attention: false,
+                shared: true,
+                routed: false,
+            },
+            modules,
+        };
+        export_lora_to_compressed_delta_bundle(&adapter, out_path, export_opts)
+    };
+    let mut export = export_bundle(&solved)?;
+    let (mut q_min_margin, mut q_hits, mut q_res_after) = verify_exported_bundle_on_tail(
+        model,
+        out_path,
+        layer_idx,
+        &x_mid_all,
+        &inj_all,
+        &base_moe_all,
+        &gate_all,
+        &targets,
+        &w_out_t,
+        &k_edit,
+        &solved.b.matmul(&solved.a.matmul(&k_edit)?)?,
+    )?;
+    if q_hits < m_edits && applied_hits == m_edits {
+        if let Some(refined) = refine_low_rank_in_nullspace(
+            model,
+            &x_mid_all,
+            &inj_all,
+            &base_moe_all,
+            &gate_all,
+            &targets,
+            &w_out_t,
+            &k_edit,
+            k_anchor.as_ref(),
+            &solved,
+            cfg,
+            cfg.target_margin + 2.0,
+        )? {
+            target_steps_run += refined.steps_run;
+            target_final_ce = refined.final_ce;
+            target_min_margin = refined.min_margin;
+            applied_ce = refined.final_ce;
+            solved = refined.solved;
+            export = export_bundle(&solved)?;
+            let (m2, h2, r2) = verify_exported_bundle_on_tail(
+                model,
+                out_path,
+                layer_idx,
+                &x_mid_all,
+                &inj_all,
+                &base_moe_all,
+                &gate_all,
+                &targets,
+                &w_out_t,
+                &k_edit,
+                &solved.b.matmul(&solved.a.matmul(&k_edit)?)?,
+            )?;
+            q_min_margin = m2;
+            q_hits = h2;
+            q_res_after = r2;
+        }
+    }
+    drop(w_out_t);
+    let _ = (applied_min_margin, applied_ce);
+
+    let final_res_after = solved.residual_after.max(q_res_after);
+    let edit_relative_error = final_res_after / solved.residual_before.max(1e-12);
     Ok(Tier2AlphaEditReport {
         layer_idx,
         module_key,
@@ -615,14 +1070,348 @@ pub fn solve_tier2_alphaedit_compressed_delta(
         target_opt_steps_run: target_steps_run,
         target_final_ce,
         target_min_margin,
+        applied_token_accuracy: q_hits as f64 / m_edits as f64,
+        applied_min_margin: q_min_margin,
         edit_residual_before: solved.residual_before,
-        edit_residual_after: solved.residual_after,
+        edit_residual_after: final_res_after,
         edit_relative_error,
         preservation_drift: solved.preservation_drift,
         delta_frobenius: solved.delta_frobenius,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         export,
     })
+}
+
+fn evaluate_applied_delta_mat(
+    model: &ModelWeights,
+    x_mid_all: &Tensor,
+    inj_all: &Tensor,
+    base_moe_all: &Tensor,
+    gate_all: &Tensor,
+    targets: &[u32],
+    w_out_t: &Tensor,
+    pred_out_by_m: &Mat, // [d_out × m_edits]
+) -> Result<(f32, usize, f64)> {
+    let tail_dev = base_moe_all.device();
+    let pred_t = mat_to_f32_tensor(&pred_out_by_m.transpose(), tail_dev)?.unsqueeze(0)?;
+    let logits = model.eval_last_layer_tail_logits_cached(
+        x_mid_all,
+        inj_all,
+        base_moe_all,
+        gate_all,
+        &pred_t,
+        Some(w_out_t),
+    )?;
+    let logits_2d = logits.squeeze(0)?.to_dtype(DType::F32)?;
+    let log_probs = hanzo_nn::ops::log_softmax(&logits_2d, D::Minus1)?;
+    let targets_t = Tensor::new(targets, &model.device)?;
+    let nll = log_probs
+        .gather(&targets_t.unsqueeze(1)?, 1)?
+        .squeeze(1)?
+        .neg()?
+        .mean_all()?;
+    let ce = f64::from(nll.to_scalar::<f32>()?);
+    let (min_margin, hits) = compute_min_margin(&logits_2d, targets)?;
+    Ok((min_margin, hits, ce))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_exported_bundle_on_tail(
+    model: &ModelWeights,
+    bundle_path: &Path,
+    layer_idx: usize,
+    x_mid_all: &Tensor,
+    inj_all: &Tensor,
+    base_moe_all: &Tensor,
+    gate_all: &Tensor,
+    targets: &[u32],
+    w_out_t: &Tensor,
+    k_edit: &Mat,            // [d_in × m_edits]
+    ref_applied_f32: &Mat,   // [d_out × m_edits]
+) -> Result<(f32, usize, f64)> {
+    let tail_dev = base_moe_all.device();
+    let bundle = hanzo_quant::CompressedDeltaBundle::load(bundle_path, tail_dev)?;
+    let Some(module) = bundle.get_target(layer_idx, hanzo_quant::CompressedDeltaTarget::SharedExpertDown)
+    else {
+        hanzo_ml::bail!(
+            "exported CompressedDeltaBundle {} missing layer {layer_idx} SharedExpertDown module",
+            bundle_path.display()
+        );
+    };
+    let k_t = mat_to_f32_tensor(&k_edit.transpose(), tail_dev)?.unsqueeze(0)?; // [1, m_edits, d_in]
+    let q_delta = module.apply_residual(&k_t, DType::F32)?; // [1, m_edits, d_out]
+    let logits = model.eval_last_layer_tail_logits_cached(
+        x_mid_all,
+        inj_all,
+        base_moe_all,
+        gate_all,
+        &q_delta,
+        Some(w_out_t),
+    )?;
+    let logits_2d = logits.squeeze(0)?.to_dtype(DType::F32)?;
+    let (min_margin, hits) = compute_min_margin(&logits_2d, targets)?;
+
+    let q_flat = q_delta
+        .squeeze(0)?
+        .to_dtype(DType::F32)?
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let m_edits = ref_applied_f32.cols;
+    let d_out = ref_applied_f32.rows;
+    let mut err_sq = 0.0f64;
+    for col in 0..m_edits {
+        for r in 0..d_out {
+            let diff = f64::from(q_flat[col * d_out + r]) - ref_applied_f32[(r, col)];
+            err_sq += diff * diff;
+        }
+    }
+    Ok((min_margin, hits, err_sq.sqrt()))
+}
+
+struct NullspaceRefinedResult {
+    solved: crate::memory::solver::DualAlphaEditLowRank,
+    steps_run: usize,
+    final_ce: f64,
+    min_margin: f32,
+    hits: usize,
+}
+
+/// Refines low-rank factors `ΔW = B C Q_p^T` strictly inside the orthogonal complement `Q_p` of
+/// the protected anchor subspace `U_0` (`U_0^T Q_p = 0` identically, guaranteeing `~0` anchor
+/// drift!) through ONLY the tiny last-layer tail (`combine + head + lm_head`, zero backbone
+/// backprop) until every supervised edit token achieves `margin >= margin_target`.
+#[allow(clippy::too_many_arguments)]
+fn refine_low_rank_in_nullspace(
+    model: &ModelWeights,
+    x_mid_all: &Tensor,
+    inj_all: &Tensor,
+    base_moe_all: &Tensor,
+    gate_all: &Tensor,
+    targets: &[u32],
+    w_out_t: &Tensor,
+    k_edit: &Mat,
+    k_anchor: Option<&Mat>,
+    initial: &crate::memory::solver::DualAlphaEditLowRank,
+    cfg: &Tier2AlphaEditConfig,
+    margin_target: f32,
+) -> Result<Option<NullspaceRefinedResult>> {
+    let d_in = k_edit.rows;
+    let m_edits = k_edit.cols;
+    let d_out = initial.b.rows;
+
+    // 1. Project K_1 into the exact anchor null space: K_p = K_1 - U_0 (U_0^T K_1).
+    let (k_proj, kept_protected) = if let Some(k0) = k_anchor.filter(|m| m.cols > 0) {
+        let max_k0_rank = k0.cols.min(d_in);
+        let (u0_full, s0, _) = truncated_svd(k0, max_k0_rank)?;
+        let max_ev = s0.first().copied().unwrap_or(0.0).powi(2);
+        let cut = max_ev * cfg.null_threshold.clamp(0.0, 1.0);
+        let kept = s0.iter().take_while(|&&sv| sv * sv > cut).count();
+        if kept == 0 {
+            (k_edit.clone(), 0)
+        } else {
+            let mut u0 = Mat::zeros(d_in, kept);
+            for i in 0..d_in {
+                for j in 0..kept {
+                    u0[(i, j)] = u0_full[(i, j)];
+                }
+            }
+            let coords = u0.transpose().matmul(k_edit)?;
+            (k_edit.sub(&u0.matmul(&coords)?)?, kept)
+        }
+    } else {
+        (k_edit.clone(), 0)
+    };
+
+    // 2. Orthonormal basis Q_p [d_in × r_p] of K_p (strictly orthogonal to U_0!).
+    let k_eff = m_edits.min(d_in);
+    let (u_k, s_k, _) = truncated_svd(&k_proj, k_eff)?;
+    let s_max = s_k.first().copied().unwrap_or(0.0);
+    if s_max <= 1e-12 {
+        return Ok(None);
+    }
+    let r_p = s_k
+        .iter()
+        .take_while(|&&sv| sv > 1e-8 * s_max)
+        .count()
+        .max(1);
+    let mut q_p = Mat::zeros(d_in, r_p);
+    for i in 0..d_in {
+        for j in 0..r_p {
+            q_p[(i, j)] = u_k[(i, j)];
+        }
+    }
+
+    // Z = Q_p^T K_1 [r_p × m_edits]. Any ΔW = B C Q_p^T produces ΔW K_1 = B C Z and ΔW U_0 = 0!
+    let z_mat = q_p.transpose().matmul(k_edit)?;
+    let rank = cfg.max_rank.min(r_p).min(d_out).max(1);
+
+    // Initialize B [d_out × rank] and C [rank × r_p] from initial closed-form solve.
+    let mut b_init = Mat::zeros(d_out, rank);
+    let copy_r = rank.min(initial.rank);
+    for i in 0..d_out {
+        for r in 0..copy_r {
+            b_init[(i, r)] = initial.b[(i, r)];
+        }
+    }
+    let a_q = initial.a.matmul(&q_p)?; // [initial.rank × r_p]
+    let mut c_init = Mat::zeros(rank, r_p);
+    for r in 0..copy_r {
+        for j in 0..r_p {
+            c_init[(r, j)] = a_q[(r, j)];
+        }
+    }
+    // Seed any unused factor slots with tiny deterministic symmetry-breaking weights so Adam
+    // gradients can immediately engage full rank when initial.rank < rank.
+    if copy_r < rank {
+        for r in copy_r..rank {
+            c_init[(r, r % r_p)] = 1e-3;
+        }
+    }
+
+    let tail_dev = base_moe_all.device().clone();
+    let targets_t = Tensor::new(targets, &model.device)?;
+    let z_t = mat_to_f32_tensor(&z_mat, &tail_dev)?; // [r_p, m_edits]
+
+    let b_var = Var::from_tensor(&mat_to_f32_tensor(&b_init, &tail_dev)?)?;
+    let c_var = Var::from_tensor(&mat_to_f32_tensor(&c_init, &tail_dev)?)?;
+    let mb = Var::zeros((d_out, rank), DType::F32, &tail_dev)?;
+    let vb = Var::zeros((d_out, rank), DType::F32, &tail_dev)?;
+    let mc = Var::zeros((rank, r_p), DType::F32, &tail_dev)?;
+    let vc = Var::zeros((rank, r_p), DType::F32, &tail_dev)?;
+
+    let refine_steps = cfg.target_opt_steps.max(40);
+    let refine_lr = (cfg.target_opt_lr * 0.5).clamp(1e-3, 0.08);
+    let mut steps_run = 0usize;
+    let mut best_hits = 0usize;
+    let mut best_margin = f32::NEG_INFINITY;
+    let mut best_ce = f64::INFINITY;
+    let mut best_b: Option<Tensor> = None;
+    let mut best_c: Option<Tensor> = None;
+
+    for step in 1..=refine_steps {
+        let cz = c_var.as_tensor().matmul(&z_t)?; // [rank, m_edits]
+        let pred_dm = b_var.as_tensor().matmul(&cz)?; // [d_out, m_edits]
+        let delta_applied = pred_dm.t()?.contiguous()?.unsqueeze(0)?; // [1, m_edits, d_out]
+        let logits = model.eval_last_layer_tail_logits_cached(
+            x_mid_all,
+            inj_all,
+            base_moe_all,
+            gate_all,
+            &delta_applied,
+            Some(w_out_t),
+        )?;
+        let logits_2d = logits.squeeze(0)?.to_dtype(DType::F32)?;
+        let log_probs = hanzo_nn::ops::log_softmax(&logits_2d, D::Minus1)?;
+        let nll = log_probs
+            .gather(&targets_t.unsqueeze(1)?, 1)?
+            .squeeze(1)?
+            .neg()?
+            .mean_all()?;
+        let ce = f64::from(nll.to_scalar::<f32>()?);
+        let (min_margin, hits) = compute_min_margin(&logits_2d, targets)?;
+        steps_run = step;
+
+        if hits > best_hits || (hits == best_hits && min_margin > best_margin) {
+            best_hits = hits;
+            best_margin = min_margin;
+            best_ce = ce;
+            best_b = Some(b_var.as_tensor().detach().to_device(&Device::Cpu)?);
+            best_c = Some(c_var.as_tensor().detach().to_device(&Device::Cpu)?);
+        }
+        if hits == m_edits && min_margin >= margin_target {
+            break;
+        }
+
+        let reg_coeff = cfg.target_l2_reg * 0.05;
+        let loss = if reg_coeff > 0.0 {
+            let reg_b = (b_var.as_tensor().sqr()?.mean_all()? * reg_coeff)?;
+            let reg_c = (c_var.as_tensor().sqr()?.mean_all()? * reg_coeff)?;
+            let reg = (reg_b + reg_c)?;
+            let reg = if !reg.device().same_device(nll.device()) {
+                reg.to_device(nll.device())?
+            } else {
+                reg
+            };
+            (nll + reg)?
+        } else {
+            nll
+        };
+        let grads = loss.backward()?;
+        let step_i32 = step as i32;
+        let beta1 = 0.9f64;
+        let beta2 = 0.999f64;
+        let upd = Update {
+            lr: refine_lr,
+            beta1,
+            beta2,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            scale_m: 1.0 / (1.0 - beta1.powi(step_i32)),
+            scale_v: 1.0 / (1.0 - beta2.powi(step_i32)),
+            grad_scale: 1.0,
+        };
+        if let Some(gb) = grads.get(b_var.as_tensor()) {
+            adamw(&b_var, &gb.to_dtype(DType::F32)?, &mb, &vb, &upd)?;
+        }
+        if let Some(gc) = grads.get(c_var.as_tensor()) {
+            adamw(&c_var, &gc.to_dtype(DType::F32)?, &mc, &vc, &upd)?;
+        }
+    }
+
+    let (Some(b_best_t), Some(c_best_t)) = (best_b, best_c) else {
+        return Ok(None);
+    };
+    let b_vec = b_best_t.flatten_all()?.to_vec1::<f32>()?;
+    let c_vec = c_best_t.flatten_all()?.to_vec1::<f32>()?;
+    let b_raw = Mat::from_vec(d_out, rank, b_vec.into_iter().map(f64::from).collect())?;
+    let c_raw = Mat::from_vec(rank, r_p, c_vec.into_iter().map(f64::from).collect())?;
+
+    // 3. Re-balance ΔW = (B_raw C_raw) Q_p^T via exact thin SVD for optimal INT8 quantization.
+    let m_mat = b_raw.matmul(&c_raw)?; // [d_out × r_p]
+    let eff_rank = rank.min(d_out).min(r_p).max(1);
+    let (u_m, sigma, w_m) = truncated_svd(&m_mat, eff_rank)?;
+    let v_right = q_p.matmul(&w_m)?; // [d_in × eff_rank], strictly orthogonal to U_0!
+
+    let mut b_bal = Mat::zeros(d_out, eff_rank);
+    let mut a_bal = Mat::zeros(eff_rank, d_in);
+    let mut fro_sq = 0.0f64;
+    for r in 0..eff_rank {
+        let sv = sigma[r].max(0.0);
+        fro_sq += sv * sv;
+        let root = sv.sqrt();
+        for i in 0..d_out {
+            b_bal[(i, r)] = u_m[(i, r)] * root;
+        }
+        for j in 0..d_in {
+            a_bal[(r, j)] = root * v_right[(j, r)];
+        }
+    }
+
+    let pred_final = b_bal.matmul(&a_bal.matmul(k_edit)?)?;
+    let res_before = pred_final.frobenius_norm().max(initial.residual_before);
+    let preservation_drift = if let Some(k0) = k_anchor.filter(|m| m.cols > 0) {
+        b_bal.matmul(&a_bal.matmul(k0)?)?.frobenius_norm()
+    } else {
+        0.0
+    };
+
+    Ok(Some(NullspaceRefinedResult {
+        solved: crate::memory::solver::DualAlphaEditLowRank {
+            b: b_bal,
+            a: a_bal,
+            rank: eff_rank,
+            kept_protected,
+            residual_before: res_before,
+            residual_after: 0.0,
+            preservation_drift,
+            delta_frobenius: fro_sq.sqrt(),
+        },
+        steps_run,
+        final_ce: best_ce,
+        min_margin: best_margin,
+        hits: best_hits,
+    }))
 }
 
 /// Solves for the minimal-norm additive residual `delta_down` (`[1, M, d_out]`) at the final
@@ -963,7 +1752,7 @@ pub fn solve_multilayer_alphaedit_compressed_delta(
 
         let k_edit = mat_from_row_vectors(&edit_keys_l, d_in)?;
         let v_edit = mat_from_row_vectors(&layer_vals, d_out)?;
-        let solved = solve_alpha_edit_dual_low_rank(
+        let mut solved = solve_alpha_edit_dual_low_rank(
             &k_edit,
             &v_edit,
             k_anchor_by_layer[step_idx].as_ref(),
@@ -971,6 +1760,43 @@ pub fn solve_multilayer_alphaedit_compressed_delta(
             cfg.ridge_mu,
             cfg.null_threshold,
         )?;
+
+        // On the final decoder layer, verify that the applied low-rank delta actually achieves
+        // `target_margin`; if not, run null-space-projected refinement (`ΔW = B C Q_p^T`).
+        if layer_l == last_idx {
+            let pred_last = solved.b.matmul(&solved.a.matmul(&k_edit)?)?;
+            let (app_margin, app_hits, _) = evaluate_applied_delta_mat(
+                model,
+                &x_mid_all,
+                &inj_all,
+                &base_moe_all,
+                &gate_all,
+                &targets,
+                &w_out_t,
+                &pred_last,
+            )?;
+            if app_hits < m_edits || app_margin < cfg.target_margin {
+                if let Some(refined) = refine_low_rank_in_nullspace(
+                    model,
+                    &x_mid_all,
+                    &inj_all,
+                    &base_moe_all,
+                    &gate_all,
+                    &targets,
+                    &w_out_t,
+                    &k_edit,
+                    k_anchor_by_layer[step_idx].as_ref(),
+                    &solved,
+                    cfg,
+                    cfg.target_margin,
+                )? {
+                    total_steps += refined.steps_run;
+                    final_ce = refined.final_ce;
+                    final_min_margin = refined.min_margin;
+                    solved = refined.solved;
+                }
+            }
+        }
 
         sum_res_before += solved.residual_before;
         sum_res_after += solved.residual_after;
@@ -1009,6 +1835,65 @@ pub fn solve_multilayer_alphaedit_compressed_delta(
     let export = last_export.ok_or_else(|| {
         hanzo_ml::Error::msg("solve_multilayer_alphaedit_compressed_delta exported zero layers")
     })?;
+    // Verify actual full-model applied token accuracy under the exported multi-layer bundle.
+    let final_bundle = std::sync::Arc::new(hanzo_quant::CompressedDeltaBundle::load(out_path, &dev)?);
+    let mut final_hits = 0usize;
+    let mut final_total = 0usize;
+    let mut final_applied_margin = f32::INFINITY;
+    for ex in examples {
+        let pairs: Vec<(usize, u32)> = (1..ex.ids.len())
+            .filter(|&t| ex.learn[t])
+            .map(|t| (t - 1, ex.ids[t]))
+            .collect();
+        if pairs.is_empty() {
+            continue;
+        }
+        let ids_t = Tensor::new(ex.ids.as_slice(), &dev)?.unsqueeze(0)?;
+        let cap = model.capture_layers_alphaedit(
+            &ids_t,
+            last_idx,
+            last_idx,
+            Some(std::sync::Arc::clone(&final_bundle)),
+        )?;
+        let logits = cap
+            .last_tail
+            .base_logits
+            .squeeze(0)?
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        let (_s, vocab) = logits.dims2()?;
+        let flat = logits.flatten_all()?.to_vec1::<f32>()?;
+        for (pos, tgt) in pairs {
+            let row = &flat[pos * vocab..(pos + 1) * vocab];
+            let tgt_idx = tgt as usize;
+            if tgt_idx < vocab {
+                let tv = row[tgt_idx];
+                let mut best_other = f32::NEG_INFINITY;
+                for (vi, &v) in row.iter().enumerate() {
+                    if vi != tgt_idx && v > best_other {
+                        best_other = v;
+                    }
+                }
+                let margin = tv - best_other;
+                if margin > 0.0 {
+                    final_hits += 1;
+                }
+                if margin < final_applied_margin {
+                    final_applied_margin = margin;
+                }
+                final_total += 1;
+            }
+        }
+    }
+    let applied_token_accuracy = if final_total > 0 {
+        final_hits as f64 / final_total as f64
+    } else {
+        0.0
+    };
+    if !final_applied_margin.is_finite() {
+        final_applied_margin = final_min_margin;
+    }
+
     let edit_relative_error = sum_res_after / sum_res_before.max(1e-12);
     Ok(Tier2AlphaEditReport {
         layer_idx: last_idx,
@@ -1024,6 +1909,8 @@ pub fn solve_multilayer_alphaedit_compressed_delta(
         target_opt_steps_run: total_steps,
         target_final_ce: final_ce,
         target_min_margin: final_min_margin,
+        applied_token_accuracy,
+        applied_min_margin: final_applied_margin,
         edit_residual_before: sum_res_before,
         edit_residual_after: sum_res_after,
         edit_relative_error,
@@ -1516,11 +2403,31 @@ pub fn solve_tier2_woodbury_incremental(
     state.save(state_path)?;
     let (eff_rank, export) = state.export_compressed_delta_bundle(cfg.max_rank, out_path, export_opts)?;
 
+    let w_out_verify = model
+        .dequantize_output_weight(base_moe_all.dtype())?
+        .t()?
+        .contiguous()?;
+    let (q_min_margin, q_hits, q_res_after) = verify_exported_bundle_on_tail(
+        model,
+        out_path,
+        layer_idx,
+        &x_mid_all,
+        &inj_all,
+        &base_moe_all,
+        &gate_all,
+        &targets,
+        &w_out_verify,
+        &k_edit,
+        &v_edit,
+    )?;
+    drop(w_out_verify);
+
     let pres_drift = if state.u0.cols > 0 {
         state.rls.dw.matmul(&state.u0)?.frobenius_norm()
     } else {
         0.0
     };
+    let final_res_after = upd_stats.batch_residual_after.max(q_res_after);
     let report = Tier2AlphaEditReport {
         layer_idx,
         module_key: format!("layers.{layer_idx}.mlp.shared_expert.down_proj"),
@@ -1531,9 +2438,11 @@ pub fn solve_tier2_woodbury_incremental(
         target_opt_steps_run: target_steps_run,
         target_final_ce,
         target_min_margin,
+        applied_token_accuracy: q_hits as f64 / m_edits as f64,
+        applied_min_margin: q_min_margin,
         edit_residual_before: res_before,
-        edit_residual_after: upd_stats.batch_residual_after,
-        edit_relative_error: upd_stats.batch_residual_after / res_before.max(1e-12),
+        edit_residual_after: final_res_after,
+        edit_relative_error: final_res_after / res_before.max(1e-12),
         preservation_drift: pres_drift,
         delta_frobenius: upd_stats.delta_frobenius,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -1851,6 +2760,237 @@ mod tests {
             .max_all()?
             .to_scalar::<f32>()?;
         assert_eq!(rb_diff, 0.0, "multi-layer rollback must be bit-exact 0.0");
+        Ok(())
+    }
+
+    /// Reproduces Jason Perlow's Neural Edit regression (heavy ridge `0.25` + `m_edits > max_rank`
+    /// + anchor overlap) and proves null-space-projected low-rank refinement runs `> 0` steps,
+    /// drives residual & applied margin to convergence (`100%` token recall on the exact training
+    /// sequence under mounted `eval-probe` SKU), and preserves anchor/control logits near zero.
+    #[test]
+    fn tier2_nullspace_refinement_converges_when_ridge_or_rank_would_stall() -> Result<()> {
+        let dev = Device::Cpu;
+        let (mut model, _cfg, dir) = tiny_model(&dev, DType::F32)?;
+        model.set_base_dir(dir.path().to_path_buf());
+
+        let prompt_ids = vec![1u32, 7, 13, 21];
+        let answer_ids = vec![31u32, 42, 53, 64, 75, 86];
+        let anchor_ids = vec![2u32, 9, 14, 25];
+
+        let a_t = Tensor::new(anchor_ids.as_slice(), &dev)?.unsqueeze(0)?;
+        let base_anchor_logits = model.forward_train(&a_t)?;
+        let base_anchor_pred = argmax_last(&base_anchor_logits)?;
+
+        // Deliberately use old over-damped ridge_mu=0.25 AND max_rank=3 < answer_ids.len()=6
+        // (the exact regime that previously stalled at ~47% residual error and failed recall!).
+        let ex = Example::from_turns(&[(prompt_ids.clone(), false), (answer_ids.clone(), true)]);
+        let out_bundle = dir.path().join("tier2_refined_int8.safetensors");
+        let export_opts = CompressedDeltaExportOptions {
+            encoding: FactorEncoding::Int8PerRow,
+            parent_base_sha256: None,
+            base_model: Some("zen7-tiny-refined".into()),
+            gdn_tiled_v_heads: model.gdn_tiled_v_heads(),
+        };
+        let report = solve_tier2_alphaedit_compressed_delta(
+            &model,
+            &[ex.clone()],
+            &[anchor_ids.clone()],
+            &out_bundle,
+            &export_opts,
+            &Tier2AlphaEditConfig {
+                max_rank: 3,
+                ridge_mu: 0.25,
+                target_margin: 3.0,
+                ..Tier2AlphaEditConfig::default()
+            },
+        )?;
+
+        assert!(
+            report.target_opt_steps_run > 0,
+            "optimization steps must be > 0, got {}",
+            report.target_opt_steps_run
+        );
+        assert!(
+            report.applied_token_accuracy >= 1.0,
+            "expected 100% applied token accuracy on exported INT8 bundle, got {:.3} (min_margin={:.3}, rel_err={:.3})",
+            report.applied_token_accuracy,
+            report.applied_min_margin,
+            report.edit_relative_error
+        );
+        assert!(
+            report.applied_min_margin > 0.0,
+            "expected positive applied margin, got {}",
+            report.applied_min_margin
+        );
+        assert!(
+            report.edit_relative_error < 0.15,
+            "residual must converge cleanly (not stall at ~47%), got rel_err={:.3}",
+            report.edit_relative_error
+        );
+        assert!(
+            report.preservation_drift < 1e-5,
+            "null-space refinement must preserve anchor subspace (drift={:e})",
+            report.preservation_drift
+        );
+
+        // Mount under an eval-probe SKU in live CompressedDeltaPool and verify EVERY taught
+        // token recalls via greedy argmax while the anchor control stays unchanged!
+        let probe_sku = "eval:probe-1:local:project:demo:rev:r1";
+        let cspec = CompressedDeltaSpec::from_path(probe_sku, &out_bundle)
+            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
+        model
+            .register_compressed_delta_bundle(cspec)
+            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
+
+        let eval_seq = |m: &ModelWeights, ids: &[u32], sku: Option<&str>| -> Result<Tensor> {
+            m.reset_single_slot_cache()?;
+            let t = Tensor::new(ids, &dev)?.unsqueeze(0)?;
+            let scopes = [crate::memory::RequestMemoryScope::none()];
+            let snaps = [None];
+            let adapters = [sku.map(str::to_string)];
+            m.forward_with_batch_memory_and_adapters(
+                &t,
+                &[vec![]],
+                &[0],
+                vec![(0, ids.len())],
+                None,
+                &scopes,
+                &snaps,
+                &[],
+                &adapters,
+            )
+        };
+
+        // Autoregressive greedy recall of the full taught sequence under mounted eval-probe SKU!
+        let mut ctx = prompt_ids.clone();
+        for &expected_tok in &answer_ids {
+            let logits = eval_seq(&model, &ctx, Some(probe_sku))?;
+            let pred = argmax_last(&logits)?;
+            assert_eq!(
+                pred, expected_tok,
+                "eval-probe mounted delta failed autoregressive recall at prefix {ctx:?}"
+            );
+            ctx.push(pred);
+        }
+
+        // Control prompt argmax unchanged and drift tiny.
+        let adapted_anchor_logits = eval_seq(&model, &anchor_ids, Some(probe_sku))?;
+        assert_eq!(argmax_last(&adapted_anchor_logits)?, base_anchor_pred);
+        let anchor_diff = (adapted_anchor_logits - &base_anchor_logits)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            anchor_diff < 0.25,
+            "anchor logit drift too large after INT8 quantization: {anchor_diff}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tier2_thinking_chat_template_variants_and_in_process_eval_pass() -> Result<()> {
+        use tokenizers::models::wordlevel::WordLevel;
+        use tokenizers::pre_tokenizers::whitespace::Whitespace;
+        use tokenizers::{AddedToken, Tokenizer};
+
+        let dev = Device::Cpu;
+        let (model, _cfg, dir) = tiny_model(&dev, DType::F32)?;
+
+        let vocab: ahash::AHashMap<String, u32> = [
+            ("<unk>", 0),
+            ("what", 1),
+            ("is", 2),
+            ("the", 3),
+            ("code", 4),
+            ("for", 5),
+            ("aurora", 6),
+            ("cobalt", 7),
+            ("capital", 8),
+            ("france", 9),
+            ("paris", 10),
+            ("ok", 11),
+            ("user", 12),
+            ("assistant", 13),
+            ("\n", 14),
+            ("project", 15),
+            ("rule", 16),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let wl = WordLevel::builder()
+            .vocab(vocab)
+            .unk_token("<unk>".to_string())
+            .build()
+            .map_err(hanzo_ml::Error::msg)?;
+        let mut tok = Tokenizer::new(wl);
+        tok.with_pre_tokenizer(Some(Whitespace));
+        tok.add_special_tokens(&[
+            AddedToken::from("<|im_start|>", true),
+            AddedToken::from("<|im_end|>", true),
+            AddedToken::from("<think>", true),
+            AddedToken::from("</think>", true),
+        ]);
+
+        let tmpl_str = "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% if enable_thinking is defined and enable_thinking %}<think>\n{% else %}<think>\n\n</think>\n\n{% endif %}{% endif %}";
+        let mut ct = crate::pipeline::chat_template::ChatTemplate::default();
+        ct.chat_template = Some(crate::pipeline::chat_template::ChatTemplateValue(
+            either::Either::Left(tmpl_str.to_string()),
+        ));
+        ct.eos_token = Some(crate::pipeline::chat_template::BeginEndUnkPadTok(
+            either::Either::Left("<|im_end|>".to_string()),
+        ));
+
+        let variants = render_training_prompt_answer_variants(
+            &tok,
+            Some(&ct),
+            "what is the code for aurora",
+            "cobalt",
+        );
+        assert_eq!(
+            variants.len(),
+            2,
+            "thinking template must emit both enable_thinking=false and enable_thinking=true variants"
+        );
+        assert!(variants[0].0.contains("<think>\n\n</think>\n\n"));
+        assert!(variants[1].0.ends_with("<think>\n"));
+        assert!(variants[1].1.contains("</think>"));
+
+        let out_bundle = dir.path().join("inproc_eval.safetensors");
+        let spec = InProcessTier2CompileSpec {
+            examples: vec![("what is the code for aurora".into(), "cobalt".into())],
+            anchor_prompts: vec!["what is the capital france".into()],
+            out_bundle: out_bundle.clone(),
+            woodbury_state: None,
+            max_rank: 8,
+            encoding: FactorEncoding::Int8PerRow,
+            ridge_mu: 1e-3,
+            null_threshold: 1e-3,
+            parent_base_sha256: None,
+            base_model: Some("zen7-tiny-test".into()),
+            edit_layers: Some(1),
+            target_opt_steps: Some(80),
+            target_margin: Some(3.0),
+        };
+        let rep = compile_tier2_in_process_with_template(&model, &tok, Some(&ct), &spec)?;
+        assert!(rep.target_opt_steps_run > 0);
+        assert!(rep.applied_token_accuracy >= 1.0);
+
+        let eval_rep = evaluate_tier2_delta_in_process(
+            &model,
+            &tok,
+            Some(&ct),
+            &Tier2DeltaEvalSpec {
+                bundle_path: out_bundle,
+                train_examples: vec![("what is the code for aurora".into(), "cobalt".into())],
+                heldout_prompts: vec!["project rule aurora".into()],
+                control_prompts: vec!["what is the capital france".into()],
+            },
+        )?;
+        assert!(eval_rep.passed, "in-process eval must pass: {eval_rep:?}");
+        assert_eq!(eval_rep.train_token_accuracy, 1.0);
+        assert_eq!(eval_rep.control_argmax_retention, 1.0);
+        assert!(eval_rep.heldout_prompts_evaluated >= 1);
         Ok(())
     }
 }

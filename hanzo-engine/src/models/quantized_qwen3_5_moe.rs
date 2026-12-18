@@ -1791,7 +1791,7 @@ impl FusedMoe {
             &self.shared_gate_up_proj,
             self.shexp_gate_had.is_none() && self.shexp_up_had.is_none(),
         ) {
-            let gu = gate_up.forward(xs)?;
+            let gu = gate_up.forward(&xs_2d)?;
             let half = gu.dim(D::Minus1)? / 2;
             (
                 gu.narrow(D::Minus1, 0, half)?.contiguous()?,

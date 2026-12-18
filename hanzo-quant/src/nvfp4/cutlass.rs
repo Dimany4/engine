@@ -13,7 +13,7 @@ use half::{bf16, f16};
 use hanzo_ml::cuda::cudarc::driver::CudaSlice;
 use hanzo_ml::{CudaDevice, CudaStorage, DType, Device, Result, Shape, Storage, Tensor};
 
-use crate::dispatch::{CompiledKernelSet, Nvfp4CutlassTile};
+use crate::dispatch::{gpu_caps, CompiledKernelSet, CutlassSm12x, Nvfp4CutlassTile};
 use crate::utils::slice_ptr;
 
 /// The block-scaled collective reads K in groups this wide.
@@ -79,16 +79,22 @@ struct Resources {
     local_bytes: usize,
 }
 
+#[cfg(has_nvfp4_cutlass_sm120)]
 extern "C" {
-    fn hanzo_nvfp4_error_string(status: i32) -> *const std::ffi::c_char;
-    fn hanzo_nvfp4_prepare(device: i32, dtype: i32, kernel: i32, resources: *mut Resources) -> i32;
-    fn hanzo_nvfp4_workspace_size(
+    fn hanzo_nvfp4_error_string_sm120a(status: i32) -> *const std::ffi::c_char;
+    fn hanzo_nvfp4_prepare_sm120a(
+        device: i32,
+        dtype: i32,
+        kernel: i32,
+        resources: *mut Resources,
+    ) -> i32;
+    fn hanzo_nvfp4_workspace_size_sm120a(
         context: *const Context,
         shape: *const ShapeMnk,
         bytes: *mut usize,
     ) -> i32;
-    fn hanzo_nvfp4_gemm(launch: *const Launch) -> i32;
-    fn hanzo_nvfp4_swizzle_cuda(
+    fn hanzo_nvfp4_gemm_sm120a(launch: *const Launch) -> i32;
+    fn hanzo_nvfp4_swizzle_cuda_sm120a(
         source: *const c_void,
         dest: *mut c_void,
         rows: i32,
@@ -96,6 +102,34 @@ extern "C" {
         dest_bytes: usize,
         stream: *mut c_void,
     ) -> i32;
+}
+
+#[cfg(has_nvfp4_cutlass_sm121)]
+extern "C" {
+    fn hanzo_nvfp4_error_string_sm121a(status: i32) -> *const std::ffi::c_char;
+    fn hanzo_nvfp4_prepare_sm121a(
+        device: i32,
+        dtype: i32,
+        kernel: i32,
+        resources: *mut Resources,
+    ) -> i32;
+    fn hanzo_nvfp4_workspace_size_sm121a(
+        context: *const Context,
+        shape: *const ShapeMnk,
+        bytes: *mut usize,
+    ) -> i32;
+    fn hanzo_nvfp4_gemm_sm121a(launch: *const Launch) -> i32;
+    fn hanzo_nvfp4_swizzle_cuda_sm121a(
+        source: *const c_void,
+        dest: *mut c_void,
+        rows: i32,
+        k: i32,
+        dest_bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+}
+
+extern "C" {
     fn nvfp4_quantize_scale_bytes(rows: i32, k: i32) -> usize;
     fn nvfp4_quantize_activations_f16(
         input: *const f16,
@@ -117,13 +151,107 @@ extern "C" {
     );
 }
 
-fn check(status: i32, what: &str) -> Result<()> {
+#[inline]
+unsafe fn ffi_error_string(target: CutlassSm12x, status: i32) -> *const std::ffi::c_char {
+    match target {
+        #[cfg(has_nvfp4_cutlass_sm120)]
+        CutlassSm12x::Sm120a => hanzo_nvfp4_error_string_sm120a(status),
+        #[cfg(not(has_nvfp4_cutlass_sm120))]
+        CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS NVFP4 cubin not compiled"),
+        #[cfg(has_nvfp4_cutlass_sm121)]
+        CutlassSm12x::Sm121a => hanzo_nvfp4_error_string_sm121a(status),
+        #[cfg(not(has_nvfp4_cutlass_sm121))]
+        CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS NVFP4 cubin not compiled"),
+    }
+}
+
+#[inline]
+unsafe fn ffi_prepare(
+    target: CutlassSm12x,
+    device: i32,
+    dtype: i32,
+    kernel: i32,
+    resources: *mut Resources,
+) -> i32 {
+    match target {
+        #[cfg(has_nvfp4_cutlass_sm120)]
+        CutlassSm12x::Sm120a => hanzo_nvfp4_prepare_sm120a(device, dtype, kernel, resources),
+        #[cfg(not(has_nvfp4_cutlass_sm120))]
+        CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS NVFP4 cubin not compiled"),
+        #[cfg(has_nvfp4_cutlass_sm121)]
+        CutlassSm12x::Sm121a => hanzo_nvfp4_prepare_sm121a(device, dtype, kernel, resources),
+        #[cfg(not(has_nvfp4_cutlass_sm121))]
+        CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS NVFP4 cubin not compiled"),
+    }
+}
+
+#[inline]
+unsafe fn ffi_workspace_size(
+    target: CutlassSm12x,
+    context: *const Context,
+    shape: *const ShapeMnk,
+    bytes: *mut usize,
+) -> i32 {
+    match target {
+        #[cfg(has_nvfp4_cutlass_sm120)]
+        CutlassSm12x::Sm120a => hanzo_nvfp4_workspace_size_sm120a(context, shape, bytes),
+        #[cfg(not(has_nvfp4_cutlass_sm120))]
+        CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS NVFP4 cubin not compiled"),
+        #[cfg(has_nvfp4_cutlass_sm121)]
+        CutlassSm12x::Sm121a => hanzo_nvfp4_workspace_size_sm121a(context, shape, bytes),
+        #[cfg(not(has_nvfp4_cutlass_sm121))]
+        CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS NVFP4 cubin not compiled"),
+    }
+}
+
+#[inline]
+unsafe fn ffi_gemm(target: CutlassSm12x, launch: *const Launch) -> i32 {
+    match target {
+        #[cfg(has_nvfp4_cutlass_sm120)]
+        CutlassSm12x::Sm120a => hanzo_nvfp4_gemm_sm120a(launch),
+        #[cfg(not(has_nvfp4_cutlass_sm120))]
+        CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS NVFP4 cubin not compiled"),
+        #[cfg(has_nvfp4_cutlass_sm121)]
+        CutlassSm12x::Sm121a => hanzo_nvfp4_gemm_sm121a(launch),
+        #[cfg(not(has_nvfp4_cutlass_sm121))]
+        CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS NVFP4 cubin not compiled"),
+    }
+}
+
+#[inline]
+pub(crate) unsafe fn ffi_swizzle_cuda(
+    target: CutlassSm12x,
+    source: *const c_void,
+    dest: *mut c_void,
+    rows: i32,
+    k: i32,
+    dest_bytes: usize,
+    stream: *mut c_void,
+) -> i32 {
+    match target {
+        #[cfg(has_nvfp4_cutlass_sm120)]
+        CutlassSm12x::Sm120a => {
+            hanzo_nvfp4_swizzle_cuda_sm120a(source, dest, rows, k, dest_bytes, stream)
+        }
+        #[cfg(not(has_nvfp4_cutlass_sm120))]
+        CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS NVFP4 cubin not compiled"),
+        #[cfg(has_nvfp4_cutlass_sm121)]
+        CutlassSm12x::Sm121a => {
+            hanzo_nvfp4_swizzle_cuda_sm121a(source, dest, rows, k, dest_bytes, stream)
+        }
+        #[cfg(not(has_nvfp4_cutlass_sm121))]
+        CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS NVFP4 cubin not compiled"),
+    }
+}
+
+fn check(target: CutlassSm12x, status: i32, what: &str) -> Result<()> {
     if status == 0 {
         return Ok(());
     }
-    let message = unsafe { CStr::from_ptr(hanzo_nvfp4_error_string(status)) };
+    let message = unsafe { CStr::from_ptr(ffi_error_string(target, status)) };
     hanzo_ml::bail!(
-        "NVFP4 block-scaled {what} failed: {}",
+        "NVFP4 block-scaled ({}) {what} failed: {}",
+        target.as_str(),
         message.to_string_lossy()
     )
 }
@@ -136,11 +264,20 @@ fn dtype_code(dtype: DType) -> Result<i32> {
     }
 }
 
+pub(crate) fn require_target(dev: &CudaDevice) -> Result<CutlassSm12x> {
+    let caps = gpu_caps(dev);
+    caps.matching_nvfp4_cutlass().ok_or_else(|| {
+        hanzo_ml::Error::Msg(format!(
+            "NVFP4 CUTLASS requires a compiled SM12x target ({}), got {}",
+            compiled_arch_name(),
+            caps.sm_arch.as_str()
+        ))
+    })
+}
+
 /// Whether this device carries the compiled block-scaled MMA cubin.
 pub fn device_supported(dev: &CudaDevice) -> bool {
-    crate::dispatch::gpu_caps(dev)
-        .matching_nvfp4_cutlass()
-        .is_some()
+    gpu_caps(dev).matching_nvfp4_cutlass().is_some()
 }
 
 /// Whether a GEMM of this shape meets the collective's alignment.
@@ -150,7 +287,12 @@ pub fn shape_supported(n: usize, k: usize) -> bool {
 
 /// Prepared once per (device, dtype): sets the kernel's shared-memory attribute
 /// and reports the SM count the scheduler needs.
-fn context_for(dev: &CudaDevice, dtype: DType, kernel: i32) -> Result<Context> {
+fn context_for(
+    dev: &CudaDevice,
+    target: CutlassSm12x,
+    dtype: DType,
+    kernel: i32,
+) -> Result<Context> {
     static PREPARED: OnceLock<Mutex<Vec<(i32, i32, i32, Context)>>> = OnceLock::new();
     let cache = PREPARED.get_or_init(|| Mutex::new(Vec::new()));
     let device = dev.cuda_stream().context().ordinal() as i32;
@@ -165,7 +307,8 @@ fn context_for(dev: &CudaDevice, dtype: DType, kernel: i32) -> Result<Context> {
     }
     let mut resources = Resources::default();
     check(
-        unsafe { hanzo_nvfp4_prepare(device, code, kernel, &mut resources) },
+        target,
+        unsafe { ffi_prepare(target, device, code, kernel, &mut resources) },
         "prepare",
     )?;
     guard.push((device, code, kernel, resources.context));
@@ -183,6 +326,7 @@ pub struct Weights {
     n: usize,
     k: usize,
     dtype: DType,
+    target: CutlassSm12x,
 }
 
 impl Weights {
@@ -199,6 +343,7 @@ impl Weights {
         let Device::Cuda(dev) = scale.device().clone() else {
             hanzo_ml::bail!("NVFP4 block-scaled weights need a CUDA tensor");
         };
+        let target = require_target(&dev)?;
         let device = scale.device().clone();
         let stream = dev.cuda_stream();
 
@@ -215,8 +360,10 @@ impl Weights {
             let (src, _src_guard) = slice_ptr(scale_slice, scale.layout().start_offset());
             let (dst, _dst_guard) = slice_ptr(&swizzled, 0);
             check(
+                target,
                 unsafe {
-                    hanzo_nvfp4_swizzle_cuda(
+                    ffi_swizzle_cuda(
+                        target,
                         src as *const c_void,
                         dst as *mut c_void,
                         n as i32,
@@ -237,6 +384,7 @@ impl Weights {
             n,
             k,
             dtype,
+            target,
         })
     }
 
@@ -263,12 +411,13 @@ pub fn matmul(input: &Tensor, weight: &Tensor, weights: &Weights) -> Result<Tens
         hanzo_ml::bail!("NVFP4 block-scaled GEMM K mismatch: {k} vs {}", weights.k);
     }
     let n = weights.n;
+    let target = weights.target;
 
     let kernel = match Nvfp4CutlassTile::for_rows(m) {
         Nvfp4CutlassTile::DecodeDp32 => KERNEL_DECODE_DP32,
         Nvfp4CutlassTile::Prefill => KERNEL_PREFILL,
     };
-    let context = context_for(&dev, weights.dtype, kernel)?;
+    let context = context_for(&dev, target, weights.dtype, kernel)?;
     let cu_stream = dev.cuda_stream().cu_stream() as *mut c_void;
 
     // `nvfp4_quantize_activations_*` overwrites every byte of `a_packed`, so avoid a redundant
@@ -351,7 +500,8 @@ pub fn matmul(input: &Tensor, weight: &Tensor, weights: &Weights) -> Result<Tens
     };
     let mut workspace_bytes = 0usize;
     check(
-        unsafe { hanzo_nvfp4_workspace_size(&context, &shape, &mut workspace_bytes) },
+        target,
+        unsafe { ffi_workspace_size(target, &context, &shape, &mut workspace_bytes) },
         "workspace size",
     )?;
     let workspace = if workspace_bytes > 0 {
@@ -384,7 +534,7 @@ pub fn matmul(input: &Tensor, weight: &Tensor, weights: &Weights) -> Result<Tens
                     workspace_bytes,
                     stream: cu_stream,
                 };
-                check(unsafe { hanzo_nvfp4_gemm(&launch) }, "gemm")?;
+                check(target, unsafe { ffi_gemm(target, &launch) }, "gemm")?;
             }
             Ok(Tensor::from((
                 Storage::Cuda(CudaStorage::wrap_cuda_slice(output, dev.clone())),

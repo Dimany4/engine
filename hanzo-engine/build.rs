@@ -14,29 +14,40 @@ fn main() {
         println!("cargo:rerun-if-env-changed=CUDA_NVCC_FLAGS");
         ensure_real_nvcc();
         let build_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+        let cuda_ver = cuda_version_from_build_system();
+        let cuda_archs = resolve_cuda_archs(cuda_ver);
+        if cuda_archs.len() > 1 {
+            let list: Vec<&str> = cuda_archs.iter().map(|a| a.sm_arch.as_str()).collect();
+            println!(
+                "cargo:warning=hanzo-engine: building multi-SM CUDA fat binary for {}",
+                list.join(", ")
+            );
+        }
 
-        let mut builder = cudaforge::KernelBuilder::new()
-            .source_glob("src/cuda/*.cu")
-            .out_dir(&build_dir)
-            .arg("-std=c++17")
-            .arg("-O3")
-            .arg("-U__CUDA_NO_HALF_OPERATORS__")
-            .arg("-U__CUDA_NO_HALF_CONVERSIONS__")
-            .arg("-U__CUDA_NO_HALF2_OPERATORS__")
-            .arg("-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
-            .arg("--expt-relaxed-constexpr")
-            .arg("--expt-extended-lambda")
-            .arg("--use_fast_math")
-            .arg("--verbose")
-            .arg("--compiler-options")
-            .arg("-fPIC");
+        let mut builder = apply_cuda_archs(
+            cudaforge::KernelBuilder::new()
+                .source_glob("src/cuda/*.cu")
+                .out_dir(build_dir.join("cuda"))
+                .arg("-std=c++17")
+                .arg("-O3")
+                .arg("-U__CUDA_NO_HALF_OPERATORS__")
+                .arg("-U__CUDA_NO_HALF_CONVERSIONS__")
+                .arg("-U__CUDA_NO_HALF2_OPERATORS__")
+                .arg("-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
+                .arg("--expt-relaxed-constexpr")
+                .arg("--expt-extended-lambda")
+                .arg("--use_fast_math")
+                .arg("--verbose")
+                .arg("--compiler-options")
+                .arg("-fPIC"),
+            &cuda_archs,
+        );
 
-        // Check if CUDA_COMPUTE_CAP < 80 and disable bf16 kernels if so.
+        // Check if lowest target SM < 80 and disable bf16 kernels if so.
         // bf16 WMMA operations and certain bf16 intrinsics are only available on sm_80+.
-        if let Some(compute_cap) = builder.get_compute_cap() {
-            if compute_cap < 80 {
-                builder = builder.arg("-DNO_BF16_KERNEL");
-            }
+        let min_compute_cap = cuda_archs.first().map(|a| a.base).unwrap_or(80);
+        if min_compute_cap < 80 {
+            builder = builder.arg("-DNO_BF16_KERNEL");
         }
 
         // https://github.com/hanzoai/engine/issues/286
@@ -61,19 +72,22 @@ fn main() {
 
         // The exact lane: kernels held bitwise to their recorded reference outputs, built
         // without --use_fast_math (IEEE expf and division, no FTZ).
-        let mut exact = cudaforge::KernelBuilder::new()
-            .source_glob("src/cuda/exact/*.cu")
-            .out_dir(&build_dir)
-            .arg("-std=c++17")
-            .arg("-O3")
-            .arg("-U__CUDA_NO_HALF_OPERATORS__")
-            .arg("-U__CUDA_NO_HALF_CONVERSIONS__")
-            .arg("-U__CUDA_NO_HALF2_OPERATORS__")
-            .arg("-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
-            .arg("--expt-relaxed-constexpr")
-            .arg("--expt-extended-lambda")
-            .arg("--compiler-options")
-            .arg("-fPIC");
+        let mut exact = apply_cuda_archs(
+            cudaforge::KernelBuilder::new()
+                .source_glob("src/cuda/exact/*.cu")
+                .out_dir(build_dir.join("cuda_exact"))
+                .arg("-std=c++17")
+                .arg("-O3")
+                .arg("-U__CUDA_NO_HALF_OPERATORS__")
+                .arg("-U__CUDA_NO_HALF_CONVERSIONS__")
+                .arg("-U__CUDA_NO_HALF2_OPERATORS__")
+                .arg("-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
+                .arg("--expt-relaxed-constexpr")
+                .arg("--expt-extended-lambda")
+                .arg("--compiler-options")
+                .arg("-fPIC"),
+            &cuda_archs,
+        );
         if let Some(cuda_nvcc_flags_env) = CUDA_NVCC_FLAGS {
             exact = exact.arg("--compiler-options").arg(cuda_nvcc_flags_env);
         }
@@ -450,8 +464,7 @@ fn set_git_revision() {
     };
 
     let git_dir = run_git(&["rev-parse", "--git-dir"]).map(|s| resolve_git_path(&s));
-    let git_common_dir =
-        run_git(&["rev-parse", "--git-common-dir"]).map(|s| resolve_git_path(&s));
+    let git_common_dir = run_git(&["rev-parse", "--git-common-dir"]).map(|s| resolve_git_path(&s));
 
     if let Some(ref gd) = git_dir {
         let head_path = gd.join("HEAD");
@@ -548,11 +561,7 @@ fn parse_hanzo_ml_from_cargo_lock(content: &str) -> Option<String> {
             }
         }
         if let Some((_, after_rev)) = src.split_once("rev=") {
-            let rev = after_rev
-                .split(['#', '&'])
-                .next()
-                .unwrap_or("")
-                .trim();
+            let rev = after_rev.split(['#', '&']).next().unwrap_or("").trim();
             if !rev.is_empty() {
                 return Some(rev.to_string());
             }
@@ -600,6 +609,275 @@ fn resolve_hanzo_ml_dep_rev(workspace_root: &std::path::Path) -> String {
         }
     }
     "unknown".to_string()
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CudaArchSpec {
+    base: usize,
+    sm_arch: &'static str,
+    compute_arch: &'static str,
+    cudaforge_arch: &'static str,
+    min_cuda: (usize, usize),
+    emit_ptx: bool,
+}
+
+#[cfg(feature = "cuda")]
+const UNIVERSAL_CUDA_ARCHS: &[CudaArchSpec] = &[
+    CudaArchSpec {
+        base: 80,
+        sm_arch: "sm_80",
+        compute_arch: "compute_80",
+        cudaforge_arch: "80",
+        min_cuda: (11, 4),
+        emit_ptx: true,
+    },
+    CudaArchSpec {
+        base: 89,
+        sm_arch: "sm_89",
+        compute_arch: "compute_89",
+        cudaforge_arch: "89",
+        min_cuda: (11, 8),
+        emit_ptx: false,
+    },
+    CudaArchSpec {
+        base: 90,
+        sm_arch: "sm_90a",
+        compute_arch: "compute_90a",
+        cudaforge_arch: "90a",
+        min_cuda: (12, 0),
+        emit_ptx: false,
+    },
+    CudaArchSpec {
+        base: 100,
+        sm_arch: "sm_100a",
+        compute_arch: "compute_100a",
+        cudaforge_arch: "100a",
+        min_cuda: (12, 8),
+        emit_ptx: false,
+    },
+    CudaArchSpec {
+        base: 103,
+        sm_arch: "sm_103a",
+        compute_arch: "compute_103a",
+        cudaforge_arch: "103a",
+        min_cuda: (13, 0),
+        emit_ptx: false,
+    },
+    CudaArchSpec {
+        base: 110,
+        sm_arch: "sm_110",
+        compute_arch: "compute_110",
+        cudaforge_arch: "110",
+        min_cuda: (13, 0),
+        emit_ptx: false,
+    },
+    CudaArchSpec {
+        base: 120,
+        sm_arch: "sm_120a",
+        compute_arch: "compute_120a",
+        cudaforge_arch: "120a",
+        min_cuda: (12, 8),
+        emit_ptx: false,
+    },
+    CudaArchSpec {
+        base: 121,
+        sm_arch: "sm_121a",
+        compute_arch: "compute_121a",
+        cudaforge_arch: "121a",
+        min_cuda: (13, 0),
+        emit_ptx: false,
+    },
+];
+
+#[cfg(feature = "cuda")]
+#[derive(Clone, Debug)]
+struct ResolvedCudaArch {
+    base: usize,
+    sm_arch: String,
+    compute_arch: String,
+    cudaforge_arch: String,
+    emit_ptx: bool,
+    spec: Option<&'static CudaArchSpec>,
+}
+
+#[cfg(feature = "cuda")]
+impl ResolvedCudaArch {
+    fn from_spec(spec: &'static CudaArchSpec) -> Self {
+        Self {
+            base: spec.base,
+            sm_arch: spec.sm_arch.to_string(),
+            compute_arch: spec.compute_arch.to_string(),
+            cudaforge_arch: spec.cudaforge_arch.to_string(),
+            emit_ptx: spec.emit_ptx,
+            spec: Some(spec),
+        }
+    }
+
+    fn gencode_cubin(&self) -> String {
+        format!("-gencode=arch={},code={}", self.compute_arch, self.sm_arch)
+    }
+
+    fn gencode_ptx(&self) -> String {
+        format!(
+            "-gencode=arch={},code={}",
+            self.compute_arch, self.compute_arch
+        )
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_ver_ge(actual: (usize, usize), required: (usize, usize)) -> bool {
+    actual.0 > required.0 || (actual.0 == required.0 && actual.1 >= required.1)
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_version_from_build_system() -> (usize, usize) {
+    let nvcc = std::env::var_os("NVCC").unwrap_or_else(|| std::ffi::OsString::from("nvcc"));
+    let output = match std::process::Command::new(&nvcc).arg("--version").output() {
+        Ok(o) if o.status.success() => o,
+        _ => return (12, 0),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        if let Some(idx) = line.find("release ") {
+            let rest = &line[idx + "release ".len()..];
+            if let Some(ver) = rest.split([',', ' ']).next() {
+                let mut parts = ver.split('.');
+                if let (Some(maj), Some(min)) = (
+                    parts.next().and_then(|v| v.parse::<usize>().ok()),
+                    parts.next().and_then(|v| v.parse::<usize>().ok()),
+                ) {
+                    return (maj, min);
+                }
+            }
+        }
+    }
+    (12, 0)
+}
+
+#[cfg(feature = "cuda")]
+fn parse_cuda_arch_token(raw: &str) -> Option<ResolvedCudaArch> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.contains('.') {
+        trimmed.replace('.', "")
+    } else {
+        trimmed.to_string()
+    };
+    let parsed = cudaforge::GpuArch::parse(&normalized).ok()?;
+    let base = parsed.base();
+    if let Some(spec) = UNIVERSAL_CUDA_ARCHS.iter().find(|s| s.base == base) {
+        return Some(ResolvedCudaArch::from_spec(spec));
+    }
+    let cudaforge_arch = parsed.to_string();
+    Some(ResolvedCudaArch {
+        base,
+        sm_arch: format!("sm_{cudaforge_arch}"),
+        compute_arch: format!("compute_{cudaforge_arch}"),
+        cudaforge_arch,
+        emit_ptx: false,
+        spec: None,
+    })
+}
+
+#[cfg(feature = "cuda")]
+fn parse_cuda_arch_list(raw: &str, cuda_ver: (usize, usize)) -> Vec<ResolvedCudaArch> {
+    let mut archs: Vec<ResolvedCudaArch> = raw
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter_map(parse_cuda_arch_token)
+        .filter(|arch| {
+            if let Some(spec) = arch.spec {
+                if !cuda_ver_ge(cuda_ver, spec.min_cuda) {
+                    println!(
+                        "cargo:warning=hanzo-engine: skipping {} (requires CUDA >= {}.{}, found {}.{})",
+                        spec.sm_arch, spec.min_cuda.0, spec.min_cuda.1, cuda_ver.0, cuda_ver.1
+                    );
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    archs.sort_by_key(|a| a.base);
+    archs.dedup_by_key(|a| a.base);
+    archs
+}
+
+#[cfg(feature = "cuda")]
+fn detect_all_nvidia_smi_archs(cuda_ver: (usize, usize)) -> Vec<ResolvedCudaArch> {
+    let output = match std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    parse_cuda_arch_list(&String::from_utf8_lossy(&output.stdout), cuda_ver)
+}
+
+#[cfg(feature = "cuda")]
+fn is_fatbin_enabled() -> bool {
+    matches!(
+        std::env::var("HANZO_CUDA_FATBIN").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+#[cfg(feature = "cuda")]
+fn resolve_cuda_archs(cuda_ver: (usize, usize)) -> Vec<ResolvedCudaArch> {
+    println!("cargo:rerun-if-env-changed=HANZO_CUDA_ARCHS");
+    println!("cargo:rerun-if-env-changed=HANZO_CUDA_FATBIN");
+    println!("cargo:rerun-if-env-changed=CUDA_COMPUTE_CAP");
+
+    if let Ok(raw) = std::env::var("HANZO_CUDA_ARCHS") {
+        let archs = parse_cuda_arch_list(&raw, cuda_ver);
+        if !archs.is_empty() {
+            return archs;
+        }
+    }
+    if is_fatbin_enabled() {
+        let archs: Vec<ResolvedCudaArch> = UNIVERSAL_CUDA_ARCHS
+            .iter()
+            .filter(|s| cuda_ver_ge(cuda_ver, s.min_cuda))
+            .map(ResolvedCudaArch::from_spec)
+            .collect();
+        if !archs.is_empty() {
+            return archs;
+        }
+    }
+    if let Ok(raw) = std::env::var("CUDA_COMPUTE_CAP") {
+        let archs = parse_cuda_arch_list(&raw, cuda_ver);
+        if !archs.is_empty() {
+            return archs;
+        }
+    }
+    let detected = detect_all_nvidia_smi_archs(cuda_ver);
+    if !detected.is_empty() {
+        return detected;
+    }
+    vec![ResolvedCudaArch::from_spec(&UNIVERSAL_CUDA_ARCHS[0])]
+}
+
+#[cfg(feature = "cuda")]
+fn apply_cuda_archs(
+    mut builder: cudaforge::KernelBuilder,
+    archs: &[ResolvedCudaArch],
+) -> cudaforge::KernelBuilder {
+    if let Some((primary, extras)) = archs.split_last() {
+        builder = builder.compute_cap_arch(&primary.cudaforge_arch);
+        for arch in extras {
+            builder = builder.arg(&arch.gencode_cubin());
+        }
+        for arch in archs {
+            if arch.emit_ptx {
+                builder = builder.arg(&arch.gencode_ptx());
+            }
+        }
+    }
+    builder
 }
 
 #[cfg(feature = "cuda")]

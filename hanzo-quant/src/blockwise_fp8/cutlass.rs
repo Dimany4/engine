@@ -15,7 +15,7 @@ use hanzo_ml::cuda::cudarc::driver::DeviceRepr;
 use hanzo_ml::{CudaDevice, CudaStorage, DType, Device, Result, Shape, Storage, Tensor};
 
 pub use crate::dispatch::BlockFp8CutlassTile as Tile;
-use crate::dispatch::CompiledKernelSet;
+use crate::dispatch::{gpu_caps, CompiledKernelSet, CutlassSm12x};
 use crate::utils::slice_ptr;
 
 /// Scale block edge: weights carry one scale per 128x128, activations per 1x128.
@@ -81,34 +81,125 @@ pub struct Resources {
     pub local_bytes: usize,
 }
 
+#[cfg(has_blockwise_fp8_cutlass_sm120)]
 extern "C" {
-    fn hanzo_blockwise_fp8_error_string(status: i32) -> *const std::ffi::c_char;
-    fn hanzo_blockwise_fp8_prepare(device: i32, tile: i32, resources: *mut Resources) -> i32;
-    fn hanzo_blockwise_fp8_workspace_size(
+    fn hanzo_blockwise_fp8_error_string_sm120a(status: i32) -> *const std::ffi::c_char;
+    fn hanzo_blockwise_fp8_prepare_sm120a(device: i32, tile: i32, resources: *mut Resources)
+        -> i32;
+    fn hanzo_blockwise_fp8_workspace_size_sm120a(
         context: *const Context,
         shape: *const ShapeMnk,
         bytes: *mut usize,
     ) -> i32;
-    fn hanzo_blockwise_fp8_gemm(launch: *const Launch) -> i32;
+    fn hanzo_blockwise_fp8_gemm_sm120a(launch: *const Launch) -> i32;
 }
 
-fn check(status: i32, what: &str) -> Result<()> {
+#[cfg(has_blockwise_fp8_cutlass_sm121)]
+extern "C" {
+    fn hanzo_blockwise_fp8_error_string_sm121a(status: i32) -> *const std::ffi::c_char;
+    fn hanzo_blockwise_fp8_prepare_sm121a(device: i32, tile: i32, resources: *mut Resources)
+        -> i32;
+    fn hanzo_blockwise_fp8_workspace_size_sm121a(
+        context: *const Context,
+        shape: *const ShapeMnk,
+        bytes: *mut usize,
+    ) -> i32;
+    fn hanzo_blockwise_fp8_gemm_sm121a(launch: *const Launch) -> i32;
+}
+
+#[inline]
+unsafe fn ffi_error_string(target: CutlassSm12x, status: i32) -> *const std::ffi::c_char {
+    match target {
+        #[cfg(has_blockwise_fp8_cutlass_sm120)]
+        CutlassSm12x::Sm120a => hanzo_blockwise_fp8_error_string_sm120a(status),
+        #[cfg(not(has_blockwise_fp8_cutlass_sm120))]
+        CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS block-FP8 cubin not compiled"),
+        #[cfg(has_blockwise_fp8_cutlass_sm121)]
+        CutlassSm12x::Sm121a => hanzo_blockwise_fp8_error_string_sm121a(status),
+        #[cfg(not(has_blockwise_fp8_cutlass_sm121))]
+        CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS block-FP8 cubin not compiled"),
+    }
+}
+
+#[inline]
+unsafe fn ffi_prepare(
+    target: CutlassSm12x,
+    device: i32,
+    tile: i32,
+    resources: *mut Resources,
+) -> i32 {
+    match target {
+        #[cfg(has_blockwise_fp8_cutlass_sm120)]
+        CutlassSm12x::Sm120a => hanzo_blockwise_fp8_prepare_sm120a(device, tile, resources),
+        #[cfg(not(has_blockwise_fp8_cutlass_sm120))]
+        CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS block-FP8 cubin not compiled"),
+        #[cfg(has_blockwise_fp8_cutlass_sm121)]
+        CutlassSm12x::Sm121a => hanzo_blockwise_fp8_prepare_sm121a(device, tile, resources),
+        #[cfg(not(has_blockwise_fp8_cutlass_sm121))]
+        CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS block-FP8 cubin not compiled"),
+    }
+}
+
+#[inline]
+unsafe fn ffi_workspace_size(
+    target: CutlassSm12x,
+    context: *const Context,
+    shape: *const ShapeMnk,
+    bytes: *mut usize,
+) -> i32 {
+    match target {
+        #[cfg(has_blockwise_fp8_cutlass_sm120)]
+        CutlassSm12x::Sm120a => hanzo_blockwise_fp8_workspace_size_sm120a(context, shape, bytes),
+        #[cfg(not(has_blockwise_fp8_cutlass_sm120))]
+        CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS block-FP8 cubin not compiled"),
+        #[cfg(has_blockwise_fp8_cutlass_sm121)]
+        CutlassSm12x::Sm121a => hanzo_blockwise_fp8_workspace_size_sm121a(context, shape, bytes),
+        #[cfg(not(has_blockwise_fp8_cutlass_sm121))]
+        CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS block-FP8 cubin not compiled"),
+    }
+}
+
+#[inline]
+unsafe fn ffi_gemm(target: CutlassSm12x, launch: *const Launch) -> i32 {
+    match target {
+        #[cfg(has_blockwise_fp8_cutlass_sm120)]
+        CutlassSm12x::Sm120a => hanzo_blockwise_fp8_gemm_sm120a(launch),
+        #[cfg(not(has_blockwise_fp8_cutlass_sm120))]
+        CutlassSm12x::Sm120a => unreachable!("sm_120a CUTLASS block-FP8 cubin not compiled"),
+        #[cfg(has_blockwise_fp8_cutlass_sm121)]
+        CutlassSm12x::Sm121a => hanzo_blockwise_fp8_gemm_sm121a(launch),
+        #[cfg(not(has_blockwise_fp8_cutlass_sm121))]
+        CutlassSm12x::Sm121a => unreachable!("sm_121a CUTLASS block-FP8 cubin not compiled"),
+    }
+}
+
+fn check(target: CutlassSm12x, status: i32, what: &str) -> Result<()> {
     if status == 0 {
         return Ok(());
     }
-    let message = unsafe { CStr::from_ptr(hanzo_blockwise_fp8_error_string(status)) };
+    let message = unsafe { CStr::from_ptr(ffi_error_string(target, status)) };
     hanzo_ml::bail!(
-        "block-FP8 CUTLASS {what} failed: {}",
+        "block-FP8 CUTLASS ({}) {what} failed: {}",
+        target.as_str(),
         message.to_string_lossy()
     )
+}
+
+fn require_target(dev: &CudaDevice) -> Result<CutlassSm12x> {
+    let caps = gpu_caps(dev);
+    caps.matching_blockwise_fp8_cutlass().ok_or_else(|| {
+        hanzo_ml::Error::Msg(format!(
+            "block-FP8 CUTLASS requires a compiled SM12x target ({}), got {}",
+            compiled_arch_name(),
+            caps.sm_arch.as_str()
+        ))
+    })
 }
 
 /// Whether this device runs the compiled CUTLASS block-FP8 library (`sm_120a` or `sm_121a`).
 /// Cached per device ordinal in [`crate::dispatch`] (zero CUDA driver calls on the hot path).
 pub fn device_supported(dev: &CudaDevice) -> bool {
-    crate::dispatch::gpu_caps(dev)
-        .matching_blockwise_fp8_cutlass()
-        .is_some()
+    gpu_caps(dev).matching_blockwise_fp8_cutlass().is_some()
 }
 
 /// Whether CUTLASS can run an `[N, K]` weight: full scale blocks in N and K.
@@ -148,6 +239,7 @@ pub(crate) fn prepare(dev: &CudaDevice, tile: Tile) -> Result<Resources> {
     if let Some((_, _, r)) = guard.iter().find(|(d, t, _)| *d == device && *t == tile) {
         return Ok(*r);
     }
+    let target = require_target(dev)?;
     dev.cuda_stream()
         .context()
         .bind_to_thread()
@@ -161,7 +253,8 @@ pub(crate) fn prepare(dev: &CudaDevice, tile: Tile) -> Result<Resources> {
         }
         let mut resources = Resources::default();
         check(
-            unsafe { hanzo_blockwise_fp8_prepare(device, tile_code(t), &mut resources) },
+            target,
+            unsafe { ffi_prepare(target, device, tile_code(t), &mut resources) },
             "prepare",
         )?;
         guard.push((device, t, resources));
@@ -181,11 +274,13 @@ pub(crate) fn workspace_size(
     n: usize,
     k: usize,
 ) -> Result<usize> {
+    let target = require_target(dev)?;
     let resources = prepare(dev, tile)?;
     let shape = shape_mnk(m, n, k)?;
     let mut bytes = 0usize;
     check(
-        unsafe { hanzo_blockwise_fp8_workspace_size(&resources.context, &shape, &mut bytes) },
+        target,
+        unsafe { ffi_workspace_size(target, &resources.context, &shape, &mut bytes) },
         "workspace size",
     )?;
     Ok(bytes)
@@ -309,13 +404,13 @@ pub(crate) fn matmul_tile(
         return Tensor::zeros((0, n), DType::BF16, qa.device());
     }
 
+    let target = require_target(&dev)?;
     let resources = prepare(&dev, tile)?;
     let shape = shape_mnk(m, n, k)?;
     let mut workspace_bytes = 0usize;
     check(
-        unsafe {
-            hanzo_blockwise_fp8_workspace_size(&resources.context, &shape, &mut workspace_bytes)
-        },
+        target,
+        unsafe { ffi_workspace_size(target, &resources.context, &shape, &mut workspace_bytes) },
         "workspace size",
     )?;
     let workspace = if workspace_bytes == 0 {
@@ -353,7 +448,7 @@ pub(crate) fn matmul_tile(
                         workspace_bytes,
                         stream,
                     };
-                    check(unsafe { hanzo_blockwise_fp8_gemm(&launch) }, "gemm")
+                    check(target, unsafe { ffi_gemm(target, &launch) }, "gemm")
                 })
             })
         })

@@ -1787,6 +1787,11 @@ impl Hanzo {
         }
     }
 
+    /// Resolve a configured model alias to its canonical loaded model ID, if aliased.
+    pub fn resolve_model_alias(&self, model_id: &str) -> Option<String> {
+        self.model_aliases.read().ok()?.get(model_id).cloned()
+    }
+
     /// Register a lightweight per-expert SwitchLinear MoE LoRA adapter SKU (e.g. `"zen7-coder"`,
     /// `"zen7-cyber"`) onto an already-loaded base model engine (`"zen7"`), sharing ONE copy of
     /// the base weights, PLE table, and KV cache.
@@ -2057,6 +2062,30 @@ impl Hanzo {
         guard
             .compile_tier2_alphaedit(spec)
             .map_err(|e| e.to_string())
+    }
+
+    /// Evaluates a compiled Tier 2 `CompressedDeltaBundle` directly on the resident Zen 7 model
+    /// weights via isolated forward passes (zero serving disruption) for qualification receipts.
+    pub async fn evaluate_tier2_delta(
+        &self,
+        model_id: Option<&str>,
+        spec: &models::zen7_tier2::Tier2DeltaEvalSpec,
+    ) -> Result<models::zen7_tier2::Tier2DeltaEvalReport, String> {
+        let resolved = self
+            .resolve_alias_or_default(model_id)
+            .map_err(|e| e.to_string())?;
+        let pipeline = {
+            let engines = self
+                .engines
+                .read()
+                .map_err(|_| "Failed to acquire read lock on engines")?;
+            let inst = engines
+                .get(&resolved)
+                .ok_or_else(|| format!("Model '{resolved}' not found"))?;
+            inst.reboot_state.pipeline.clone()
+        };
+        let guard = pipeline.lock().await;
+        guard.evaluate_tier2_delta(spec).map_err(|e| e.to_string())
     }
 
     /// Fluent Neural Edit (`engine:neural_edit`) DSL builder for zero-double-load in-process
@@ -3127,6 +3156,8 @@ pub struct NeuralEdit<'a> {
     null_threshold: f64,
     parent_base_sha256: Option<String>,
     edit_layers: Option<usize>,
+    target_opt_steps: Option<usize>,
+    target_margin: Option<f32>,
 }
 
 impl<'a> NeuralEdit<'a> {
@@ -3139,10 +3170,12 @@ impl<'a> NeuralEdit<'a> {
             woodbury_state: None,
             max_rank: 16,
             encoding: hanzo_quant::FactorEncoding::Int8PerRow,
-            ridge_mu: 0.25,
+            ridge_mu: 1e-3,
             null_threshold: 1e-3,
             parent_base_sha256: None,
             edit_layers: None,
+            target_opt_steps: None,
+            target_margin: None,
         }
     }
 
@@ -3221,6 +3254,16 @@ impl<'a> NeuralEdit<'a> {
         self
     }
 
+    pub fn steps(mut self, target_opt_steps: usize) -> Self {
+        self.target_opt_steps = Some(target_opt_steps.max(1));
+        self
+    }
+
+    pub fn target_margin(mut self, margin: f32) -> Self {
+        self.target_margin = Some(margin);
+        self
+    }
+
     pub async fn apply(
         self,
         out_bundle: impl Into<std::path::PathBuf>,
@@ -3237,6 +3280,8 @@ impl<'a> NeuralEdit<'a> {
             parent_base_sha256: self.parent_base_sha256,
             base_model: self.model_id.clone(),
             edit_layers: self.edit_layers,
+            target_opt_steps: self.target_opt_steps,
+            target_margin: self.target_margin,
         };
         self.engine
             .compile_tier2_alphaedit(self.model_id.as_deref(), &spec)

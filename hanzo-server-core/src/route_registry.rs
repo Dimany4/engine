@@ -68,6 +68,8 @@ pub const NEURAL_EDIT_ROUTE: RouteInfo =
     RouteInfo::new("/v1/neural-edit", "POST", RouteKind::Hanzo);
 pub const LEARNING_JOB_ROUTE: RouteInfo =
     RouteInfo::new("/v1/learning/jobs/{job_id}", "GET", RouteKind::Hanzo);
+pub const LEARNING_EVALUATE_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/evaluate", "POST", RouteKind::Hanzo);
 pub const LEARNING_ACTIVATE_ROUTE: RouteInfo =
     RouteInfo::new("/v1/learning/activate", "POST", RouteKind::Hanzo);
 pub const LEARNING_DEACTIVATE_ROUTE: RouteInfo =
@@ -178,6 +180,7 @@ pub const API_ROUTES: &[RouteInfo] = &[
     LEARNING_COMPILE_ROUTE,
     NEURAL_EDIT_ROUTE,
     LEARNING_JOB_ROUTE,
+    LEARNING_EVALUATE_ROUTE,
     LEARNING_ACTIVATE_ROUTE,
     LEARNING_DEACTIVATE_ROUTE,
     CHAT_COMPLETIONS_ROUTE,
