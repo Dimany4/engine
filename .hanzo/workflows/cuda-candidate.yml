@@ -1,0 +1,51 @@
+# Native CPU build fleet only. Compile CUDA without claiming a GPU worker.
+name: Universal CUDA candidates
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.hanzo/workflows/cuda-candidate.yml'
+      - 'scripts/*cuda-release*.sh'
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        arch: [arm64, amd64]
+    runs-on: ["linux-${{ matrix.arch }}"]
+    container: nvidia/cuda:13.0.3-cudnn-devel-ubuntu24.04
+    timeout-minutes: 240
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      RAYON_NUM_THREADS: "2"
+      RUSTFLAGS: ""
+      CUDA_HOME: /usr/local/cuda
+      NVIDIA_VISIBLE_DEVICES: "void"
+    steps:
+      - name: Install build prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends nodejs curl git ca-certificates cmake pkg-config libssl-dev build-essential python3 clang protobuf-compiler
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test verifier and build universal candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/build-cuda-release-test.sh
+          bash scripts/build-cuda-release.sh --universal
+          cd dist
+          sha256sum -c hanzo-engine-linux-${{ matrix.arch }}-cuda.tar.gz.sha256
+          git rev-parse HEAD > SOURCE_COMMIT
+      - uses: actions/upload-artifact@v3
+        with:
+          name: hanzo-engine-linux-${{ matrix.arch }}-cuda-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
