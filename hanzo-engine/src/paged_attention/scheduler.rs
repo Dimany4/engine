@@ -38,6 +38,12 @@ type BucketKey = (usize, bool, usize, bool, usize);
 /// Allow sequences to wait for 64 scheduling passes before warning of deprivation.
 const WAITING_TIMEOUT: usize = 64;
 
+/// Maximum consecutive short-prompt fast-lane admissions allowed ahead of a yielded
+/// multi-chunk prefill in `self.prefilling` before guaranteeing one chunk of long-prefill
+/// progress (prevents both short-request starvation behind 68K+ prefills and long-prefill
+/// starvation under a sustained flood of short requests).
+const MAX_SHORT_FASTLANE_STREAK: usize = 8;
+
 /// Default share of contended execution time reserved for active decode streams
 /// (0.5 => equal wall-time share with chunked prefill; decode owes
 /// `decode_share / (1 - decode_share)` seconds per second of prefill under contention).
@@ -155,6 +161,8 @@ pub struct PagedAttentionScheduler {
     max_recurrent_slots: Option<usize>,
     /// Recurrent state pool slots released by preemptions since the last drain.
     preempted_recurrent_indices: Vec<usize>,
+    /// Consecutive short-prompt admissions served ahead of yielded long prefills.
+    short_fastlane_streak: usize,
 }
 
 impl PagedAttentionScheduler {
@@ -182,6 +190,7 @@ impl PagedAttentionScheduler {
             last_step_recorded: false,
             max_recurrent_slots: None,
             preempted_recurrent_indices: Vec::new(),
+            short_fastlane_streak: 0,
         }
     }
 
@@ -461,6 +470,133 @@ impl PagedAttentionScheduler {
             .collect()
     }
 
+    /// Admit short prompts (`len <= short_threshold`, fitting in one single prefill chunk)
+    /// from `self.waiting` without preempting any active sequence and without head-of-line
+    /// blocking behind large queued prompts.
+    ///
+    /// Batches additional waiting short prompts that share the exact same `BucketKey` as the
+    /// first admitted short prompt so zero bucket-preemptions or mixed-phase forwards occur.
+    fn try_admit_short_waiting_prompts(
+        &mut self,
+        short_threshold: usize,
+        effective_max_seqs: usize,
+        contended: bool,
+        logger: &IntervalLogger,
+    ) -> Option<PagedAttentionSchedulerOutput> {
+        if self.waiting.is_empty()
+            || self.running.len() + self.prefilling.len() >= effective_max_seqs
+        {
+            return None;
+        }
+
+        let mut scheduled: Vec<Arc<Mutex<Sequence>>> = Vec::new();
+        let mut target_bucket: Option<BucketKey> = None;
+        let mut idx = 0usize;
+
+        while idx < self.waiting.len() {
+            if self.running.len() + self.prefilling.len() >= effective_max_seqs {
+                break;
+            }
+            let (is_short, inputs, has_images, token_offset, passes) = {
+                let seq_guard = get_mut_arcmutex!(self.waiting[idx]);
+                let num_tokens = seq_guard.get_toks().len();
+                if num_tokens > short_threshold {
+                    (false, None, false, 0, 0)
+                } else {
+                    (
+                        true,
+                        Some(HashInputs::of(&seq_guard)),
+                        seq_guard.images().is_some(),
+                        seq_guard.token_offset(),
+                        seq_guard.passes(),
+                    )
+                }
+            };
+            if !is_short {
+                idx += 1;
+                continue;
+            }
+            let inputs = inputs.unwrap();
+            let seq_id = inputs.id;
+            let num_tokens = inputs.tokens.len();
+
+            self.ensure_block_hashes(&inputs);
+            let block_hashes = self
+                .seq_block_hashes
+                .get(&seq_id)
+                .cloned()
+                .unwrap_or_default();
+
+            let mut kv_mgr = get_mut_arcmutex!(self.kv_cache_manager);
+            let computed = if self.prefix_caching_enabled {
+                kv_mgr.get_computed_blocks(&block_hashes, num_tokens)
+            } else {
+                super::kv_cache_manager::ComputedBlocks {
+                    block_ids: Vec::new(),
+                    num_computed_tokens: 0,
+                }
+            };
+            let num_computed = computed.num_computed_tokens;
+            let effective_len = num_tokens.saturating_sub(num_computed);
+            let bucket: BucketKey = (
+                effective_len,
+                has_images,
+                token_offset,
+                num_computed == 0,
+                passes,
+            );
+            if let Some(target) = target_bucket {
+                if bucket != target {
+                    drop(kv_mgr);
+                    idx += 1;
+                    continue;
+                }
+            }
+            let alloc_ok = kv_mgr
+                .allocate_slots(seq_id, num_tokens, &computed.block_ids)
+                .is_some();
+            drop(kv_mgr);
+
+            if !alloc_ok {
+                idx += 1;
+                continue;
+            }
+
+            if self.prefix_caching_enabled {
+                logger.add_prefix_lookup(num_computed);
+            }
+            self.waiting_counts.remove(&seq_id);
+            let seq = self.waiting.remove(idx).expect("index in bounds");
+            {
+                let mut seq_guard = get_mut_arcmutex!(seq);
+                seq_guard.set_state(SequenceState::RunningPrompt);
+                seq_guard.set_prefix_cache_len(num_computed);
+                seq_guard.set_prefill_chunk_offset(num_computed);
+                seq_guard.set_prefill_started(false);
+            }
+            target_bucket = Some(bucket);
+            self.admitted.insert(seq_id);
+            self.prefilling.push_back(seq.clone());
+            scheduled.push(seq);
+        }
+
+        if scheduled.is_empty() {
+            return None;
+        }
+
+        let num_cached_tokens: Vec<usize> = scheduled
+            .iter()
+            .map(|seq| get_mut_arcmutex!(seq).prefix_cache_len())
+            .collect();
+        self.last_scheduled = Some((ScheduledPhase::Prefill, contended));
+        logger.set_num_running(self.running_len());
+        logger.set_num_waiting(self.waiting.len());
+        Some(PagedAttentionSchedulerOutput {
+            scheduled,
+            num_cached_tokens,
+        })
+    }
+
     pub fn schedule(&mut self, logger: &IntervalLogger) -> PagedAttentionSchedulerOutput {
         self.settle_unreported_step();
         // Reap any finished or errored sequences left in `self.running` or `self.prefilling`
@@ -511,10 +647,32 @@ impl PagedAttentionScheduler {
             && (!has_prefill_work || first_contended || self.decode_debt_ns > 0.0);
 
         if !prefer_decode {
-            // 1. Continue yielded chunked prefill before admitting new waiting prompts.
+            let short_threshold = crate::pipeline::resolve_paged_prefill_chunk_size().max(1);
+
+            // 0. Short-prompt fast-lane: when a long multi-chunk prefill is parked in
+            // `self.prefilling`, let short waiting prompts (fitting in one single chunk)
+            // admit immediately between long chunks so short requests join active decode
+            // within 1 chunk tick instead of waiting 15-60s behind a 68K+ prompt.
+            if !self.prefilling.is_empty()
+                && !self.waiting.is_empty()
+                && self.short_fastlane_streak < MAX_SHORT_FASTLANE_STREAK
+            {
+                if let Some(short_out) = self.try_admit_short_waiting_prompts(
+                    short_threshold,
+                    effective_max_seqs,
+                    contended,
+                    logger,
+                ) {
+                    self.short_fastlane_streak += 1;
+                    return short_out;
+                }
+            }
+
+            // 1. Continue yielded chunked prefill before admitting new long waiting prompts.
             if !self.prefilling.is_empty() {
                 let scheduled = self.select_in_progress_prefill();
                 if !scheduled.is_empty() {
+                    self.short_fastlane_streak = 0;
                     let num_cached_tokens: Vec<usize> = scheduled
                         .iter()
                         .map(|seq| get_mut_arcmutex!(seq).prefix_cache_len())
@@ -527,6 +685,8 @@ impl PagedAttentionScheduler {
                         num_cached_tokens,
                     };
                 }
+            } else {
+                self.short_fastlane_streak = 0;
             }
 
             // 2. Admit new prompts from `self.waiting`.
@@ -641,6 +801,13 @@ impl PagedAttentionScheduler {
                                 }
 
                                 if !allocated {
+                                    if !self.prefilling.is_empty() {
+                                        // Active in-progress prefills hold KV blocks that will be
+                                        // released as they complete; keep waiting cleanly instead
+                                        // of killing a valid prompt with `FinishedIgnored`.
+                                        self.waiting.push_front(seq);
+                                        break;
+                                    }
                                     warn!(
                                         "Sequence {seq_id} with length of {num_tokens} tokens still exceeds KV cache size \
                                          even after evicting running sequences.",
@@ -717,6 +884,18 @@ impl PagedAttentionScheduler {
                     scheduled: scheduled.into_iter().collect(),
                     num_cached_tokens,
                 };
+            }
+
+            // Head-of-line bypass: if a queued long prompt at the front of `self.waiting`
+            // could not fit in free KV blocks yet, still admit any short prompt behind it
+            // that fits right now so short requests never stall behind 68K+ waiters.
+            if let Some(short_out) = self.try_admit_short_waiting_prompts(
+                short_threshold,
+                effective_max_seqs,
+                contended,
+                logger,
+            ) {
+                return short_out;
             }
         }
 
@@ -2114,5 +2293,233 @@ mod continuous_batching_tests {
             sched.free_finished_sequence_groups();
         }
         assert_eq!(seen_batches.len(), 2, "expected 2 separate prefill batches");
+    }
+
+    /// Reproduces Jason Perlow's `long_prompt_mix.py` 1 × 68K + 16 short interference repro:
+    /// a short request arriving behind an active 68K chunked prefill must be admitted within
+    /// < 3 chunk ticks and complete its decode interleaved with the 68K prefill rather than
+    /// waiting for all 17 chunks of the 68K prompt.
+    #[test]
+    fn short_prompts_interleave_ahead_of_68k_chunked_prefill_without_head_of_line_stall() {
+        const CHUNK_SIZE: usize = 4096;
+        const LONG_LEN: usize = 68_000;
+        const SHORT_LEN: usize = 48;
+        const SHORT_DECODE_TOKENS: usize = 16;
+        const LONG_DECODE_TOKENS: usize = 8;
+        const BS: usize = 32;
+
+        let mut sched = PagedAttentionScheduler::new(
+            PagedAttentionSchedulerConfig { max_num_seqs: 24 },
+            CacheConfig {
+                block_size: BS,
+                num_gpu_blocks: 4096, // 131K tokens capacity
+                cache_type: PagedCacheType::default(),
+            },
+        );
+        sched.set_prefix_caching_enabled_sync(false);
+        sched.set_decode_share(0.5);
+
+        let (tx, _rx) = channel::<Response>(1);
+        let log = logger();
+
+        // Start 1 × 68K prompt and execute its first 4096-token chunk.
+        sched.add_seq(waiting_seq(100, LONG_LEN, &tx));
+        let out = sched.schedule(&log);
+        assert_eq!(scheduled_ids(&out), vec![100]);
+        {
+            let mut g = get_mut_arcmutex!(out.scheduled[0]);
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(CHUNK_SIZE);
+        }
+        sched.record_step_duration(Duration::from_millis(200));
+
+        // 16 short requests arrive while the 68K prompt is parked in `self.prefilling`.
+        for i in 0..16usize {
+            sched.add_seq(waiting_seq(200 + i, SHORT_LEN, &tx));
+        }
+
+        let mut long_chunks_done = 1usize;
+        let mut short_first_admit_chunk: Option<usize> = None;
+        let mut short_completed_while_long_prefilling = 0usize;
+        let mut short_completed = 0usize;
+        let mut long_completed = false;
+        let mut decode_counts: HashMap<usize, usize> = HashMap::new();
+
+        for _step in 0..1000 {
+            let out = sched.schedule(&log);
+            if out.scheduled.is_empty() {
+                break;
+            }
+            let is_prompt = get_mut_arcmutex!(out.scheduled[0]).is_prompt();
+            if is_prompt {
+                for seq in &out.scheduled {
+                    let mut g = get_mut_arcmutex!(seq);
+                    let id = *g.id();
+                    let prompt_len = g.prompt_tokens();
+                    let next_off = (g.prefill_chunk_offset() + CHUNK_SIZE).min(prompt_len);
+                    g.set_prefill_started(true);
+                    g.set_prefill_chunk_offset(next_off);
+                    if id == 100 {
+                        long_chunks_done += 1;
+                    } else if short_first_admit_chunk.is_none() {
+                        short_first_admit_chunk = Some(long_chunks_done);
+                    }
+                    if next_off == prompt_len {
+                        g.set_state(SequenceState::RunningCompletion);
+                    }
+                }
+                let is_long = scheduled_ids(&out).contains(&100);
+                sched.record_step_duration(Duration::from_millis(if is_long { 200 } else { 15 }));
+            } else {
+                for seq in &out.scheduled {
+                    let mut g = get_mut_arcmutex!(seq);
+                    let id = *g.id();
+                    let n = decode_counts.entry(id).or_insert(0);
+                    *n += 1;
+                    let target = if id == 100 {
+                        LONG_DECODE_TOKENS
+                    } else {
+                        SHORT_DECODE_TOKENS
+                    };
+                    if *n >= target {
+                        g.set_state(SequenceState::Done(StopReason::Length(target)));
+                        if id == 100 {
+                            long_completed = true;
+                        } else {
+                            short_completed += 1;
+                            if long_chunks_done < LONG_LEN.div_ceil(CHUNK_SIZE) {
+                                short_completed_while_long_prefilling += 1;
+                            }
+                        }
+                    }
+                }
+                sched.record_step_duration(Duration::from_millis(15));
+            }
+            sched.free_finished_sequence_groups();
+        }
+
+        assert!(
+            short_first_admit_chunk.is_some_and(|c| c <= 2),
+            "short prompts must be admitted within < 3 long chunk ticks, got chunk={short_first_admit_chunk:?}"
+        );
+        assert_eq!(short_completed, 16, "all 16 short prompts must complete");
+        assert!(
+            short_completed_while_long_prefilling >= 16,
+            "all 16 short prompts must finish while 68K prompt is still prefilling (got {short_completed_while_long_prefilling})"
+        );
+        assert!(long_completed, "68K long prompt must also complete cleanly");
+    }
+
+    /// Reproduces Jason Perlow's `long_prompt_mix.py` 4 × 62K–78K + 16 short prompts under
+    /// bounded KV capacity (only ~1–2 long prompts fit simultaneously): verifies ZERO
+    /// `FinishedIgnored` drops, fast short-prompt head-of-line bypass, and 100% completion
+    /// of all 4 long prompts + all 16 short prompts.
+    #[test]
+    fn four_68k_prompts_plus_16_short_prompts_zero_finished_ignored_and_fast_short_completion() {
+        const CHUNK_SIZE: usize = 4096;
+        const BS: usize = 32;
+        let long_lens = [62_000usize, 68_000, 73_000, 78_000];
+        // 4,096 blocks * 32 = 131,072 tokens: holds 1-2 long prompts + all 16 short prompts,
+        // forcing long prompts 2..4 to queue cleanly in `self.waiting` while long 0/1 run!
+        let mut sched = PagedAttentionScheduler::new(
+            PagedAttentionSchedulerConfig { max_num_seqs: 24 },
+            CacheConfig {
+                block_size: BS,
+                num_gpu_blocks: 4096,
+                cache_type: PagedCacheType::default(),
+            },
+        );
+        sched.set_prefix_caching_enabled_sync(false);
+        sched.set_decode_share(0.5);
+
+        let (tx, _rx) = channel::<Response>(1);
+        let log = logger();
+
+        for (i, &len) in long_lens.iter().enumerate() {
+            sched.add_seq(waiting_seq(10 + i, len, &tx));
+        }
+
+        // Start first long prompt chunk, then enqueue 16 short prompts behind the queued long prompts.
+        let out0 = sched.schedule(&log);
+        assert!(!out0.scheduled.is_empty());
+        {
+            let mut g = get_mut_arcmutex!(out0.scheduled[0]);
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(CHUNK_SIZE);
+        }
+        sched.record_step_duration(Duration::from_millis(200));
+
+        for i in 0..16usize {
+            sched.add_seq(waiting_seq(100 + i, 48 + (i % 4), &tx));
+        }
+
+        let mut decode_counts: HashMap<usize, usize> = HashMap::new();
+        let mut long_done = 0usize;
+        let mut short_done = 0usize;
+        let mut ignored_count = 0usize;
+        let mut short_done_before_second_long_finished = 0usize;
+
+        for _step in 0..3000 {
+            let out = sched.schedule(&log);
+            if out.scheduled.is_empty() {
+                break;
+            }
+            let is_prompt = get_mut_arcmutex!(out.scheduled[0]).is_prompt();
+            if is_prompt {
+                for seq in &out.scheduled {
+                    let mut g = get_mut_arcmutex!(seq);
+                    if matches!(g.getstate(), SequenceState::FinishedIgnored) {
+                        ignored_count += 1;
+                        continue;
+                    }
+                    let prompt_len = g.prompt_tokens();
+                    let next_off = (g.prefill_chunk_offset() + CHUNK_SIZE).min(prompt_len);
+                    g.set_prefill_started(true);
+                    g.set_prefill_chunk_offset(next_off);
+                    if next_off == prompt_len {
+                        g.set_state(SequenceState::RunningCompletion);
+                    }
+                }
+                let has_long = out
+                    .scheduled
+                    .iter()
+                    .any(|s| *get_mut_arcmutex!(s).id() < 100);
+                sched.record_step_duration(Duration::from_millis(if has_long { 200 } else { 15 }));
+            } else {
+                for seq in &out.scheduled {
+                    let mut g = get_mut_arcmutex!(seq);
+                    let id = *g.id();
+                    let n = decode_counts.entry(id).or_insert(0);
+                    *n += 1;
+                    let target = if id < 100 { 16 } else { 12 };
+                    if *n >= target {
+                        g.set_state(SequenceState::Done(StopReason::Length(target)));
+                        if id < 100 {
+                            long_done += 1;
+                        } else {
+                            short_done += 1;
+                            if long_done < 2 {
+                                short_done_before_second_long_finished += 1;
+                            }
+                        }
+                    }
+                }
+                sched.record_step_duration(Duration::from_millis(15));
+            }
+            sched.free_finished_sequence_groups();
+        }
+
+        assert_eq!(
+            ignored_count, 0,
+            "zero long or short prompts may be killed with FinishedIgnored"
+        );
+        assert_eq!(short_done, 16, "all 16 short prompts must complete");
+        assert_eq!(
+            short_done_before_second_long_finished, 16,
+            "all 16 short prompts must bypass queued 68K-78K prompts and finish early"
+        );
+        assert_eq!(long_done, 4, "all 4 × 62K-78K long prompts must complete cleanly");
+        assert_eq!(sched.waiting_len(), 0);
+        assert_eq!(sched.running_len(), 0);
     }
 }
