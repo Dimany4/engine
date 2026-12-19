@@ -579,12 +579,19 @@ where
                 "selective_l3_accepted"
             };
 
+            // A policy request is not evidence of an extra lap. Capture the
+            // candidate before fallback replaces it with the baseline response.
+            let executed = candidate
+                .usage
+                .loop_telemetry
+                .as_ref()
+                .filter(|t| t.steps > 0 && t.total_passes_executed >= t.passes_executed)
+                .map_or(0, |t| t.passes_executed);
             let mut selected_resp = if outcome.telemetry.fell_back_to_baseline {
                 baseline
             } else {
                 candidate
             };
-            let executed = to_passes;
             stamp_selective_telemetry(
                 &mut selected_resp,
                 backend,

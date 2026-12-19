@@ -1113,15 +1113,17 @@ impl Sequence {
         trace.backend = Some(backend.to_string());
         trace.passes_requested = passes_requested;
         trace.passes_selected = passes_requested;
-        trace.passes_executed = passes_requested;
+        // A request is a budget, not a forward observation. Multi-pass
+        // evidence arrives only via record_batched_loop_step.
+        trace.passes_executed = usize::from(passes_requested == 1);
         if trace.exit_reason.is_none() {
             trace.exit_reason = Some(
-                if auto_passes {
+                if passes_requested > 1 {
+                    "unobserved_loop"
+                } else if auto_passes {
                     "auto_pending"
-                } else if passes_requested <= 1 {
-                    "single_pass_default"
                 } else {
-                    "fixed_depth"
+                    "single_pass_default"
                 }
                 .to_string(),
             );
@@ -2189,7 +2191,7 @@ impl SequenceGroup {
                     .unwrap_or(self.execution_trace.passes_selected.max(1));
                 let passes_executed = lt
                     .map(|l| l.passes_executed)
-                    .unwrap_or(self.execution_trace.passes_executed.max(1));
+                    .unwrap_or(self.execution_trace.passes_executed);
                 let exit_reason = lt
                     .and_then(|l| l.exit_reason.clone())
                     .or_else(|| self.execution_trace.exit_reason.clone())
@@ -2511,6 +2513,47 @@ mod tests {
             Box::new(TagReasoningContext::new_in_think_block()),
         );
         seq
+    }
+
+    #[test]
+    fn depth_admission_alone_does_not_prove_execution() {
+        for (requested, auto) in [(3, false), (9, true)] {
+            let mut seq = test_sequence(vec![1, 2, 3], None);
+            seq.set_passes(requested);
+            seq.set_auto_passes(auto);
+            seq.set_execution_admission("cpu", requested, auto);
+            let usage = seq.get_mut_group().get_usage();
+            let trace = usage.execution.unwrap();
+            assert_eq!(trace.passes_requested, requested);
+            assert_eq!(trace.passes_executed, 0);
+            assert_eq!(trace.exit_reason, "unobserved_loop");
+            assert!(usage.loop_telemetry.is_none());
+
+            let actual = if auto { 2 } else { requested };
+            seq.record_loop_step(
+                &crate::recurrence::StepLapTrace {
+                    passes_requested: requested,
+                    passes_executed: actual,
+                    halted_early: auto,
+                    ..Default::default()
+                },
+                actual,
+            );
+            let observed = seq.get_mut_group().get_usage();
+            let trace = observed.execution.unwrap();
+            assert_eq!(trace.passes_executed, actual);
+            assert_ne!(trace.exit_reason, "unobserved_loop");
+            assert_eq!(
+                observed.loop_telemetry.unwrap().total_passes_executed,
+                actual
+            );
+        }
+        let single = test_sequence(vec![1, 2, 3], None);
+        single.set_execution_admission("cpu", 1, false);
+        let usage = single.get_mut_group().get_usage();
+        let trace = usage.execution.unwrap();
+        assert_eq!(trace.passes_executed, 1);
+        assert_eq!(trace.exit_reason, "single_pass_default");
     }
 
     const CLOSE: [u32; 3] = [100, 101, 102];

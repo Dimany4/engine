@@ -172,6 +172,7 @@ pub struct ExecutionUsageSummary {
     pub generation_mode: String,
     pub passes_requested: usize,
     pub passes_selected: usize,
+    /// Observed depth. Zero means a multi-pass request had no usable forward trace.
     pub passes_executed: usize,
     pub exit_reason: String,
     pub lsa_active: bool,
