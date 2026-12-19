@@ -113,6 +113,7 @@ pub use attention::{
 };
 pub mod bench_stats;
 pub mod cluster;
+pub mod continual_learning;
 mod diagnostics;
 pub mod diffusion_models;
 pub mod distributed;
