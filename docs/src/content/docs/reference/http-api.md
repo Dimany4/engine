@@ -307,9 +307,27 @@ Look up each value's source in `provenance` before comparing runs.
 `provenance.git_dirty` records whether Git reported tracked changes at build
 time. A missing or null source means unknown. To reproduce a run, check each
 digest against an independent manifest using the same algorithm. A declared
-digest alone cannot establish which bytes the engine loaded. This endpoint
-describes the model at lookup time. Record generation settings, per-request
-execution counters and the executable hash separately.
+digest alone cannot establish which bytes the engine loaded.
+
+To compare the executable, pass `include_binary=true`. The engine computes
+`executable_sha256` once on demand and omits it when unavailable. Linux
+reads the running image through `/proc/self/exe`. Other platforms hash the
+file at the executable path, which can change after an in-place upgrade.
+
+#### Pin a chat request to a load
+
+Read `provenance.load_id` from the identity response. Pass that UUID in
+`X-Hanzo-If-Load-Id` to `POST /v1/chat/completions` on the same process.
+The pin is optional and grants no permissions. Check that a successful
+response echoes the UUID in `X-Hanzo-Load-Id`, including for streams.
+Treat a missing or different value as an unverified response.
+
+A stale pin returns HTTP 412 before dispatch. Duplicate, malformed or nil
+UUIDs and pins combined with `adaptive_recurrence` return HTTP 400. A reload
+issues a new UUID even for the same model path. Verify the new identity
+before starting another run. Pinning selects one loaded instance. Keep
+separate evidence for project deltas, generation settings, per-request loop
+counts and final stream completion.
 
 ### `GET /v1/system/info`
 

@@ -1180,6 +1180,30 @@ pub async fn parse_request(
     ))
 }
 
+/// A load pin constrains dispatch and conveys no authorization.
+fn requested_load(
+    headers: &http::HeaderMap,
+    multi_dispatch: bool,
+) -> Result<Option<uuid::Uuid>, &'static str> {
+    let mut values = headers.get_all("x-hanzo-if-load-id").iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err("expected a single X-Hanzo-If-Load-Id header");
+    }
+    if multi_dispatch {
+        return Err("X-Hanzo-If-Load-Id cannot be used with adaptive_recurrence");
+    }
+    let id = value
+        .to_str()
+        .ok()
+        .and_then(|s| uuid::Uuid::try_parse(s).ok())
+        .filter(|id| !id.is_nil())
+        .ok_or("invalid X-Hanzo-If-Load-Id")?;
+    Ok(Some(id))
+}
+
 /// OpenAI-compatible chat completions endpoint handler.
 #[utoipa::path(
     post,
@@ -1201,6 +1225,16 @@ pub async fn chatcompletions(
         Err(rejection) => {
             return ChatCompletionResponder::ValidationError(Box::new(ApiError::from(rejection)))
                 .into_response()
+        }
+    };
+    let expected_load = match requested_load(&headers, oairequest.adaptive_recurrence.is_some()) {
+        Ok(pin) => pin,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"code": "invalid_load_precondition", "message": msg}})),
+            )
+                .into_response();
         }
     };
     let (tx, mut rx) = create_response_channel(None);
@@ -1461,8 +1495,26 @@ pub async fn chatcompletions(
     crate::tenant::partition_for_headers(&mut request, &headers, requested_salt);
     crate::learning::apply_project_dispatch_to_request(&mut request, &dispatch);
 
-    if let Err(e) = send_request_with_model(&state, request, model_id.as_deref()).await {
-        return handle_error(state, e.into()).into_response();
+    match crate::handler_core::send_request_on_load(
+        &state,
+        request,
+        model_id.as_deref(),
+        expected_load,
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                StatusCode::PRECONDITION_FAILED,
+                Json(json!({"error": {
+                    "code": "model_load_changed",
+                    "message": "The requested model load is no longer available."
+                }})),
+            )
+                .into_response();
+        }
+        Err(e) => return handle_error(state, e.into()).into_response(),
     }
 
     let mut resp = if is_streaming {
@@ -1475,6 +1527,11 @@ pub async fn chatcompletions(
             .into_response()
     };
     crate::learning::attach_delta_attribution_headers(resp.headers_mut(), &dispatch);
+    if let Some(id) = expected_load.filter(|_| resp.status().is_success()) {
+        if let Ok(value) = http::HeaderValue::from_str(&id.to_string()) {
+            resp.headers_mut().insert("x-hanzo-load-id", value);
+        }
+    }
     resp
 }
 
@@ -1594,6 +1651,34 @@ pub fn match_responses(state: SharedState, response: Response) -> ChatCompletion
         Response::AgenticToolCallProgress { .. } => unreachable!(),
         Response::AgenticToolApprovalRequired { .. } => unreachable!(),
         Response::File(_) => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod load_precondition_tests {
+    use super::{http, requested_load};
+
+    #[test]
+    fn ordinary_requests_do_not_require_a_pin() {
+        let h = http::HeaderMap::new();
+        assert_eq!(requested_load(&h, true), Ok(None));
+        assert_eq!(requested_load(&h, false), Ok(None));
+    }
+
+    #[test]
+    fn a_pin_cannot_be_ignored_or_ambiguous() {
+        let mut h = http::HeaderMap::new();
+        let key = "x-hanzo-if-load-id";
+        let id = uuid::Uuid::new_v4();
+        h.insert(key, id.to_string().parse().unwrap());
+        assert_eq!(requested_load(&h, false), Ok(Some(id)));
+        assert!(requested_load(&h, true).is_err());
+        h.append(key, id.to_string().parse().unwrap());
+        assert!(requested_load(&h, false).is_err());
+        for invalid in ["", "unknown", "00000000-0000-0000-0000-000000000000"] {
+            h.insert(key, invalid.parse().unwrap());
+            assert!(requested_load(&h, false).is_err());
+        }
     }
 }
 

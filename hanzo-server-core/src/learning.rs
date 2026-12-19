@@ -454,6 +454,9 @@ pub struct ActiveProjectSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LearningIdentityResponse {
+    /// SHA-256 of the executable file, when explicitly requested and readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_sha256: Option<String>,
     pub model_id: String,
     pub loaded_models: Vec<String>,
     pub base_model_sha256: Option<String>,
@@ -472,6 +475,9 @@ pub struct LearningIdentityResponse {
 pub struct LearningIdentityQuery {
     #[serde(default)]
     pub model: Option<String>,
+    /// The first opt-in request hashes the executable on a blocking thread.
+    #[serde(default)]
+    pub include_binary: bool,
 }
 
 /// Immutable evaluation dataset manifest pinning the exact content hashes and lineage of all
@@ -2517,7 +2523,23 @@ pub async fn learning_identity(
     let mut active_projects = filter_active_projects_for_caller(&headers, all_active).await;
     active_projects.sort_by(|a, b| a.namespace.cmp(&b.namespace));
 
+    let executable_sha256 = if query.include_binary {
+        // One read per process, never on the inference path. Do not expose paths.
+        static DIGEST: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+        DIGEST
+            .get_or_init(|| async {
+                tokio::task::spawn_blocking(|| hanzo_engine::bench_stats::current_exe_identity().1)
+                    .await
+                    .ok()
+                    .flatten()
+            })
+            .await
+            .clone()
+    } else {
+        None
+    };
     Ok(Json(LearningIdentityResponse {
+        executable_sha256,
         model_id: identity.model_id,
         loaded_models: identity.loaded_models,
         base_model_sha256: identity.base_model_sha256,

@@ -83,20 +83,44 @@ pub async fn send_request(state: &SharedState, request: Request) -> Result<()> {
 
 pub async fn send_request_with_model(
     state: &SharedState,
-    mut request: Request,
+    request: Request,
     model_id: Option<&str>,
 ) -> Result<()> {
+    send_request_on_load(state, request, model_id, None)
+        .await
+        .map(|_| ())
+}
+
+/// A false result means the caller's load precondition failed before dispatch.
+pub(crate) async fn send_request_on_load(
+    state: &SharedState,
+    mut request: Request,
+    model_id: Option<&str>,
+    expected: Option<uuid::Uuid>,
+) -> Result<bool> {
     if let (Some(mid), Request::Normal(req)) = (model_id, &mut request) {
         req.model_id = Some(mid.to_string());
     }
-    let sender = state
-        .get_sender(model_id)
-        .context("hanzo sender not available.")?;
+    let sender = match expected {
+        Some(id) => {
+            let Some(sender) = state
+                .get_sender_if_load(model_id, id)
+                .context("hanzo sender not available.")?
+            else {
+                return Ok(false);
+            };
+            sender
+        }
+        None => state
+            .get_sender(model_id)
+            .context("hanzo sender not available.")?,
+    };
 
     sender
         .send(request)
         .await
-        .context("Failed to send request to model pipeline")
+        .context("Failed to send request to model pipeline")?;
+    Ok(true)
 }
 
 /// Generic function to process non-streaming responses.

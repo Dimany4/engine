@@ -208,7 +208,14 @@ pub fn current_exe_identity() -> (Option<String>, Option<String>) {
     let exe_path = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
     let path_str = exe_path.display().to_string();
 
-    let sha256 = std::fs::File::open(&exe_path).ok().and_then(|file| {
+    // On Linux an upgrade may have replaced the path since this process
+    // started. Open the kernel's reference to the original executable.
+    #[cfg(target_os = "linux")]
+    let source = std::path::Path::new("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let source = exe_path.as_path();
+
+    let sha256 = std::fs::File::open(source).ok().and_then(|file| {
         let mut reader = std::io::BufReader::with_capacity(1024 * 1024, file);
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 1024 * 1024];

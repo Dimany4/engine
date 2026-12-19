@@ -1575,6 +1575,23 @@ impl Hanzo {
         }
     }
 
+    /// Resolve a load precondition and clone its sender under a single read lock.
+    /// A stale pin never triggers a reboot or reload. A concurrent unload can close
+    /// this channel, but cannot redirect a pinned request to a different instance.
+    pub fn get_sender_if_load(
+        &self,
+        model_id: Option<&str>,
+        expected: uuid::Uuid,
+    ) -> Result<Option<Sender<Request>>, Error> {
+        let id = self.resolve_alias_or_default(model_id)?;
+        let engines = self.engines.read().map_err(|_| Error::SenderPoisoned)?;
+        Ok(engines.get(&id).and_then(|instance| {
+            instance
+                .artifact_hashes
+                .pinned_sender(expected, &instance.sender)
+        }))
+    }
+
     /// Get sender for a specific model. If model_id is None, uses default engine.
     /// If the model is unloaded, it will be automatically reloaded before returning the sender.
     pub fn get_sender(&self, model_id: Option<&str>) -> Result<Sender<Request>, Error> {
@@ -2188,6 +2205,7 @@ impl Hanzo {
                 Arc::clone(&inst.artifact_hashes),
             )
         };
+        let load_id = hashes.load_id;
         let (base, tokenizer) =
             tokio::task::spawn_blocking(move || hashes.resolve())
                 .await
@@ -2204,6 +2222,7 @@ impl Hanzo {
             option_env!("HANZO_GIT_REV").or(option_env!("HANZO_ENGINE_COMMIT")),
         );
         let provenance = LearningIdentityProvenance {
+            load_id: Some(load_id.to_string()),
             base_model_sha256: base_source,
             tokenizer_sha256: tokenizer_source,
             git_rev: git_source,
@@ -3139,6 +3158,9 @@ pub enum RevisionSource {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LearningIdentityProvenance {
+    /// Unique to this in-process load. It changes on reload, even at the same path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_id: Option<String>,
     pub base_model_sha256: Option<ArtifactHashSource>,
     pub tokenizer_sha256: Option<ArtifactHashSource>,
     pub git_rev: Option<RevisionSource>,
@@ -3165,6 +3187,7 @@ type ArtifactPair = (Option<SourcedHash>, Option<SourcedHash>);
 /// Coalesce simultaneous discovery and learning requests. A reload at the
 /// same path needs a new identity, even if the process has stayed alive.
 struct LoadedArtifactHashes {
+    load_id: uuid::Uuid,
     name: String,
     pair: std::sync::OnceLock<ArtifactPair>,
 }
@@ -3172,9 +3195,18 @@ struct LoadedArtifactHashes {
 impl LoadedArtifactHashes {
     fn new(name: String) -> Self {
         Self {
+            load_id: uuid::Uuid::new_v4(),
             name,
             pair: std::sync::OnceLock::new(),
         }
+    }
+
+    fn pinned_sender(
+        &self,
+        expected: uuid::Uuid,
+        sender: &Sender<Request>,
+    ) -> Option<Sender<Request>> {
+        (self.load_id == expected).then(|| sender.clone())
     }
 
     fn resolve(&self) -> ArtifactPair {
@@ -3278,6 +3310,13 @@ mod loaded_identity_tests {
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         let next = LoadedArtifactHashes::new("test".into());
+        assert_ne!(hashes.load_id, next.load_id);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        assert!(hashes
+            .pinned_sender(hashes.load_id, &tx)
+            .unwrap()
+            .same_channel(&tx));
+        assert!(next.pinned_sender(hashes.load_id, &tx).is_none());
         assert_eq!(
             next.read(|| (None, Some(("new".into(), ConfiguredFile)))),
             (None, Some(("new".into(), ConfiguredFile)))
