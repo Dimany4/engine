@@ -307,6 +307,8 @@ pub struct KaiExtension(pub Option<KaiRuntime>);
 pub struct KaiRuntime {
     #[cfg(feature = "kai")]
     inner: Arc<ffi::KaiRuntimeInner>,
+    #[cfg(feature = "kai")]
+    local_backbone: bool,
     #[cfg(not(feature = "kai"))]
     _private: (),
 }
@@ -320,6 +322,14 @@ impl KaiRuntime {
     pub fn load(config: &KaiConfig) -> Result<Self> {
         Ok(Self {
             inner: Arc::new(ffi::KaiRuntimeInner::open(config)?),
+            local_backbone: config.zen7_url.as_deref().is_some_and(|url| {
+                url.strip_prefix("http://127.0.0.1:")
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .is_some_and(|p| p != 0)
+            }) && matches!(
+                config.zen7_model.as_deref(),
+                Some("zen7" | "zen7-coder")
+            ),
         })
     }
 
@@ -352,6 +362,38 @@ impl KaiRuntime {
         #[cfg(not(feature = "kai"))]
         {
             Path::new("")
+        }
+    }
+
+    #[cfg(feature = "kai")]
+    pub(crate) fn supports_enso(&self, model: &str) -> bool {
+        self.local_backbone && self.models().iter().any(|m| m.id == model)
+    }
+
+    // Only the latest user task goes to an explicitly configured local decision
+    // head. No history, tool results, tenant headers or caller-provided URL.
+    #[cfg(feature = "kai")]
+    pub(crate) async fn enso_task(&self, model: &str, text: &str) -> Option<hanzo_router::Task> {
+        if !self.supports_enso(model) {
+            return None;
+        }
+        let body = json!({"model":model,"state":text,"questions":{"route":{"type":"choice",
+            "instructions":"Does this task require software engineering?",
+            "criteria":{"coding":"Programming, debugging, tests, or code review","general":"Other tasks"}}}});
+        let result = self
+            .decide_http(
+                &HeaderMap::new(),
+                Bytes::from(serde_json::to_vec(&body).ok()?),
+            )
+            .await
+            .ok()?;
+        if !(200..300).contains(&result.status) {
+            return None;
+        }
+        match result.body.pointer("/answers/route/choice")?.as_str()? {
+            "coding" => Some(hanzo_router::Task::Code),
+            "general" => Some(hanzo_router::Task::General),
+            _ => None,
         }
     }
 

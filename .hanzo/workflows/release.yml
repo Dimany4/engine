@@ -27,7 +27,7 @@ concurrency:
 jobs:
   build-linux:
     name: hanzo-engine-${{ matrix.id }}
-    runs-on: [${{ matrix.runner }}]
+    runs-on: ["${{ matrix.runner }}"]
     timeout-minutes: 120
     strategy:
       fail-fast: false

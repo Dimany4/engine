@@ -40,6 +40,8 @@
 
 pub mod bidaw;
 pub mod classify;
+pub mod enso;
+pub use enso::Enso;
 pub mod featurize;
 pub mod heads;
 pub mod memory;
