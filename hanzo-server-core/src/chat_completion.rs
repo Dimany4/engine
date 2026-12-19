@@ -1190,6 +1190,7 @@ pub async fn parse_request(
 pub async fn chatcompletions(
     State(state): ExtractedState,
     Extension(agentic_defaults): Extension<AgenticDefaults>,
+    kai: Option<Extension<crate::decisions::KaiExtension>>,
     Extension(defaults): Extension<Defaults>,
     headers: http::HeaderMap,
     body: Result<Json<ChatCompletionRequest>, JsonRejection>,
@@ -1202,6 +1203,36 @@ pub async fn chatcompletions(
         }
     };
     let (tx, mut rx) = create_response_channel(None);
+
+    // Resolve before framing and normal project authorization. A real model
+    // or configured alias named enso always takes precedence.
+    if oairequest.model == "enso"
+        && defaults.served_name_for_request("enso").as_deref() != Some("enso")
+        && matches!(state.get_model_status("enso"), Ok(None))
+    {
+        if let Some(mode) = crate::local_enso::mode() {
+            let safe_headers = crate::tenant::sanitize_ingress_headers(&headers);
+            if let Err((status, body)) = crate::learning::resolve_and_authorize_inference_dispatch(
+                &safe_headers,
+                Some("enso"),
+            ) {
+                return (status, body).into_response();
+            }
+            let kai = kai.map(|x| x.0).unwrap_or_default();
+            let Some(id) = crate::local_enso::pick(
+                &oairequest,
+                crate::local_enso::loaded(&state, "zen7"),
+                crate::local_enso::loaded(&state, "zen7-coder"),
+                mode,
+                &kai,
+            )
+            .await
+            else {
+                return (StatusCode::SERVICE_UNAVAILABLE,Json(json!({"error":{"message":"Enso local route unavailable","code":"enso_unavailable"}}))).into_response();
+            };
+            oairequest.model = id;
+        }
+    }
 
     // Apply server-level default for max_tool_rounds (per-request value takes priority)
     oairequest.max_tool_rounds = oairequest

@@ -81,6 +81,20 @@ impl Mat {
             );
         }
         let mut out = Self::zeros(self.rows, rhs.cols);
+        // Single-position edits use matrix-vector products. Keep each sum
+        // in a register and preserve the generic path's accumulation order.
+        if rhs.cols == 1 && self.cols != 0 {
+            for (row, result) in self.data.chunks_exact(self.cols).zip(&mut out.data) {
+                let mut sum = 0.0;
+                for (&a, &b) in row.iter().zip(&rhs.data) {
+                    if a != 0.0 {
+                        sum += a * b;
+                    }
+                }
+                *result = sum;
+            }
+            return Ok(out);
+        }
         for i in 0..self.rows {
             let a_row = &self.data[i * self.cols..(i + 1) * self.cols];
             let o_row = &mut out.data[i * rhs.cols..(i + 1) * rhs.cols];
@@ -737,6 +751,21 @@ pub struct WoodburyRlsState {
 impl WoodburyRlsState {
     /// Initialize from preservation covariance `C`, regularization `lambda`, `mu`, and output width.
     pub fn new(d_out: usize, d_in: usize, cov: Option<&Mat>, lambda: f64, mu: f64) -> Result<Self> {
+        // With no covariance the system is just mu * I. Preserve the two
+        // divisions of the triangular solves, without factoring a dense matrix.
+        if cov.is_none() && mu.is_finite() && mu <= f64::MAX / 2.0 {
+            let diag = mu.max(1e-12).sqrt();
+            let inv = (1.0 / diag) / diag;
+            let mut p_inv = Mat::zeros(d_in, d_in);
+            for i in 0..d_in {
+                p_inv[(i, i)] = inv;
+            }
+            return Ok(Self {
+                p_inv,
+                dw: Mat::zeros(d_out, d_in),
+                n_updates: 0,
+            });
+        }
         let mut base = Mat::zeros(d_in, d_in);
         if let Some(c) = cov {
             if c.rows != d_in || c.cols != d_in {
@@ -768,6 +797,15 @@ impl WoodburyRlsState {
     /// ΔW_next = ΔW + (V_new - (W + ΔW) K_new) K_gain^T
     /// ```
     pub fn update_batch(&mut self, w_base: &Mat, k_new: &Mat, v_new: &Mat) -> Result<()> {
+        self.update_impl(Some(w_base), k_new, v_new)
+    }
+
+    /// The incremental Zen 7 editor already supplies residual targets.
+    pub(crate) fn update_residuals(&mut self, k_new: &Mat, v_new: &Mat) -> Result<()> {
+        self.update_impl(None, k_new, v_new)
+    }
+
+    fn update_impl(&mut self, base: Option<&Mat>, k_new: &Mat, v_new: &Mat) -> Result<()> {
         let b = k_new.cols;
         if b == 0 {
             return Ok(());
@@ -779,17 +817,43 @@ impl WoodburyRlsState {
         }
         // Solve S * K_gain^T = (P K)^T  => K_gain = (S^{-1} (P K)^T)^T
         let k_gain_t = cholesky_solve(&s_mat, &pk.transpose())?; // [b × d_in]
-        let k_gain = k_gain_t.transpose(); // [d_in × b]
-
-        // Prediction error using current W + ΔW:
-        let w_cur = w_base.add(&self.dw)?;
-        let err = v_new.sub(&w_cur.matmul(k_new)?)?; // [d_out × b]
+        let pred = match base {
+            Some(w) => w.add(&self.dw)?.matmul(k_new)?,
+            None => self.dw.matmul(k_new)?,
+        };
+        let err = v_new.sub(&pred)?;
+        // The common one-position edit is two outer products. Apply both
+        // directly, after all fallible operations, without dense temporaries.
+        if b == 1 && k_new.rows > 0 {
+            let width = k_new.rows;
+            for (row, &error) in self.dw.data.chunks_exact_mut(width).zip(&err.data) {
+                for (weight, &gain) in row.iter_mut().zip(&k_gain_t.data) {
+                    *weight += error * gain;
+                }
+            }
+            for (row, &gain) in self.p_inv.data.chunks_exact_mut(width).zip(&k_gain_t.data) {
+                for (entry, &key) in row.iter_mut().zip(&pk.data) {
+                    *entry -= gain * key;
+                }
+            }
+            self.symmetrize();
+            self.n_updates += 1;
+            return Ok(());
+        }
+        let k_gain = k_gain_t.transpose();
         let delta_inc = err.matmul(&k_gain_t)?; // [d_out × d_in]
         self.dw = self.dw.add(&delta_inc)?;
 
         // Update P_next = P - K_gain (P K)^T (symmetrized to prevent floating-point drift)
         let p_dec = k_gain.matmul(&pk.transpose())?;
-        let mut p_next = self.p_inv.sub(&p_dec)?;
+        self.p_inv = self.p_inv.sub(&p_dec)?;
+        self.symmetrize();
+        self.n_updates += b;
+        Ok(())
+    }
+
+    fn symmetrize(&mut self) {
+        let p_next = &mut self.p_inv;
         for i in 0..p_next.rows {
             for j in (i + 1)..p_next.cols {
                 let sym = 0.5 * (p_next[(i, j)] + p_next[(j, i)]);
@@ -797,9 +861,7 @@ impl WoodburyRlsState {
                 p_next[(j, i)] = sym;
             }
         }
-        self.p_inv = p_next;
-        self.n_updates += b;
-        Ok(())
+
     }
 }
 
@@ -1346,6 +1408,45 @@ mod tests {
             .map(|_| rng.random_range(-scale..scale))
             .collect();
         Mat { rows, cols, data }
+    }
+
+    #[test]
+    fn single_column_product_matches_generic_path_including_sparse_zeros() -> Result<()> {
+        let a = Mat::from_vec(2, 3, vec![0., 3., 1., 0., 2., -4.])?;
+        let b = Mat::from_vec(3, 1, vec![f64::INFINITY, 1., 2.])?;
+        let pair = Mat::from_vec(3, 2, vec![f64::INFINITY, 0., 1., 0., 2., 0.])?;
+        let dense = a.matmul(&pair)?;
+        assert_eq!(a.matmul(&b)?.data, vec![dense[(0, 0)], dense[(1, 0)]]);
+        assert_eq!(Mat::zeros(2, 0).matmul(&Mat::zeros(0, 1))?, Mat::zeros(2, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn residual_edits_match_dense_initialization_and_batched_solution() -> Result<()> {
+        let mut rng = StdRng::seed_from_u64(12345);
+        let (n, m) = (32, 17);
+        let mut fast = WoodburyRlsState::new(m, n, None, 0.0, 1e-3)?;
+        let mut dense = WoodburyRlsState::new(m, n, Some(&Mat::zeros(n, n)), 1.0, 1e-3)?;
+        assert_eq!(fast.p_inv, dense.p_inv);
+        let base = Mat::zeros(m, n);
+        for _ in 0..8 {
+            let k = rand_mat(&mut rng, n, 2, 0.5);
+            let v = rand_mat(&mut rng, m, 2, 0.5);
+            dense.update_batch(&base, &k, &v)?;
+            for j in 0..2 {
+                let col = |x: &Mat| Mat::from_vec(x.rows, 1, (0..x.rows).map(|i| x[(i, j)]).collect());
+                fast.update_residuals(&col(&k)?, &col(&v)?)?;
+            }
+            assert_eq!(fast.n_updates, dense.n_updates);
+            assert!(fast.dw.sub(&dense.dw)?.max_abs() < 1e-9);
+            assert!(fast.p_inv.sub(&dense.p_inv)?.max_abs() < 1e-9);
+        }
+        let saved = fast.clone();
+        assert!(fast.update_residuals(&Mat::zeros(n, 1), &Mat::zeros(m + 1, 1)).is_err());
+        assert_eq!(fast.p_inv, saved.p_inv);
+        assert_eq!(fast.dw, saved.dw);
+        assert_eq!(fast.n_updates, saved.n_updates);
+        Ok(())
     }
 
     #[test]

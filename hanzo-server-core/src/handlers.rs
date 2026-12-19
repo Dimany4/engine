@@ -163,6 +163,29 @@ pub async fn models(
         }
     }
 
+    if !model_objects.iter().any(|m| m.id == "enso")
+        && crate::local_enso::mode().is_some_and(|mode| {
+            crate::local_enso::available(
+                crate::local_enso::loaded(&state, "zen7"),
+                crate::local_enso::loaded(&state, "zen7-coder"),
+                mode,
+                &kai,
+            )
+        })
+    {
+        model_objects.push(ModelObject {
+            id: "enso".into(),
+            object: "model",
+            created: state.get_creation_time(),
+            owned_by: "local",
+            status: Some("loaded".into()),
+            tools_available: None,
+            mcp_tools_count: None,
+            mcp_servers_connected: None,
+            description: Some("Local Zen 7 model routing".into()),
+            backbone: None,
+        });
+    }
     Json(ModelObjects {
         object: "list",
         data: model_objects,

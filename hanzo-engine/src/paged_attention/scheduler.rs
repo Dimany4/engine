@@ -2011,6 +2011,64 @@ mod continuous_batching_tests {
     }
 
     #[test]
+    fn late_short_prompts_bypass_long_prefill_without_starving_it() {
+        let mut sched = scheduler(20, 24_000);
+        sched.set_decode_share(0.5);
+        sched.set_prefill_chunk_size(Some(4096));
+        let (tx, _rx) = channel::<Response>(1);
+        let log = logger();
+        for (id, len) in [62_000, 65_536, 72_000, 78_000].into_iter().enumerate() {
+            sched.add_seq(waiting_seq(id, len, &tx));
+        }
+        let long = sched.schedule(&log);
+        assert_eq!(scheduled_ids(&long), vec![0]);
+        {
+            let mut g = get_mut_arcmutex!(long.scheduled[0]);
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(4096);
+        }
+        // 16 x 256 = 4096 fills one chunk budget; the 17th short arrival must wait
+        // for the long chunk to resume so long prefills never starve.
+        for id in 4..21 {
+            sched.add_seq(waiting_seq(id, 256, &tx));
+        }
+        let shorts = sched.schedule(&log);
+        assert_eq!(scheduled_ids(&shorts), (4..20).collect::<Vec<_>>());
+        for s in &shorts.scheduled {
+            let mut g = get_mut_arcmutex!(s);
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(256);
+            g.set_state(SequenceState::RunningCompletion);
+        }
+        let decode = sched.schedule(&log);
+        assert_eq!(scheduled_ids(&decode), scheduled_ids(&shorts));
+        let resumed = sched.schedule(&log);
+        assert_eq!(scheduled_ids(&resumed), vec![0]);
+        assert_eq!(
+            get_mut_arcmutex!(resumed.scheduled[0]).prefill_chunk_offset(),
+            4096
+        );
+    }
+
+    #[test]
+    fn short_bypass_kv_miss_resumes_long_without_charging_timeout() {
+        let mut sched = scheduler(4, 514);
+        let (tx, _rx) = channel::<Response>(1);
+        let log = logger();
+        sched.add_seq(waiting_seq(1, 8192, &tx));
+        let long = sched.schedule(&log);
+        {
+            let mut g = get_mut_arcmutex!(long.scheduled[0]);
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(1024);
+        }
+        sched.add_seq(waiting_seq(2, 128, &tx));
+        assert_eq!(scheduled_ids(&sched.schedule(&log)), vec![1]);
+        assert_eq!(sched.waiting_len(), 1);
+        assert!(!sched.waiting_counts.contains_key(&2));
+    }
+
+    #[test]
     fn bounded_recurrent_slot_admission_queues_excess_20_requests_cleanly() {
         // Part 1: 20 concurrent uniform requests with max_num_seqs=32 but bounded recurrent
         // pool capacity of 6 slots: only 6 are admitted at a time, 14 wait cleanly in `waiting`,
