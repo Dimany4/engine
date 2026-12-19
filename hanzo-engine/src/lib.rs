@@ -675,6 +675,7 @@ pub struct UnloadedModelState {
 struct EngineInstance {
     sender: Sender<Request>,
     engine_handler: JoinHandle<()>,
+    artifact_hashes: Arc<LoadedArtifactHashes>,
     reboot_state: RebootState,
     config: Config,
     category: ModelCategory,
@@ -1013,9 +1014,11 @@ impl Hanzo {
         let lsa_min_trigger = attention::LsaConfig::global().map(|c| c.min_trigger());
         let identity_warm_name = pipeline_guard.name();
         drop(pipeline_guard);
+        let artifact_hashes = Arc::new(LoadedArtifactHashes::default());
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let hashes = Arc::clone(&artifact_hashes);
             handle.spawn_blocking(move || {
-                let _ = resolve_verified_artifact_hashes(&identity_warm_name);
+                hashes.read(|| resolve_verified_artifact_hashes(&identity_warm_name));
             });
         }
         let slots = method.max_seqs();
@@ -1129,6 +1132,7 @@ impl Hanzo {
 
         Ok(EngineInstance {
             sender: tx,
+            artifact_hashes,
             engine_handler,
             reboot_state,
             config: hanzo_config,
@@ -2158,7 +2162,7 @@ impl Hanzo {
         model_id: Option<&str>,
     ) -> Result<LearningModelIdentity, String> {
         let (resolved, maybe_handle) = self.resolve_memory_overlay_handle(model_id)?;
-        let (pipeline_name, loaded_models) = {
+        let (pipeline_name, loaded_models, hashes) = {
             let engines = self
                 .engines
                 .read()
@@ -2168,14 +2172,19 @@ impl Hanzo {
                 .ok_or_else(|| format!("Model '{resolved}' not found"))?;
             let mut ids: Vec<String> = engines.keys().cloned().collect();
             ids.sort();
-            (inst.reboot_state.pipeline.clone(), ids)
+            (
+                inst.reboot_state.pipeline.clone(),
+                ids,
+                Arc::clone(&inst.artifact_hashes),
+            )
         };
         let raw_name = pipeline_name.lock().await.name();
 
-        let (base_model_sha256, tokenizer_sha256) =
-            tokio::task::spawn_blocking(move || resolve_verified_artifact_hashes(&raw_name))
-                .await
-                .map_err(|e| format!("failed to compute verified artifact hashes: {e}"))?;
+        let (base_model_sha256, tokenizer_sha256) = tokio::task::spawn_blocking(move || {
+            hashes.read(|| resolve_verified_artifact_hashes(&raw_name))
+        })
+        .await
+        .map_err(|e| format!("failed to compute verified artifact hashes: {e}"))?;
         let (ple_supported, ple_head_width, ple_hash_fingerprint) = match maybe_handle {
             Some(h) => (true, h.head_width, Some(h.ple_hash_fingerprint)),
             None => (false, 0, None),
@@ -3095,12 +3104,20 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn resolve_verified_artifact_hashes(pipeline_name: &str) -> (Option<String>, Option<String>) {
-    use std::sync::{Mutex, OnceLock};
+type ArtifactPair = (Option<String>, Option<String>);
 
-    static CACHE: OnceLock<Mutex<HashMap<String, (Option<String>, Option<String>)>>> =
-        OnceLock::new();
+/// Coalesce simultaneous discovery and learning requests. A reload at the
+/// same path needs a new identity, even if the process has stayed alive.
+#[derive(Default)]
+struct LoadedArtifactHashes(std::sync::OnceLock<ArtifactPair>);
 
+impl LoadedArtifactHashes {
+    fn read(&self, load: impl FnOnce() -> ArtifactPair) -> ArtifactPair {
+        self.0.get_or_init(load).clone()
+    }
+}
+
+fn resolve_verified_artifact_hashes(pipeline_name: &str) -> ArtifactPair {
     let env_dir = engine_env_var("ENGINE_MODEL_DIR", "HANZO_BASE_MODEL_DIR")
         .ok()
         .map(|s| s.trim().to_string())
@@ -3118,20 +3135,6 @@ fn resolve_verified_artifact_hashes(pipeline_name: &str) -> (Option<String>, Opt
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| is_valid_sha256_hex(s));
 
-    let cache_key = format!(
-        "{pipeline_name}|{}|{}|{}|{}",
-        env_dir.as_deref().unwrap_or(""),
-        env_tok.as_deref().unwrap_or(""),
-        env_base_sha.as_deref().unwrap_or(""),
-        env_tok_sha.as_deref().unwrap_or(""),
-    );
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(&cache_key) {
-            return hit.clone();
-        }
-    }
-
     let candidate_path = env_dir
         .as_deref()
         .map(std::path::PathBuf::from)
@@ -3139,7 +3142,7 @@ fn resolve_verified_artifact_hashes(pipeline_name: &str) -> (Option<String>, Opt
 
     let base_sha = env_base_sha.or_else(|| {
         if candidate_path.is_dir() {
-            models::zen7_adapters::compute_canonical_base_sha256(&candidate_path).ok()
+            models::zen7_adapters::compute_background_base_sha256(&candidate_path).ok()
         } else if candidate_path.is_file() {
             sha256_file_verified(&candidate_path)
         } else {
@@ -3163,11 +3166,45 @@ fn resolve_verified_artifact_hashes(pipeline_name: &str) -> (Option<String>, Opt
         dir.and_then(|d| sha256_file_verified(&d.join("tokenizer.json")))
     });
 
-    let result = (base_sha, tok_sha);
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(cache_key, result.clone());
+    (base_sha, tok_sha)
+}
+
+#[cfg(test)]
+mod loaded_identity_tests {
+    use super::LoadedArtifactHashes;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn cold_and_live_reads_share_one_scan_but_a_reload_does_not() {
+        let barrier = Arc::new(Barrier::new(5));
+        let hashes = Arc::new(LoadedArtifactHashes::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let start = barrier.clone();
+                let identity = hashes.clone();
+                let n = calls.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    identity.read(|| {
+                        n.fetch_add(1, Ordering::Relaxed);
+                        (Some("first".into()), None)
+                    })
+                })
+            })
+            .collect();
+        barrier.wait();
+        for reader in readers {
+            assert_eq!(reader.join().unwrap(), (Some("first".into()), None));
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let next = LoadedArtifactHashes::default();
+        assert_eq!(
+            next.read(|| (None, Some("new".into()))),
+            (None, Some("new".into()))
+        );
     }
-    result
 }
 
 pub use models::zen7_tier2::NEURAL_EDIT_ID;

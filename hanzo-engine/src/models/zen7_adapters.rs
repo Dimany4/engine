@@ -85,6 +85,21 @@ fn sha256_file_streaming(path: &Path) -> std::result::Result<String, AdapterLine
 pub fn compute_canonical_base_sha256(
     base_dir: &Path,
 ) -> std::result::Result<String, AdapterLineageError> {
+    hash_checkpoint(base_dir, true)
+}
+
+/// Background identity verification already runs on an independent blocking thread.
+/// Never enqueue multi-gigabyte reads on the global inference pool.
+pub(crate) fn compute_background_base_sha256(
+    base_dir: &Path,
+) -> std::result::Result<String, AdapterLineageError> {
+    hash_checkpoint(base_dir, false)
+}
+
+fn hash_checkpoint(
+    base_dir: &Path,
+    parallel: bool,
+) -> std::result::Result<String, AdapterLineageError> {
     if !base_dir.is_dir() {
         return Err(AdapterLineageError::InvalidManifest {
             path: base_dir.to_path_buf(),
@@ -121,17 +136,26 @@ pub fn compute_canonical_base_sha256(
         });
     }
 
-    // Hash shards in parallel across CPU cores while preserving exact BTreeMap order when
-    // feeding the outer digest (bit-for-bit identical to sequential canonical_base_sha256).
+    // Both paths fold the exact same sorted names and digests. The synchronous
+    // adapter verifier can still parallelize. A cold-start reader must not hold
+    // the Rayon workers needed by the first token.
     use rayon::prelude::*;
-    let ordered: Vec<(String, PathBuf)> = selected.into_iter().collect();
-    let hashed: Vec<(&str, String)> = ordered
-        .par_iter()
-        .map(|(name, path)| sha256_file_streaming(path).map(|digest| (name.as_str(), digest)))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let ordered: Vec<_> = selected.into_iter().collect();
+    let digest = |(_, path): &(String, PathBuf)| sha256_file_streaming(path);
+    let hashed = if parallel {
+        ordered
+            .par_iter()
+            .map(digest)
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    } else {
+        ordered
+            .iter()
+            .map(digest)
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
 
     let mut outer = Sha256::new();
-    for (name, digest) in hashed {
+    for ((name, _), digest) in ordered.iter().zip(hashed) {
         outer.update(name.as_bytes());
         outer.update(b"\0");
         outer.update(digest.as_bytes());
@@ -2196,6 +2220,8 @@ mod tests {
             std::fs::write(dir.path().join(name), bytes).unwrap();
         }
         let got = compute_canonical_base_sha256(dir.path()).unwrap();
+        let background = compute_background_base_sha256(dir.path()).unwrap();
+        assert_eq!(got, background, "load-time and adapter identities differ");
 
         let mut expected_map = BTreeMap::new();
         for (name, bytes) in files {
