@@ -344,7 +344,10 @@ fn resolve_rocm_archs(hipcc: &str, build_dir: &std::path::Path) -> Vec<String> {
         }
     }
 
-    let defaults: Vec<String> = DEFAULT_ROCM_ARCHS.iter().map(|s| (*s).to_string()).collect();
+    let defaults: Vec<String> = DEFAULT_ROCM_ARCHS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     let probed = filter_supported_rocm_archs(hipcc, build_dir, &defaults);
     if !probed.is_empty() {
         return probed;
@@ -631,6 +634,14 @@ const UNIVERSAL_CUDA_ARCHS: &[CudaArchSpec] = &[
         cudaforge_arch: "80",
         min_cuda: (11, 4),
         emit_ptx: true,
+    },
+    CudaArchSpec {
+        base: 86,
+        sm_arch: "sm_86",
+        compute_arch: "compute_86",
+        cudaforge_arch: "86",
+        min_cuda: (11, 4),
+        emit_ptx: false,
     },
     CudaArchSpec {
         base: 89,

@@ -320,8 +320,23 @@ impl Fp8Table {
         // shard_idx -> (file_idx, dtype, shape, start, stop)
         let mut found_shards: BTreeMap<usize, (usize, String, Vec<usize>, usize, usize)> =
             BTreeMap::new();
-        // (file_idx, dtype, start, stop)
-        let mut found_scale: Option<(usize, String, usize, usize)> = None;
+        // Optional indexed owner filename for `scale_name` from sibling `model.safetensors.index.json`.
+        let indexed_scale_owner: Option<String> = weights
+            .first()
+            .and_then(|p| p.parent())
+            .filter(|dir| weights.iter().all(|w| w.parent() == Some(*dir)))
+            .and_then(|dir| std::fs::read(dir.join("model.safetensors.index.json")).ok())
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|v| {
+                v.get("weight_map")?
+                    .get(&scale_name)?
+                    .as_str()
+                    .map(str::to_owned)
+            });
+        // Collect every occurrence of `weight_scale` so duplicate copies across shards
+        // (e.g. shard 1 + shard 6) are resolved deterministically against `model.safetensors.index.json`
+        // instead of silently overwriting.
+        let mut found_scales: Vec<(usize, String, usize, usize)> = Vec::new();
 
         for (file_idx, path) in weights.iter().enumerate() {
             let mut f = std::fs::File::open(path).map_err(hanzo_ml::Error::wrap)?;
@@ -347,7 +362,7 @@ impl Fp8Table {
             };
             if let Some(v) = header.get(&scale_name) {
                 if let Some((sdtype, _, sstart, sstop)) = parse_meta(v) {
-                    found_scale = Some((file_idx, sdtype, sstart, sstop));
+                    found_scales.push((file_idx, sdtype, sstart, sstop));
                 }
             }
             for (name, v) in &header {
@@ -375,7 +390,24 @@ impl Fp8Table {
         }
         let (rows_per_shard, width) = (shape0[0], shape0[1]);
 
-        let Some((scale_file_idx, sdtype, sstart, sstop)) = found_scale else {
+        let chosen_scale = if found_scales.len() > 1 {
+            let owner_match = indexed_scale_owner.as_deref().and_then(|owner| {
+                found_scales.iter().find(|(idx, _, _, _)| {
+                    weights[*idx].file_name().and_then(|n| n.to_str()) == Some(owner)
+                })
+            });
+            let selected = owner_match.unwrap_or(&found_scales[0]).clone();
+            tracing::warn!(
+                tensor = %scale_name,
+                occurrences = found_scales.len(),
+                selected_shard = %weights[selected.0].display(),
+                "duplicate ngram_embedding.weight_scale found across shards; using canonical owner"
+            );
+            Some(selected)
+        } else {
+            found_scales.into_iter().next()
+        };
+        let Some((scale_file_idx, sdtype, sstart, sstop)) = chosen_scale else {
             bail!("{prefix}.weight_scale is missing from checkpoint weight files");
         };
 
@@ -539,7 +571,9 @@ impl Fp8Table {
             let rows_per_shard = self.rows_per_shard;
             let shards = &self.shards;
             let num_shards = shards.len();
-            if let Some(&bad) = rows.iter().find(|&&r| (r as usize) / rows_per_shard >= num_shards)
+            if let Some(&bad) = rows
+                .iter()
+                .find(|&&r| (r as usize) / rows_per_shard >= num_shards)
             {
                 bail!("n-gram row {bad} is past the table");
             }
@@ -2613,6 +2647,79 @@ mod tests {
             assert_eq!(&parallel[idx * width..(idx + 1) * width], single.as_slice());
         }
         assert!(table.bytes(&[total_rows as u32]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fp8_table_open_resolves_duplicate_weight_scale_via_index_owner() -> Result<()> {
+        use safetensors::tensor::{Dtype, TensorView};
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
+        let prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+        let shard0_name = format!("{prefix}.shard_0.weight");
+        let scale_name = format!("{prefix}.weight_scale");
+
+        let s1 = dir.path().join("model-00001-of-00011.safetensors");
+        let s6 = dir.path().join("model-00006-of-00011.safetensors");
+
+        let table_bytes = vec![0x38u8; 4 * 8];
+        let scale_owner_bytes = 0.25f32.to_le_bytes().to_vec();
+        let scale_dup_bytes = 0.75f32.to_le_bytes().to_vec();
+        let dense_bytes = 1.0f32.to_le_bytes().to_vec();
+
+        let s1_data = safetensors::serialize(
+            [
+                (
+                    shard0_name.as_str(),
+                    TensorView::new(Dtype::F8_E4M3, vec![4, 8], &table_bytes).unwrap(),
+                ),
+                (
+                    scale_name.as_str(),
+                    TensorView::new(Dtype::F32, vec![1], &scale_owner_bytes).unwrap(),
+                ),
+            ],
+            None,
+        )
+        .unwrap();
+        std::fs::write(&s1, s1_data).map_err(hanzo_ml::Error::wrap)?;
+
+        let s6_data = safetensors::serialize(
+            [
+                (
+                    scale_name.as_str(),
+                    TensorView::new(Dtype::F32, vec![1], &scale_dup_bytes).unwrap(),
+                ),
+                (
+                    "dense.weight",
+                    TensorView::new(Dtype::F32, vec![1], &dense_bytes).unwrap(),
+                ),
+            ],
+            None,
+        )
+        .unwrap();
+        std::fs::write(&s6, s6_data).map_err(hanzo_ml::Error::wrap)?;
+
+        let idx = serde_json::json!({
+            "metadata": { "total_size": 40 },
+            "weight_map": {
+                shard0_name: "model-00001-of-00011.safetensors",
+                scale_name: "model-00001-of-00011.safetensors",
+                "dense.weight": "model-00006-of-00011.safetensors",
+            }
+        });
+        std::fs::write(
+            dir.path().join("model.safetensors.index.json"),
+            serde_json::to_vec(&idx).unwrap(),
+        )
+        .map_err(hanzo_ml::Error::wrap)?;
+
+        for order in [vec![s1.clone(), s6.clone()], vec![s6.clone(), s1.clone()]] {
+            let table = Fp8Table::open(&order, prefix)?;
+            assert!(
+                (table.scale - 0.25).abs() < 1e-6,
+                "expected owner scale 0.25, got {}",
+                table.scale
+            );
+        }
         Ok(())
     }
 }
