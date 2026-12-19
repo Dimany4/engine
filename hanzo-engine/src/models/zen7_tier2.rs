@@ -2478,6 +2478,82 @@ mod tests {
         Ok(best_i as u32)
     }
 
+    /// Two cumulative INT8 project revisions against the same frozen tiny CPU model.
+    /// This tests the solver and request routing, not held-out model accuracy.
+    #[test]
+    fn two_project_edits_retain_recall_and_restore_first_revision() -> Result<()> {
+        let dev = Device::Cpu;
+        let (mut model, _, dir) = tiny_model(&dev, DType::F32)?;
+        model.set_base_dir(dir.path().to_path_buf());
+        let prompts = [vec![1u32, 7, 13, 21], vec![6u32, 33, 17, 28]];
+        let anchor = vec![2u32, 9, 14, 25];
+        let score = |m: &ModelWeights, ids: &[u32], sku: Option<&str>| -> Result<Tensor> {
+            m.reset_single_slot_cache()?;
+            m.forward_with_batch_memory_and_adapters(
+                &Tensor::new(ids, &dev)?.unsqueeze(0)?,
+                &[vec![]],
+                &[0],
+                vec![(0, ids.len())],
+                None,
+                &[crate::memory::RequestMemoryScope::none()],
+                &[None],
+                &[],
+                &[sku.map(str::to_string)],
+            )
+        };
+        let diff = |a: &Tensor, b: &Tensor| a.sub(b)?.abs()?.max_all()?.to_scalar::<f32>();
+        let base = [score(&model, &prompts[0], None)?, score(&model, &prompts[1], None)?];
+        let control = score(&model, &anchor, None)?;
+        let targets = [(argmax_last(&base[0])? + 20) % 100, (argmax_last(&base[1])? + 37) % 100];
+        let mut examples = Vec::new();
+        let mut first = Vec::new();
+        for (i, sku) in ["project-r1", "project-r2"].into_iter().enumerate() {
+            assert_ne!(argmax_last(&base[i])?, targets[i]);
+            examples.push(Example::from_turns(&[
+                (prompts[i].clone(), false),
+                (vec![targets[i]], true),
+            ]));
+            let path = dir.path().join(format!("{sku}.safetensors"));
+            let report = solve_tier2_alphaedit_compressed_delta(
+                &model,
+                &examples,
+                std::slice::from_ref(&anchor),
+                &path,
+                &CompressedDeltaExportOptions {
+                    encoding: FactorEncoding::Int8PerRow,
+                    parent_base_sha256: None,
+                    base_model: Some("zen7-tiny-test".into()),
+                    gdn_tiled_v_heads: model.gdn_tiled_v_heads(),
+                },
+                &Tier2AlphaEditConfig::default(),
+            )?;
+            let spec = CompressedDeltaSpec::from_path(sku, &path)
+                .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
+            model.register_compressed_delta_bundle(spec)
+                .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
+            for j in 0..2 {
+                let logits = score(&model, &prompts[j], Some(sku))?;
+                if j <= i {
+                    assert_eq!(argmax_last(&logits)?, targets[j]);
+                }
+                if i == 0 {
+                    first.push(logits);
+                }
+                assert_eq!(diff(&base[j], &score(&model, &prompts[j], None)?)?, 0.0);
+            }
+            let drift = diff(&control, &score(&model, &anchor, Some(sku))?)?;
+            assert!(drift < 0.05);
+            eprintln!("{sku} recall={}/{} anchor_max_diff={drift} rank_error={}", i+1, i+1, report.edit_relative_error);
+        }
+        assert!(model.unmount_compressed_delta_bundle("project-r2"));
+        for j in 0..2 {
+            assert_eq!(diff(&first[j], &score(&model, &prompts[j], Some("project-r1"))?)?, 0.0);
+        }
+        assert!(model.unmount_compressed_delta_bundle("project-r1"));
+        assert_eq!(model.compressed_delta_resident_bytes(), 0);
+        Ok(())
+    }
+
     #[test]
     fn tier2_closed_form_alphaedit_solves_and_mounts_in_compressed_delta_pool() -> Result<()> {
         let dev = Device::Cpu;
