@@ -118,6 +118,12 @@ const UNIVERSAL_CUDA_ARCHS: &[CudaArchSpec] = &[
         cutlass_sm12x_tag: None,
     },
     CudaArchSpec {
+        base: 86,
+        sm_arch: "sm_86",
+        min_cuda: (11, 4),
+        cutlass_sm12x_tag: None,
+    },
+    CudaArchSpec {
         base: 89,
         sm_arch: "sm_89",
         min_cuda: (11, 8),

@@ -48,7 +48,8 @@ const CUTLASS_COMMIT: &str = "b46b16d003484063bca4ed365e44095c4c6ed633";
 /// Canonical declarative specification for every NVIDIA GPU generation supported
 /// by hanzo-engine's universal CUDA fat binary.
 ///
-/// - `sm_80`: Ampere (A100/A10/RTX 3090), baseline + `compute_80` PTX forward-compat
+/// - `sm_80`: Ampere (A100), baseline + `compute_80` PTX forward-compat
+/// - `sm_86`: Ampere Workstation/Consumer (RTX 3090 / RTX A6000 / A10 / A40)
 /// - `sm_89`: Ada Lovelace (RTX 4090/L40S)
 /// - `sm_90a`: Hopper (H100/H200)
 /// - `sm_100a`: Blackwell Data Center (B200/GB200) — `cutlass_sm12x_minor: None` so
@@ -83,6 +84,15 @@ const UNIVERSAL_CUDA_ARCHS: &[CudaArchSpec] = &[
         cudaforge_arch: "80",
         min_cuda: (11, 4),
         emit_ptx: true,
+        cutlass_sm12x_minor: None,
+    },
+    CudaArchSpec {
+        base: 86,
+        sm_arch: "sm_86",
+        compute_arch: "compute_86",
+        cudaforge_arch: "86",
+        min_cuda: (11, 4),
+        emit_ptx: false,
         cutlass_sm12x_minor: None,
     },
     CudaArchSpec {

@@ -8,7 +8,8 @@
 #   with distinct C ABI symbols + C++ namespaces, dispatching once per device
 #   ordinal by `(major, minor)` with zero runtime overhead:
 #
-#     - `sm_80` (+ `compute_80` PTX): Ampere (A100 / A10 / RTX 3090) & forward-compat
+#     - `sm_80` (+ `compute_80` PTX): Ampere (A100) & forward-compat
+#     - `sm_86`:  Ampere Workstation/Consumer (RTX 3090 / RTX A6000 / A10 / A40)
 #     - `sm_89`:  Ada Lovelace (L4 / L40S / RTX 4090)
 #     - `sm_90a`: Hopper (H100 / H200 / GH200)
 #     - `sm_100a`: Blackwell DC (B200 / GB200; excludes SM12x warp-MMA cubins)
@@ -37,7 +38,7 @@ Usage: build-cuda-release.sh [--universal | --sm <compute-cap>]
 
 Modes:
   (default) / --universal   Build ONE universal CUDA fat binary covering all NVIDIA
-                            generations (sm_80 + compute_80 PTX, sm_89, sm_90a, sm_100a,
+                            generations (sm_80 + compute_80 PTX, sm_86, sm_89, sm_90a, sm_100a,
                             sm_103a, sm_110, sm_120a, sm_121a) with dual sm_120a + sm_121a CUTLASS:
                               -> hanzo-engine-linux-<arch>-cuda.tar.gz
   --sm <N>                  Optional single-SM local/dev build (e.g. --sm 120 or --sm 121):
@@ -209,10 +210,10 @@ package_and_upload() {
 if [[ "$MODE" == "universal" ]]; then
   if [[ -z "${HANZO_CUDA_ARCHS:-}" ]]; then
     if (( CUDA_MAJOR >= 13 )); then
-      HANZO_CUDA_ARCHS="80,89,90a,100a,103a,110,120a,121a"
+      HANZO_CUDA_ARCHS="80,86,89,90a,100a,103a,110,120a,121a"
     elif (( CUDA_MAJOR == 12 && CUDA_MINOR >= 8 )); then
       echo "warning: CUDA ${CUDA_MAJOR}.${CUDA_MINOR} < 13.0; building universal fatbin without sm_103a/sm_110/sm_121a" >&2
-      HANZO_CUDA_ARCHS="80,89,90a,100a,120a"
+      HANZO_CUDA_ARCHS="80,86,89,90a,100a,120a"
     else
       echo "error: universal CUDA release requires CUDA >= 12.8 (found ${CUDA_MAJOR}.${CUDA_MINOR})" >&2
       exit 1
