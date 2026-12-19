@@ -313,10 +313,10 @@ pub struct LoopTelemetry {
     /// Number of forward steps (prefill + decode) aggregated into `laps`.
     pub steps: usize,
     /// Cumulative passes executed across all `steps` (used to compute `avg_passes`).
-    #[serde(skip)]
+    #[serde(default)]
     pub total_passes_executed: usize,
     /// Count of forward steps that exited early (`passes_executed < passes_requested`).
-    #[serde(skip)]
+    #[serde(default)]
     pub early_exit_steps: usize,
     /// Aggregated per-lap metrics (pass 0..passes_executed).
     pub laps: Vec<LapStat>,
@@ -1844,8 +1844,38 @@ mod tests {
         assert_eq!(tel.passes_executed, 1);
         assert!((tel.avg_passes.unwrap() - 1.75).abs() < 1e-5);
         assert!((tel.early_exit_rate.unwrap() - 0.75).abs() < 1e-5);
+        let json = serde_json::to_value(&tel).unwrap();
+        assert_eq!(json["total_passes_executed"], 7);
+        assert_eq!(json["early_exit_steps"], 3);
+        assert_eq!(serde_json::from_value::<LoopTelemetry>(json).unwrap(), tel);
         assert_eq!(tel.exit_reason.as_deref(), Some("adaptive_converged"));
         assert_eq!(tel.loop_mode.as_deref(), Some("adaptive"));
+    }
+
+    #[test]
+    fn fixed_depth_reports_zero_early_exits_and_reads_older_receipts() {
+        let mut tel = LoopTelemetry::default();
+        let step = StepLapTrace {
+            passes_requested: 3,
+            passes_executed: 3,
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            tel.merge_step(&step, 3, 3, false);
+        }
+        let mut json = serde_json::to_value(&tel).unwrap();
+        assert_eq!(json["steps"], 4);
+        assert_eq!(json["total_passes_executed"], 12);
+        assert_eq!(json["early_exit_steps"], 0);
+
+        // Older receipts omitted these counters. Do not infer a measured
+        // count from the requested budget when reading those receipts.
+        let map = json.as_object_mut().unwrap();
+        map.remove("total_passes_executed");
+        map.remove("early_exit_steps");
+        let legacy: LoopTelemetry = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.steps, 4);
+        assert_eq!(legacy.total_passes_executed, 0);
     }
 
     #[test]
