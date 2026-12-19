@@ -260,6 +260,7 @@ pub mod openapi_doc;
 pub mod responses;
 pub mod responses_types;
 pub mod route;
+mod local_enso;
 pub mod route_registry;
 pub mod router;
 pub mod semantic_memory;

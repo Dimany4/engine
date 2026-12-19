@@ -67,6 +67,191 @@ impl RoutePolicy for Enso<'_> {
     }
 }
 
+/// Borrow the immutable registry once. Rebuild when health, placement or
+/// pricing changes. Caller-specific cloud consent is checked on every lookup.
+pub struct PreparedEnso<'r> {
+    buckets: [Vec<(&'r ModelCard, bool)>; 8],
+}
+
+impl Enso<'_> {
+    pub fn prepare(registry: &Registry) -> PreparedEnso<'_> {
+        let mut counts = std::collections::HashMap::new();
+        for card in &registry.models {
+            *counts.entry(card.id.as_str()).or_insert(0usize) += 1;
+        }
+        let buckets = crate::Task::ALL.map(|task| {
+            let mut entries:Vec<_>=registry.for_task(task)
+                .filter(|m| !m.id.trim().is_empty() && m.id != crate::REFUSED_MODEL
+                    && m.cost_per_1k.is_finite() && m.cost_per_1k>=0.0
+                    && !matches!(&m.backend,Backend::Cloud{provider} if provider.trim().is_empty()))
+                .map(|m|(m,counts[m.id.as_str()]==1)).collect();
+            let key = |m: &ModelCard| (!m.backend.is_local(), !m.tasks.contains(&task));
+            entries.sort_unstable_by(|(a, _), (b, _)| {
+                key(a)
+                    .cmp(&key(b))
+                    .then_with(|| a.cost_per_1k.total_cmp(&b.cost_per_1k))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            entries
+        });
+        PreparedEnso { buckets }
+    }
+}
+
+impl PreparedEnso<'_> {
+    /// The classifier can suggest a task only. It cannot expand permissions.
+    pub fn route_with(
+        &self,
+        policy: &Enso<'_>,
+        req: &Request,
+        slo: &Slo,
+        classifier: &dyn Classifier,
+    ) -> Route {
+        let modality = req.target_modality();
+        if !matches!(modality, Modality::Text | Modality::Vision)
+            || slo.max_latency_ms != 0.0
+            || slo.min_quality != 0.0
+            || !slo.max_cost.is_finite()
+            || slo.max_cost < 0.0
+        {
+            return Route::refused(0.0);
+        }
+        let task = req.task_hint.unwrap_or_else(|| classifier.classify(req));
+        for &(card, unique) in &self.buckets[task.index()] {
+            if req.approx_tokens > card.max_context
+                || ((req.has_media || modality == Modality::Vision) && !card.vision)
+                || (slo.max_cost > 0.0 && card.cost_per_1k > f64::from(slo.max_cost))
+            {
+                continue;
+            }
+            if let Backend::Cloud { provider } = &card.backend {
+                if !policy
+                    .cloud
+                    .contains(&(provider.as_str(), card.id.as_str()))
+                {
+                    continue;
+                }
+            }
+            if !unique {
+                return Route::refused(0.0);
+            }
+            return Route {
+                model: card.id.clone(),
+                level: Level::Balanced,
+                modality,
+                confidence: crate::route::COLD_START_CONFIDENCE,
+            };
+        }
+        Route::refused(0.0)
+    }
+
+    pub fn route(&self, policy: &Enso<'_>, req: &Request, slo: &Slo) -> Route {
+        self.route_with(policy, req, slo, &FastRules)
+    }
+}
+
+// The legacy classifier scans the entire prompt separately for each keyword.
+// Visit ASCII bytes once and keep the best priority seen, even if it occurred
+// later in the prompt. Unicode stays on the original case-folding path.
+struct FastRules;
+impl Classifier for FastRules {
+    fn classify(&self, req: &Request) -> crate::Task {
+        use crate::Task::*;
+        if req.task_hint.is_some()
+            || req.has_media
+            || req.approx_tokens >= 32_000
+            || !req.text.is_ascii()
+        {
+            return Heuristic.classify(req);
+        }
+        let bytes = req.text.as_bytes();
+        let mut best = if req.approx_tokens <= 16 {
+            CheapChat
+        } else {
+            General
+        };
+        for (i, b) in bytes.iter().enumerate() {
+            let at = |s: &[u8]| {
+                bytes[i..]
+                    .get(..s.len())
+                    .is_some_and(|v| v.eq_ignore_ascii_case(s))
+            };
+            match b.to_ascii_lowercase() {
+                b'`' if at(b"```") => return Code,
+                b'c' if at(b"code") || at(b"compile") => return Code,
+                b'f' if at(b"function") => return Code,
+                b'b' if at(b"bug") => return Code,
+                b's' if at(b"stack trace") => return Code,
+                b'r' if at(b"refactor") => return Code,
+                b'p' if at(b"prove") => best = Math,
+                b't' if at(b"theorem") => best = Math,
+                b'i' if at(b"integral") => best = Math,
+                b'e' if at(b"equation") => best = Math,
+                b'c' if at(b"calculate") => best = Math,
+                b's' if at(b"solve for") => best = Math,
+                _ if best == Math => continue,
+                b'w' if at(b"why") => best = Reasoning,
+                b'r' if at(b"reason") => best = Reasoning,
+                b's' if at(b"step by step") => best = Reasoning,
+                b'a' if at(b"analyze") => best = Reasoning,
+                b'e' if at(b"explain how") => best = Reasoning,
+                b't' if at(b"trade-off") => best = Reasoning,
+                _ if best == Reasoning => continue,
+                b'w' if at(b"write a story") => best = Creative,
+                b'p' if at(b"poem") => best = Creative,
+                b'c' if at(b"creative") => best = Creative,
+                b'i' if at(b"imagine") => best = Creative,
+                b'b' if at(b"brainstorm") => best = Creative,
+                _ => {}
+            }
+        }
+        best
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fast_rules_preserve_precedence() {
+    let cases = [
+        "```",
+        "Code",
+        "function",
+        "BUG",
+        "compile",
+        "stack trace",
+        "refactor",
+        "prove",
+        "theorem",
+        "integral",
+        "equation",
+        "calculate",
+        "solve for",
+        "why",
+        "reason",
+        "step by step",
+        "analyze",
+        "explain how",
+        "trade-off",
+        "write a story",
+        "poem",
+        "creative",
+        "imagine",
+        "brainstorm",
+        "ø",
+        "",
+        "hello",
+    ];
+    for a in cases {
+        for b in cases {
+            let q = Request {
+                text: format!("{a} {b}"),
+                ..Default::default()
+            };
+            assert_eq!(FastRules.classify(&q), Heuristic.classify(&q), "{}", q.text);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
