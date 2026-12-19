@@ -238,6 +238,7 @@ async fn fetch_embedding(
         cache_salt: None,
         memory_namespaces: None,
         passes: None,
+        latent_edit: None,
     }));
 
     send_request_with_model(&state, request, model_id)
@@ -284,6 +285,7 @@ async fn fetch_embedding_tokens(
         cache_salt: None,
         memory_namespaces: None,
         passes: None,
+        latent_edit: None,
     }));
 
     send_request_with_model(&state, request, model_id)
@@ -335,6 +337,7 @@ async fn fetch_embedding_image(
         cache_salt: None,
         memory_namespaces: None,
         passes: None,
+        latent_edit: None,
     }));
 
     send_request_with_model(&state, request, model_id)

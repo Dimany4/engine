@@ -728,6 +728,12 @@ pub struct ChatCompletionRequest {
     #[schema(value_type = Option<Object>)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_mode: Option<crate::adaptive_inference::RequestedExecutionMode>,
+    /// Optional request-scoped activation/latent edit reference (`hanzoai/engine#311`).
+    /// Accepts either `{ "handle_id": "..." }` (registered via `POST /v1/latent-edits/handles`)
+    /// or an inline specification when allowed by host policy.
+    #[schema(value_type = Option<Object>)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latent_edit: Option<crate::latent_edit::RequestLatentEdit>,
 }
 
 /// Function for ChatCompletionRequest.messages Schema generation to handle `Either`

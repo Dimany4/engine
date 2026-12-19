@@ -196,10 +196,50 @@ impl Engine {
             ),
             _ => (None, false),
         };
-        let (limits, trained_passes) = {
+        let (limits, trained_passes, latent_caps) = {
             let p = get_mut_arcmutex!(self.pipeline);
-            (p.recurrence(), p.recurrence_trained_passes())
+            (
+                p.recurrence(),
+                p.recurrence_trained_passes(),
+                p.latent_edit_capabilities(),
+            )
         };
+        if let Some(ref plan) = request.latent_edit {
+            if !latent_caps.backend_qualified || !latent_caps.supported {
+                let msg = latent_caps.unsupported_reason.unwrap_or_else(|| {
+                    format!(
+                        "unsupported_model: model '{}' on backend '{}' does not support request-scoped latent editing",
+                        latent_caps.architecture, latent_caps.backend
+                    )
+                });
+                request
+                    .response
+                    .send(Response::ValidationError(msg.into()))
+                    .await
+                    .unwrap_or_else(|_| warn!("Receiver disconnected"));
+                return;
+            }
+            if plan.coordinate_revision != latent_caps.coordinate_revision {
+                let err = crate::latent_edit::LatentEditError::StaleCoordinateRevision {
+                    expected: latent_caps.coordinate_revision.clone(),
+                    provided: plan.coordinate_revision.clone(),
+                };
+                request
+                    .response
+                    .send(Response::ValidationError(err.to_string().into()))
+                    .await
+                    .unwrap_or_else(|_| warn!("Receiver disconnected"));
+                return;
+            }
+            if let Err(err) = plan.check_not_expired(crate::latent_edit::now_unix_ms()) {
+                request
+                    .response
+                    .send(Response::ValidationError(err.to_string().into()))
+                    .await
+                    .unwrap_or_else(|_| warn!("Receiver disconnected"));
+                return;
+            }
+        }
         let (passes, auto_passes, seq_loop_mode) = match resolve_passes_with_mode(
             limits,
             trained_passes,
@@ -840,6 +880,16 @@ impl Engine {
             seq.set_loop_mode(seq_loop_mode);
             seq.set_execution_admission(exec_backend, passes, auto_passes);
             seq.set_adapter_sku(active_adapter_sku.clone());
+            let latent_salt_tag = if let Some(ref plan) = request.latent_edit {
+                let recorder = Arc::new(crate::latent_edit::LatentEditReceiptBuilder::new(
+                    plan,
+                    exec_backend,
+                ));
+                seq.set_latent_edit(Some(Arc::clone(plan)), Some(recorder));
+                Some(plan.cache_salt_tag())
+            } else {
+                None
+            };
             // A prefix block holds the KV of the passes, SwitchLinear adapter, and
             // CompressedDeltaBundle that wrote it, so only equal pass counts, equal adapter SKUs,
             // and equal content-addressed delta bundles share prefix/KV/recurrent cache.
@@ -865,6 +915,7 @@ impl Engine {
                 salt
             };
             let salt = crate::memory::combine_cache_salt(salt, delta_salt_tag);
+            let salt = crate::memory::combine_cache_salt(salt, latent_salt_tag);
             seq.set_cache_salt(salt);
             if let Some(params) = animation_params {
                 seq.set_animation_params(params);
@@ -937,11 +988,14 @@ impl Engine {
                 // Each choice draws its own stream, so n > 1 does not repeat one answer.
                 seq.set_seed(seed.wrapping_add(response_index as u64));
             }
-            seq.set_serial(should_force_serial_for_request(
-                request.sampling_params.serial,
-                passes,
-                attached_drafter.as_ref(),
-            ));
+            seq.set_serial(
+                request.latent_edit.is_some()
+                    || should_force_serial_for_request(
+                        request.sampling_params.serial,
+                        passes,
+                        attached_drafter.as_ref(),
+                    ),
+            );
             if let (Some(budget), Some(close)) = (effective_thinking_budget, &thinking_close) {
                 seq.set_thinking_budget(budget, close.clone());
             }

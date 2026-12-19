@@ -311,6 +311,11 @@ pub struct NormalRequest {
     /// Passes of a looped model's span: 1, 2, 3 or `auto`. `None` takes the server default.
     #[serde(default)]
     pub passes: Option<crate::recurrence::Passes>,
+    /// Validated request-scoped activation/latent edit plan (`hanzoai/engine#311`).
+    /// Pinned only to this request's sequence(s) and automatically discarded on completion,
+    /// cancellation, or failure.
+    #[serde(default, skip)]
+    pub latent_edit: Option<Arc<crate::latent_edit::LatentEditPlan>>,
 }
 
 impl NormalRequest {
@@ -351,6 +356,7 @@ impl NormalRequest {
             cache_salt: None,
             memory_namespaces: None,
             passes: None,
+            latent_edit: None,
         }
     }
 }

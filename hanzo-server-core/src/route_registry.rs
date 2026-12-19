@@ -74,6 +74,15 @@ pub const LEARNING_ACTIVATE_ROUTE: RouteInfo =
     RouteInfo::new("/v1/learning/activate", "POST", RouteKind::Hanzo);
 pub const LEARNING_DEACTIVATE_ROUTE: RouteInfo =
     RouteInfo::new("/v1/learning/deactivate", "POST", RouteKind::Hanzo);
+pub const LATENT_EDIT_CAPABILITIES_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/latent-edits/capabilities", "GET", RouteKind::Hanzo);
+pub const LATENT_EDIT_HANDLES_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/latent-edits/handles", "POST", RouteKind::Hanzo);
+pub const LATENT_EDIT_HANDLE_ROUTE: RouteInfo = RouteInfo::new(
+    "/v1/latent-edits/handles/{handle_id}",
+    "DELETE",
+    RouteKind::Hanzo,
+);
 pub const HEALTH_ROUTE: RouteInfo = RouteInfo::new("/health", "GET", RouteKind::Hanzo);
 /// Prometheus text: the request totals and the engine's load.
 pub const METRICS_ROUTE: RouteInfo = RouteInfo::new("/metrics", "GET", RouteKind::Hanzo);
@@ -183,6 +192,9 @@ pub const API_ROUTES: &[RouteInfo] = &[
     LEARNING_EVALUATE_ROUTE,
     LEARNING_ACTIVATE_ROUTE,
     LEARNING_DEACTIVATE_ROUTE,
+    LATENT_EDIT_CAPABILITIES_ROUTE,
+    LATENT_EDIT_HANDLES_ROUTE,
+    LATENT_EDIT_HANDLE_ROUTE,
     CHAT_COMPLETIONS_ROUTE,
     AI_CHAT_COMPLETIONS_ROUTE,
     RESPONSES_ROUTE,

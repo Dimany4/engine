@@ -1574,6 +1574,23 @@ impl ModelWeights {
         )
     }
 
+    /// Advertises native request-scoped latent-editing capabilities (`hanzoai/engine#311`).
+    pub fn latent_edit_capabilities(&self) -> crate::latent_edit::LatentEditCapabilities {
+        let num_layers = self.layers.len();
+        let hidden_size = self.tok_embeddings.embeddings().dim(1).unwrap_or(0);
+        let coordinate_revision = format!(
+            "zen6:layers={num_layers}:hidden={hidden_size}:streams={}",
+            self.streams
+        );
+        crate::latent_edit::LatentEditCapabilities::native_model(
+            "zen6",
+            &self.device,
+            num_layers,
+            hidden_size,
+            coordinate_revision,
+        )
+    }
+
     /// Expanded paged-attention metadata when a loop sidecar is attached (or safetensors load).
     pub(crate) fn paged_meta(
         &self,
@@ -2285,6 +2302,8 @@ impl ModelWeights {
                 &[],
                 &[],
                 &[],
+                &[],
+                &[],
             )
         };
         let e_fwd = ple_rows
@@ -2355,6 +2374,8 @@ impl ModelWeights {
             vec![(0, seq)],
             None,
             false,
+            &[],
+            &[],
             &[],
             &[],
             &[],
@@ -2441,6 +2462,8 @@ impl ModelWeights {
             vec![(0, seq)],
             None,
             false,
+            &[],
+            &[],
             &[],
             &[],
             &[],
@@ -2798,6 +2821,8 @@ impl ModelWeights {
             &[],
             passes,
             &[],
+            &[],
+            &[],
         )
     }
 
@@ -2821,6 +2846,8 @@ impl ModelWeights {
             metadata,
             false,
             &all,
+            &[],
+            &[],
             &[],
             &[],
             &[],
@@ -2852,6 +2879,8 @@ impl ModelWeights {
             false,
             &scopes,
             &snaps,
+            &[],
+            &[],
             &[],
             &[],
         )
@@ -2911,6 +2940,42 @@ impl ModelWeights {
             pinned_snapshots,
             passes,
             adapter_skus,
+            &[],
+            &[],
+        )
+    }
+
+    /// Same as [`Self::forward_with_batch_memory_and_adapters`], additionally applying per-sequence
+    /// request-scoped latent activation edits (`hanzoai/engine#311`) with zero overhead when empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_batch_memory_adapters_and_latent_edits(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        scopes: &[crate::memory::RequestMemoryScope],
+        pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+        latent_edits: &[Option<Arc<crate::latent_edit::LatentEditPlan>>],
+        latent_edit_recorders: &[Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
+    ) -> Result<Tensor> {
+        self.forward_inner(
+            input_ids,
+            prior,
+            None,
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            false,
+            scopes,
+            pinned_snapshots,
+            passes,
+            adapter_skus,
+            latent_edits,
+            latent_edit_recorders,
         )
     }
 
@@ -2936,6 +3001,8 @@ impl ModelWeights {
             metadata,
             false,
             &all,
+            &[],
+            &[],
             &[],
             &[],
             &[],
@@ -3077,6 +3144,8 @@ impl ModelWeights {
         pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
         passes: &[usize],
         adapter_skus: &[Option<String>],
+        latent_edits: &[Option<Arc<crate::latent_edit::LatentEditPlan>>],
+        latent_edit_recorders: &[Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
         // Pin any SwitchLinear MoE LoRA adapters for the full forward pass (RAII AdapterPin
@@ -3494,6 +3563,21 @@ impl ModelWeights {
                 .is_some_and(|(lo, hi, _)| i >= *lo && i <= *hi);
             step.tap_mid = (tapping || capture_mid_layer).then_some(None);
             step.tap_block = tapping.then(BlockTap::default);
+            if crate::latent_edit::has_active_edit(
+                latent_edits,
+                Some(i),
+                crate::latent_edit::LatentEditStage::PreLayerInput,
+            ) {
+                x = crate::models::hyper::flush_pending(x, pending.take())?;
+                x = crate::latent_edit::apply_latent_edit_to_hidden(
+                    x,
+                    latent_edits,
+                    latent_edit_recorders,
+                    Some(i),
+                    crate::latent_edit::LatentEditStage::PreLayerInput,
+                    seqlen_offsets,
+                )?;
+            }
             if prof {
                 let is_attn = matches!(layer.mix, LayerImpl::FullAttention(_));
                 let has_ng = layer.ngram.is_some();
@@ -3532,6 +3616,21 @@ impl ModelWeights {
             }
             if ckpt.is_some() {
                 x = x.detach();
+            }
+            if crate::latent_edit::has_active_edit(
+                latent_edits,
+                Some(i),
+                crate::latent_edit::LatentEditStage::PostLayerResidual,
+            ) {
+                x = crate::models::hyper::flush_pending(x, pending.take())?;
+                x = crate::latent_edit::apply_latent_edit_to_hidden(
+                    x,
+                    latent_edits,
+                    latent_edit_recorders,
+                    Some(i),
+                    crate::latent_edit::LatentEditStage::PostLayerResidual,
+                    seqlen_offsets,
+                )?;
             }
             let mid = step.tap_mid.take().flatten();
             if capture_mid_layer {
@@ -3650,6 +3749,22 @@ impl ModelWeights {
         if let Some(taps) = self.taps.lock().expect("taps").as_mut() {
             taps.head = Some(h.clone());
         }
+        let h = if crate::latent_edit::has_active_edit(
+            latent_edits,
+            None,
+            crate::latent_edit::LatentEditStage::FinalNorm,
+        ) {
+            crate::latent_edit::apply_latent_edit_to_hidden(
+                h,
+                latent_edits,
+                latent_edit_recorders,
+                None,
+                crate::latent_edit::LatentEditStage::FinalNorm,
+                seqlen_offsets,
+            )?
+        } else {
+            h
+        };
         let h = extract_logits(&h, context_lens)?;
         let logits = self.output.forward(&h.contiguous()?)?;
         zen7_prof::end(t_qprof_head, &self.device, &zen7_prof::HEAD_NS)?;
@@ -3732,13 +3847,19 @@ impl crate::pipeline::NormalModel for ModelWeights {
     fn recurrence_required_recurrent_pools(&self, passes: usize) -> Option<usize> {
         self.recurrence_required_recurrent_pools(passes)
     }
+    fn latent_edit_capabilities(
+        &self,
+        _device: &Device,
+    ) -> crate::latent_edit::LatentEditCapabilities {
+        ModelWeights::latent_edit_capabilities(self)
+    }
     fn forward(
         &self,
         input_ids: &Tensor,
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         let metadata = ctx.paged_metadata();
-        self.forward_with_batch_memory_and_adapters(
+        self.forward_with_batch_memory_adapters_and_latent_edits(
             input_ids,
             ctx.prior(),
             ctx.seqlen_offsets(),
@@ -3748,6 +3869,8 @@ impl crate::pipeline::NormalModel for ModelWeights {
             ctx.memory_snapshots(),
             ctx.passes(),
             ctx.adapter_skus(),
+            ctx.latent_edits(),
+            ctx.latent_edit_recorders(),
         )
     }
     fn register_switch_linear_adapter(
@@ -12028,6 +12151,246 @@ pub(crate) mod tests {
         );
         assert!(served.unmount_compressed_delta_bundle("zen7-gguf-mem"));
         assert_eq!(run(&served, Some("zen7-gguf-mem"))?, base_before);
+        Ok(())
+    }
+
+    #[test]
+    fn latent_edit_e2e_unedited_zero_edited_restored_and_mixed_batch_isolation() -> Result<()> {
+        use crate::latent_edit::{
+            validate_and_compile_plan, LatentEditOp, LatentEditReceiptBuilder, LatentEditSpec,
+            LatentEditStage, LatentEditTargetSpec, LatentTokenPositions,
+        };
+
+        let bytes = gguf(91)?;
+        let m = model(&bytes)?;
+        let caps = m.latent_edit_capabilities();
+        assert!(caps.supported);
+        assert!(caps.backend_qualified);
+        assert_eq!(caps.backend, "cpu");
+        assert_eq!(caps.num_hidden_layers, m.layers.len());
+        assert_eq!(caps.hidden_size, m.tok_embeddings.embeddings().dim(1)?);
+
+        // Snapshot base embedding weights before any edits to prove zero base-weight mutation.
+        let emb_before = m
+            .tok_embeddings
+            .embeddings()
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+        let toks_a = [1u32, 4, 7, 2];
+        let toks_b = [3u32, 6, 2, 5];
+        let ids_a = Tensor::new(&toks_a[..], &Device::Cpu)?.unsqueeze(0)?;
+        let ids_b = Tensor::new(&toks_b[..], &Device::Cpu)?.unsqueeze(0)?;
+        let ids_ab = Tensor::cat(&[&ids_a, &ids_b], 0)?;
+
+        let run_one = |ids: &Tensor,
+                       plan: Option<Arc<crate::latent_edit::LatentEditPlan>>,
+                       rec: Option<Arc<LatentEditReceiptBuilder>>|
+         -> Result<Vec<f32>> {
+            m.reset_single_slot_cache()?;
+            m.forward_with_batch_memory_adapters_and_latent_edits(
+                ids,
+                &[Vec::new()],
+                &[0],
+                vec![(toks_a.len() - 1, 1)],
+                None,
+                &[crate::memory::RequestMemoryScope::none()],
+                &[],
+                &[],
+                &[],
+                &[plan],
+                &[rec],
+            )?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()
+        };
+
+        // 1. Unedited baseline
+        let base_a = run_one(&ids_a, None, None)?;
+        let base_b = run_one(&ids_b, None, None)?;
+
+        // 2. Zero-edit must be bit-exact with unedited baseline
+        let zero_spec = LatentEditSpec {
+            edit_id: Some("zero-e2e".into()),
+            coordinate_revision: caps.coordinate_revision.clone(),
+            expires_at_unix_ms: None,
+            max_total_delta_l2_norm: None,
+            targets: vec![
+                LatentEditTargetSpec {
+                    stage: LatentEditStage::PreLayerInput,
+                    layer: Some(0),
+                    positions: LatentTokenPositions::All,
+                    op: LatentEditOp::AddVector {
+                        vector: vec![0.0; caps.hidden_size],
+                        scale: 1.0,
+                    },
+                    max_delta_l2_norm: None,
+                },
+                LatentEditTargetSpec {
+                    stage: LatentEditStage::FinalNorm,
+                    layer: None,
+                    positions: LatentTokenPositions::Last,
+                    op: LatentEditOp::ScaleShift {
+                        scale: vec![1.0; caps.hidden_size],
+                        shift: vec![0.0; caps.hidden_size],
+                    },
+                    max_delta_l2_norm: None,
+                },
+            ],
+        };
+        let zero_plan = Arc::new(
+            validate_and_compile_plan(&zero_spec, &caps, crate::latent_edit::now_unix_ms())
+                .map_err(|e| hanzo_ml::Error::Msg(e.to_string()))?,
+        );
+        let zero_rec = Arc::new(LatentEditReceiptBuilder::new(&zero_plan, "cpu"));
+        let zero_a = run_one(
+            &ids_a,
+            Some(Arc::clone(&zero_plan)),
+            Some(Arc::clone(&zero_rec)),
+        )?;
+        assert_eq!(
+            zero_a, base_a,
+            "zero-edit must be bit-exact with unedited baseline"
+        );
+        let z_receipt = zero_rec.snapshot(true);
+        assert_eq!(z_receipt.applied_steps, 2);
+        assert_eq!(z_receipt.total_delta_l2_norm, 0.0);
+
+        // 3. Active multi-stage edit (PreLayerInput + PostLayerResidual + FinalNorm)
+        let mut steer_vec = vec![0.0f32; caps.hidden_size];
+        steer_vec[0] = 0.75;
+        if caps.hidden_size > 1 {
+            steer_vec[1] = -0.5;
+        }
+        let edit_spec = LatentEditSpec {
+            edit_id: Some("steer-e2e".into()),
+            coordinate_revision: caps.coordinate_revision.clone(),
+            expires_at_unix_ms: None,
+            max_total_delta_l2_norm: Some(100.0),
+            targets: vec![
+                LatentEditTargetSpec {
+                    stage: LatentEditStage::PreLayerInput,
+                    layer: Some(0),
+                    positions: LatentTokenPositions::Last,
+                    op: LatentEditOp::AddVector {
+                        vector: steer_vec.clone(),
+                        scale: 1.0,
+                    },
+                    max_delta_l2_norm: Some(10.0),
+                },
+                LatentEditTargetSpec {
+                    stage: LatentEditStage::PostLayerResidual,
+                    layer: Some(0),
+                    positions: LatentTokenPositions::Last,
+                    op: LatentEditOp::ProjectOutDirection {
+                        direction: steer_vec.clone(),
+                        strength: 0.5,
+                    },
+                    max_delta_l2_norm: Some(50.0),
+                },
+                LatentEditTargetSpec {
+                    stage: LatentEditStage::FinalNorm,
+                    layer: None,
+                    positions: LatentTokenPositions::Last,
+                    op: LatentEditOp::AddVector {
+                        vector: steer_vec,
+                        scale: 0.5,
+                    },
+                    max_delta_l2_norm: Some(10.0),
+                },
+            ],
+        };
+        let edit_plan = Arc::new(
+            validate_and_compile_plan(&edit_spec, &caps, crate::latent_edit::now_unix_ms())
+                .map_err(|e| hanzo_ml::Error::Msg(e.to_string()))?,
+        );
+        let edit_rec = Arc::new(LatentEditReceiptBuilder::new(&edit_plan, "cpu"));
+        let edited_a = run_one(
+            &ids_a,
+            Some(Arc::clone(&edit_plan)),
+            Some(Arc::clone(&edit_rec)),
+        )?;
+        let max_delta = base_a
+            .iter()
+            .zip(&edited_a)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_delta > 1e-3,
+            "active latent edit must measurably change output logits (max_delta={max_delta:e})"
+        );
+        let receipt = edit_rec.snapshot(true);
+        assert_eq!(receipt.applied_steps, 3);
+        assert_eq!(receipt.per_layer.len(), 3);
+        assert!(receipt.total_delta_l2_norm > 0.0);
+
+        // 4. Subsequent unedited forward must be bit-exact with baseline (automatic discard)
+        let restored_a = run_one(&ids_a, None, None)?;
+        assert_eq!(
+            restored_a, base_a,
+            "subsequent unedited forward must restore bit-exact baseline"
+        );
+        let emb_after = m
+            .tok_embeddings
+            .embeddings()
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(
+            emb_before, emb_after,
+            "base weights must remain byte-identical"
+        );
+
+        // 5. Mixed batch: row 0 edited, row 1 unedited -> row 1 strictly isolated
+        let mixed_rec = Arc::new(LatentEditReceiptBuilder::new(&edit_plan, "cpu"));
+        {
+            let mut cache = m.cache.hybrid();
+            cache.reset();
+            let s0 = cache.allocate_seq().expect("slot 0") as u32;
+            let s1 = cache.allocate_seq().expect("slot 1") as u32;
+            cache.set_state_indices(Some(Tensor::new(&[s0, s1], &Device::Cpu)?));
+            cache.set_state_indices_host(Some(vec![s0, s1]));
+        }
+        let mixed = m
+            .forward_with_batch_memory_adapters_and_latent_edits(
+                &ids_ab,
+                &[Vec::new(), Vec::new()],
+                &[0, 0],
+                vec![(toks_a.len() - 1, 1), (toks_b.len() - 1, 1)],
+                None,
+                &[
+                    crate::memory::RequestMemoryScope::none(),
+                    crate::memory::RequestMemoryScope::none(),
+                ],
+                &[None, None],
+                &[1, 1],
+                &[None, None],
+                &[Some(Arc::clone(&edit_plan)), None],
+                &[Some(Arc::clone(&mixed_rec)), None],
+            )?
+            .to_dtype(DType::F32)?;
+        let mixed_row0 = mixed.narrow(0, 0, 1)?.flatten_all()?.to_vec1::<f32>()?;
+        let mixed_row1 = mixed.narrow(0, 1, 1)?.flatten_all()?.to_vec1::<f32>()?;
+        let row0_diff_from_edited = mixed_row0
+            .iter()
+            .zip(&edited_a)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let row1_diff_from_base = mixed_row1
+            .iter()
+            .zip(&base_b)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            row0_diff_from_edited < 1e-4,
+            "mixed batch edited row 0 diverged from standalone edited run by {row0_diff_from_edited:e}"
+        );
+        assert!(
+            row1_diff_from_base < 1e-4,
+            "mixed batch unedited row 1 leaked edit from row 0 (diff={row1_diff_from_base:e})"
+        );
         Ok(())
     }
 }

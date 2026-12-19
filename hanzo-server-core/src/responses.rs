@@ -1672,6 +1672,7 @@ async fn parse_openresponses_request(
         loop_mode: None,
         adaptive_recurrence: None,
         execution_mode: None,
+        latent_edit: None,
         reasoning_effort: None,
         preserve_thinking: None,
         max_thinking_tokens: oairequest.max_thinking_tokens,
