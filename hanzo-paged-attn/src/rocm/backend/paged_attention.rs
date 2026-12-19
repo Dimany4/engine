@@ -12,11 +12,56 @@
 
 use crate::kv_quant::PackedKvFormat;
 use crate::rocm::ffi;
+use crate::scratch_pool::{PartitionScratchLayout, ScratchPool};
 use half::{bf16, f16};
-use hanzo_ml::backend::BackendStorage;
-use hanzo_ml::rocm_backend::{RocmStorage, RocmStorageSlice};
-use hanzo_ml::{CpuStorage, DType, Layout, Result, Shape, Storage, Tensor};
+use hanzo_ml::backend::{BackendDevice, BackendStorage};
+use hanzo_ml::rocm_backend::{RocmDevice, RocmStorage, RocmStorageSlice, SendSyncDeviceMemory};
+use hanzo_ml::{CpuStorage, DType, DeviceLocation, Layout, Result, Shape, Storage, Tensor};
 use std::ffi::c_int;
+use std::sync::OnceLock;
+
+/// Per-`(gpu_id, stream_raw)` grow-only `f32` scratch pool holding packed
+/// `(tmp_out, exp_sums, max_logits)` for partitioned ROCm PagedAttention
+/// (`rocm_paged_attention_packed` Q4/Q3 when `max_num_partitions > 1` and
+/// `paged_attention_v2_*`). Eliminates 3× per-layer `hipMalloc`/`hipFree`
+/// calls and synchronous HIP pool barriers above `seq_len > 2048`.
+static ROCM_PARTITION_SCRATCH: OnceLock<ScratchPool<(usize, usize), SendSyncDeviceMemory<f32>>> =
+    OnceLock::new();
+
+fn with_rocm_partition_scratch<F, R>(
+    dev: &RocmDevice,
+    stream_raw: i64,
+    layout: PartitionScratchLayout,
+    f: F,
+) -> Result<R>
+where
+    F: FnOnce(*mut f32, *mut f32, *mut f32) -> Result<R>,
+{
+    let pool = ROCM_PARTITION_SCRATCH.get_or_init(ScratchPool::new);
+    let gpu_id = match dev.location() {
+        DeviceLocation::Rocm { gpu_id } => gpu_id,
+        _ => 0,
+    };
+    let key = (gpu_id, stream_raw as usize);
+    pool.with_buffer(
+        key,
+        layout.total_floats,
+        SendSyncDeviceMemory::count,
+        || dev.synchronize(),
+        |cap| dev.alloc::<f32>(cap),
+        |buf| {
+            let base = buf.as_ptr() as *mut f32;
+            let (tmp_ptr, exp_ptr, max_ptr) = unsafe {
+                (
+                    base.add(layout.tmp_out_off),
+                    base.add(layout.exp_sums_off),
+                    base.add(layout.max_logits_off),
+                )
+            };
+            f(exp_ptr, max_ptr, tmp_ptr)
+        },
+    )
+}
 
 /// Element pointer (byte address) into a ROCm storage slice at `offset`
 /// elements. `RocmStorageSlice::offset_ptr` is private, so match the variant and
@@ -181,83 +226,72 @@ impl PagedAttention {
                 effective_max_ctx.div_ceil(partition_size)
             };
 
-            let stats = num_seqs * num_heads * max_num_partitions;
-            let exp_sums = if max_num_partitions > 1 {
-                Some(dev.alloc::<f32>(stats)?)
-            } else {
-                None
-            };
-            let max_logits = if max_num_partitions > 1 {
-                Some(dev.alloc::<f32>(stats)?)
-            } else {
-                None
-            };
-            let tmp_out = if max_num_partitions > 1 {
-                Some(dev.alloc::<f32>(stats * head_size)?)
-            } else {
-                None
-            };
-            let exp_ptr = exp_sums
-                .as_ref()
-                .map_or(std::ptr::null_mut(), |b| b.as_ptr() as *mut f32);
-            let max_ptr = max_logits
-                .as_ref()
-                .map_or(std::ptr::null_mut(), |b| b.as_ptr() as *mut f32);
-            let tmp_ptr = tmp_out
-                .as_ref()
-                .map_or(std::ptr::null_mut(), |b| b.as_ptr() as *mut f32);
-
             let elem_count = out_shape.elem_count();
             let stream_raw = dev.stream().as_raw() as i64;
             let q_ptr = slice_ptr_at(&q.slice, q_l.start_offset());
 
-            macro_rules! launch_packed {
-                ($variant:ident, $ty:ty) => {{
-                    let out = dev.alloc::<$ty>(elem_count)?;
-                    let status = unsafe {
-                        ffi::rocm_paged_attention_packed(
-                            out.as_ptr() as *const std::ffi::c_void,
-                            exp_ptr,
-                            max_ptr,
-                            tmp_ptr,
-                            q_ptr,
-                            kc_ptr,
-                            vc_ptr,
-                            alibi_ptr,
-                            sinks_ptr,
-                            num_kv_heads as c_int,
-                            self.softmax_scale,
-                            self.softcapping,
-                            bt_ptr,
-                            cl_ptr,
-                            block_size as c_int,
-                            head_size as c_int,
-                            num_seqs as c_int,
-                            num_heads as c_int,
-                            max_num_blocks_per_seq as c_int,
-                            q_l.stride()[0] as c_int,
-                            fmt.key_words_per_token() as c_int,
-                            fmt.value_words_per_token() as c_int,
-                            partition_size as c_int,
-                            max_num_partitions as c_int,
-                            is_q3,
-                            dtype_code,
-                            stream_raw,
-                        )
-                    };
-                    launched(status, "rocm_paged_attention_packed", effective_max_ctx)?;
-                    RocmStorage {
-                        slice: RocmStorageSlice::$variant(out),
-                        device: dev.clone(),
-                    }
-                }};
-            }
+            let run_packed = |exp_ptr: *mut f32, max_ptr: *mut f32, tmp_ptr: *mut f32| -> Result<RocmStorage> {
+                macro_rules! launch_packed {
+                    ($variant:ident, $ty:ty) => {{
+                        let out = dev.alloc::<$ty>(elem_count)?;
+                        let status = unsafe {
+                            ffi::rocm_paged_attention_packed(
+                                out.as_ptr() as *const std::ffi::c_void,
+                                exp_ptr,
+                                max_ptr,
+                                tmp_ptr,
+                                q_ptr,
+                                kc_ptr,
+                                vc_ptr,
+                                alibi_ptr,
+                                sinks_ptr,
+                                num_kv_heads as c_int,
+                                self.softmax_scale,
+                                self.softcapping,
+                                bt_ptr,
+                                cl_ptr,
+                                block_size as c_int,
+                                head_size as c_int,
+                                num_seqs as c_int,
+                                num_heads as c_int,
+                                max_num_blocks_per_seq as c_int,
+                                q_l.stride()[0] as c_int,
+                                fmt.key_words_per_token() as c_int,
+                                fmt.value_words_per_token() as c_int,
+                                partition_size as c_int,
+                                max_num_partitions as c_int,
+                                is_q3,
+                                dtype_code,
+                                stream_raw,
+                            )
+                        };
+                        launched(status, "rocm_paged_attention_packed", effective_max_ctx)?;
+                        RocmStorage {
+                            slice: RocmStorageSlice::$variant(out),
+                            device: dev.clone(),
+                        }
+                    }};
+                }
 
-            let out = match dtype {
-                DType::F16 => launch_packed!(F16, f16),
-                DType::BF16 => launch_packed!(BF16, bf16),
-                DType::F32 => launch_packed!(F32, f32),
-                _ => unreachable!(),
+                let out = match dtype {
+                    DType::F16 => launch_packed!(F16, f16),
+                    DType::BF16 => launch_packed!(BF16, bf16),
+                    DType::F32 => launch_packed!(F32, f32),
+                    _ => unreachable!(),
+                };
+                Ok(out)
+            };
+
+            let out = if max_num_partitions > 1 {
+                let layout = PartitionScratchLayout::new(
+                    num_seqs,
+                    num_heads,
+                    head_size,
+                    max_num_partitions,
+                );
+                with_rocm_partition_scratch(&dev, stream_raw, layout, run_packed)?
+            } else {
+                run_packed(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())?
             };
             return Ok((out, out_shape));
         }
@@ -516,65 +550,66 @@ impl PagedAttention {
         a: V2,
     ) -> Result<(RocmStorage, Shape)> {
         let max_num_partitions = a.effective_max_context_len.div_ceil(V2_PARTITION_SIZE);
-        let stats = a.num_seqs * a.num_heads * max_num_partitions;
-        let exp_sums = dev.alloc::<f32>(stats)?;
-        let max_logits = dev.alloc::<f32>(stats)?;
-        let tmp_out = dev.alloc::<f32>(stats * a.head_size)?;
+        let layout =
+            PartitionScratchLayout::new(a.num_seqs, a.num_heads, a.head_size, max_num_partitions);
         let elem_count = out_shape.elem_count();
 
-        macro_rules! launch_v2 {
-            ($variant:ident, $ty:ty, $func:ident) => {{
-                let q_mem = match &q.slice {
-                    RocmStorageSlice::$variant(m) => m,
-                    _ => unreachable!(),
-                };
-                let q_ptr =
-                    unsafe { q_mem.offset_ptr(q_l.start_offset()) as *const std::ffi::c_void };
-                let out = dev.alloc::<$ty>(elem_count)?;
-                let status = unsafe {
-                    ffi::$func(
-                        out.as_ptr() as *const std::ffi::c_void,
-                        exp_sums.as_ptr() as *const std::ffi::c_void,
-                        max_logits.as_ptr() as *const std::ffi::c_void,
-                        tmp_out.as_ptr() as *const std::ffi::c_void,
-                        q_ptr,
-                        a.kc_ptr,
-                        a.vc_ptr,
-                        a.alibi_s_ptr,
-                        a.num_kv_heads as c_int,
-                        self.softmax_scale,
-                        self.softcapping,
-                        a.bt_ptr,
-                        a.cl_ptr,
-                        a.block_size as c_int,
-                        a.effective_max_context_len as c_int,
-                        a.num_seqs as c_int,
-                        a.num_heads as c_int,
-                        a.head_size as c_int,
-                        a.max_num_blocks_per_seq as c_int,
-                        a.q_stride as c_int,
-                        a.kv_block_stride as c_int,
-                        a.kv_head_stride as c_int,
-                        a.stream_raw,
-                        a.cache_dtype,
-                        a.k_scale_ptr,
-                        a.v_scale_ptr,
-                        a.sinks_ptr,
-                    )
-                };
-                launched(status, stringify!($func), a.effective_max_context_len)?;
-                RocmStorage {
-                    slice: RocmStorageSlice::$variant(out),
-                    device: dev.clone(),
-                }
-            }};
-        }
+        let out = with_rocm_partition_scratch(dev, a.stream_raw, layout, |exp_ptr, max_ptr, tmp_ptr| {
+            macro_rules! launch_v2 {
+                ($variant:ident, $ty:ty, $func:ident) => {{
+                    let q_mem = match &q.slice {
+                        RocmStorageSlice::$variant(m) => m,
+                        _ => unreachable!(),
+                    };
+                    let q_ptr =
+                        unsafe { q_mem.offset_ptr(q_l.start_offset()) as *const std::ffi::c_void };
+                    let out = dev.alloc::<$ty>(elem_count)?;
+                    let status = unsafe {
+                        ffi::$func(
+                            out.as_ptr() as *const std::ffi::c_void,
+                            exp_ptr as *const std::ffi::c_void,
+                            max_ptr as *const std::ffi::c_void,
+                            tmp_ptr as *const std::ffi::c_void,
+                            q_ptr,
+                            a.kc_ptr,
+                            a.vc_ptr,
+                            a.alibi_s_ptr,
+                            a.num_kv_heads as c_int,
+                            self.softmax_scale,
+                            self.softcapping,
+                            a.bt_ptr,
+                            a.cl_ptr,
+                            a.block_size as c_int,
+                            a.effective_max_context_len as c_int,
+                            a.num_seqs as c_int,
+                            a.num_heads as c_int,
+                            a.head_size as c_int,
+                            a.max_num_blocks_per_seq as c_int,
+                            a.q_stride as c_int,
+                            a.kv_block_stride as c_int,
+                            a.kv_head_stride as c_int,
+                            a.stream_raw,
+                            a.cache_dtype,
+                            a.k_scale_ptr,
+                            a.v_scale_ptr,
+                            a.sinks_ptr,
+                        )
+                    };
+                    launched(status, stringify!($func), a.effective_max_context_len)?;
+                    RocmStorage {
+                        slice: RocmStorageSlice::$variant(out),
+                        device: dev.clone(),
+                    }
+                }};
+            }
 
-        let out = match dtype {
-            DType::F16 => launch_v2!(F16, f16, paged_attention_v2_f16),
-            DType::BF16 => launch_v2!(BF16, bf16, paged_attention_v2_bf16),
-            dt => hanzo_ml::bail!("paged-attention on rocm supports f16/bf16 only ({dt:?})"),
-        };
+            let out = match dtype {
+                DType::F16 => launch_v2!(F16, f16, paged_attention_v2_f16),
+                DType::BF16 => launch_v2!(BF16, bf16, paged_attention_v2_bf16),
+                dt => hanzo_ml::bail!("paged-attention on rocm supports f16/bf16 only ({dt:?})"),
+            };
+            Ok(out)
+        })?;
         Ok((out, out_shape))
     }
 }

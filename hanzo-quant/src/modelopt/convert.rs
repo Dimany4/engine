@@ -12,7 +12,7 @@
 //!
 //! Memory is bounded by one expert group or one table chunk, whatever the shard size.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -114,7 +114,11 @@ fn out(name: String, dtype: Dtype, shape: &[usize]) -> Out {
 
 fn bf16_view<'a>(t: &TensorView<'a>, name: &str, rank: usize) -> Result<&'a [u8], Error> {
     if t.dtype() != Dtype::BF16 || t.shape().len() != rank {
-        return recipe(format!("{name}: {:?} {:?}, want BF16 rank {rank}", t.dtype(), t.shape()));
+        return recipe(format!(
+            "{name}: {:?} {:?}, want BF16 rank {rank}",
+            t.dtype(),
+            t.shape()
+        ));
     }
     Ok(t.data())
 }
@@ -130,11 +134,14 @@ fn amax(bytes: &[u8]) -> f32 {
     bytes
         .par_chunks(1 << 20)
         .map(|c| {
-            c.chunks_exact(2)
-                .fold(0f32, |a, b| {
-                    let v = bf16::from_le_bytes([b[0], b[1]]).to_f32().abs();
-                    if v.is_finite() { a.max(v) } else { f32::INFINITY }
-                })
+            c.chunks_exact(2).fold(0f32, |a, b| {
+                let v = bf16::from_le_bytes([b[0], b[1]]).to_f32().abs();
+                if v.is_finite() {
+                    a.max(v)
+                } else {
+                    f32::INFINITY
+                }
+            })
         })
         .reduce(|| 0.0, f32::max)
 }
@@ -150,7 +157,10 @@ pub fn table_amax(src: &Path) -> Result<f32, Error> {
         }
     }
     if !m.is_finite() {
-        return recipe(format!("{}: the n-gram table holds a non-finite value", src.display()));
+        return recipe(format!(
+            "{}: the n-gram table holds a non-finite value",
+            src.display()
+        ));
     }
     Ok(m)
 }
@@ -177,7 +187,11 @@ fn header(outs: &[Out]) -> Result<(Vec<u8>, u64), Error> {
 
 /// Convert the BF16 shard `src` into `dst`. `table_scale` is the n-gram table's `weight_scale`
 /// (see [`table_amax`]). Returns the written names.
-pub fn convert_shard(src: &Path, dst: &Path, table_scale: Option<f32>) -> Result<Vec<String>, Error> {
+pub fn convert_shard(
+    src: &Path,
+    dst: &Path,
+    table_scale: Option<f32>,
+) -> Result<Vec<String>, Error> {
     let map = unsafe { memmap2::Mmap::map(&File::open(src)?)? };
     let st = SafeTensors::deserialize(&map)?;
     let mut names: Vec<&str> = st.names();
@@ -196,13 +210,21 @@ pub fn convert_shard(src: &Path, dst: &Path, table_scale: Option<f32>) -> Result
                 if cols % NVFP4_BLOCK != 0 || (gate_up && rows % 2 != 0) {
                     return recipe(format!("{name}: shape {s:?} does not tile"));
                 }
-                let projs: &[&str] = if gate_up { &["gate_proj", "up_proj"] } else { &["down_proj"] };
+                let projs: &[&str] = if gate_up {
+                    &["gate_proj", "up_proj"]
+                } else {
+                    &["down_proj"]
+                };
                 let rows = if gate_up { rows / 2 } else { rows };
                 for x in 0..e {
                     for p in projs {
                         let b = format!("{prefix}.mlp.experts.{x}.{p}");
                         plan.push(out(format!("{b}.weight"), Dtype::U8, &[rows, cols / 2]));
-                        plan.push(out(format!("{b}.weight_scale"), Dtype::F8_E4M3, &[rows, cols / NVFP4_BLOCK]));
+                        plan.push(out(
+                            format!("{b}.weight_scale"),
+                            Dtype::F8_E4M3,
+                            &[rows, cols / NVFP4_BLOCK],
+                        ));
                         plan.push(out(format!("{b}.weight_scale_2"), Dtype::F32, &[]));
                     }
                 }
@@ -216,6 +238,17 @@ pub fn convert_shard(src: &Path, dst: &Path, table_scale: Option<f32>) -> Result
                 }
             }
             Kind::Copy => plan.push(out(name.to_string(), t.dtype(), s)),
+        }
+    }
+    // Verify strict 1-to-1 unique tensor names inside the planned shard before writing.
+    let mut seen_plan: HashSet<&str> = HashSet::with_capacity(plan.len());
+    for o in &plan {
+        if !seen_plan.insert(o.name.as_str()) {
+            return recipe(format!(
+                "{}: duplicate output tensor `{}` in shard plan",
+                dst.display(),
+                o.name
+            ));
         }
     }
     let (head, _) = header(&plan)?;
@@ -240,7 +273,9 @@ pub fn convert_shard(src: &Path, dst: &Path, table_scale: Option<f32>) -> Result
                         .map(|x| -> Result<Vec<u8>, Error> {
                             let v = to_f32(&t.data()[x * per..(x + 1) * per]);
                             if !v.iter().all(|y| y.is_finite()) {
-                                return recipe(format!("{name}: expert {x} holds a non-finite weight"));
+                                return recipe(format!(
+                                    "{name}: expert {x} holds a non-finite weight"
+                                ));
                             }
                             let global = global_scale(v.iter().fold(0f32, |a, y| a.max(y.abs())));
                             let mut bytes = Vec::with_capacity(per / 3);
@@ -305,11 +340,20 @@ pub fn write_index(dir: &Path) -> Result<usize, Error> {
     for f in files {
         let file = File::open(&f)?;
         let m = unsafe { memmap2::Mmap::map(&file)? };
-        let Some(n) = m.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize) else {
-            return recipe(format!("{}: shorter than a safetensors header", f.display()));
+        let Some(n) = m
+            .get(..8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize)
+        else {
+            return recipe(format!(
+                "{}: shorter than a safetensors header",
+                f.display()
+            ));
         };
         let Some(head) = m.get(8..8usize.saturating_add(n)) else {
-            return recipe(format!("{}: header runs past the end of the file", f.display()));
+            return recipe(format!(
+                "{}: header runs past the end of the file",
+                f.display()
+            ));
         };
         let h: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(head)?;
         let base = f.file_name().unwrap().to_string_lossy().into_owned();
@@ -327,32 +371,136 @@ pub fn write_index(dir: &Path) -> Result<usize, Error> {
     let n = map.len();
     std::fs::write(
         dir.join("model.safetensors.index.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({"metadata": {"total_size": total}, "weight_map": map}))?,
+        serde_json::to_vec_pretty(
+            &serde_json::json!({"metadata": {"total_size": total}, "weight_map": map}),
+        )?,
     )?;
+    verify_index_uniqueness(dir)?;
     Ok(n)
+}
+
+/// Post-write validator asserting strict 1-to-1 uniqueness across all shards and `weight_map`:
+/// `all_shard_keys.len() == unique_shard_keys.len() == weight_map.len()`.
+pub fn verify_index_uniqueness(dir: &Path) -> Result<usize, Error> {
+    let idx: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("model.safetensors.index.json"))?)?;
+    let weight_map = idx["weight_map"]
+        .as_object()
+        .ok_or_else(|| Error::Recipe("model.safetensors.index.json missing weight_map".into()))?;
+    let mut all_shard_keys: Vec<String> = Vec::new();
+    let mut unique_shard_keys: HashSet<String> = HashSet::new();
+    let mut files: Vec<_> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension().is_some_and(|x| x == "safetensors")
+                && p.file_name().and_then(|n| n.to_str()) != Some("zen7_loop_weights.safetensors")
+        })
+        .collect();
+    files.sort();
+    for f in files {
+        let base = f.file_name().unwrap().to_string_lossy().into_owned();
+        let file = File::open(&f)?;
+        let m = unsafe { memmap2::Mmap::map(&file)? };
+        let Some(n) = m
+            .get(..8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize)
+        else {
+            return recipe(format!(
+                "{}: shorter than a safetensors header",
+                f.display()
+            ));
+        };
+        let Some(head) = m.get(8..8usize.saturating_add(n)) else {
+            return recipe(format!(
+                "{}: header runs past the end of the file",
+                f.display()
+            ));
+        };
+        let h: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(head)?;
+        for k in h.keys() {
+            if k == "__metadata__" {
+                continue;
+            }
+            all_shard_keys.push(k.clone());
+            if !unique_shard_keys.insert(k.clone()) {
+                return recipe(format!(
+                    "duplicate tensor `{k}` across shards (also in `{base}`)"
+                ));
+            }
+            match weight_map.get(k).and_then(|v| v.as_str()) {
+                Some(owner) if owner == base => {}
+                other => {
+                    return recipe(format!(
+                        "tensor `{k}` in `{base}` does not match weight_map owner `{other:?}`"
+                    ));
+                }
+            }
+        }
+    }
+    if all_shard_keys.len() != unique_shard_keys.len()
+        || unique_shard_keys.len() != weight_map.len()
+    {
+        return recipe(format!(
+            "safetensors index uniqueness check failed: all_shard_keys={}, unique={}, weight_map={}",
+            all_shard_keys.len(),
+            unique_shard_keys.len(),
+            weight_map.len()
+        ));
+    }
+    Ok(weight_map.len())
 }
 
 /// Write `model-input-scales.safetensors` beside the quantized shards of `dir`: for every expert
 /// projection with a `weight_scale_2` in the index, its layer's `input_scale`.
 pub fn write_input_scales(dir: &Path, scales: &InputScales) -> Result<usize, Error> {
-    let idx: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("model.safetensors.index.json"))?)?;
+    let idx: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("model.safetensors.index.json"))?)?;
     let mut names: Vec<(String, f32)> = Vec::new();
-    for name in idx["weight_map"].as_object().into_iter().flatten().map(|(k, _)| k) {
-        let Some(base) = name.strip_suffix(".weight_scale_2") else { continue };
-        let Some(rest) = base.strip_prefix(LAYERS) else { continue };
+    for name in idx["weight_map"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| k)
+    {
+        let Some(base) = name.strip_suffix(".weight_scale_2") else {
+            continue;
+        };
+        let Some(rest) = base.strip_prefix(LAYERS) else {
+            continue;
+        };
         let (layer, tail) = rest.split_once('.').unwrap_or_default();
-        let (Ok(layer), Some(proj)) = (layer.parse::<usize>(), tail.rsplit('.').next()) else { continue };
+        let (Ok(layer), Some(proj)) = (layer.parse::<usize>(), tail.rsplit('.').next()) else {
+            continue;
+        };
         if !tail.starts_with("mlp.experts.") {
             continue;
         }
-        let v = if proj == "down_proj" { &scales.down } else { &scales.gate_up };
+        let v = if proj == "down_proj" {
+            &scales.down
+        } else {
+            &scales.gate_up
+        };
         let Some(s) = v.get(layer) else {
             return recipe(format!("no activation scale for layer {layer}"));
         };
         names.push((format!("{base}.input_scale"), *s));
     }
     names.sort_by(|a, b| a.0.cmp(&b.0));
-    let plan: Vec<Out> = names.iter().map(|(n, _)| out(n.clone(), Dtype::F32, &[])).collect();
+    let plan: Vec<Out> = names
+        .iter()
+        .map(|(n, _)| out(n.clone(), Dtype::F32, &[]))
+        .collect();
+    // Verify strict 1-to-1 unique tensor names inside the planned shard before writing.
+    let mut seen_plan: HashSet<&str> = HashSet::with_capacity(plan.len());
+    for o in &plan {
+        if !seen_plan.insert(o.name.as_str()) {
+            return recipe(format!(
+                "{}: duplicate output tensor `{}` in input-scales plan",
+                dir.display(),
+                o.name
+            ));
+        }
+    }
     let (head, _) = header(&plan)?;
     let mut w = BufWriter::new(File::create(dir.join("model-input-scales.safetensors"))?);
     w.write_all(&(head.len() as u64).to_le_bytes())?;

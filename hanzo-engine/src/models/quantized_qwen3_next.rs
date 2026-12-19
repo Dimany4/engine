@@ -225,13 +225,8 @@ impl QGatedFullAttention {
             y.reshape((b_sz, seq_len, ()))?
         };
 
-        // Output gate: y = y * sigmoid(gate), routed through canonical DSL when available.
-        let y = if let Some(out) = hanzo_ml::zen6::try_mul_sigmoid(&y, &gate)? {
-            out
-        } else {
-            let gate = sigmoid(&gate.to_dtype(y.dtype())?)?;
-            y.broadcast_mul(&gate)?
-        };
+        // Output gate: y = y * sigmoid(gate) via canonical Hanzo DSL.
+        let y = crate::models::zen_dsl::mul_sigmoid(&y, &gate)?;
 
         self.attn_o.forward(&y.to_dtype(x.dtype())?)
     }

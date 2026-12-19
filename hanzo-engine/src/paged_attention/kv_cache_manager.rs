@@ -181,6 +181,35 @@ impl KVCacheManager {
         }
     }
 
+    /// Read-only capacity check matching [`Self::allocate_slots`]: returns `true` iff
+    /// allocating `num_tokens` for `request_id` (reusing `computed_blocks`) can succeed
+    /// right now without evicting any active request's blocks.
+    pub fn can_allocate_slots(
+        &self,
+        request_id: usize,
+        num_tokens: usize,
+        computed_blocks: &[usize],
+    ) -> bool {
+        let num_required_blocks = num_tokens.div_ceil(self.block_size);
+
+        if let Some(req) = self.req_to_blocks.get(&request_id) {
+            let num_new_blocks = num_required_blocks.saturating_sub(req.block_ids.len());
+            return num_new_blocks <= self.block_pool.num_free_blocks();
+        }
+
+        let num_computed = computed_blocks.len();
+        let num_new_blocks = num_required_blocks.saturating_sub(num_computed);
+        let num_evictable = if self.enable_caching {
+            computed_blocks
+                .iter()
+                .filter(|&&id| self.block_pool.block_ref_cnt(id) == 0)
+                .count()
+        } else {
+            0
+        };
+        num_new_blocks + num_evictable <= self.block_pool.num_free_blocks()
+    }
+
     /// Allocate blocks for a request.
     ///
     /// This handles both new requests (with optional prefix cache hits) and

@@ -891,7 +891,14 @@ impl GeneralMetadata {
     /// that is smaller. A prompt past it can never be scheduled, so admission refuses it.
     pub fn context_len(&self) -> usize {
         self.cache_config.as_ref().map_or(self.max_seq_len, |c| {
-            self.max_seq_len.min(c.block_size * c.num_gpu_blocks)
+            // `BlockPool` reserves physical block 0 as the null block, so at most
+            // `num_gpu_blocks - 1` blocks are allocatable to sequences.
+            let usable_blocks = if c.num_gpu_blocks > 1 {
+                c.num_gpu_blocks - 1
+            } else {
+                c.num_gpu_blocks
+            };
+            self.max_seq_len.min(c.block_size * usable_blocks)
         })
     }
 

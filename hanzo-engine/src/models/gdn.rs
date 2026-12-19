@@ -3085,8 +3085,9 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn gdn_recurrence_cuda_matches_portable() -> Result<()> {
-        let Ok(dev) = Device::new_cuda(0) else {
-            eprintln!("skip: no cuda device");
+        let Some(dev) =
+            crate::models::zen_dsl::test_device::cuda(0, "gdn_recurrence_cuda_matches_portable")?
+        else {
             return Ok(());
         };
         let gen = |n: usize, seed: usize| -> Vec<f32> {
@@ -3201,8 +3202,9 @@ mod tests {
     fn gdn_scan_rocm_matches_portable() -> Result<()> {
         #[cfg(feature = "rocm")]
         {
-            let Ok(dev) = Device::new_rocm(0) else {
-                eprintln!("skip: no rocm device");
+            let Some(dev) =
+                crate::models::zen_dsl::test_device::rocm(0, "gdn_scan_rocm_matches_portable")?
+            else {
                 return Ok(());
             };
             return run_gdn_scan_rocm_matches_portable(&dev);

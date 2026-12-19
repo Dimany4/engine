@@ -133,19 +133,33 @@ fn global_lsa_slot() -> &'static RwLock<Option<Arc<LsaConfig>>> {
         // opt out via `--no-lsa` or `ENGINE_LSA=0`.
         let env_on = crate::engine_env_bool("ENGINE_LSA", "HANZO_LSA", true);
         let initial = if env_on {
-            let mut cfg = LsaConfig::zen_27b().with_min_seq_len(16_384);
+            let mut cfg = LsaConfig::zen7();
             if let Ok(ms) = crate::engine_env_var("ENGINE_LSA_MIN_SEQ_LEN", "HANZO_LSA_MIN_SEQ_LEN")
             {
                 if let Ok(val) = ms.trim().parse::<usize>() {
                     cfg = cfg.with_min_seq_len(val);
                 }
             }
-            if let (Ok(tp), Ok(tk)) = (
-                crate::engine_env_var("ENGINE_LSA_TOP_P", "HANZO_LSA_TOP_P"),
-                crate::engine_env_var("ENGINE_LSA_TOP_K", "HANZO_LSA_TOP_K"),
-            ) {
-                if let (Ok(p), Ok(k)) = (tp.trim().parse::<usize>(), tk.trim().parse::<usize>()) {
-                    cfg = cfg.with_budget(p, k);
+            if let Ok(tk) = crate::engine_env_var("ENGINE_LSA_TOP_K", "HANZO_LSA_TOP_K") {
+                if let Ok(k) = tk.trim().parse::<usize>() {
+                    cfg.top_k = k;
+                }
+            }
+            if let Ok(tp) = crate::engine_env_var("ENGINE_LSA_TOP_P", "HANZO_LSA_TOP_P") {
+                if let Ok(p) = tp.trim().parse::<usize>() {
+                    cfg.top_p = p;
+                }
+            }
+            if let Ok(ws) =
+                crate::engine_env_var("ENGINE_LSA_WINDOW_SIZE", "HANZO_LSA_WINDOW_SIZE")
+            {
+                if let Ok(w) = ws.trim().parse::<usize>() {
+                    cfg = cfg.with_window_size(w);
+                }
+            }
+            if let Ok(ss) = crate::engine_env_var("ENGINE_LSA_SINK_SIZE", "HANZO_LSA_SINK_SIZE") {
+                if let Ok(s) = ss.trim().parse::<usize>() {
+                    cfg = cfg.with_sink_size(s);
                 }
             }
             Some(Arc::new(cfg))
@@ -383,9 +397,20 @@ impl LsaConfig {
     }
 
     /// Preset for Zen 7 35B-A3B (`head_dim = 256`, `partial_rotary_factor = 0.25`
-    /// -> 64-dim prefix RoPE layout).
+    /// -> 64-dim prefix RoPE layout) with lossless long-reasoning defaults
+    /// (`min_seq_len = 16384`, `top_k = 4096`, `top_p = 1024`, `window_size = 1024`,
+    /// `sink_size = 64`) for 32K–256K scientific reasoning contexts.
     pub fn zen7_35b() -> Self {
-        Self::zen_27b()
+        Self {
+            rotary_layout: RotaryLayout::Prefix,
+            rotary_dim: 64,
+            min_seq_len: 16_384,
+            top_k: 4096,
+            top_p: 1024,
+            window_size: 1024,
+            sink_size: 64,
+            ..Self::default()
+        }
     }
 
     /// Alias for `zen7_35b()`.
@@ -1640,9 +1665,10 @@ fn top_k_indices_last_dim(scores: &Tensor, k: usize) -> Result<Tensor> {
         return Ok(ids);
     }
     // Canonical DSL radix-histogram top-k (`try_qsa_topk_expand`) stays 100% on GPU for any `k`
-    // (including `k > 1024` at `ctx > 32K`) and any `cur_cols` on CUDA, Metal, ROCm, and Vulkan,
-    // avoiding both CPU round-trips and Metal's 1024-thread bitonic `arg_sort_last_dim` limit.
-    if !dev.is_cpu() && (cur_cols > MAX_SINGLE_PASS || k > SAFE_SORT_TILE / 2) {
+    // and any `cur_cols` on CUDA, Metal, ROCm, and Vulkan, avoiding both CPU round-trips and
+    // Metal's 1024-thread bitonic `arg_sort_last_dim` corruption for `cur_cols > 1024` (e.g.
+    // `valid_m = 2816, take = 512` at 24K context).
+    if !dev.is_cpu() {
         let scores_f32 = scores.to_dtype(DType::F32)?.contiguous()?;
         let mut meta = Vec::with_capacity(rows * 3);
         for _ in 0..rows {
@@ -2273,8 +2299,9 @@ impl LsaGpuSessionCache {
         self.clustered_blocks += new_blocks;
         let m_total = self.clustered_blocks * buckets_per_block;
         let mut bias_vec = vec![0.0f32; m_total];
-        if !bias_vec.is_empty() {
-            bias_vec[0] = 1e4;
+        let sink_buckets = self.config.sink_size.div_ceil(bucket_size).min(m_total);
+        for b in &mut bias_vec[..sink_buckets] {
+            *b = 1e6;
         }
         self.sink_bias = Some(Tensor::from_vec(bias_vec, (m_total,), device)?);
         Ok(())
@@ -2316,8 +2343,9 @@ impl LsaGpuSessionCache {
             self.config.top_k,
             self.config.early_budget,
         );
+        let sink_buckets = self.config.sink_size.div_ceil(bucket_size).min(valid_m);
         let max_buckets_by_k = (eff_k / bucket_size).max(1);
-        let take = eff_p.min(max_buckets_by_k).min(valid_m);
+        let take = eff_p.min(max_buckets_by_k).max(sink_buckets).min(valid_m);
 
         // No closed prefix blocks before `win_start` (or all buckets fit cleanly in full dense prefix).
         if valid_m == 0
@@ -3526,11 +3554,24 @@ mod tests {
         #[allow(unused_mut)]
         let mut devices = vec![Device::Cpu];
         #[cfg(feature = "cuda")]
-        if let Ok(cuda_dev) = Device::new_cuda(0) {
+        if let Some(cuda_dev) = crate::models::zen_dsl::test_device::cuda(
+            0,
+            "test_paged_lsa_multi_query_verify_and_rollback",
+        )? {
             devices.push(cuda_dev);
         }
+        #[cfg(feature = "rocm")]
+        if let Some(rocm_dev) = crate::models::zen_dsl::test_device::rocm(
+            0,
+            "test_paged_lsa_multi_query_verify_and_rollback",
+        )? {
+            devices.push(rocm_dev);
+        }
         #[cfg(feature = "metal")]
-        if let Ok(metal_dev) = Device::new_metal(0) {
+        if let Some(metal_dev) = crate::models::zen_dsl::test_device::metal(
+            0,
+            "test_paged_lsa_multi_query_verify_and_rollback",
+        )? {
             devices.push(metal_dev);
         }
         for device in devices {
@@ -3826,17 +3867,31 @@ mod tests {
         #[allow(unused_mut)]
         let mut devices = vec![Device::Cpu];
         #[cfg(feature = "cuda")]
-        if let Ok(cuda_dev) = Device::new_cuda(0) {
+        if let Some(cuda_dev) = crate::models::zen_dsl::test_device::cuda(
+            0,
+            "test_top_k_indices_last_dim_large_cols_parity",
+        )? {
             devices.push(cuda_dev);
         }
+        #[cfg(feature = "rocm")]
+        if let Some(rocm_dev) = crate::models::zen_dsl::test_device::rocm(
+            0,
+            "test_top_k_indices_last_dim_large_cols_parity",
+        )? {
+            devices.push(rocm_dev);
+        }
         #[cfg(feature = "metal")]
-        if let Ok(metal_dev) = Device::new_metal(0) {
+        if let Some(metal_dev) = crate::models::zen_dsl::test_device::metal(
+            0,
+            "test_top_k_indices_last_dim_large_cols_parity",
+        )? {
             devices.push(metal_dev);
         }
 
         let rows = 4usize;
         for dev in devices {
             for &(cols, k) in &[
+                (2816usize, 512usize),
                 (5000usize, 128usize),
                 (16_384, 128),
                 (16_517, 128),
@@ -4001,6 +4056,249 @@ mod tests {
         );
         evict_paged_lsa(90_000);
         evict_paged_lsa(91_000);
+        Ok(())
+    }
+
+    #[test]
+    fn test_lsa_zen7_sink_pinning_and_24k_lossless_parity() -> Result<()> {
+        let cfg = LsaConfig::zen7();
+        assert_eq!(cfg.rotary_dim, 64);
+        assert_eq!(cfg.rotary_layout, RotaryLayout::Prefix);
+        assert_eq!(cfg.min_seq_len, 16_384);
+        assert_eq!(cfg.top_k, 4096);
+        assert_eq!(cfg.top_p, 1024);
+        assert_eq!(cfg.window_size, 1024);
+        assert_eq!(cfg.sink_size, 64);
+        assert_eq!(cfg.min_trigger(), 16_384);
+        assert!(cfg.validate().is_ok());
+
+        // 1. Verify sink_bias pins all ceil(sink_size / bucket_size) leading buckets (and 0 when sink_size == 0).
+        {
+            let dev = Device::Cpu;
+            let k_blk = Tensor::ones((1, 2, 1024, 32), DType::F32, &dev)?;
+            let v_blk = Tensor::ones((1, 2, 1024, 32), DType::F32, &dev)?;
+
+            let mut sess64 = LsaGpuSessionCache::new(cfg.clone());
+            sess64.append_closed_blocks_slice(&k_blk, &v_blk)?;
+            let bias64 = sess64.sink_bias.as_ref().unwrap().to_vec1::<f32>()?;
+            assert_eq!(bias64.len(), 128);
+            for (i, &v) in bias64.iter().enumerate() {
+                if i < 8 {
+                    assert!(v >= 1e5, "sink bucket {i} must be pinned, got {v}");
+                } else {
+                    assert_eq!(v, 0.0, "non-sink bucket {i} must not be pinned");
+                }
+            }
+
+            let mut sess0 = LsaGpuSessionCache::new(cfg.clone().with_sink_size(0));
+            sess0.append_closed_blocks_slice(&k_blk, &v_blk)?;
+            let bias0 = sess0.sink_bias.as_ref().unwrap().to_vec1::<f32>()?;
+            assert!(
+                bias0.iter().all(|&v| v == 0.0),
+                "sink_size == 0 must pin zero buckets"
+            );
+        }
+
+        // 2. 24K+ (`kv_len = 24_576`) Zen 7 lossless parity test (`head_dim = 256`, `rotary_dim = 64`
+        // Prefix, `h_q = 8, h_kv = 2`): realistic long-context attention distribution with 64 leading
+        // sinks, distant salient needle clusters (3K, 9K, 15K), low-salience filler, and dense local window.
+        let device = {
+            #[cfg(feature = "metal")]
+            {
+                Device::new_metal(0).unwrap_or(Device::Cpu)
+            }
+            #[cfg(not(feature = "metal"))]
+            {
+                Device::Cpu
+            }
+        };
+        let (b, h_q, h_kv, d_h) = (1usize, 8usize, 2usize, 256usize);
+        let kv_len = 24_576usize;
+        let prefill_q_tail = 16usize;
+        let sdpa_params = SdpaParams {
+            n_kv_groups: h_q / h_kv,
+            softcap: None,
+            softmax_scale: 1.0 / (d_h as f32).sqrt(),
+            sliding_window: None,
+            sinks: None,
+        };
+
+        // Construct deterministic long-context K/V with unrotated dims 64..256 carrying semantic signal:
+        // - Leading 64 sink tokens (positions 0..64)
+        // - 3 distant needle blocks (3072..3088, 9216..9232, 15360..15376) aligned with the query signal
+        // - Background tokens orthogonal/weakly aligned to the query signal
+        // - Local window tokens [23552..24576)
+        let mut k_data = vec![0.0f32; h_kv * kv_len * d_h];
+        let mut v_data = vec![0.0f32; h_kv * kv_len * d_h];
+        let mut signal = vec![0.0f32; d_h];
+        for d in 64..d_h {
+            signal[d] = if d % 2 == 0 { 0.85 } else { -0.85 };
+        }
+        let mut state: u64 = 0x5EED_24A7_CAFE_BABEu64;
+        let mut next_f = || -> f32 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((state >> 33) as f32) / (u32::MAX as f32);
+            (u - 0.5) * 0.25
+        };
+        let needle_ranges = [3072..3088, 9216..9232, 15360..15376];
+        for h in 0..h_kv {
+            for t in 0..kv_len {
+                let base = (h * kv_len + t) * d_h;
+                let is_sink = t < 64;
+                let is_needle = needle_ranges.iter().any(|r| r.contains(&t));
+                let is_local = t >= kv_len - 1024;
+                for d in 0..d_h {
+                    let noise = next_f();
+                    k_data[base + d] = if is_needle {
+                        signal[d] * 1.35 + noise * 0.1
+                    } else if is_sink {
+                        signal[d] * 0.95 + noise * 0.15
+                    } else if is_local {
+                        signal[d] * 0.40 + noise
+                    } else {
+                        // Background keys have small negative alignment to query signal
+                        -signal[d] * 0.12 + noise
+                    };
+                    v_data[base + d] = if is_needle {
+                        1.0 + noise
+                    } else if is_sink {
+                        -0.5 + noise
+                    } else {
+                        noise
+                    };
+                }
+            }
+        }
+
+        let mut q_data = vec![0.0f32; h_q * (prefill_q_tail + 1) * d_h];
+        for h in 0..h_q {
+            for qi in 0..(prefill_q_tail + 1) {
+                let base = (h * (prefill_q_tail + 1) + qi) * d_h;
+                for d in 0..d_h {
+                    q_data[base + d] = signal[d] * 1.15 + next_f() * 0.1;
+                }
+            }
+        }
+
+        let dtype = if device.is_metal() { DType::BF16 } else { DType::F32 };
+        let k_all = Tensor::from_vec(k_data, (b, h_kv, kv_len, d_h), &device)?.to_dtype(dtype)?;
+        let v_all = Tensor::from_vec(v_data, (b, h_kv, kv_len, d_h), &device)?.to_dtype(dtype)?;
+        let q_all = Tensor::from_vec(q_data, (b, h_q, prefill_q_tail + 1, d_h), &device)?
+            .to_dtype(dtype)?;
+
+        let q_prefill_tail = q_all.narrow(2, 0, prefill_q_tail)?;
+        let q_decode = q_all.narrow(2, prefill_q_tail, 1)?;
+
+        // Dense causal reference for tail prefill queries [kv_len - prefill_q_tail .. kv_len)
+        // and decode query at position kv_len - 1.
+        let dense_attend = |q: &Tensor, k: &Tensor, v: &Tensor, q_off: usize| -> Result<Tensor> {
+            let (_, hq, tq, dh) = q.dims4()?;
+            let (_, hkv, tk, _) = k.dims4()?;
+            let gs = hq / hkv;
+            let q32 = q.to_dtype(DType::F32)?.reshape((1, hkv, gs * tq, dh))?;
+            let k32 = k.to_dtype(DType::F32)?;
+            let v32 = v.to_dtype(DType::F32)?;
+            let mut att =
+                MatMul.matmul_affine_mul(&q32, &k32.t()?, sdpa_params.softmax_scale.into())?;
+            att = att.reshape((1, hq, tq, tk))?;
+            if tq > 1 {
+                let mask = get_cached_causal_mask(q.device(), tq, tk, q_off)?;
+                att = att.broadcast_add(&mask)?;
+            }
+            let probs = hanzo_nn::ops::softmax_last_dim(&att)?.reshape((1, hkv, gs * tq, tk))?;
+            MatMul.matmul(&probs, &v32)?.reshape((1, hq, tq, dh))
+        };
+
+        let ref_prefill =
+            dense_attend(&q_prefill_tail, &k_all, &v_all, kv_len - prefill_q_tail)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+        let ref_decode = dense_attend(&q_decode, &k_all, &v_all, kv_len - 1)?
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+        // Run Paged-LSA (`paged_lsa_sdpa`) for BOTH tail-prefill and single-token decode at 24,576!
+        let block_size = 16usize;
+        let num_blocks = kv_len / block_size;
+        let bt: Vec<usize> = (80_000..80_000 + num_blocks).collect();
+        let layer_anchor = Tensor::zeros((1,), DType::F32, &device)?;
+
+        let out_prefill = paged_lsa_sdpa(
+            &q_prefill_tail,
+            &PagedKvGather {
+                key_cache: &layer_anchor,
+                block_size,
+                block_table: &bt,
+                kv_len,
+                q_offset: kv_len - prefill_q_tail,
+                allow_tail_close: true,
+            },
+            |s, e| Ok((k_all.narrow(2, s, e - s)?, v_all.narrow(2, s, e - s)?)),
+            &sdpa_params,
+            &cfg,
+        )?
+        .to_dtype(DType::F32)?
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+
+        let out_decode = paged_lsa_sdpa(
+            &q_decode,
+            &PagedKvGather {
+                key_cache: &layer_anchor,
+                block_size,
+                block_table: &bt,
+                kv_len,
+                q_offset: kv_len - 1,
+                allow_tail_close: true,
+            },
+            |s, e| Ok((k_all.narrow(2, s, e - s)?, v_all.narrow(2, s, e - s)?)),
+            &sdpa_params,
+            &cfg,
+        )?
+        .to_dtype(DType::F32)?
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+
+        let metrics = |a: &[f32], b: &[f32]| -> (f64, f64, f64) {
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            let mut max_d = 0.0f64;
+            let mut sum_d = 0.0f64;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                let xf = f64::from(x);
+                let yf = f64::from(y);
+                dot += xf * yf;
+                na += xf * xf;
+                nb += yf * yf;
+                let d = (xf - yf).abs();
+                max_d = max_d.max(d);
+                sum_d += d;
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+            (cos, max_d, sum_d / a.len() as f64)
+        };
+
+        let (prefill_cos, prefill_max, prefill_mean) = metrics(&out_prefill, &ref_prefill);
+        let (decode_cos, decode_max, decode_mean) = metrics(&out_decode, &ref_decode);
+        eprintln!(
+            "LSA_24K_PARITY device={device:?} dtype={dtype:?} kv_len={kv_len} \
+             prefill_cos={prefill_cos:.6} prefill_max_diff={prefill_max:.6} prefill_mean_diff={prefill_mean:.6} \
+             decode_cos={decode_cos:.6} decode_max_diff={decode_max:.6} decode_mean_diff={decode_mean:.6}"
+        );
+        assert!(
+            prefill_cos >= 0.9999,
+            "LSA 24K prefill cosine must be >= 0.9999, got {prefill_cos:.6} (max_diff={prefill_max:.6})"
+        );
+        assert!(
+            decode_cos >= 0.9999,
+            "LSA 24K decode cosine must be >= 0.9999, got {decode_cos:.6} (max_diff={decode_max:.6})"
+        );
+        evict_paged_lsa(80_000);
         Ok(())
     }
 }

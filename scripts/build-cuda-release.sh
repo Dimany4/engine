@@ -8,7 +8,8 @@
 #   with distinct C ABI symbols + C++ namespaces, dispatching once per device
 #   ordinal by `(major, minor)` with zero runtime overhead:
 #
-#     - `sm_80` (+ `compute_80` PTX): Ampere (A100 / A10 / RTX 3090) & forward-compat
+#     - `sm_80` (+ `compute_80` PTX): Ampere (A100) & forward-compat
+#     - `sm_86`:  Ampere Workstation/Consumer (RTX 3090 / RTX A6000 / A10 / A40)
 #     - `sm_89`:  Ada Lovelace (L4 / L40S / RTX 4090)
 #     - `sm_90a`: Hopper (H100 / H200 / GH200)
 #     - `sm_100a`: Blackwell DC (B200 / GB200; excludes SM12x warp-MMA cubins)
@@ -25,7 +26,7 @@
 # Environment overrides:
 #   OUT_DIR           Directory for output tarballs (default: ./dist)
 #   EXTRA_FEATURES    Additional cargo features beyond `cuda` (e.g. `flash-attn`)
-#   HANZO_CUDA_ARCHS  Override target SM list in universal mode
+#   HANZO_CUDA_ARCHS  Override universal target list (must include all default targets)
 #   CUDA_HOME         Explicit CUDA toolkit root (auto-selects highest <= 13.4 if unset)
 #   UPLOAD_TAG        If set (e.g. `v1.7.114`), upload assets to that GitHub release via `gh`
 
@@ -37,7 +38,7 @@ Usage: build-cuda-release.sh [--universal | --sm <compute-cap>]
 
 Modes:
   (default) / --universal   Build ONE universal CUDA fat binary covering all NVIDIA
-                            generations (sm_80 + compute_80 PTX, sm_89, sm_90a, sm_100a,
+                            generations (sm_80 + compute_80 PTX, sm_86, sm_89, sm_90a, sm_100a,
                             sm_103a, sm_110, sm_120a, sm_121a) with dual sm_120a + sm_121a CUTLASS:
                               -> hanzo-engine-linux-<arch>-cuda.tar.gz
   --sm <N>                  Optional single-SM local/dev build (e.g. --sm 120 or --sm 121):
@@ -46,11 +47,13 @@ Modes:
 Environment:
   OUT_DIR           Output directory for tarballs & sha256 files (default: ./dist)
   EXTRA_FEATURES    Extra cargo features appended after `cuda`
-  HANZO_CUDA_ARCHS  Optional explicit comma-separated SM list for universal mode
+  HANZO_CUDA_ARCHS  Explicit SM list (must include all universal targets)
   CUDA_HOME         Explicit CUDA toolkit root (prefers highest <= 13.4 when unset)
   UPLOAD_TAG        Optional git tag to upload artifacts to with `gh release upload`
 EOF
 }
+
+source "$(dirname "${BASH_SOURCE[0]}")/verify-cuda-release.sh"
 
 MODE="universal"
 SINGLE_CAP=""
@@ -102,7 +105,7 @@ nvcc_version_pair() {
   local nvcc_bin="$1"
   "$nvcc_bin" --version 2>/dev/null \
     | sed -n 's/.*release \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p' \
-    | head -n 1
+    | sed -n '1p'
 }
 
 cuda_home_supported() {
@@ -187,6 +190,13 @@ package_and_upload() {
 
   test -f "${bin}"
   strip "${bin}" || true
+  if [[ "$MODE" == universal ]]; then
+    # Inspect the final stripped binary, before packaging or uploading.
+    local elf_list ptx_list
+    elf_list="$(cuobjdump --list-elf "$bin")"
+    ptx_list="$(cuobjdump --list-ptx "$bin")"
+    verify_universal "$bin" "$elf_list" "$ptx_list"
+  fi
 
   COPYFILE_DISABLE=1 tar -czf "${asset}" -C "${target_dir}/release" hanzo-engine
   if command -v sha256sum >/dev/null 2>&1; then
@@ -207,17 +217,7 @@ package_and_upload() {
 }
 
 if [[ "$MODE" == "universal" ]]; then
-  if [[ -z "${HANZO_CUDA_ARCHS:-}" ]]; then
-    if (( CUDA_MAJOR >= 13 )); then
-      HANZO_CUDA_ARCHS="80,89,90a,100a,103a,110,120a,121a"
-    elif (( CUDA_MAJOR == 12 && CUDA_MINOR >= 8 )); then
-      echo "warning: CUDA ${CUDA_MAJOR}.${CUDA_MINOR} < 13.0; building universal fatbin without sm_103a/sm_110/sm_121a" >&2
-      HANZO_CUDA_ARCHS="80,89,90a,100a,120a"
-    else
-      echo "error: universal CUDA release requires CUDA >= 12.8 (found ${CUDA_MAJOR}.${CUDA_MINOR})" >&2
-      exit 1
-    fi
-  fi
+  configure_universal "$(command -v cuobjdump || true)"
 
   asset_id="linux-${ARCH}-cuda"
   target_dir="target-cuda-universal"
@@ -235,30 +235,6 @@ if [[ "$MODE" == "universal" ]]; then
       --package hanzo-cli \
       --bin hanzo-engine \
       --features "${FEATURES}"
-
-  bin="${target_dir}/release/hanzo-engine"
-  if command -v cuobjdump >/dev/null 2>&1; then
-    echo "==> Verifying embedded cubin/PTX targets in ${bin}"
-    elf_list="$(cuobjdump --list-elf "${bin}")"
-    ptx_list="$(cuobjdump --list-ptx "${bin}")"
-    echo "${elf_list}" | grep -oE 'sm_[0-9]+[af]?' | sort -u | tr '\n' ' '; echo ""
-    echo "${ptx_list}" | grep -oE 'sm_[0-9]+[af]?' | sort -u | tr '\n' ' '; echo "(PTX)"
-
-    IFS=',' read -ra expected_toks <<< "${HANZO_CUDA_ARCHS}"
-    for tok in "${expected_toks[@]}"; do
-      tok="${tok// /}"
-      tok="${tok#sm_}"
-      [[ -n "$tok" ]] || continue
-      if ! echo "${elf_list}" | grep -q "sm_${tok}\.cubin"; then
-        echo "error: expected cubin sm_${tok} missing from ${bin}!" >&2
-        exit 1
-      fi
-    done
-    if ! echo "${ptx_list}" | grep -q "sm_80\.ptx"; then
-      echo "error: expected forward-compat compute_80 PTX missing from ${bin}!" >&2
-      exit 1
-    fi
-  fi
 
   package_and_upload "${asset_id}" "${target_dir}"
 else

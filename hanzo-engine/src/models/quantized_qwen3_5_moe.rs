@@ -1110,13 +1110,19 @@ impl FusedMoe {
                 if !xs.device().is_cpu() && crate::models::compiled_graph::compiled_graph_enabled()
                 {
                     let rt = crate::models::compiled_graph::global_compiled_graph_runtime();
+                    let (num_experts, inter_dim, weight_fmt) =
+                        crate::models::zen_dsl::qmatmul_moe_dims_and_format(
+                            gate,
+                            self.num_experts_per_tok.max(1),
+                            hidden_dim,
+                        );
                     let spec = crate::models::compiled_graph::Zen7MoeLayerSpec {
                         num_tokens,
                         hidden_dim,
-                        inter_dim: hidden_dim,
-                        num_experts: self.num_experts_per_tok.max(1),
+                        inter_dim,
+                        num_experts,
                         topk: self.num_experts_per_tok,
-                        weight_fmt: hanzo_kernel::compiler::QuantFormat::Q4K,
+                        weight_fmt,
                         act_dtype: xs.dtype(),
                         has_shared: shared.is_some(),
                         ctx_len: num_tokens,
@@ -7056,7 +7062,11 @@ mod tests {
     #[cfg(feature = "rocm")]
     #[test]
     fn rocm_tok_embedding_is_device_resident_bf16_and_matches_cpu() -> Result<()> {
-        let Ok(dev) = Device::new_rocm(0) else {
+        let Some(dev) = crate::models::zen_dsl::test_device::rocm(
+            0,
+            "rocm_tok_embedding_is_device_resident_bf16_and_matches_cpu",
+        )?
+        else {
             return Ok(());
         };
         let (vocab, hidden) = (64usize, 256usize);
@@ -7096,7 +7106,11 @@ mod tests {
     #[cfg(feature = "rocm")]
     #[test]
     fn rocm_gdn_fast_gpu_prefill_and_decode_match_reference() -> Result<()> {
-        let Ok(dev) = Device::new_rocm(0) else {
+        let Some(dev) = crate::models::zen_dsl::test_device::rocm(
+            0,
+            "rocm_gdn_fast_gpu_prefill_and_decode_match_reference",
+        )?
+        else {
             return Ok(());
         };
         let (kh, vh, dk, dv, hidden, kw) = (2usize, 4usize, 128usize, 128usize, 256usize, 4usize);
@@ -7221,7 +7235,11 @@ mod tests {
     #[cfg(feature = "metal")]
     #[test]
     fn metal_afq_moe_small_batch_verify_crossover() -> Result<()> {
-        let Ok(dev) = Device::new_metal(0) else {
+        let Some(dev) = crate::models::zen_dsl::test_device::metal(
+            0,
+            "metal_afq_moe_small_batch_verify_crossover",
+        )?
+        else {
             return Ok(());
         };
         let num_experts = 256usize;

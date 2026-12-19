@@ -818,6 +818,224 @@ impl Engine {
                             }
                         }
 
+                        // For hybrid models under paged attention, restore recurrent state
+                        // from block-hash keyed prefix snapshots before prompt prefill.
+                        // Run before locking `guards` so any KV-pressure fallback requeueing
+                        // can safely return sequences to `scheduler.waiting` instead of
+                        // dropping them with `FinishedIgnored` (HTTP 500).
+                        if is_prompt {
+                            let mut fallback_requeue_ids = Vec::new();
+                            {
+                                let pipeline = get_mut_arcmutex!(self.pipeline);
+                                if pipeline.has_hybrid_cache() {
+                                    let block_size = scheduler.block_size().unwrap();
+                                    let mut hybrid_cache = pipeline.cache().hybrid();
+                                    let mut prefix_cacher = get_mut_arcmutex!(self.prefix_cacher);
+                                    let kv_cache_manager = scheduler.kv_cache_manager().unwrap();
+
+                                    for seq_arc in output.scheduled.iter() {
+                                        let mut seq = get_mut_arcmutex!(seq_arc);
+                                        // Continuing a yielded multi-chunk prefill: its recurrent slot
+                                        // already holds live state at `seq.prefill_chunk_offset()`.
+                                        if seq.prefill_started() {
+                                            continue;
+                                        }
+                                        let cached_prefix_len = seq.prefix_cache_len();
+                                        if cached_prefix_len == 0 {
+                                            // A preempted hybrid sequence re-entering full prefill
+                                            // still holds its pre-preemption recurrent state in its
+                                            // pool slot; reset it cleanly before position-0 prefill.
+                                            if let Some(slot_idx) = seq.recurrent_state_idx() {
+                                                if hybrid_cache.recurrent_offset(slot_idx) != Some(0) {
+                                                    if let Err(e) = hybrid_cache.reset_seq(slot_idx) {
+                                                        tracing::warn!(
+                                                            "Failed resetting recurrent state for re-prefilled sequence {}: {e}",
+                                                            seq.id()
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            seq.set_prefill_chunk_offset(0);
+                                            continue;
+                                        }
+
+                                        let mut fallback_to_full_prompt = false;
+
+                                        let slot_idx = match seq.recurrent_state_idx() {
+                                            Some(idx) => idx,
+                                            None => {
+                                                tracing::warn!("Sequence {} has paged prefix hit but no recurrent_state_idx; recomputing full prompt.", seq.id());
+                                                fallback_to_full_prompt = true;
+                                                // Dummy value, unused in fallback path.
+                                                0usize
+                                            }
+                                        };
+
+                                        if !fallback_to_full_prompt {
+                                            if cached_prefix_len % block_size != 0 {
+                                                tracing::warn!(
+                                                    "Sequence {} has non-aligned paged prefix len {}; recomputing full prompt.",
+                                                    seq.id(),
+                                                    cached_prefix_len
+                                                );
+                                                fallback_to_full_prompt = true;
+                                            } else {
+                                                let num_prefix_blocks = cached_prefix_len / block_size;
+                                                let block_hashes = compute_block_hashes(
+                                                    seq.get_toks(),
+                                                    block_size,
+                                                    seq.mm_features(),
+                                                    &seq.prefix_hash_keys(),
+                                                );
+                                                let scope = crate::pipeline::recurrent_prefix_scope(
+                                                    &*pipeline, &seq,
+                                                );
+                                                if block_hashes.len() < num_prefix_blocks {
+                                                    fallback_to_full_prompt = true;
+                                                } else if let Some((matched_blocks, snapshots)) =
+                                                    prefix_cacher
+                                                        .get_longest_paged_recurrent_prefix(
+                                                            &scope,
+                                                            &block_hashes[..num_prefix_blocks],
+                                                        )
+                                                        .filter(|(matched_blocks, snapshots)| {
+                                                            let expected_len =
+                                                                matched_blocks * block_size;
+                                                            let required_pools = pipeline
+                                                                .recurrence_required_recurrent_pools(
+                                                                    seq.passes(),
+                                                                );
+                                                            hybrid_cache
+                                                                .recurrent_prefix_snapshots_valid(
+                                                                    snapshots,
+                                                                    expected_len,
+                                                                    required_pools,
+                                                                )
+                                                        })
+                                                {
+                                                    if let Err(e) = hybrid_cache
+                                                        .restore_recurrent_state(slot_idx, &snapshots)
+                                                    {
+                                                        tracing::warn!(
+                                                            "Failed restoring paged recurrent prefix state for sequence {}: {e}",
+                                                            seq.id()
+                                                        );
+                                                        seq.set_recurrent_snapshot_target(Some(
+                                                            cached_prefix_len,
+                                                        ));
+                                                        fallback_to_full_prompt = true;
+                                                    } else if matched_blocks < num_prefix_blocks {
+                                                        let matched_len = matched_blocks * block_size;
+                                                        let seq_id = *seq.id();
+                                                        let num_tokens = seq.get_toks().len();
+                                                        let mut kv_mgr =
+                                                            get_mut_arcmutex!(kv_cache_manager);
+                                                        kv_mgr.free(seq_id);
+                                                        let computed = kv_mgr.get_computed_blocks(
+                                                            &block_hashes[..matched_blocks],
+                                                            num_tokens,
+                                                        );
+                                                        let realloc_ok = kv_mgr
+                                                            .allocate_slots(
+                                                                seq_id,
+                                                                num_tokens,
+                                                                &computed.block_ids,
+                                                            )
+                                                            .is_some();
+                                                        drop(kv_mgr);
+                                                        if realloc_ok {
+                                                            seq.set_prefix_cache_len(
+                                                                computed
+                                                                    .num_computed_tokens
+                                                                    .min(matched_len),
+                                                            );
+                                                            // Capture the full KV-cached prefix boundary
+                                                            // during this incremental prefill so future
+                                                            // requests reuse the full shared prefix.
+                                                            seq.set_recurrent_snapshot_target(Some(
+                                                                cached_prefix_len,
+                                                            ));
+                                                        } else {
+                                                            seq.set_recurrent_snapshot_target(Some(
+                                                                cached_prefix_len,
+                                                            ));
+                                                            fallback_to_full_prompt = true;
+                                                        }
+                                                    } else {
+                                                        seq.set_recurrent_snapshot_target(None);
+                                                    }
+                                                } else {
+                                                    tracing::warn!(
+                                                        "No recurrent prefix snapshot for sequence {} at cached prefix length {}; recomputing full prompt and capturing snapshot at {}.",
+                                                        seq.id(),
+                                                        cached_prefix_len,
+                                                        cached_prefix_len
+                                                    );
+                                                    seq.set_recurrent_snapshot_target(Some(
+                                                        cached_prefix_len,
+                                                    ));
+                                                    fallback_to_full_prompt = true;
+                                                }
+                                            }
+                                        }
+
+                                        if fallback_to_full_prompt {
+                                            let seq_id = *seq.id();
+                                            let num_tokens = seq.get_toks().len();
+                                            let mut kv_mgr = get_mut_arcmutex!(kv_cache_manager);
+                                            kv_mgr.free(seq_id);
+                                            let realloc_ok = kv_mgr
+                                                .allocate_slots(seq_id, num_tokens, &[])
+                                                .is_some();
+                                            drop(kv_mgr);
+
+                                            if !realloc_ok {
+                                                tracing::warn!(
+                                                    "KV cache temporarily full during recurrent-prefix fallback for sequence {}; requeueing to waiting queue.",
+                                                    seq_id
+                                                );
+                                                fallback_requeue_ids.push(seq_id);
+                                            } else if let Some(slot_idx) = seq.recurrent_state_idx() {
+                                                if hybrid_cache.recurrent_offset(slot_idx) != Some(0) {
+                                                    if let Err(e) = hybrid_cache.reset_seq(slot_idx) {
+                                                        tracing::warn!(
+                                                            "Failed resetting recurrent state for fallback sequence {}: {e}",
+                                                            seq_id
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            seq.set_prefix_cache_len(0);
+                                        }
+                                        let new_offset = seq.prefix_cache_len();
+                                        seq.set_prefill_chunk_offset(new_offset);
+                                    }
+                                }
+                            }
+                            if !fallback_requeue_ids.is_empty() {
+                                scheduler.requeue_prefill_ids(&fallback_requeue_ids);
+                                let preempted_slots = scheduler.take_preempted_recurrent_indices();
+                                if !preempted_slots.is_empty() {
+                                    let pipeline = get_mut_arcmutex!(self.pipeline);
+                                    if !pipeline.get_metadata().no_kv_cache
+                                        && pipeline.has_hybrid_cache()
+                                    {
+                                        let mut hybrid_cache = pipeline.cache().hybrid();
+                                        for idx in preempted_slots {
+                                            hybrid_cache.free_seq(idx);
+                                        }
+                                    }
+                                }
+                                output.scheduled.retain(|s| {
+                                    !fallback_requeue_ids.contains(get_mut_arcmutex!(s).id())
+                                });
+                                if output.scheduled.is_empty() {
+                                    drop(scheduler);
+                                    continue 'lp;
+                                }
+                            }
+                        }
+
                         let mut guards = output
                             .scheduled
                             .iter_mut()
@@ -832,193 +1050,6 @@ impl Engine {
                             let mut pipeline = get_mut_arcmutex!(self.pipeline);
 
                             let block_size = scheduler.block_size().unwrap();
-
-                            // For hybrid models under paged attention, restore recurrent state
-                            // from block-hash keyed prefix snapshots before prompt prefill.
-                            if is_prompt && pipeline.has_hybrid_cache() {
-                                let mut hybrid_cache = pipeline.cache().hybrid();
-                                let mut prefix_cacher = get_mut_arcmutex!(self.prefix_cacher);
-                                let kv_cache_manager = scheduler.kv_cache_manager().unwrap();
-
-                                for seq in guards_mut.iter_mut() {
-                                    // Continuing a yielded multi-chunk prefill: its recurrent slot
-                                    // already holds live state at `seq.prefill_chunk_offset()`.
-                                    if seq.prefill_started() {
-                                        continue;
-                                    }
-                                    let cached_prefix_len = seq.prefix_cache_len();
-                                    if cached_prefix_len == 0 {
-                                        // A preempted hybrid sequence re-entering full prefill
-                                        // still holds its pre-preemption recurrent state in its
-                                        // pool slot; reset it cleanly before position-0 prefill.
-                                        if let Some(slot_idx) = seq.recurrent_state_idx() {
-                                            if hybrid_cache.recurrent_offset(slot_idx) != Some(0) {
-                                                if let Err(e) = hybrid_cache.reset_seq(slot_idx) {
-                                                    tracing::warn!(
-                                                        "Failed resetting recurrent state for re-prefilled sequence {}: {e}",
-                                                        seq.id()
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        seq.set_prefill_chunk_offset(0);
-                                        continue;
-                                    }
-
-                                    let mut fallback_to_full_prompt = false;
-
-                                    let slot_idx = match seq.recurrent_state_idx() {
-                                        Some(idx) => idx,
-                                        None => {
-                                            tracing::warn!("Sequence {} has paged prefix hit but no recurrent_state_idx; recomputing full prompt.", seq.id());
-                                            fallback_to_full_prompt = true;
-                                            // Dummy value, unused in fallback path.
-                                            0usize
-                                        }
-                                    };
-
-                                    if !fallback_to_full_prompt {
-                                        if cached_prefix_len % block_size != 0 {
-                                            tracing::warn!(
-                                                "Sequence {} has non-aligned paged prefix len {}; recomputing full prompt.",
-                                                seq.id(),
-                                                cached_prefix_len
-                                            );
-                                            fallback_to_full_prompt = true;
-                                        } else {
-                                            let num_prefix_blocks = cached_prefix_len / block_size;
-                                            let block_hashes = compute_block_hashes(
-                                                seq.get_toks(),
-                                                block_size,
-                                                seq.mm_features(),
-                                                &seq.prefix_hash_keys(),
-                                            );
-                                            let scope = crate::pipeline::recurrent_prefix_scope(
-                                                &*pipeline, seq,
-                                            );
-                                            if block_hashes.len() < num_prefix_blocks {
-                                                fallback_to_full_prompt = true;
-                                            } else if let Some((matched_blocks, snapshots)) =
-                                                prefix_cacher
-                                                    .get_longest_paged_recurrent_prefix(
-                                                        &scope,
-                                                        &block_hashes[..num_prefix_blocks],
-                                                    )
-                                                    .filter(|(matched_blocks, snapshots)| {
-                                                        let expected_len =
-                                                            matched_blocks * block_size;
-                                                        let required_pools = pipeline
-                                                            .recurrence_required_recurrent_pools(
-                                                                seq.passes(),
-                                                            );
-                                                        hybrid_cache
-                                                            .recurrent_prefix_snapshots_valid(
-                                                                snapshots,
-                                                                expected_len,
-                                                                required_pools,
-                                                            )
-                                                    })
-                                            {
-                                                if let Err(e) = hybrid_cache
-                                                    .restore_recurrent_state(slot_idx, &snapshots)
-                                                {
-                                                    tracing::warn!(
-                                                        "Failed restoring paged recurrent prefix state for sequence {}: {e}",
-                                                        seq.id()
-                                                    );
-                                                    seq.set_recurrent_snapshot_target(Some(
-                                                        cached_prefix_len,
-                                                    ));
-                                                    fallback_to_full_prompt = true;
-                                                } else if matched_blocks < num_prefix_blocks {
-                                                    let matched_len = matched_blocks * block_size;
-                                                    let seq_id = *seq.id();
-                                                    let num_tokens = seq.get_toks().len();
-                                                    let mut kv_mgr =
-                                                        get_mut_arcmutex!(kv_cache_manager);
-                                                    kv_mgr.free(seq_id);
-                                                    let computed = kv_mgr.get_computed_blocks(
-                                                        &block_hashes[..matched_blocks],
-                                                        num_tokens,
-                                                    );
-                                                    let realloc_ok = kv_mgr
-                                                        .allocate_slots(
-                                                            seq_id,
-                                                            num_tokens,
-                                                            &computed.block_ids,
-                                                        )
-                                                        .is_some();
-                                                    drop(kv_mgr);
-                                                    if realloc_ok {
-                                                        seq.set_prefix_cache_len(
-                                                            computed
-                                                                .num_computed_tokens
-                                                                .min(matched_len),
-                                                        );
-                                                        // Capture the full KV-cached prefix boundary
-                                                        // during this incremental prefill so future
-                                                        // requests reuse the full shared prefix.
-                                                        seq.set_recurrent_snapshot_target(Some(
-                                                            cached_prefix_len,
-                                                        ));
-                                                    } else {
-                                                        seq.set_recurrent_snapshot_target(Some(
-                                                            cached_prefix_len,
-                                                        ));
-                                                        fallback_to_full_prompt = true;
-                                                    }
-                                                } else {
-                                                    seq.set_recurrent_snapshot_target(None);
-                                                }
-                                            } else {
-                                                tracing::warn!(
-                                                    "No recurrent prefix snapshot for sequence {} at cached prefix length {}; recomputing full prompt and capturing snapshot at {}.",
-                                                    seq.id(),
-                                                    cached_prefix_len,
-                                                    cached_prefix_len
-                                                );
-                                                seq.set_recurrent_snapshot_target(Some(
-                                                    cached_prefix_len,
-                                                ));
-                                                fallback_to_full_prompt = true;
-                                            }
-                                        }
-                                    }
-
-                                    if fallback_to_full_prompt {
-                                        let seq_id = *seq.id();
-                                        let num_tokens = seq.get_toks().len();
-                                        let mut kv_mgr = get_mut_arcmutex!(kv_cache_manager);
-                                        kv_mgr.free(seq_id);
-                                        let realloc_ok = kv_mgr
-                                            .allocate_slots(seq_id, num_tokens, &[])
-                                            .is_some();
-                                        drop(kv_mgr);
-
-                                        if !realloc_ok {
-                                            tracing::warn!(
-                                                "Failed to reallocate fresh paged KV blocks for sequence {} after recurrent-prefix fallback.",
-                                                seq_id
-                                            );
-                                            seq.set_state(SequenceState::FinishedIgnored);
-                                        } else if let Some(slot_idx) = seq.recurrent_state_idx() {
-                                            if hybrid_cache.recurrent_offset(slot_idx) != Some(0) {
-                                                if let Err(e) = hybrid_cache.reset_seq(slot_idx) {
-                                                    tracing::warn!(
-                                                        "Failed resetting recurrent state for fallback sequence {}: {e}",
-                                                        seq_id
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        seq.set_prefix_cache_len(0);
-                                    }
-                                    seq.set_prefill_chunk_offset(seq.prefix_cache_len());
-                                }
-
-                                // Drop sequences that were canceled due fallback allocation failures.
-                                guards_mut.retain(|seq| !seq.is_finished_paged_attn());
-                            }
 
                             pre_step_offsets = guards_mut
                                 .iter()

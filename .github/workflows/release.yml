@@ -2,7 +2,7 @@ name: Release Binaries
 
 # Universal CUDA fat binary release policy:
 #   One single `hanzo-engine-linux-<arch>-cuda.tar.gz` embeds cubins + PTX for
-#   every NVIDIA generation (sm_80 + compute_80 PTX, sm_89, sm_90a, sm_100a,
+#   every NVIDIA generation (sm_80 + compute_80 PTX, sm_86, sm_89, sm_90a, sm_100a,
 #   sm_103a, sm_110, sm_120a, sm_121a) AND compiles BOTH Blackwell SM12x CUTLASS libs
 #   (`sm_120a` for RTX PRO 6000 / RTX 5090 AND `sm_121a` for DGX Spark GB10)
 #   with distinct C ABI symbols, dispatching once per device by `(major, minor)`.
