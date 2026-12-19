@@ -1174,6 +1174,7 @@ pub async fn parse_request(
                 (oairequest.loop_mode == Some(hanzo_engine::recurrence::LoopMode::Adaptive))
                     .then_some(hanzo_engine::recurrence::Passes::Adaptive)
             }),
+            latent_edit: None,
         })),
         is_streaming,
     ))
@@ -1347,6 +1348,22 @@ pub async fn chatcompletions(
 
     let requested_salt = oairequest.cache_salt.take();
     let adaptive_req = oairequest.adaptive_recurrence.take();
+    let requested_latent_edit = oairequest.latent_edit.take();
+    let resolved_latent_edit = if let Some(ref le_req) = requested_latent_edit {
+        match crate::latent_edit::resolve_chat_latent_edit(
+            &state,
+            &headers,
+            le_req,
+            model_id.as_deref(),
+        )
+        .await
+        {
+            Ok(plan) => Some(plan),
+            Err((status, body)) => return (status, body).into_response(),
+        }
+    } else {
+        None
+    };
     let response_format_snapshot = oairequest.response_format.clone();
 
     // Conservative selective adaptive recurrence (#299/#313): always runs `L=1` baseline first,
@@ -1378,6 +1395,7 @@ pub async fn chatcompletions(
                     let dispatch_c = dispatch.clone();
                     let model_id_c = model_id.clone();
                     let tool_url_c = agentic_defaults.tool_dispatch_url.clone();
+                    let latent_edit_c = resolved_latent_edit.clone();
                     async move {
                         let (tx_pass, mut rx_pass) = create_response_channel(None);
                         let (mut req, _) = parse_request(
@@ -1391,6 +1409,9 @@ pub async fn chatcompletions(
                         )
                         .await
                         .map_err(|e| handle_request_error(state_c.clone(), e))?;
+                        if let Request::Normal(ref mut normal) = req {
+                            normal.latent_edit = latent_edit_c;
+                        }
                         crate::tenant::partition_for_headers(&mut req, &headers_c, salt_c);
                         crate::learning::apply_project_dispatch_to_request(&mut req, &dispatch_c);
                         send_request_with_model(&state_c, req, model_id_c.as_deref())
@@ -1434,6 +1455,9 @@ pub async fn chatcompletions(
             return resp.into_response();
         }
     };
+    if let Request::Normal(ref mut normal) = request {
+        normal.latent_edit = resolved_latent_edit;
+    }
     crate::tenant::partition_for_headers(&mut request, &headers, requested_salt);
     crate::learning::apply_project_dispatch_to_request(&mut request, &dispatch);
 

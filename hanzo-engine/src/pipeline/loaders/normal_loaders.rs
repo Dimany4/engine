@@ -109,6 +109,18 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn recurrence_required_recurrent_pools(&self, _passes: usize) -> Option<usize> {
         None
     }
+    /// Capability descriptor for native request-scoped latent editing (`hanzoai/engine#311`).
+    fn latent_edit_capabilities(
+        &self,
+        device: &Device,
+    ) -> crate::latent_edit::LatentEditCapabilities {
+        let backend = crate::recurrence::device_backend_name(device);
+        crate::latent_edit::LatentEditCapabilities::unsupported(
+            "normal_model",
+            backend,
+            "this model does not implement native request-scoped latent editing",
+        )
+    }
     /// Registers a per-expert SwitchLinear MoE LoRA adapter on this model.
     fn register_switch_linear_adapter(
         &mut self,

@@ -228,6 +228,7 @@ async fn oneshot_text(
         cache_salt: None,
         memory_namespaces: None,
         passes: None,
+        latent_edit: None,
     }));
     sender.send(req).await.unwrap();
     let start_ttft = Instant::now();
@@ -407,6 +408,7 @@ async fn oneshot_multimodal(
         cache_salt: None,
         memory_namespaces: None,
         passes: None,
+        latent_edit: None,
     }));
     sender.send(req).await.unwrap();
     let start_ttft = Instant::now();
@@ -831,6 +833,7 @@ async fn text_interactive_mode(
             cache_salt: None,
             memory_namespaces: None,
             passes: None,
+            latent_edit: None,
         }));
         sender.send(req).await.unwrap();
         let start_ttft = Instant::now();
@@ -1488,6 +1491,7 @@ async fn multimodal_interactive_mode(
             cache_salt: None,
             memory_namespaces: None,
             passes: None,
+            latent_edit: None,
         }));
         sender.send(req).await.unwrap();
         let start_ttft = Instant::now();
@@ -1650,6 +1654,7 @@ async fn diffusion_interactive_mode(
             cache_salt: None,
             memory_namespaces: None,
             passes: None,
+            latent_edit: None,
         }));
 
         let start = Instant::now();
@@ -1765,6 +1770,7 @@ async fn speech_interactive_mode(
             cache_salt: None,
             memory_namespaces: None,
             passes: None,
+            latent_edit: None,
         }));
 
         let start = Instant::now();

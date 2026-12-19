@@ -1428,6 +1428,8 @@ impl crate::speculative::driver::SpeculativePipelineExt for NormalPipeline {
             memory_scopes: Vec::new(),
             passes: Vec::new(),
             adapter_skus: Vec::new(),
+            latent_edits: Vec::new(),
+            latent_edit_recorders: Vec::new(),
         }))
     }
 }
@@ -1459,17 +1461,12 @@ impl NormalPipeline {
         passes: &[usize],
         adapter_skus: &[Option<String>],
     ) -> hanzo_ml::Result<Option<Tensor>> {
-        use crate::models::zen7_telemetry::{
-            self, DecodeGraphFallbackReason as FallbackReason,
-        };
+        use crate::models::zen7_telemetry::{self, DecodeGraphFallbackReason as FallbackReason};
         let Some((kv_cache, metadata)) = paged_attn_meta else {
             return Ok(None);
         };
         let (batch, q_len) = input_ids.dims2()?;
-        if q_len != 1
-            || metadata.is_first_prompt_chunk
-            || metadata.num_cached_tokens.is_some()
-        {
+        if q_len != 1 || metadata.is_first_prompt_chunk || metadata.num_cached_tokens.is_some() {
             zen7_telemetry::record_decode_graph_fallback(FallbackReason::PrefillOrCachedTokens);
             return Ok(None);
         }
@@ -1942,6 +1939,10 @@ impl Pipeline for NormalPipeline {
         self.model.recurrence_required_recurrent_pools(passes)
     }
 
+    fn latent_edit_capabilities(&self) -> crate::latent_edit::LatentEditCapabilities {
+        self.model.latent_edit_capabilities(&self.device())
+    }
+
     fn memory_overlay_snapshot(
         &self,
     ) -> hanzo_ml::Result<Option<Arc<crate::memory::OverlaySnapshot>>> {
@@ -2029,9 +2030,14 @@ impl Pipeline for NormalPipeline {
             memory_scopes,
             passes,
             adapter_skus,
+            latent_edits,
+            latent_edit_recorders,
         } = *inputs.downcast().expect("Downcast failed.");
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        let latent_edit_active = latent_edits.iter().any(Option::is_some);
         #[cfg(feature = "metal")]
-        let adapter_active = self.model.has_default_switch_linear_adapter()
+        let adapter_active = latent_edit_active
+            || self.model.has_default_switch_linear_adapter()
             || self.model.has_default_compressed_delta_bundle()
             || adapter_skus.iter().any(|s| {
                 s.as_deref().is_some_and(|sku| {
@@ -2078,7 +2084,7 @@ impl Pipeline for NormalPipeline {
                     .map(|meta| (meta.0.get_kv_cache().clone(), meta.1.clone()));
 
                 #[cfg(feature = "cuda")]
-                if !return_raw_logits {
+                if !return_raw_logits && !latent_edit_active {
                     let decode_scope = memory_scopes
                         .first()
                         .cloned()
@@ -2142,7 +2148,8 @@ impl Pipeline for NormalPipeline {
                 .with_prior(&prior)
                 .with_memory(&memory_snapshots, &memory_scopes)
                 .with_passes(&passes)
-                .with_adapter_skus(&adapter_skus);
+                .with_adapter_skus(&adapter_skus)
+                .with_latent_edits(&latent_edits, &latent_edit_recorders);
                 self.model.forward(&input_ids, &mut ctx)?
             }
             true => self.model.xlora_forward(

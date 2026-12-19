@@ -147,6 +147,7 @@ async fn greedy_tokens(
         cache_salt: None,
         memory_namespaces: None,
         passes: None,
+        latent_edit: None,
     }));
 
     sender.send(req).await.expect("send request");

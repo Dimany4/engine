@@ -1105,6 +1105,7 @@ impl AnthropicMessagesRequest {
             loop_mode: None,
             adaptive_recurrence: None,
             execution_mode: None,
+            latent_edit: None,
         })
     }
 }

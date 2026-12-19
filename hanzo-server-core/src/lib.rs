@@ -248,6 +248,7 @@ pub mod handler_core;
 mod handlers;
 pub mod iam;
 pub mod image_generation;
+pub mod latent_edit;
 pub mod learning;
 pub mod learning_compiler;
 mod learning_tier2_fit;

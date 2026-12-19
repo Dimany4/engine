@@ -418,7 +418,9 @@ impl Layer {
                                 && !trail
                                 && u.dim(1)? == 1
                                 && !u.track_op()
-                                && host.iter().all(|&id| pool.get_seqlen_offset(id as usize) > 0) =>
+                                && host
+                                    .iter()
+                                    .all(|&id| pool.get_seqlen_offset(id as usize) > 0) =>
                         {
                             pool.ensure_materialized()?;
                             if gdn.supports_indexed_decode(pool) {
@@ -444,15 +446,17 @@ impl Layer {
                                 )?
                             }
                         }
-                        other => forward_pooled_masked(pool, other, i, trail, active_rows, |cache| {
-                            if u.track_op() {
-                                // The pool takes the final state in place after this forward; a view
-                                // of it saved for the backward pass would be read overwritten.
-                                cache.conv_state = cache.conv_state.copy()?;
-                                cache.recurrent_state = cache.recurrent_state.copy()?;
-                            }
-                            gdn.forward_with_deltas(u, cache, phys, deltas)
-                        })?,
+                        other => {
+                            forward_pooled_masked(pool, other, i, trail, active_rows, |cache| {
+                                if u.track_op() {
+                                    // The pool takes the final state in place after this forward; a view
+                                    // of it saved for the backward pass would be read overwritten.
+                                    cache.conv_state = cache.conv_state.copy()?;
+                                    cache.recurrent_state = cache.recurrent_state.copy()?;
+                                }
+                                gdn.forward_with_deltas(u, cache, phys, deltas)
+                            })?
+                        }
                     };
                     #[cfg(not(any(feature = "cuda", feature = "rocm")))]
                     let r = forward_pooled_masked(pool, slots, i, trail, active_rows, |cache| {
@@ -1695,6 +1699,23 @@ impl ModelWeights {
         )
     }
 
+    /// Advertises native request-scoped latent-editing capabilities (`hanzoai/engine#311`).
+    pub fn latent_edit_capabilities(&self) -> crate::latent_edit::LatentEditCapabilities {
+        let num_layers = self.layers.len();
+        let hidden_size = self.tok_embeddings.embeddings().dim(1).unwrap_or(0);
+        let coordinate_revision = format!(
+            "zen6:layers={num_layers}:hidden={hidden_size}:streams={}",
+            self.streams
+        );
+        crate::latent_edit::LatentEditCapabilities::native_model(
+            "zen6",
+            &self.device,
+            num_layers,
+            hidden_size,
+            coordinate_revision,
+        )
+    }
+
     /// Expanded paged-attention metadata when a loop sidecar is attached (or safetensors load).
     pub(crate) fn paged_meta(
         &self,
@@ -1999,7 +2020,8 @@ impl ModelWeights {
 
     #[allow(dead_code)]
     pub(crate) fn can_use_decode_graph(&self, seqlen_offsets: &[usize]) -> bool {
-        self.decode_graph_ineligible_reason(seqlen_offsets).is_none()
+        self.decode_graph_ineligible_reason(seqlen_offsets)
+            .is_none()
     }
 
     /// QSA indexer configuration shared by all attention layers (used to key and stage
@@ -2420,6 +2442,8 @@ impl ModelWeights {
                 &[],
                 &[],
                 &[],
+                &[],
+                &[],
             )
         };
         let e_fwd = ple_rows
@@ -2490,6 +2514,8 @@ impl ModelWeights {
             vec![(0, seq)],
             None,
             false,
+            &[],
+            &[],
             &[],
             &[],
             &[],
@@ -2576,6 +2602,8 @@ impl ModelWeights {
             vec![(0, seq)],
             None,
             false,
+            &[],
+            &[],
             &[],
             &[],
             &[],
@@ -2958,6 +2986,8 @@ impl ModelWeights {
             &[],
             passes,
             adapter_skus,
+            &[],
+            &[],
         )
     }
 
@@ -2981,6 +3011,8 @@ impl ModelWeights {
             metadata,
             false,
             &all,
+            &[],
+            &[],
             &[],
             &[],
             &[],
@@ -3012,6 +3044,8 @@ impl ModelWeights {
             false,
             &scopes,
             &snaps,
+            &[],
+            &[],
             &[],
             &[],
         )
@@ -3071,6 +3105,42 @@ impl ModelWeights {
             pinned_snapshots,
             passes,
             adapter_skus,
+            &[],
+            &[],
+        )
+    }
+
+    /// Same as [`Self::forward_with_batch_memory_and_adapters`], additionally applying per-sequence
+    /// request-scoped latent activation edits (`hanzoai/engine#311`) with zero overhead when empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_batch_memory_adapters_and_latent_edits(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        scopes: &[crate::memory::RequestMemoryScope],
+        pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+        latent_edits: &[Option<Arc<crate::latent_edit::LatentEditPlan>>],
+        latent_edit_recorders: &[Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
+    ) -> Result<Tensor> {
+        self.forward_inner(
+            input_ids,
+            prior,
+            None,
+            seqlen_offsets,
+            context_lens,
+            metadata,
+            false,
+            scopes,
+            pinned_snapshots,
+            passes,
+            adapter_skus,
+            latent_edits,
+            latent_edit_recorders,
         )
     }
 
@@ -3096,6 +3166,8 @@ impl ModelWeights {
             metadata,
             false,
             &all,
+            &[],
+            &[],
             &[],
             &[],
             &[],
@@ -3193,10 +3265,7 @@ impl ModelWeights {
                 }
                 let h = {
                     let layer = &self.layers[call.layer];
-                    step.router_bias = call
-                        .bias
-                        .map(|b| b.to_device(h.device()))
-                        .transpose()?;
+                    step.router_bias = call.bias.map(|b| b.to_device(h.device())).transpose()?;
                     step.active_rows = if call.pass > 0 && rows.iter().any(|&p| p <= call.pass) {
                         Some(rows.iter().map(|&p| p > call.pass).collect())
                     } else {
@@ -3237,6 +3306,8 @@ impl ModelWeights {
         pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
         passes: &[usize],
         adapter_skus: &[Option<String>],
+        latent_edits: &[Option<Arc<crate::latent_edit::LatentEditPlan>>],
+        latent_edit_recorders: &[Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
         // Pin any SwitchLinear MoE LoRA adapters for the full forward pass (RAII AdapterPin
@@ -3424,14 +3495,11 @@ impl ModelWeights {
                         meta.and_then(|m| m.qsa_decode_graph.as_ref().zip(m.block_size))
                     {
                         if b_sz > 1 && qsa_meta.batch_size == b_sz {
-                            let group_cos_sin = if let Some(gpos) = qsa_meta
-                                .batch_group_start_pos
-                                .as_ref()
-                                .and_then(|map| {
+                            let group_cos_sin = if let Some(gpos) =
+                                qsa_meta.batch_group_start_pos.as_ref().and_then(|map| {
                                     map.get(&self.device.location())
                                         .or_else(|| map.values().next())
-                                })
-                            {
+                                }) {
                                 let p = gpos.reshape((1, 1, b_sz))?;
                                 let planes = Tensor::cat(&[&p, &p, &p], 0)?;
                                 Some(self.rotary.compute_cos_sin(&planes, e.dtype())?)
@@ -3663,6 +3731,21 @@ impl ModelWeights {
                 .is_some_and(|(lo, hi, _)| i >= *lo && i <= *hi);
             step.tap_mid = (tapping || capture_mid_layer).then_some(None);
             step.tap_block = tapping.then(BlockTap::default);
+            if crate::latent_edit::has_active_edit(
+                latent_edits,
+                Some(i),
+                crate::latent_edit::LatentEditStage::PreLayerInput,
+            ) {
+                x = crate::models::hyper::flush_pending(x, pending.take())?;
+                x = crate::latent_edit::apply_latent_edit_to_hidden(
+                    x,
+                    latent_edits,
+                    latent_edit_recorders,
+                    Some(i),
+                    crate::latent_edit::LatentEditStage::PreLayerInput,
+                    seqlen_offsets,
+                )?;
+            }
             if prof {
                 let is_attn = matches!(layer.mix, LayerImpl::FullAttention(_));
                 let has_ng = layer.ngram.is_some();
@@ -3701,6 +3784,21 @@ impl ModelWeights {
             }
             if ckpt.is_some() {
                 x = x.detach();
+            }
+            if crate::latent_edit::has_active_edit(
+                latent_edits,
+                Some(i),
+                crate::latent_edit::LatentEditStage::PostLayerResidual,
+            ) {
+                x = crate::models::hyper::flush_pending(x, pending.take())?;
+                x = crate::latent_edit::apply_latent_edit_to_hidden(
+                    x,
+                    latent_edits,
+                    latent_edit_recorders,
+                    Some(i),
+                    crate::latent_edit::LatentEditStage::PostLayerResidual,
+                    seqlen_offsets,
+                )?;
             }
             let mid = step.tap_mid.take().flatten();
             if capture_mid_layer {
@@ -3819,6 +3917,22 @@ impl ModelWeights {
         if let Some(taps) = self.taps.lock().expect("taps").as_mut() {
             taps.head = Some(h.clone());
         }
+        let h = if crate::latent_edit::has_active_edit(
+            latent_edits,
+            None,
+            crate::latent_edit::LatentEditStage::FinalNorm,
+        ) {
+            crate::latent_edit::apply_latent_edit_to_hidden(
+                h,
+                latent_edits,
+                latent_edit_recorders,
+                None,
+                crate::latent_edit::LatentEditStage::FinalNorm,
+                seqlen_offsets,
+            )?
+        } else {
+            h
+        };
         let h = extract_logits(&h, context_lens)?;
         let logits = self.output.forward(&h.contiguous()?)?;
         zen7_prof::end(t_qprof_head, &self.device, &zen7_prof::HEAD_NS)?;
@@ -3901,13 +4015,19 @@ impl crate::pipeline::NormalModel for ModelWeights {
     fn recurrence_required_recurrent_pools(&self, passes: usize) -> Option<usize> {
         self.recurrence_required_recurrent_pools(passes)
     }
+    fn latent_edit_capabilities(
+        &self,
+        _device: &Device,
+    ) -> crate::latent_edit::LatentEditCapabilities {
+        ModelWeights::latent_edit_capabilities(self)
+    }
     fn forward(
         &self,
         input_ids: &Tensor,
         ctx: &mut crate::pipeline::ModelForwardContext<'_>,
     ) -> Result<Tensor> {
         let metadata = ctx.paged_metadata();
-        self.forward_with_batch_memory_and_adapters(
+        self.forward_with_batch_memory_adapters_and_latent_edits(
             input_ids,
             ctx.prior(),
             ctx.seqlen_offsets(),
@@ -3917,6 +4037,8 @@ impl crate::pipeline::NormalModel for ModelWeights {
             ctx.memory_snapshots(),
             ctx.passes(),
             ctx.adapter_skus(),
+            ctx.latent_edits(),
+            ctx.latent_edit_recorders(),
         )
     }
     fn register_switch_linear_adapter(
@@ -6004,7 +6126,11 @@ pub(crate) mod tests {
                             "slot 0 (passes=1) higher-pass pool at layer {layer_idx} was polluted"
                         );
                         if pool.is_materialized() {
-                            let rec0 = pool.recurrent_state.get(0)?.flatten_all()?.to_vec1::<f32>()?;
+                            let rec0 = pool
+                                .recurrent_state
+                                .get(0)?
+                                .flatten_all()?
+                                .to_vec1::<f32>()?;
                             assert!(
                                 rec0.iter().all(|&v| v == 0.0),
                                 "slot 0 (passes=1) higher-pass recurrent state at layer {layer_idx} is non-zero"
@@ -9281,60 +9407,240 @@ pub(crate) mod tests {
             let embed_w = SIZE.len() * ROW;
             let table_rows = (OFFSET[3] + SIZE[3]) as usize;
             let mut specs: Vec<(String, Vec<usize>, GgmlDType, f32)> = vec![
-                ("token_embd.weight".into(), vec![B_VOCAB, B_HIDDEN], GgmlDType::F32, 0.0),
-                ("output.weight".into(), vec![B_VOCAB, B_HIDDEN], GgmlDType::F32, 0.0),
-                ("output_hc_norm.weight".into(), vec![width], GgmlDType::F32, 1.0),
-                ("output_hc_down.weight".into(), vec![B_RANK, width], GgmlDType::F32, 0.0),
-                ("output_hc_up.weight".into(), vec![width, B_RANK], GgmlDType::F32, 0.0),
-                ("per_layer_token_embd.weight".into(), vec![table_rows, ROW], GgmlDType::F32, 0.0),
+                (
+                    "token_embd.weight".into(),
+                    vec![B_VOCAB, B_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ),
+                (
+                    "output.weight".into(),
+                    vec![B_VOCAB, B_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ),
+                (
+                    "output_hc_norm.weight".into(),
+                    vec![width],
+                    GgmlDType::F32,
+                    1.0,
+                ),
+                (
+                    "output_hc_down.weight".into(),
+                    vec![B_RANK, width],
+                    GgmlDType::F32,
+                    0.0,
+                ),
+                (
+                    "output_hc_up.weight".into(),
+                    vec![width, B_RANK],
+                    GgmlDType::F32,
+                    0.0,
+                ),
+                (
+                    "per_layer_token_embd.weight".into(),
+                    vec![table_rows, ROW],
+                    GgmlDType::F32,
+                    0.0,
+                ),
             ];
             for i in 0..B_LAYERS {
                 let b = |name: &str| format!("blk.{i}.{name}");
                 for p in ["hc_attn", "hc_ffn"] {
-                    specs.push((b(&format!("{p}_norm.weight")), vec![width], GgmlDType::F32, 1.0));
-                    specs.push((b(&format!("{p}_down.weight")), vec![B_RANK, width], GgmlDType::F32, 0.0));
-                    specs.push((b(&format!("{p}_up.weight")), vec![width, B_RANK], GgmlDType::F32, 0.0));
-                    specs.push((b(&format!("{p}_inject.weight")), vec![B_STREAMS, width], GgmlDType::F32, 0.0));
+                    specs.push((
+                        b(&format!("{p}_norm.weight")),
+                        vec![width],
+                        GgmlDType::F32,
+                        1.0,
+                    ));
+                    specs.push((
+                        b(&format!("{p}_down.weight")),
+                        vec![B_RANK, width],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b(&format!("{p}_up.weight")),
+                        vec![width, B_RANK],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b(&format!("{p}_inject.weight")),
+                        vec![B_STREAMS, width],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
                 }
                 if i == 1 {
-                    specs.push((b("ple_key.weight"), vec![width, embed_w], GgmlDType::F32, 0.0));
-                    specs.push((b("ple_value.weight"), vec![B_HIDDEN, embed_w], GgmlDType::F32, 0.0));
+                    specs.push((
+                        b("ple_key.weight"),
+                        vec![width, embed_w],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("ple_value.weight"),
+                        vec![B_HIDDEN, embed_w],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
                     specs.push((b("ple_norm_query.weight"), vec![width], GgmlDType::F32, 1.0));
                     specs.push((b("ple_norm_key.weight"), vec![width], GgmlDType::F32, 1.0));
                     specs.push((b("ple_norm_conv.weight"), vec![width], GgmlDType::F32, 1.0));
-                    specs.push((b("ple_conv1d.weight"), vec![width, CONV], GgmlDType::F32, 0.0));
+                    specs.push((
+                        b("ple_conv1d.weight"),
+                        vec![width, CONV],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
                 }
                 if i % 4 == 3 {
-                    specs.push((b("attn_q.weight"), vec![2 * B_HEADS * B_HEAD_DIM, B_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("attn_k.weight"), vec![B_KV_HEADS * B_HEAD_DIM, B_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("attn_v.weight"), vec![B_KV_HEADS * B_HEAD_DIM, B_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("attn_output.weight"), vec![B_HIDDEN, B_HEADS * B_HEAD_DIM], GgmlDType::F32, 0.0));
-                    specs.push((b("attn_q_norm.weight"), vec![B_HEAD_DIM], GgmlDType::F32, 1.0));
-                    specs.push((b("attn_k_norm.weight"), vec![B_HEAD_DIM], GgmlDType::F32, 1.0));
-                    specs.push((b("indexer.q_proj.weight"), vec![B_INDEX_HEADS * B_INDEX_DIM, B_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("indexer.k_proj.weight"), vec![B_INDEX_DIM, B_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("indexer.q_norm.weight"), vec![B_INDEX_DIM], GgmlDType::F32, 1.0));
-                    specs.push((b("indexer.k_norm.weight"), vec![B_INDEX_DIM], GgmlDType::F32, 1.0));
+                    specs.push((
+                        b("attn_q.weight"),
+                        vec![2 * B_HEADS * B_HEAD_DIM, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("attn_k.weight"),
+                        vec![B_KV_HEADS * B_HEAD_DIM, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("attn_v.weight"),
+                        vec![B_KV_HEADS * B_HEAD_DIM, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("attn_output.weight"),
+                        vec![B_HIDDEN, B_HEADS * B_HEAD_DIM],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("attn_q_norm.weight"),
+                        vec![B_HEAD_DIM],
+                        GgmlDType::F32,
+                        1.0,
+                    ));
+                    specs.push((
+                        b("attn_k_norm.weight"),
+                        vec![B_HEAD_DIM],
+                        GgmlDType::F32,
+                        1.0,
+                    ));
+                    specs.push((
+                        b("indexer.q_proj.weight"),
+                        vec![B_INDEX_HEADS * B_INDEX_DIM, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("indexer.k_proj.weight"),
+                        vec![B_INDEX_DIM, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("indexer.q_norm.weight"),
+                        vec![B_INDEX_DIM],
+                        GgmlDType::F32,
+                        1.0,
+                    ));
+                    specs.push((
+                        b("indexer.k_norm.weight"),
+                        vec![B_INDEX_DIM],
+                        GgmlDType::F32,
+                        1.0,
+                    ));
                 } else {
                     let qkv = 2 * B_GDN_DIM + B_GDN_V_HEADS * B_GDN_DIM;
-                    specs.push((b("attn_qkv.weight"), vec![qkv, B_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("attn_gate.weight"), vec![B_GDN_V_HEADS * B_GDN_DIM, B_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("ssm_beta.weight"), vec![B_GDN_V_HEADS, B_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("ssm_alpha.weight"), vec![B_GDN_V_HEADS, B_HIDDEN], GgmlDType::F32, 0.0));
+                    specs.push((
+                        b("attn_qkv.weight"),
+                        vec![qkv, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("attn_gate.weight"),
+                        vec![B_GDN_V_HEADS * B_GDN_DIM, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("ssm_beta.weight"),
+                        vec![B_GDN_V_HEADS, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("ssm_alpha.weight"),
+                        vec![B_GDN_V_HEADS, B_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
                     specs.push((b("ssm_conv1d.weight"), vec![CONV, qkv], GgmlDType::F32, 0.0));
                     specs.push((b("ssm_dt.bias"), vec![B_GDN_V_HEADS], GgmlDType::F32, 0.0));
                     specs.push((b("ssm_a"), vec![B_GDN_V_HEADS], GgmlDType::F32, -0.5));
                     specs.push((b("ssm_norm.weight"), vec![B_GDN_DIM], GgmlDType::F32, 1.0));
-                    specs.push((b("ssm_out.weight"), vec![B_HIDDEN, B_GDN_V_HEADS * B_GDN_DIM], GgmlDType::F32, 0.0));
+                    specs.push((
+                        b("ssm_out.weight"),
+                        vec![B_HIDDEN, B_GDN_V_HEADS * B_GDN_DIM],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
                 }
-                specs.push((b("ffn_gate_inp.weight"), vec![B_EXPERTS, B_HIDDEN], GgmlDType::F32, 0.0));
-                specs.push((b("ffn_gate_exps.weight"), vec![B_EXPERTS, B_FFN, B_HIDDEN], GgmlDType::Q8_0, 0.0));
-                specs.push((b("ffn_up_exps.weight"), vec![B_EXPERTS, B_FFN, B_HIDDEN], GgmlDType::Q8_0, 0.0));
-                specs.push((b("ffn_down_exps.weight"), vec![B_EXPERTS, B_HIDDEN, B_FFN], GgmlDType::Q8_0, 0.0));
-                specs.push((b("ffn_gate_shexp.weight"), vec![B_FFN, B_HIDDEN], GgmlDType::F32, 0.0));
-                specs.push((b("ffn_up_shexp.weight"), vec![B_FFN, B_HIDDEN], GgmlDType::F32, 0.0));
-                specs.push((b("ffn_down_shexp.weight"), vec![B_HIDDEN, B_FFN], GgmlDType::F32, 0.0));
-                specs.push((b("ffn_gate_inp_shexp.weight"), vec![1, B_HIDDEN], GgmlDType::F32, 0.0));
+                specs.push((
+                    b("ffn_gate_inp.weight"),
+                    vec![B_EXPERTS, B_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_gate_exps.weight"),
+                    vec![B_EXPERTS, B_FFN, B_HIDDEN],
+                    GgmlDType::Q8_0,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_up_exps.weight"),
+                    vec![B_EXPERTS, B_FFN, B_HIDDEN],
+                    GgmlDType::Q8_0,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_down_exps.weight"),
+                    vec![B_EXPERTS, B_HIDDEN, B_FFN],
+                    GgmlDType::Q8_0,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_gate_shexp.weight"),
+                    vec![B_FFN, B_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_up_shexp.weight"),
+                    vec![B_FFN, B_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_down_shexp.weight"),
+                    vec![B_HIDDEN, B_FFN],
+                    GgmlDType::F32,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_gate_inp_shexp.weight"),
+                    vec![1, B_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ));
             }
             let quantized: Vec<(String, QTensor)> = specs
                 .into_iter()
@@ -9386,7 +9692,11 @@ pub(crate) mod tests {
                         DType::BF16,
                         &dev,
                     )?,
-                    Tensor::zeros((NUM_BLOCKS, B_KV_HEADS, B_HEAD_DIM, BLOCK_SIZE), DType::BF16, &dev)?,
+                    Tensor::zeros(
+                        (NUM_BLOCKS, B_KV_HEADS, B_HEAD_DIM, BLOCK_SIZE),
+                        DType::BF16,
+                        &dev,
+                    )?,
                 ),
                 (
                     Tensor::zeros(
@@ -9411,7 +9721,11 @@ pub(crate) mod tests {
         let prompt_lens = [5usize, 6, 7, 8];
         let mut histories: Vec<Vec<u32>> = prompt_lens
             .iter()
-            .map(|&len| (0..len).map(|_| rng.random_range(1..B_VOCAB as u32)).collect())
+            .map(|&len| {
+                (0..len)
+                    .map(|_| rng.random_range(1..B_VOCAB as u32))
+                    .collect()
+            })
             .collect();
         // Each sequence `s` owns disjoint physical KV blocks `[s*BLOCKS_PER_SEQ .. (s+1)*BLOCKS_PER_SEQ]`.
         let seq_blocks = |s: usize| -> Vec<u32> {
@@ -9649,8 +9963,14 @@ pub(crate) mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             max_logit_diff = max_logit_diff.max(md);
-            let e_arg = eager_logits.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?;
-            let g_arg = graph_logits.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?;
+            let e_arg = eager_logits
+                .argmax(D::Minus1)?
+                .flatten_all()?
+                .to_vec1::<u32>()?;
+            let g_arg = graph_logits
+                .argmax(D::Minus1)?
+                .flatten_all()?
+                .to_vec1::<u32>()?;
             assert_eq!(
                 g_arg, e_arg,
                 "Batched Zen7 CUDA graph token mismatch at step={step_idx} order={order:?} max_diff={md}"
@@ -9702,7 +10022,8 @@ pub(crate) mod tests {
             for &s in &bench_order {
                 let pos = plan_offsets[s];
                 let blks = seq_blocks(s);
-                slot_vals.push((blks[pos / BLOCK_SIZE] as usize * BLOCK_SIZE + pos % BLOCK_SIZE) as i64);
+                slot_vals
+                    .push((blks[pos / BLOCK_SIZE] as usize * BLOCK_SIZE + pos % BLOCK_SIZE) as i64);
                 bt_flat.extend_from_slice(&blks);
                 bt_cpu.push(blks);
                 ctx_u32.push((pos + 1) as u32);
@@ -9734,7 +10055,8 @@ pub(crate) mod tests {
             for &s in &bench_order {
                 plan_histories[s].push(plan_toks[s]);
                 plan_offsets[s] += 1;
-                plan_toks[s] = ((plan_toks[s] as usize + step_idx + s + 1) % (B_VOCAB - 1) + 1) as u32;
+                plan_toks[s] =
+                    ((plan_toks[s] as usize + step_idx + s + 1) % (B_VOCAB - 1) + 1) as u32;
             }
         }
         {
@@ -9927,60 +10249,240 @@ pub(crate) mod tests {
             let embed_w = SIZE.len() * ROW;
             let table_rows = (OFFSET[3] + SIZE[3]) as usize;
             let mut specs: Vec<(String, Vec<usize>, GgmlDType, f32)> = vec![
-                ("token_embd.weight".into(), vec![S_VOCAB, S_HIDDEN], GgmlDType::F32, 0.0),
-                ("output.weight".into(), vec![S_VOCAB, S_HIDDEN], GgmlDType::F32, 0.0),
-                ("output_hc_norm.weight".into(), vec![width], GgmlDType::F32, 1.0),
-                ("output_hc_down.weight".into(), vec![S_RANK, width], GgmlDType::F32, 0.0),
-                ("output_hc_up.weight".into(), vec![width, S_RANK], GgmlDType::F32, 0.0),
-                ("per_layer_token_embd.weight".into(), vec![table_rows, ROW], GgmlDType::F32, 0.0),
+                (
+                    "token_embd.weight".into(),
+                    vec![S_VOCAB, S_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ),
+                (
+                    "output.weight".into(),
+                    vec![S_VOCAB, S_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ),
+                (
+                    "output_hc_norm.weight".into(),
+                    vec![width],
+                    GgmlDType::F32,
+                    1.0,
+                ),
+                (
+                    "output_hc_down.weight".into(),
+                    vec![S_RANK, width],
+                    GgmlDType::F32,
+                    0.0,
+                ),
+                (
+                    "output_hc_up.weight".into(),
+                    vec![width, S_RANK],
+                    GgmlDType::F32,
+                    0.0,
+                ),
+                (
+                    "per_layer_token_embd.weight".into(),
+                    vec![table_rows, ROW],
+                    GgmlDType::F32,
+                    0.0,
+                ),
             ];
             for i in 0..S_LAYERS {
                 let b = |name: &str| format!("blk.{i}.{name}");
                 for p in ["hc_attn", "hc_ffn"] {
-                    specs.push((b(&format!("{p}_norm.weight")), vec![width], GgmlDType::F32, 1.0));
-                    specs.push((b(&format!("{p}_down.weight")), vec![S_RANK, width], GgmlDType::F32, 0.0));
-                    specs.push((b(&format!("{p}_up.weight")), vec![width, S_RANK], GgmlDType::F32, 0.0));
-                    specs.push((b(&format!("{p}_inject.weight")), vec![S_STREAMS, width], GgmlDType::F32, 0.0));
+                    specs.push((
+                        b(&format!("{p}_norm.weight")),
+                        vec![width],
+                        GgmlDType::F32,
+                        1.0,
+                    ));
+                    specs.push((
+                        b(&format!("{p}_down.weight")),
+                        vec![S_RANK, width],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b(&format!("{p}_up.weight")),
+                        vec![width, S_RANK],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b(&format!("{p}_inject.weight")),
+                        vec![S_STREAMS, width],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
                 }
                 if i == 1 {
-                    specs.push((b("ple_key.weight"), vec![width, embed_w], GgmlDType::F32, 0.0));
-                    specs.push((b("ple_value.weight"), vec![S_HIDDEN, embed_w], GgmlDType::F32, 0.0));
+                    specs.push((
+                        b("ple_key.weight"),
+                        vec![width, embed_w],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("ple_value.weight"),
+                        vec![S_HIDDEN, embed_w],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
                     specs.push((b("ple_norm_query.weight"), vec![width], GgmlDType::F32, 1.0));
                     specs.push((b("ple_norm_key.weight"), vec![width], GgmlDType::F32, 1.0));
                     specs.push((b("ple_norm_conv.weight"), vec![width], GgmlDType::F32, 1.0));
-                    specs.push((b("ple_conv1d.weight"), vec![width, CONV], GgmlDType::F32, 0.0));
+                    specs.push((
+                        b("ple_conv1d.weight"),
+                        vec![width, CONV],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
                 }
                 if i % 4 == 3 {
-                    specs.push((b("attn_q.weight"), vec![2 * S_HEADS * S_HEAD_DIM, S_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("attn_k.weight"), vec![S_KV_HEADS * S_HEAD_DIM, S_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("attn_v.weight"), vec![S_KV_HEADS * S_HEAD_DIM, S_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("attn_output.weight"), vec![S_HIDDEN, S_HEADS * S_HEAD_DIM], GgmlDType::F32, 0.0));
-                    specs.push((b("attn_q_norm.weight"), vec![S_HEAD_DIM], GgmlDType::F32, 1.0));
-                    specs.push((b("attn_k_norm.weight"), vec![S_HEAD_DIM], GgmlDType::F32, 1.0));
-                    specs.push((b("indexer.q_proj.weight"), vec![S_INDEX_HEADS * S_INDEX_DIM, S_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("indexer.k_proj.weight"), vec![S_INDEX_DIM, S_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("indexer.q_norm.weight"), vec![S_INDEX_DIM], GgmlDType::F32, 1.0));
-                    specs.push((b("indexer.k_norm.weight"), vec![S_INDEX_DIM], GgmlDType::F32, 1.0));
+                    specs.push((
+                        b("attn_q.weight"),
+                        vec![2 * S_HEADS * S_HEAD_DIM, S_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("attn_k.weight"),
+                        vec![S_KV_HEADS * S_HEAD_DIM, S_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("attn_v.weight"),
+                        vec![S_KV_HEADS * S_HEAD_DIM, S_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("attn_output.weight"),
+                        vec![S_HIDDEN, S_HEADS * S_HEAD_DIM],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("attn_q_norm.weight"),
+                        vec![S_HEAD_DIM],
+                        GgmlDType::F32,
+                        1.0,
+                    ));
+                    specs.push((
+                        b("attn_k_norm.weight"),
+                        vec![S_HEAD_DIM],
+                        GgmlDType::F32,
+                        1.0,
+                    ));
+                    specs.push((
+                        b("indexer.q_proj.weight"),
+                        vec![S_INDEX_HEADS * S_INDEX_DIM, S_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("indexer.k_proj.weight"),
+                        vec![S_INDEX_DIM, S_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("indexer.q_norm.weight"),
+                        vec![S_INDEX_DIM],
+                        GgmlDType::F32,
+                        1.0,
+                    ));
+                    specs.push((
+                        b("indexer.k_norm.weight"),
+                        vec![S_INDEX_DIM],
+                        GgmlDType::F32,
+                        1.0,
+                    ));
                 } else {
                     let qkv = 2 * S_GDN_DIM + S_GDN_V_HEADS * S_GDN_DIM;
-                    specs.push((b("attn_qkv.weight"), vec![qkv, S_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("attn_gate.weight"), vec![S_GDN_V_HEADS * S_GDN_DIM, S_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("ssm_beta.weight"), vec![S_GDN_V_HEADS, S_HIDDEN], GgmlDType::F32, 0.0));
-                    specs.push((b("ssm_alpha.weight"), vec![S_GDN_V_HEADS, S_HIDDEN], GgmlDType::F32, 0.0));
+                    specs.push((
+                        b("attn_qkv.weight"),
+                        vec![qkv, S_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("attn_gate.weight"),
+                        vec![S_GDN_V_HEADS * S_GDN_DIM, S_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("ssm_beta.weight"),
+                        vec![S_GDN_V_HEADS, S_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
+                    specs.push((
+                        b("ssm_alpha.weight"),
+                        vec![S_GDN_V_HEADS, S_HIDDEN],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
                     specs.push((b("ssm_conv1d.weight"), vec![CONV, qkv], GgmlDType::F32, 0.0));
                     specs.push((b("ssm_dt.bias"), vec![S_GDN_V_HEADS], GgmlDType::F32, 0.0));
                     specs.push((b("ssm_a"), vec![S_GDN_V_HEADS], GgmlDType::F32, -0.5));
                     specs.push((b("ssm_norm.weight"), vec![S_GDN_DIM], GgmlDType::F32, 1.0));
-                    specs.push((b("ssm_out.weight"), vec![S_HIDDEN, S_GDN_V_HEADS * S_GDN_DIM], GgmlDType::F32, 0.0));
+                    specs.push((
+                        b("ssm_out.weight"),
+                        vec![S_HIDDEN, S_GDN_V_HEADS * S_GDN_DIM],
+                        GgmlDType::F32,
+                        0.0,
+                    ));
                 }
-                specs.push((b("ffn_gate_inp.weight"), vec![S_EXPERTS, S_HIDDEN], GgmlDType::F32, 0.0));
-                specs.push((b("ffn_gate_exps.weight"), vec![S_EXPERTS, S_FFN, S_HIDDEN], GgmlDType::Q8_0, 0.0));
-                specs.push((b("ffn_up_exps.weight"), vec![S_EXPERTS, S_FFN, S_HIDDEN], GgmlDType::Q8_0, 0.0));
-                specs.push((b("ffn_down_exps.weight"), vec![S_EXPERTS, S_HIDDEN, S_FFN], GgmlDType::Q8_0, 0.0));
-                specs.push((b("ffn_gate_shexp.weight"), vec![S_FFN, S_HIDDEN], GgmlDType::F32, 0.0));
-                specs.push((b("ffn_up_shexp.weight"), vec![S_FFN, S_HIDDEN], GgmlDType::F32, 0.0));
-                specs.push((b("ffn_down_shexp.weight"), vec![S_HIDDEN, S_FFN], GgmlDType::F32, 0.0));
-                specs.push((b("ffn_gate_inp_shexp.weight"), vec![1, S_HIDDEN], GgmlDType::F32, 0.0));
+                specs.push((
+                    b("ffn_gate_inp.weight"),
+                    vec![S_EXPERTS, S_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_gate_exps.weight"),
+                    vec![S_EXPERTS, S_FFN, S_HIDDEN],
+                    GgmlDType::Q8_0,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_up_exps.weight"),
+                    vec![S_EXPERTS, S_FFN, S_HIDDEN],
+                    GgmlDType::Q8_0,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_down_exps.weight"),
+                    vec![S_EXPERTS, S_HIDDEN, S_FFN],
+                    GgmlDType::Q8_0,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_gate_shexp.weight"),
+                    vec![S_FFN, S_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_up_shexp.weight"),
+                    vec![S_FFN, S_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_down_shexp.weight"),
+                    vec![S_HIDDEN, S_FFN],
+                    GgmlDType::F32,
+                    0.0,
+                ));
+                specs.push((
+                    b("ffn_gate_inp_shexp.weight"),
+                    vec![1, S_HIDDEN],
+                    GgmlDType::F32,
+                    0.0,
+                ));
             }
             let quantized: Vec<(String, QTensor)> = specs
                 .into_iter()
@@ -10051,19 +10553,13 @@ pub(crate) mod tests {
                 &dev,
             )?
             .to_dtype(DType::BF16)?;
-            let v_idx = Tensor::randn(
-                0.0f32,
-                0.15,
-                (num_blocks, 1, S_INDEX_DIM, BLOCK_SIZE),
-                &dev,
-            )?
-            .to_dtype(DType::BF16)?;
+            let v_idx =
+                Tensor::randn(0.0f32, 0.15, (num_blocks, 1, S_INDEX_DIM, BLOCK_SIZE), &dev)?
+                    .to_dtype(DType::BF16)?;
             Ok(vec![(k_main, v_main), (k_idx, v_idx)])
         };
         let clone_kv = |kv: &[(Tensor, Tensor)]| -> Result<Vec<(Tensor, Tensor)>> {
-            kv.iter()
-                .map(|(k, v)| Ok((k.copy()?, v.copy()?)))
-                .collect()
+            kv.iter().map(|(k, v)| Ok((k.copy()?, v.copy()?))).collect()
         };
 
         struct BatchedGraphEntry {
@@ -10108,7 +10604,11 @@ pub(crate) mod tests {
             // Warm GDN/PLE recurrent states identically with a 4-token prefill per sequence.
             let mut rng = StdRng::seed_from_u64(0x4128_16384);
             let mut histories: Vec<Vec<u32>> = (0..BATCH)
-                .map(|_| (0..4).map(|_| rng.random_range(1..S_VOCAB as u32)).collect())
+                .map(|_| {
+                    (0..4)
+                        .map(|_| rng.random_range(1..S_VOCAB as u32))
+                        .collect()
+                })
                 .collect();
             let mut next_toks = vec![1u32; BATCH];
             for s in 0..BATCH {
@@ -10365,13 +10865,11 @@ pub(crate) mod tests {
         {
             const BATCH: usize = 8;
             const BENCH_STEPS: usize = 24;
-            let start_offsets = [
-                16383usize, 18431, 20479, 22527, 24575, 26623, 28671, 32767,
-            ];
+            let start_offsets = [16383usize, 18431, 20479, 22527, 24575, 26623, 28671, 32767];
             let table_stride = 2064usize; // > (32768 + 64) / 16
-            // Share a 2064-block pool with per-sequence rotated logical->physical mapping
-            // so total test VRAM stays modest (~450 MiB) while every sequence sees a unique
-            // 16k..32k physical page table!
+                                          // Share a 2064-block pool with per-sequence rotated logical->physical mapping
+                                          // so total test VRAM stays modest (~450 MiB) while every sequence sees a unique
+                                          // 16k..32k physical page table!
             let total_blocks = table_stride;
             let seq_block_tables: Vec<Vec<u32>> = (0..BATCH)
                 .map(|s| {
@@ -10400,7 +10898,11 @@ pub(crate) mod tests {
 
             let mut rng = StdRng::seed_from_u64(0x8816_32768);
             let mut histories: Vec<Vec<u32>> = (0..BATCH)
-                .map(|_| (0..4).map(|_| rng.random_range(1..S_VOCAB as u32)).collect())
+                .map(|_| {
+                    (0..4)
+                        .map(|_| rng.random_range(1..S_VOCAB as u32))
+                        .collect()
+                })
                 .collect();
             let mut next_toks: Vec<u32> = (0..BATCH)
                 .map(|_| rng.random_range(1..S_VOCAB as u32))
@@ -10576,18 +11078,20 @@ pub(crate) mod tests {
                     .with_recurrent_slot(graph_model.active_recurrent_slot())
                     .with_recurrent_pool_gen(graph_model.recurrent_pool_generation())
                     .with_qsa_mode(Some(qsa_cfg), &step_offsets[i], &step_metas[i], BLOCK_SIZE);
-                assert_eq!(key_i, key0, "B=8 sparse graph key must stay constant at step {i}");
+                assert_eq!(
+                    key_i, key0,
+                    "B=8 sparse graph key must stay constant at step {i}"
+                );
 
-                let serial_out =
-                    crate::cuda::qsa::with_qsa_cuda_batched_decode_disabled(|| {
-                        serial_model.forward(
-                            &step_ids[i],
-                            &step_priors[i],
-                            &step_offsets[i],
-                            vec![(0, 1); BATCH],
-                            Some((serial_kv.clone(), &step_metas[i])),
-                        )
-                    })?;
+                let serial_out = crate::cuda::qsa::with_qsa_cuda_batched_decode_disabled(|| {
+                    serial_model.forward(
+                        &step_ids[i],
+                        &step_priors[i],
+                        &step_offsets[i],
+                        vec![(0, 1); BATCH],
+                        Some((serial_kv.clone(), &step_metas[i])),
+                    )
+                })?;
                 let batched_out = batched_model.forward(
                     &step_ids[i],
                     &step_priors[i],
@@ -10618,11 +11122,28 @@ pub(crate) mod tests {
                 };
                 dev.synchronize()?;
 
-                let sv = serial_out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
-                let bv = batched_out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
-                let gv = graph_out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
-                let md_b = sv.iter().zip(&bv).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-                let md_g = sv.iter().zip(&gv).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let sv = serial_out
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let bv = batched_out
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let gv = graph_out
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let md_b = sv
+                    .iter()
+                    .zip(&bv)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let md_g = sv
+                    .iter()
+                    .zip(&gv)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
                 max_diff_b8 = max_diff_b8.max(md_b).max(md_g);
                 assert!(md_b < 2e-2, "B=8 batched eager diff step {i}: {md_b}");
                 assert!(md_g < 2e-2, "B=8 batched graph diff step {i}: {md_g}");
@@ -12467,6 +12988,246 @@ pub(crate) mod tests {
         );
         assert!(served.unmount_compressed_delta_bundle("zen7-gguf-mem"));
         assert_eq!(run(&served, Some("zen7-gguf-mem"))?, base_before);
+        Ok(())
+    }
+
+    #[test]
+    fn latent_edit_e2e_unedited_zero_edited_restored_and_mixed_batch_isolation() -> Result<()> {
+        use crate::latent_edit::{
+            validate_and_compile_plan, LatentEditOp, LatentEditReceiptBuilder, LatentEditSpec,
+            LatentEditStage, LatentEditTargetSpec, LatentTokenPositions,
+        };
+
+        let bytes = gguf(91)?;
+        let m = model(&bytes)?;
+        let caps = m.latent_edit_capabilities();
+        assert!(caps.supported);
+        assert!(caps.backend_qualified);
+        assert_eq!(caps.backend, "cpu");
+        assert_eq!(caps.num_hidden_layers, m.layers.len());
+        assert_eq!(caps.hidden_size, m.tok_embeddings.embeddings().dim(1)?);
+
+        // Snapshot base embedding weights before any edits to prove zero base-weight mutation.
+        let emb_before = m
+            .tok_embeddings
+            .embeddings()
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+        let toks_a = [1u32, 4, 7, 2];
+        let toks_b = [3u32, 6, 2, 5];
+        let ids_a = Tensor::new(&toks_a[..], &Device::Cpu)?.unsqueeze(0)?;
+        let ids_b = Tensor::new(&toks_b[..], &Device::Cpu)?.unsqueeze(0)?;
+        let ids_ab = Tensor::cat(&[&ids_a, &ids_b], 0)?;
+
+        let run_one = |ids: &Tensor,
+                       plan: Option<Arc<crate::latent_edit::LatentEditPlan>>,
+                       rec: Option<Arc<LatentEditReceiptBuilder>>|
+         -> Result<Vec<f32>> {
+            m.reset_single_slot_cache()?;
+            m.forward_with_batch_memory_adapters_and_latent_edits(
+                ids,
+                &[Vec::new()],
+                &[0],
+                vec![(toks_a.len() - 1, 1)],
+                None,
+                &[crate::memory::RequestMemoryScope::none()],
+                &[],
+                &[],
+                &[],
+                &[plan],
+                &[rec],
+            )?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()
+        };
+
+        // 1. Unedited baseline
+        let base_a = run_one(&ids_a, None, None)?;
+        let base_b = run_one(&ids_b, None, None)?;
+
+        // 2. Zero-edit must be bit-exact with unedited baseline
+        let zero_spec = LatentEditSpec {
+            edit_id: Some("zero-e2e".into()),
+            coordinate_revision: caps.coordinate_revision.clone(),
+            expires_at_unix_ms: None,
+            max_total_delta_l2_norm: None,
+            targets: vec![
+                LatentEditTargetSpec {
+                    stage: LatentEditStage::PreLayerInput,
+                    layer: Some(0),
+                    positions: LatentTokenPositions::All,
+                    op: LatentEditOp::AddVector {
+                        vector: vec![0.0; caps.hidden_size],
+                        scale: 1.0,
+                    },
+                    max_delta_l2_norm: None,
+                },
+                LatentEditTargetSpec {
+                    stage: LatentEditStage::FinalNorm,
+                    layer: None,
+                    positions: LatentTokenPositions::Last,
+                    op: LatentEditOp::ScaleShift {
+                        scale: vec![1.0; caps.hidden_size],
+                        shift: vec![0.0; caps.hidden_size],
+                    },
+                    max_delta_l2_norm: None,
+                },
+            ],
+        };
+        let zero_plan = Arc::new(
+            validate_and_compile_plan(&zero_spec, &caps, crate::latent_edit::now_unix_ms())
+                .map_err(|e| hanzo_ml::Error::Msg(e.to_string()))?,
+        );
+        let zero_rec = Arc::new(LatentEditReceiptBuilder::new(&zero_plan, "cpu"));
+        let zero_a = run_one(
+            &ids_a,
+            Some(Arc::clone(&zero_plan)),
+            Some(Arc::clone(&zero_rec)),
+        )?;
+        assert_eq!(
+            zero_a, base_a,
+            "zero-edit must be bit-exact with unedited baseline"
+        );
+        let z_receipt = zero_rec.snapshot(true);
+        assert_eq!(z_receipt.applied_steps, 2);
+        assert_eq!(z_receipt.total_delta_l2_norm, 0.0);
+
+        // 3. Active multi-stage edit (PreLayerInput + PostLayerResidual + FinalNorm)
+        let mut steer_vec = vec![0.0f32; caps.hidden_size];
+        steer_vec[0] = 0.75;
+        if caps.hidden_size > 1 {
+            steer_vec[1] = -0.5;
+        }
+        let edit_spec = LatentEditSpec {
+            edit_id: Some("steer-e2e".into()),
+            coordinate_revision: caps.coordinate_revision.clone(),
+            expires_at_unix_ms: None,
+            max_total_delta_l2_norm: Some(100.0),
+            targets: vec![
+                LatentEditTargetSpec {
+                    stage: LatentEditStage::PreLayerInput,
+                    layer: Some(0),
+                    positions: LatentTokenPositions::Last,
+                    op: LatentEditOp::AddVector {
+                        vector: steer_vec.clone(),
+                        scale: 1.0,
+                    },
+                    max_delta_l2_norm: Some(10.0),
+                },
+                LatentEditTargetSpec {
+                    stage: LatentEditStage::PostLayerResidual,
+                    layer: Some(0),
+                    positions: LatentTokenPositions::Last,
+                    op: LatentEditOp::ProjectOutDirection {
+                        direction: steer_vec.clone(),
+                        strength: 0.5,
+                    },
+                    max_delta_l2_norm: Some(50.0),
+                },
+                LatentEditTargetSpec {
+                    stage: LatentEditStage::FinalNorm,
+                    layer: None,
+                    positions: LatentTokenPositions::Last,
+                    op: LatentEditOp::AddVector {
+                        vector: steer_vec,
+                        scale: 0.5,
+                    },
+                    max_delta_l2_norm: Some(10.0),
+                },
+            ],
+        };
+        let edit_plan = Arc::new(
+            validate_and_compile_plan(&edit_spec, &caps, crate::latent_edit::now_unix_ms())
+                .map_err(|e| hanzo_ml::Error::Msg(e.to_string()))?,
+        );
+        let edit_rec = Arc::new(LatentEditReceiptBuilder::new(&edit_plan, "cpu"));
+        let edited_a = run_one(
+            &ids_a,
+            Some(Arc::clone(&edit_plan)),
+            Some(Arc::clone(&edit_rec)),
+        )?;
+        let max_delta = base_a
+            .iter()
+            .zip(&edited_a)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_delta > 1e-3,
+            "active latent edit must measurably change output logits (max_delta={max_delta:e})"
+        );
+        let receipt = edit_rec.snapshot(true);
+        assert_eq!(receipt.applied_steps, 3);
+        assert_eq!(receipt.per_layer.len(), 3);
+        assert!(receipt.total_delta_l2_norm > 0.0);
+
+        // 4. Subsequent unedited forward must be bit-exact with baseline (automatic discard)
+        let restored_a = run_one(&ids_a, None, None)?;
+        assert_eq!(
+            restored_a, base_a,
+            "subsequent unedited forward must restore bit-exact baseline"
+        );
+        let emb_after = m
+            .tok_embeddings
+            .embeddings()
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(
+            emb_before, emb_after,
+            "base weights must remain byte-identical"
+        );
+
+        // 5. Mixed batch: row 0 edited, row 1 unedited -> row 1 strictly isolated
+        let mixed_rec = Arc::new(LatentEditReceiptBuilder::new(&edit_plan, "cpu"));
+        {
+            let mut cache = m.cache.hybrid();
+            cache.reset();
+            let s0 = cache.allocate_seq().expect("slot 0") as u32;
+            let s1 = cache.allocate_seq().expect("slot 1") as u32;
+            cache.set_state_indices(Some(Tensor::new(&[s0, s1], &Device::Cpu)?));
+            cache.set_state_indices_host(Some(vec![s0, s1]));
+        }
+        let mixed = m
+            .forward_with_batch_memory_adapters_and_latent_edits(
+                &ids_ab,
+                &[Vec::new(), Vec::new()],
+                &[0, 0],
+                vec![(toks_a.len() - 1, 1), (toks_b.len() - 1, 1)],
+                None,
+                &[
+                    crate::memory::RequestMemoryScope::none(),
+                    crate::memory::RequestMemoryScope::none(),
+                ],
+                &[None, None],
+                &[1, 1],
+                &[None, None],
+                &[Some(Arc::clone(&edit_plan)), None],
+                &[Some(Arc::clone(&mixed_rec)), None],
+            )?
+            .to_dtype(DType::F32)?;
+        let mixed_row0 = mixed.narrow(0, 0, 1)?.flatten_all()?.to_vec1::<f32>()?;
+        let mixed_row1 = mixed.narrow(0, 1, 1)?.flatten_all()?.to_vec1::<f32>()?;
+        let row0_diff_from_edited = mixed_row0
+            .iter()
+            .zip(&edited_a)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let row1_diff_from_base = mixed_row1
+            .iter()
+            .zip(&base_b)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            row0_diff_from_edited < 1e-4,
+            "mixed batch edited row 0 diverged from standalone edited run by {row0_diff_from_edited:e}"
+        );
+        assert!(
+            row1_diff_from_base < 1e-4,
+            "mixed batch unedited row 1 leaked edit from row 0 (diff={row1_diff_from_base:e})"
+        );
         Ok(())
     }
 }

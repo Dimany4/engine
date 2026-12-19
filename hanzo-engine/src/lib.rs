@@ -93,6 +93,7 @@ pub use models::compiled_graph::{
     CompiledRuntimeStats, PhysicalScratchArena, ScratchArenaStats, Zen7MoeLayerSpec,
     ENV_HANZO_COMPILED_GRAPH,
 };
+pub mod latent_edit;
 pub mod license;
 pub use license::{
     load_and_verify as load_and_verify_license, verify_license, License, LicenseError,
@@ -112,6 +113,7 @@ pub use attention::{
 };
 pub mod bench_stats;
 pub mod cluster;
+pub mod continual_learning;
 mod diagnostics;
 pub mod diffusion_models;
 pub mod distributed;
@@ -182,13 +184,10 @@ pub fn load_zen7_safetensors_for_compile(
 ) -> hanzo_ml::Result<(Zen6ModelWeights, usize)> {
     let cfg_path = model_dir.join("config.json");
     let cfg_raw = std::fs::read_to_string(&cfg_path).map_err(hanzo_ml::Error::msg)?;
-    let cfg_raw = crate::pipeline::QuantizationConfigShim::merge_sibling_hf_quant_config(
-        &cfg_path,
-        cfg_raw,
-    )
-    .map_err(hanzo_ml::Error::msg)?;
-    let cfg: models::zen6::Config =
-        serde_json::from_str(&cfg_raw).map_err(hanzo_ml::Error::msg)?;
+    let cfg_raw =
+        crate::pipeline::QuantizationConfigShim::merge_sibling_hf_quant_config(&cfg_path, cfg_raw)
+            .map_err(hanzo_ml::Error::msg)?;
+    let cfg: models::zen6::Config = serde_json::from_str(&cfg_raw).map_err(hanzo_ml::Error::msg)?;
     let num_experts = cfg.text().num_experts;
     let mut shards: Vec<std::path::PathBuf> = std::fs::read_dir(model_dir)
         .map_err(hanzo_ml::Error::msg)?
@@ -196,14 +195,11 @@ pub fn load_zen7_safetensors_for_compile(
         .filter(|p| {
             p.is_file()
                 && p.extension().and_then(|s| s.to_str()) == Some("safetensors")
-                && !p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| {
-                        n.contains(".bak")
-                            || n == "adapters.safetensors"
-                            || n == "zen7_loop_weights.safetensors"
-                    })
+                && !p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                    n.contains(".bak")
+                        || n == "adapters.safetensors"
+                        || n == "zen7_loop_weights.safetensors"
+                })
         })
         .collect();
     shards.sort();
@@ -1451,6 +1447,7 @@ impl Hanzo {
                     cache_salt: None,
                     memory_namespaces: None,
                     passes: None,
+                    latent_edit: None,
                 }));
                 debug!("Beginning dummy run.");
                 let start = Instant::now();
@@ -1871,8 +1868,7 @@ impl Hanzo {
                 base.clone()
             } else {
                 drop(adapters);
-                self.resolve_alias(&requested)
-                    .map_err(|e| e.to_string())?
+                self.resolve_alias(&requested).map_err(|e| e.to_string())?
             }
         };
         let engines = self
@@ -2028,10 +2024,7 @@ impl Hanzo {
             };
             inst.reboot_state.pipeline.clone()
         };
-        let removed = pipeline
-            .lock()
-            .await
-            .unmount_compressed_delta_bundle(sku);
+        let removed = pipeline.lock().await.unmount_compressed_delta_bundle(sku);
         if sku != resolved_base {
             if let Ok(mut adapters) = self.adapter_models.write() {
                 adapters.remove(sku);
@@ -2050,6 +2043,29 @@ impl Hanzo {
         };
         let bytes = pipeline.lock().await.compressed_delta_resident_bytes();
         Some(bytes as u64)
+    }
+
+    /// Advertises native request-scoped latent-editing capabilities for `model_id` (or the default
+    /// engine when omitted).
+    pub async fn latent_edit_capabilities(
+        &self,
+        model_id: Option<&str>,
+    ) -> Result<crate::latent_edit::LatentEditCapabilities, String> {
+        let resolved = self
+            .resolve_alias_or_default(model_id)
+            .map_err(|e| e.to_string())?;
+        let pipeline = {
+            let engines = self
+                .engines
+                .read()
+                .map_err(|_| "Failed to acquire read lock on engines")?;
+            let inst = engines
+                .get(&resolved)
+                .ok_or_else(|| format!("Model '{resolved}' not found"))?;
+            inst.reboot_state.pipeline.clone()
+        };
+        let caps = pipeline.lock().await.latent_edit_capabilities();
+        Ok(caps)
     }
 
     /// Runs zero-double-load in-process Tier 2 Closed-Form Dual AlphaEdit (+ optional persistent
@@ -3302,5 +3318,3 @@ impl<'a> NeuralEdit<'a> {
             .await
     }
 }
-
-

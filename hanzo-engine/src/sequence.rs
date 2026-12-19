@@ -585,6 +585,10 @@ pub struct Sequence {
     loop_mode: crate::recurrence::LoopMode,
     /// Active SwitchLinear MoE LoRA adapter SKU for this request (e.g. `"zen7-coder"`), if any.
     adapter_sku: Option<String>,
+    /// Request-scoped latent edit plan pinned to this sequence (`hanzoai/engine#311`).
+    latent_edit: Option<Arc<crate::latent_edit::LatentEditPlan>>,
+    /// Per-sequence applied-effect recorder for `latent_edit`.
+    latent_edit_recorder: Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>,
     /// Optional block-aligned prefix length where a hybrid model's paged prefill should
     /// split and capture a recurrent prefix snapshot (set when a KV prefix cache hit
     /// misses or partially hits the recurrent snapshot cache so subsequent requests reuse it).
@@ -730,6 +734,8 @@ impl Sequence {
             auto_passes: false,
             loop_mode: crate::recurrence::LoopMode::Fixed,
             adapter_sku: None,
+            latent_edit: None,
+            latent_edit_recorder: None,
             recurrent_snapshot_target: None,
             suffix,
             prefix,
@@ -1036,6 +1042,30 @@ impl Sequence {
                 .loop_telemetry
                 .as_ref()
                 .is_some_and(|t| t.passes_requested > self.passes)
+    }
+
+    pub fn set_latent_edit(
+        &mut self,
+        plan: Option<Arc<crate::latent_edit::LatentEditPlan>>,
+        recorder: Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>,
+    ) {
+        self.latent_edit = plan;
+        self.latent_edit_recorder = recorder.clone();
+        self.get_mut_group().latent_edit_recorder = recorder;
+    }
+
+    pub fn latent_edit(&self) -> Option<&Arc<crate::latent_edit::LatentEditPlan>> {
+        self.latent_edit.as_ref()
+    }
+
+    pub fn latent_edit_recorder(
+        &self,
+    ) -> Option<&Arc<crate::latent_edit::LatentEditReceiptBuilder>> {
+        self.latent_edit_recorder.as_ref()
+    }
+
+    pub fn clear_latent_edit(&mut self) {
+        self.latent_edit = None;
     }
 
     pub fn record_loop_step(&self, step: &crate::recurrence::StepLapTrace, selected: usize) {
@@ -2010,6 +2040,7 @@ pub struct SequenceGroup {
     pub total_completion_time: u128,
     pub loop_telemetry: Option<crate::recurrence::LoopTelemetry>,
     pub execution_trace: RequestExecutionTrace,
+    pub latent_edit_recorder: Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>,
     choices: Vec<Choice>,
     image_choices: Vec<ImageChoice>,
     speech_pcms: Vec<(Arc<Vec<f32>>, usize, usize)>, // (pcm, rate, channels)
@@ -2058,6 +2089,7 @@ impl SequenceGroup {
             total_completion_time: 0,
             loop_telemetry: None,
             execution_trace: RequestExecutionTrace::default(),
+            latent_edit_recorder: None,
             chat_streaming_chunks: Vec::new(),
             completion_streaming_chunks: Vec::new(),
             is_streaming,
@@ -2181,6 +2213,7 @@ impl SequenceGroup {
                         .is_some_and(|s| s.fell_back_to_baseline),
                 }
             }),
+            latent_edit: self.latent_edit_recorder.as_ref().map(|r| r.snapshot(true)),
         }
     }
 

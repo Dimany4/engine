@@ -111,6 +111,7 @@ fn request(
         cache_salt: None,
         memory_namespaces: None,
         passes: None,
+        latent_edit: None,
     }))
 }
 

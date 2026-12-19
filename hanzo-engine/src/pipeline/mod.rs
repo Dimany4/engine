@@ -509,6 +509,10 @@ pub(crate) struct ModelForwardContext<'a> {
     passes: &'a [usize],
     /// Per-sequence active SwitchLinear MoE LoRA adapter SKUs; empty means base / default.
     adapter_skus: &'a [Option<String>],
+    /// Per-sequence request-scoped latent edit plans (`hanzoai/engine#311`).
+    latent_edits: &'a [Option<Arc<crate::latent_edit::LatentEditPlan>>],
+    /// Per-sequence latent edit receipt recorders.
+    latent_edit_recorders: &'a [Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
 }
 
 #[allow(dead_code)]
@@ -532,6 +536,8 @@ impl<'a> ModelForwardContext<'a> {
             memory_scopes: &[],
             passes: &[],
             adapter_skus: &[],
+            latent_edits: &[],
+            latent_edit_recorders: &[],
         }
     }
 
@@ -554,6 +560,8 @@ impl<'a> ModelForwardContext<'a> {
             memory_scopes: &[],
             passes: &[],
             adapter_skus: &[],
+            latent_edits: &[],
+            latent_edit_recorders: &[],
         }
     }
 
@@ -588,12 +596,35 @@ impl<'a> ModelForwardContext<'a> {
         }
     }
 
+    /// The same context carrying per-sequence request-scoped latent edit plans and recorders.
+    pub(crate) fn with_latent_edits(
+        self,
+        latent_edits: &'a [Option<Arc<crate::latent_edit::LatentEditPlan>>],
+        latent_edit_recorders: &'a [Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
+    ) -> Self {
+        Self {
+            latent_edits,
+            latent_edit_recorders,
+            ..self
+        }
+    }
+
     pub(crate) fn passes(&self) -> &[usize] {
         self.passes
     }
 
     pub(crate) fn adapter_skus(&self) -> &[Option<String>] {
         self.adapter_skus
+    }
+
+    pub(crate) fn latent_edits(&self) -> &[Option<Arc<crate::latent_edit::LatentEditPlan>>] {
+        self.latent_edits
+    }
+
+    pub(crate) fn latent_edit_recorders(
+        &self,
+    ) -> &[Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>] {
+        self.latent_edit_recorders
     }
 
     pub(crate) fn prior(&self) -> &[Vec<u32>] {
@@ -1529,6 +1560,16 @@ pub trait Pipeline:
     /// Number of leading layer recurrent pools required for a sequence running `passes` passes.
     fn recurrence_required_recurrent_pools(&self, _passes: usize) -> Option<usize> {
         None
+    }
+
+    /// Capability descriptor for native request-scoped latent editing (`hanzoai/engine#311`).
+    fn latent_edit_capabilities(&self) -> crate::latent_edit::LatentEditCapabilities {
+        let backend = crate::recurrence::device_backend_name(&self.device());
+        crate::latent_edit::LatentEditCapabilities::unsupported(
+            self.name(),
+            backend,
+            "this model pipeline does not implement native request-scoped latent editing",
+        )
     }
 
     /// Returns `true` when this pipeline natively implements masked-diffusion generation (e.g. LLaDA).

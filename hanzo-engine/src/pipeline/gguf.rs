@@ -1746,16 +1746,11 @@ impl GGUFPipeline {
         passes: &[usize],
         adapter_skus: &[Option<String>],
     ) -> Result<Option<Tensor>, hanzo_ml::Error> {
-        use crate::models::zen7_telemetry::{
-            self, DecodeGraphFallbackReason as FallbackReason,
-        };
+        use crate::models::zen7_telemetry::{self, DecodeGraphFallbackReason as FallbackReason};
         let (batch, q_len) = input_ids.dims2()?;
         // Only steady-state single-token decode with paged metadata present and no
         // prefix-cache prefill in flight.
-        if q_len != 1
-            || metadata.is_first_prompt_chunk
-            || metadata.num_cached_tokens.is_some()
-        {
+        if q_len != 1 || metadata.is_first_prompt_chunk || metadata.num_cached_tokens.is_some() {
             zen7_telemetry::record_decode_graph_fallback(FallbackReason::PrefillOrCachedTokens);
             return Ok(None);
         }
@@ -2348,14 +2343,9 @@ impl GGUFPipeline {
         passes: &[usize],
         adapter_skus: &[Option<String>],
     ) -> Result<Option<Tensor>, hanzo_ml::Error> {
-        use crate::models::zen7_telemetry::{
-            self, DecodeGraphFallbackReason as FallbackReason,
-        };
+        use crate::models::zen7_telemetry::{self, DecodeGraphFallbackReason as FallbackReason};
         let (batch, q_len) = input_ids.dims2()?;
-        if q_len != 1
-            || metadata.is_first_prompt_chunk
-            || metadata.num_cached_tokens.is_some()
-        {
+        if q_len != 1 || metadata.is_first_prompt_chunk || metadata.num_cached_tokens.is_some() {
             zen7_telemetry::record_decode_graph_fallback(FallbackReason::PrefillOrCachedTokens);
             return Ok(None);
         }
@@ -3096,20 +3086,26 @@ impl Pipeline for GGUFPipeline {
             memory_scopes,
             passes,
             adapter_skus,
+            latent_edits,
+            latent_edit_recorders,
         } = *inputs.downcast().expect("Downcast failed.");
         #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
-        let adapter_active = match &self.model {
-            Model::Zen6(m) => {
-                m.has_default_switch_linear_adapter()
-                    || m.has_default_compressed_delta_bundle()
-                    || adapter_skus.iter().any(|s| {
-                        s.as_deref().is_some_and(|sku| {
-                            m.has_switch_linear_adapter(sku) || m.has_compressed_delta_bundle(sku)
+        let latent_edit_active = latent_edits.iter().any(Option::is_some);
+        #[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan"))]
+        let adapter_active = latent_edit_active
+            || match &self.model {
+                Model::Zen6(m) => {
+                    m.has_default_switch_linear_adapter()
+                        || m.has_default_compressed_delta_bundle()
+                        || adapter_skus.iter().any(|s| {
+                            s.as_deref().is_some_and(|sku| {
+                                m.has_switch_linear_adapter(sku)
+                                    || m.has_compressed_delta_bundle(sku)
+                            })
                         })
-                    })
-            }
-            _ => false,
-        };
+                }
+                _ => false,
+            };
         #[cfg(any(feature = "cuda", feature = "rocm"))]
         let graph_pinned_snapshot = if memory_snapshots.len() == 1 {
             memory_snapshots[0].as_ref()
@@ -3171,7 +3167,7 @@ impl Pipeline for GGUFPipeline {
         // stale-state replay can never silently corrupt tokens. Other devices and
         // non-decode steps skip straight to the eager dispatch below.
         #[cfg(feature = "rocm")]
-        {
+        if !latent_edits.iter().any(Option::is_some) {
             if let Some((ref kv_cache, meta)) = paged_attn_meta {
                 match self.try_rocm_decode_graph_forward(
                     &input_ids,
@@ -3203,7 +3199,7 @@ impl Pipeline for GGUFPipeline {
         // Active SwitchLinear adapters, CompressedDeltaBundles, and DeltaStacks are
         // graph-safe via RAII `Zen7PersonalizationPin` and keyed by `(sig, gen)`.
         #[cfg(feature = "cuda")]
-        {
+        if !latent_edits.iter().any(Option::is_some) {
             if let Some((ref kv_cache, meta)) = paged_attn_meta {
                 match self.try_cuda_decode_graph_forward(
                     &input_ids,
@@ -3320,7 +3316,7 @@ impl Pipeline for GGUFPipeline {
             Model::Qwen35(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
             }
-            Model::Zen6(ref model) => model.forward_with_batch_memory_and_adapters(
+            Model::Zen6(ref model) => model.forward_with_batch_memory_adapters_and_latent_edits(
                 &input_ids,
                 &prior,
                 &seqlen_offsets,
@@ -3330,6 +3326,8 @@ impl Pipeline for GGUFPipeline {
                 &memory_snapshots,
                 &passes,
                 &adapter_skus,
+                &latent_edits,
+                &latent_edit_recorders,
             )?,
             Model::Qwen3Next(ref model) => {
                 model.forward(&input_ids, &seqlen_offsets, context_lens, paged_attn_meta)?
@@ -3440,15 +3438,13 @@ impl Pipeline for GGUFPipeline {
         spec: &crate::models::zen7_tier2::Tier2DeltaEvalSpec,
     ) -> anyhow::Result<crate::models::zen7_tier2::Tier2DeltaEvalReport> {
         match self.model {
-            Model::Zen6(ref model) => {
-                crate::models::zen7_tier2::evaluate_tier2_delta_in_process(
-                    model,
-                    &self.tokenizer,
-                    Some(self.chat_template.as_ref()),
-                    spec,
-                )
-                .map_err(|e| anyhow::anyhow!("GGUF in-process Tier 2 delta evaluation failed: {e}"))
-            }
+            Model::Zen6(ref model) => crate::models::zen7_tier2::evaluate_tier2_delta_in_process(
+                model,
+                &self.tokenizer,
+                Some(self.chat_template.as_ref()),
+                spec,
+            )
+            .map_err(|e| anyhow::anyhow!("GGUF in-process Tier 2 delta evaluation failed: {e}")),
             _ => anyhow::bail!(
                 "GGUF model `{}` does not support in-process Tier 2 delta evaluation",
                 self.name()
@@ -3512,6 +3508,17 @@ impl Pipeline for GGUFPipeline {
         match self.model {
             Model::Zen6(ref model) => model.recurrence_required_recurrent_pools(passes),
             _ => None,
+        }
+    }
+
+    fn latent_edit_capabilities(&self) -> crate::latent_edit::LatentEditCapabilities {
+        match self.model {
+            Model::Zen6(ref model) => model.latent_edit_capabilities(),
+            _ => crate::latent_edit::LatentEditCapabilities::unsupported(
+                self.name(),
+                crate::recurrence::device_backend_name(&self.device()),
+                "native request-scoped latent editing is currently supported on Zen6/Zen7 models",
+            ),
         }
     }
 
@@ -3880,6 +3887,8 @@ impl crate::speculative::driver::SpeculativePipelineExt for GGUFPipeline {
             memory_scopes: vec![crate::memory::RequestMemoryScope::none()],
             passes: Vec::new(),
             adapter_skus: Vec::new(),
+            latent_edits: Vec::new(),
+            latent_edit_recorders: Vec::new(),
         }))
     }
 }

@@ -209,6 +209,9 @@ pub fn timings(u: &Usage) -> Value {
     if let Some(ref exec) = u.execution {
         out["execution"] = json!(exec);
     }
+    if let Some(ref le) = u.latent_edit {
+        out["latent_edit"] = json!(le);
+    }
     out
 }
 
@@ -673,5 +676,27 @@ mod tests {
             );
             assert_eq!(b, s, "stream and body verdicts must match for {bad}");
         }
+    }
+
+    #[test]
+    fn timings_surfaces_latent_edit_receipt() {
+        let mut u = usage_of(12, 0, 4);
+        assert!(timings(&u).get("latent_edit").is_none());
+        u.latent_edit = Some(hanzo_engine::latent_edit::LatentEditReceipt {
+            edit_id: "steer-v1".into(),
+            effective_edit_id: "abc123".into(),
+            coordinate_revision: "zen6:L4:D4".into(),
+            backend: "cpu".into(),
+            applied_steps: 2,
+            total_positions_edited: 4,
+            total_delta_l2_norm: 1.5,
+            max_step_delta_l2_norm: 1.0,
+            per_layer: vec![],
+            discarded_on_finish: true,
+        });
+        let t = timings(&u);
+        assert_eq!(t["latent_edit"]["edit_id"], "steer-v1");
+        assert_eq!(t["latent_edit"]["applied_steps"], 2);
+        assert_eq!(t["latent_edit"]["discarded_on_finish"], true);
     }
 }

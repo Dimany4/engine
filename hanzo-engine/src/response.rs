@@ -220,6 +220,9 @@ pub struct Usage {
     /// Request-level backend, attention, generation, pass, and exit-reason trace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<ExecutionUsageSummary>,
+    /// Applied request-scoped latent edit receipt (`hanzoai/engine#311`), if active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latent_edit: Option<crate::latent_edit::LatentEditReceipt>,
 }
 
 generate_repr!(Usage);

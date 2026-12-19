@@ -2316,6 +2316,10 @@ pub mod text_models_inputs_processor {
         pub passes: Vec<usize>,
         /// Per-sequence active SwitchLinear MoE LoRA adapter SKUs.
         pub adapter_skus: Vec<Option<String>>,
+        /// Per-sequence request-scoped latent edit plans (`hanzoai/engine#311`).
+        pub latent_edits: Vec<Option<Arc<crate::latent_edit::LatentEditPlan>>>,
+        /// Per-sequence latent edit receipt recorders.
+        pub latent_edit_recorders: Vec<Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>>,
     }
 
     pub struct TextInputsProcessor;
@@ -2415,6 +2419,14 @@ pub mod text_models_inputs_processor {
                         .iter()
                         .map(|seq| seq.adapter_sku().map(str::to_string))
                         .collect(),
+                    latent_edits: input_seqs
+                        .iter()
+                        .map(|seq| seq.latent_edit().cloned())
+                        .collect(),
+                    latent_edit_recorders: input_seqs
+                        .iter()
+                        .map(|seq| seq.latent_edit_recorder().cloned())
+                        .collect(),
                 });
                 Ok(InputProcessorOutput {
                     inputs,
@@ -2471,6 +2483,14 @@ pub mod text_models_inputs_processor {
                     adapter_skus: input_seqs
                         .iter()
                         .map(|seq| seq.adapter_sku().map(str::to_string))
+                        .collect(),
+                    latent_edits: input_seqs
+                        .iter()
+                        .map(|seq| seq.latent_edit().cloned())
+                        .collect(),
+                    latent_edit_recorders: input_seqs
+                        .iter()
+                        .map(|seq| seq.latent_edit_recorder().cloned())
                         .collect(),
                 });
                 Ok(InputProcessorOutput {
@@ -2529,6 +2549,14 @@ pub mod text_models_inputs_processor {
                         .iter()
                         .map(|seq| seq.adapter_sku().map(str::to_string))
                         .collect(),
+                    latent_edits: input_seqs
+                        .iter()
+                        .map(|seq| seq.latent_edit().cloned())
+                        .collect(),
+                    latent_edit_recorders: input_seqs
+                        .iter()
+                        .map(|seq| seq.latent_edit_recorder().cloned())
+                        .collect(),
                 });
                 Ok(InputProcessorOutput {
                     inputs,
@@ -2586,6 +2614,14 @@ pub mod text_models_inputs_processor {
                     adapter_skus: input_seqs
                         .iter()
                         .map(|seq| seq.adapter_sku().map(str::to_string))
+                        .collect(),
+                    latent_edits: input_seqs
+                        .iter()
+                        .map(|seq| seq.latent_edit().cloned())
+                        .collect(),
+                    latent_edit_recorders: input_seqs
+                        .iter()
+                        .map(|seq| seq.latent_edit_recorder().cloned())
                         .collect(),
                 });
                 Ok(InputProcessorOutput {
