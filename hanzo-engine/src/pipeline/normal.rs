@@ -133,6 +133,7 @@ struct CudaDecodeGraphEntry {
     ngram_embed: Option<Var>,
     metadata_buffers: CudaDecodeGraphMetadataBuffers,
     _metadata: PagedAttentionInputMetadata,
+    _personalization_pin: crate::models::zen7_adapters::Zen7PersonalizationPin,
     logits: Tensor,
 }
 
@@ -1455,25 +1456,39 @@ impl NormalPipeline {
         position_ids: &[usize],
         paged_attn_meta: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
         flash_meta: &FlashParams,
+        pinned_snapshot: Option<&Arc<crate::memory::OverlaySnapshot>>,
         memory_scope: &crate::memory::RequestMemoryScope,
         passes: &[usize],
+        adapter_skus: &[Option<String>],
     ) -> hanzo_ml::Result<Option<Tensor>> {
-        if !cuda_decode_graphs_enabled() || !self.model.supports_cuda_decode_graphs() {
+        use crate::models::zen7_telemetry::{self, DecodeGraphFallbackReason as FallbackReason};
+        let Some((kv_cache, metadata)) = paged_attn_meta else {
+            return Ok(None);
+        };
+        let (batch, q_len) = input_ids.dims2()?;
+        if q_len != 1 || metadata.is_first_prompt_chunk || metadata.num_cached_tokens.is_some() {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::PrefillOrCachedTokens);
             return Ok(None);
         }
-        let (batch, q_len) = input_ids.dims2()?;
+        if !cuda_decode_graphs_enabled()
+            || !self.model.supports_cuda_decode_graphs()
+            || metadata.disable_cuda_graphs
+            || !input_ids.device().is_cuda()
+        {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::DisabledOrUnsupported);
+            return Ok(None);
+        }
         let effective_passes = self.model.effective_decode_passes(passes);
         if crate::recurrence::step_auto_halt() && effective_passes > 1 {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::Other);
             return Ok(None);
         }
         if self.model.has_speculative_proposer()
             || (batch == 1 && effective_passes <= 1 && self.draft_needs_target_hiddens())
         {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::DraftNeedsTargetHiddens);
             return Ok(None);
         }
-        let Some((kv_cache, metadata)) = paged_attn_meta else {
-            return Ok(None);
-        };
         let qsa_cfg = self.model.qsa_decode_graph_config();
         let max_kv_len = metadata
             .max_context_len
@@ -1481,28 +1496,29 @@ impl NormalPipeline {
         if qsa_cfg.is_none() {
             if let Some(ref lsa_cfg) = crate::attention::LsaConfig::global() {
                 if lsa_cfg.active_for_seq_len(max_kv_len) {
+                    zen7_telemetry::record_decode_graph_fallback(FallbackReason::LsaActive);
                     return Ok(None);
                 }
             }
         }
-        if metadata.is_first_prompt_chunk
-            || metadata.disable_cuda_graphs
-            || metadata.num_cached_tokens.is_some()
-        {
+        if self.model.cuda_decode_graph_single_seq_only() && batch != 1 {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::BatchGtOne);
             return Ok(None);
         }
-        if q_len != 1
-            || seqlen_offsets.len() != batch
+        if seqlen_offsets.len() != batch
             || context_lens.len() != batch
             || position_ids.len() != batch
-            || !input_ids.device().is_cuda()
-            || (self.model.cuda_decode_graph_single_seq_only() && batch != 1)
             || (passes.len() > 1 && passes.windows(2).any(|w| w[0] != w[1]))
-            || !self.model.can_use_cuda_decode_graph(seqlen_offsets)
         {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::Other);
+            return Ok(None);
+        }
+        if let Some(reason) = self.model.decode_graph_ineligible_reason(seqlen_offsets) {
+            zen7_telemetry::record_decode_graph_fallback(reason);
             return Ok(None);
         }
         let Some(cache_config) = self.metadata.cache_config.as_ref() else {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::Other);
             return Ok(None);
         };
         if let Some(cfg) = qsa_cfg {
@@ -1513,10 +1529,28 @@ impl NormalPipeline {
             if is_packed_u32_kv
                 && crate::models::qsa::decode_graph_needs_packed_kv_read(cfg, seqlen_offsets)
             {
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::Other);
                 return Ok(None);
             }
         }
-        let overlay_snap = self.model.memory_overlay_snapshot()?;
+        let overlay_snap = match pinned_snapshot {
+            Some(s) => Some(Arc::clone(s)),
+            None => self.model.memory_overlay_snapshot()?,
+        };
+        if let Some(ref snap) = overlay_snap {
+            if snap.has_contextual_gate {
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::ContextualMemoryGate);
+                return Ok(None);
+            }
+            if snap.has_value_proj_delta {
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::ValueProjDelta);
+                return Ok(None);
+            }
+            if batch > 1 && snap.is_active() {
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::BatchGtOne);
+                return Ok(None);
+            }
+        }
         let overlay_rev = overlay_snap.as_ref().map_or(0, |s| s.rev);
         let active_state_indices = if batch > 1 {
             self.model.active_recurrent_state_indices()
@@ -1524,26 +1558,37 @@ impl NormalPipeline {
             None
         };
         let pool_gen = self.model.recurrent_pool_generation();
+        let pers_pin = self.model.pin_decode_personalization(adapter_skus)?;
+        let pers_gen = pers_pin.personalization_gen;
+        let is_personalized = pers_pin.is_personalized;
         let key = CudaDecodeGraphKey::new(input_ids, metadata, cache_config.block_size)?
             .with_recurrent_slot(self.model.active_recurrent_slot())
             .with_recurrent_pool_gen(pool_gen)
             .with_overlay_rev(overlay_rev)
             .with_passes(effective_passes)
+            .with_personalization(pers_pin.personalization_sig, pers_gen)
             .with_qsa_mode(qsa_cfg, seqlen_offsets, metadata, cache_config.block_size);
 
         let mut state = self
             .cuda_decode_graph
             .lock()
             .expect("CUDA graph mutex poisoned");
-        // Drop any graphs captured against an older recurrent pool allocation before
-        // checking the cache so freed device pointers are never replayed.
-        state
-            .entries
-            .retain(|entry| entry.key.recurrent_pool_gen() == pool_gen);
-        state
-            .denied
-            .retain(|denied| denied.recurrent_pool_gen() == pool_gen);
-        if state.disabled || state.denied.contains(&key) {
+        // Drop any graphs captured against an older recurrent pool allocation or older
+        // personalization generation before checking the cache so freed device pointers are
+        // never replayed and unmounted adapters/deltas release their pins immediately.
+        state.entries.retain(|entry| {
+            entry.key.recurrent_pool_gen() == pool_gen
+                && entry.key.personalization_gen() == pers_gen
+        });
+        state.denied.retain(|denied| {
+            denied.recurrent_pool_gen() == pool_gen && denied.personalization_gen() == pers_gen
+        });
+        if state.disabled {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::DisabledOrUnsupported);
+            return Ok(None);
+        }
+        if state.denied.contains(&key) {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::CaptureDenied);
             return Ok(None);
         }
 
@@ -1557,6 +1602,7 @@ impl NormalPipeline {
                 < crate::paged_attention::layers::paged_attention::KV_SCALE_UPDATE_ITERATION as u64
         {
             state.eager_steps += 1;
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::Fp8KvWarmup);
             return Ok(None);
         }
 
@@ -1586,6 +1632,7 @@ impl NormalPipeline {
             self.model
                 .advance_hybrid_seqlen_offset(seqlen_offsets, effective_passes);
             self.forward_telemetry.record_decode_replay();
+            zen7_telemetry::record_decode_graph_replay(is_personalized);
             state.replays += 1;
             let logits = entry.logits.clone();
             state.entries.push(entry);
@@ -1593,6 +1640,7 @@ impl NormalPipeline {
         }
 
         let Device::Cuda(cuda_device) = input_ids.device() else {
+            zen7_telemetry::record_decode_graph_fallback(FallbackReason::DisabledOrUnsupported);
             return Ok(None);
         };
         let (metadata_buffers, rebound_metadata) =
@@ -1613,7 +1661,8 @@ impl NormalPipeline {
             flash_meta,
         )
         .with_prior(prior)
-        .with_passes(passes);
+        .with_passes(passes)
+        .with_adapter_skus(adapter_skus);
         let warmup_logits =
             self.model
                 .forward_decode_graph(input_ids, ngram_embed.as_ref(), &mut ctx)?;
@@ -1634,7 +1683,9 @@ impl NormalPipeline {
                 metadata_buffers,
                 rebound_metadata,
                 flash_meta,
+                pers_pin,
                 passes,
+                adapter_skus,
             )
         };
         match capture_res {
@@ -1642,14 +1693,17 @@ impl NormalPipeline {
                 if state.entries.len() >= CUDA_DECODE_GRAPH_CACHE_CAPACITY {
                     state.entries.remove(0);
                     state.evictions += 1;
+                    zen7_telemetry::record_decode_graph_eviction();
                 }
                 state.entries.push(entry);
                 state.captures += 1;
                 state.eager_steps += 1;
                 self.forward_telemetry.record_decode_capture();
+                zen7_telemetry::record_decode_graph_capture();
             }
             Err(err) => {
                 warn!("CUDA decode graph capture failed (passes={effective_passes}): {err}");
+                zen7_telemetry::record_decode_graph_fallback(FallbackReason::CaptureFailed);
                 let state = &mut *state;
                 crate::pipeline::record_capture_failure(
                     &mut state.denied,
@@ -1677,7 +1731,9 @@ impl NormalPipeline {
         metadata_buffers: CudaDecodeGraphMetadataBuffers,
         metadata: PagedAttentionInputMetadata,
         flash_meta: &FlashParams,
+        personalization_pin: crate::models::zen7_adapters::Zen7PersonalizationPin,
         passes: &[usize],
+        adapter_skus: &[Option<String>],
     ) -> hanzo_ml::Result<CudaDecodeGraphEntry> {
         let input_ids = Var::from_tensor(input_ids)?;
         let ngram_embed = ngram_embed.map(Var::from_tensor).transpose()?;
@@ -1693,7 +1749,8 @@ impl NormalPipeline {
                     Some((kv_cache.as_slice(), &metadata)),
                     flash_meta,
                 )
-                .with_passes(passes);
+                .with_passes(passes)
+                .with_adapter_skus(adapter_skus);
                 self.model.forward_decode_graph(
                     &graph_input_ids,
                     graph_ngram_embed.as_ref(),
@@ -1708,6 +1765,7 @@ impl NormalPipeline {
             ngram_embed,
             metadata_buffers,
             _metadata: metadata,
+            _personalization_pin: personalization_pin,
             logits,
         })
     }
@@ -1977,7 +2035,7 @@ impl Pipeline for NormalPipeline {
         } = *inputs.downcast().expect("Downcast failed.");
         #[cfg(any(feature = "cuda", feature = "metal"))]
         let latent_edit_active = latent_edits.iter().any(Option::is_some);
-        #[cfg(any(feature = "cuda", feature = "metal"))]
+        #[cfg(feature = "metal")]
         let adapter_active = latent_edit_active
             || self.model.has_default_switch_linear_adapter()
             || self.model.has_default_compressed_delta_bundle()
@@ -1987,7 +2045,7 @@ impl Pipeline for NormalPipeline {
                         || self.model.has_compressed_delta_bundle(sku)
                 })
             });
-        #[cfg(any(feature = "cuda", feature = "metal"))]
+        #[cfg(feature = "metal")]
         let overlay_active = adapter_active
             || memory_snapshots
                 .iter()
@@ -2026,14 +2084,12 @@ impl Pipeline for NormalPipeline {
                     .map(|meta| (meta.0.get_kv_cache().clone(), meta.1.clone()));
 
                 #[cfg(feature = "cuda")]
-                if !return_raw_logits
-                    && !overlay_active
-                    && adapter_skus.iter().all(|s| s.is_none())
-                {
+                if !return_raw_logits && !latent_edit_active {
                     let decode_scope = memory_scopes
                         .first()
                         .cloned()
                         .unwrap_or_else(crate::memory::RequestMemoryScope::public_only);
+                    let decode_pinned_snapshot = memory_snapshots.first().and_then(|s| s.as_ref());
                     match self.try_cuda_decode_graph_forward(
                         &input_ids,
                         &prior,
@@ -2042,8 +2098,10 @@ impl Pipeline for NormalPipeline {
                         &position_ids,
                         paged_attn_meta.as_ref().map(|(a, b)| (a.clone(), b)),
                         &flash_meta,
+                        decode_pinned_snapshot,
                         &decode_scope,
                         &passes,
+                        &adapter_skus,
                     ) {
                         Ok(Some(logits)) => {
                             return Ok(ForwardInputsResult::CausalGeneration { logits })

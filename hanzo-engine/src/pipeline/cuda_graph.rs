@@ -99,6 +99,8 @@ pub(crate) struct CudaDecodeGraphKey {
     recurrent_pool_gen: u64,
     overlay_rev: u32,
     passes: usize,
+    personalization_sig: u64,
+    personalization_gen: u64,
     qsa_mode: Option<qsa::DecodeGraphMode>,
     tensors: Vec<CudaGraphTensorKey>,
 }
@@ -275,6 +277,8 @@ impl CudaDecodeGraphKey {
             recurrent_pool_gen: 0,
             overlay_rev: 0,
             passes: 1,
+            personalization_sig: 0,
+            personalization_gen: 0,
             qsa_mode: None,
             tensors,
         })
@@ -302,6 +306,20 @@ impl CudaDecodeGraphKey {
     pub(crate) fn with_passes(mut self, passes: usize) -> Self {
         self.passes = passes;
         self
+    }
+
+    pub(crate) fn with_personalization(
+        mut self,
+        personalization_sig: u64,
+        personalization_gen: u64,
+    ) -> Self {
+        self.personalization_sig = personalization_sig;
+        self.personalization_gen = personalization_gen;
+        self
+    }
+
+    pub(crate) fn personalization_gen(&self) -> u64 {
+        self.personalization_gen
     }
 
     pub(crate) fn with_qsa_mode(
@@ -856,6 +874,7 @@ pub(crate) fn capture_cuda_graph_with_output(
     let stream = cuda_device.cuda_stream();
     let restore_event_tracking = disable_event_tracking_for_capture(&stream);
     let _htod_cache_guard = cuda_device.enable_cuda_graph_htod_cache();
+    let _gdn_capture_guard = crate::models::gdn::enter_graph_capture();
 
     if let Err(err) = stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)
     {
