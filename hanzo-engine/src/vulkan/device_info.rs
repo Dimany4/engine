@@ -16,6 +16,8 @@ pub const VENDOR_ID_INTEL: u32 = 0x8086;
 pub const VENDOR_ID_AMD: u32 = 0x1002;
 pub const VENDOR_ID_NVIDIA: u32 = 0x10de;
 pub const VENDOR_ID_APPLE: u32 = 0x106b;
+const VENDOR_ID_ARM: u32 = 0x13b5;
+const VENDOR_ID_QUALCOMM: u32 = 0x5143;
 
 /// Khronos `VK_COMPONENT_TYPE_BFLOAT16_KHR` (`VK_KHR_shader_bfloat16`, extension #142).
 #[cfg(feature = "vulkan")]
@@ -54,6 +56,8 @@ impl VulkanVendor {
             Self::Amd => "amd",
             Self::Nvidia => "nvidia",
             Self::Apple => "apple",
+            Self::Other(VENDOR_ID_ARM) => "arm",
+            Self::Other(VENDOR_ID_QUALCOMM) => "qualcomm",
             Self::Other(_) => "other",
         }
     }
@@ -90,9 +94,11 @@ pub enum IntelGpuArch {
     Xe3,
     /// Discrete Xe2-HPG Battlemage (Arc B580 12GB, B570 10GB, Arc Pro B50 16GB, B60 24GB, B70).
     Xe2BattlemageDiscrete,
-    /// Integrated Xe2-LPG / Xe-LPG+ (Core Ultra Lunar Lake Arc 140V/130V, Arrow Lake Arc 140T/130T).
+    /// Integrated Xe2 (Lunar Lake Arc 140V/130V).
     Xe2Integrated,
-    /// Xe-HPG / Xe-LPG Alchemist & Meteor Lake (Arc A770/A750/A580/A380, Core Ultra Series 1).
+    /// Meteor Lake Xe-LPG and Arrow Lake Xe-LPG+ (Core Ultra Arc 140T/130T).
+    XeLpg,
+    /// Xe-HPG Alchemist (Arc A770/A750/A580/A380).
     XeAlchemist,
     /// Unclassified Intel GPU (older Gen12 / Iris Xe / unknown PCI ID).
     OtherIntel,
@@ -104,8 +110,9 @@ impl IntelGpuArch {
             Self::Xe3 => "intel-xe3",
             Self::Xe2BattlemageDiscrete => "intel-xe2-battlemage",
             Self::Xe2Integrated => "intel-xe2-igpu",
+            Self::XeLpg => "intel-xe-lpg",
             Self::XeAlchemist => "intel-xe-alchemist",
-            Self::OtherIntel => "intel-xe",
+            Self::OtherIntel => "intel-unknown",
         }
     }
 }
@@ -202,18 +209,27 @@ pub fn classify_intel_arch(
         return Some(IntelGpuArch::Xe2BattlemageDiscrete);
     }
 
-    // 3. Integrated Xe2-LPG / Xe-LPG+ Core Ultra (Lunar Lake Arc 140V/130V, Arrow Lake Arc 140T/130T).
+    // Xe-LPG and Xe-LPG+ are not Xe2, despite similar Arc 140T / 140V names.
+    if matches!(
+        device_id,
+        0x7d40 | 0x7d45 | 0x7d55 | 0x7dd5 | 0x7d41 | 0x7d51 | 0x7d67 | 0x7dd1
+    ) || lower.contains("meteor lake")
+        || lower.contains("(mtl)")
+        || lower.contains("arrow lake")
+        || lower.contains("(arl)")
+        || lower.contains("xe-lpg")
+        || lower.contains("140t")
+        || lower.contains("130t")
+    {
+        return Some(IntelGpuArch::XeLpg);
+    }
+
     if (0x6400..=0x64ff).contains(&device_id)
-        || matches!(device_id, 0x7d41 | 0x7d51 | 0x7d67 | 0x7dd1)
         || lower.contains("xe2")
         || lower.contains("lunar lake")
         || lower.contains("(lnl)")
-        || lower.contains("arrow lake")
-        || lower.contains("(arl)")
         || lower.contains("140v")
         || lower.contains("130v")
-        || lower.contains("140t")
-        || lower.contains("130t")
     {
         return Some(if device_type == VulkanDeviceType::DiscreteGpu {
             IntelGpuArch::Xe2BattlemageDiscrete
@@ -222,9 +238,8 @@ pub fn classify_intel_arch(
         });
     }
 
-    // 4. Alchemist (DG2 discrete Arc A-series) and Meteor Lake Xe-LPG.
+    // Alchemist (DG2 discrete Arc A-series).
     if (0x5690..=0x56c2).contains(&device_id)
-        || matches!(device_id, 0x7d40 | 0x7d45 | 0x7d55 | 0x7dd5)
         || lower.contains("alchemist")
         || lower.contains("(dg2)")
         || lower.contains("a770")
@@ -235,8 +250,6 @@ pub fn classify_intel_arch(
         || lower.contains("pro a60")
         || lower.contains("pro a50")
         || lower.contains("pro a40")
-        || lower.contains("meteor lake")
-        || lower.contains("(mtl)")
     {
         return Some(IntelGpuArch::XeAlchemist);
     }
@@ -277,12 +290,16 @@ impl VulkanDeviceInfo {
                     let lower = self.name.to_ascii_lowercase();
                     if lower.contains("b70") {
                         "intel-arc-pro-b70-vulkan"
-                    } else if lower.contains("b60") || self.device_local_bytes >= 20 * GIB {
+                    } else if lower.contains("b60") {
                         "intel-arc-pro-b60-vulkan"
-                    } else if lower.contains("b50") || self.device_local_bytes >= 14 * GIB {
+                    } else if lower.contains("b50") {
                         "intel-arc-pro-b50-vulkan"
-                    } else {
+                    } else if lower.contains("b580") {
                         "intel-arc-b580-vulkan"
+                    } else if lower.contains("b570") {
+                        "intel-arc-b570-vulkan"
+                    } else {
+                        "intel-arc-xe2-vulkan"
                     }
                 }
                 Some(IntelGpuArch::Xe3) => {
@@ -294,13 +311,8 @@ impl VulkanDeviceInfo {
                 }
                 Some(IntelGpuArch::Xe2Integrated) => "intel-core-ultra-xe2-vulkan",
                 Some(IntelGpuArch::XeAlchemist) => "intel-arc-alchemist-vulkan",
-                Some(IntelGpuArch::OtherIntel) | None => {
-                    if self.is_unified_memory() {
-                        "intel-xe-igpu-vulkan"
-                    } else {
-                        "intel-arc-vulkan"
-                    }
-                }
+                Some(IntelGpuArch::XeLpg) => "intel-core-ultra-xe-lpg-vulkan",
+                Some(IntelGpuArch::OtherIntel) | None => "intel-generic-vulkan",
             },
             VulkanVendor::Amd => {
                 if self.is_unified_memory() {
@@ -311,6 +323,20 @@ impl VulkanDeviceInfo {
             }
             VulkanVendor::Nvidia => "nvidia-vulkan",
             VulkanVendor::Apple => "apple-silicon-vulkan",
+            VulkanVendor::Other(VENDOR_ID_QUALCOMM) => {
+                if self.name.to_ascii_lowercase().contains("adreno") {
+                    "qualcomm-adreno-vulkan"
+                } else {
+                    "qualcomm-vulkan"
+                }
+            }
+            VulkanVendor::Other(VENDOR_ID_ARM) => {
+                if self.name.to_ascii_lowercase().contains("mali") {
+                    "arm-mali-vulkan"
+                } else {
+                    "arm-vulkan"
+                }
+            }
             VulkanVendor::Other(_) => "vulkan-generic",
         }
     }
@@ -335,9 +361,32 @@ impl VulkanDeviceInfo {
         }
     }
 
+    /// Only report a live tile when it also matches the physical device probe.
+    pub const fn verified_f16_tile(&self) -> Option<(u32, u32, u32)> {
+        if !self.coopmat.shader_float16 {
+            return None;
+        }
+        match self.coopmat.active_f16_tile {
+            Some((16, 16, 16)) if self.coopmat.f16_16x16x16 => Some((16, 16, 16)),
+            Some((8, 16, 16)) if self.coopmat.f16_8x16x16 => Some((8, 16, 16)),
+            _ => None,
+        }
+    }
+
     /// Driver capability tag for [`crate::models::compiled_graph::detect_hw_profile`].
     pub fn compiled_graph_driver_tag(&self) -> &'static str {
-        match (self.vendor, self.intel_arch, self.coopmat.active_f16_tile.is_some()) {
+        match self.subgroup_size {
+            8 => return "vulkan-spirv-w8",
+            16 => return "vulkan-spirv-w16",
+            32 => {}
+            64 => return "vulkan-spirv-w64",
+            _ => return "vulkan-spirv-generic",
+        }
+        match (
+            self.vendor,
+            self.intel_arch,
+            self.verified_f16_tile().is_some(),
+        ) {
             (VulkanVendor::Intel, Some(IntelGpuArch::Xe3), true) => "vulkan-intel-xe3-xmx-w32",
             (VulkanVendor::Intel, Some(IntelGpuArch::Xe3), false) => "vulkan-intel-xe3-w32",
             (VulkanVendor::Intel, Some(IntelGpuArch::Xe2BattlemageDiscrete), true) => {
@@ -346,9 +395,8 @@ impl VulkanDeviceInfo {
             (VulkanVendor::Intel, Some(IntelGpuArch::Xe2Integrated), true) => {
                 "vulkan-intel-xe2-xmx-w32"
             }
-            (VulkanVendor::Intel, _, true) => "vulkan-intel-xmx-w32",
-            (VulkanVendor::Intel, _, false) => "vulkan-intel-w32",
-            _ if self.subgroup_size == 64 => "vulkan-spirv-w64",
+            (VulkanVendor::Intel, Some(IntelGpuArch::XeAlchemist), true) => "vulkan-intel-xmx-w32",
+            (VulkanVendor::Intel, _, _) => "vulkan-intel-w32",
             _ => "vulkan-spirv-w32",
         }
     }
@@ -390,8 +438,10 @@ impl VulkanDeviceInfo {
 
     /// Active matrix-core compute precision summary for startup banners and `/health`.
     pub const fn matrix_core_summary(&self) -> &'static str {
-        if self.coopmat.active_f16_tile.is_some() {
-            if self.coopmat.bf16_16x16x16 {
+        if let Some((m, _, _)) = self.verified_f16_tile() {
+            if m == 8 {
+                "f16->f32(8x16x16)"
+            } else if self.coopmat.bf16_16x16x16 && self.coopmat.shader_bfloat16 {
                 "f16->f32(16x16x16,bf16-hw-ready)"
             } else {
                 "f16->f32(16x16x16)"
@@ -837,6 +887,63 @@ mod tests {
         assert_eq!(ptl.recommended_max_seqs(), 4);
         assert!(!ptl.paged_attn_default());
         assert_eq!(ptl.compiled_graph_driver_tag(), "vulkan-intel-xe3-xmx-w32");
+    }
+
+    #[test]
+    fn intel_profiles_do_not_infer_product_or_xmx_from_memory_size() {
+        for (name, pci_id, kind, profile) in [
+            (
+                "Arc B570",
+                0xe20c,
+                VulkanDeviceType::DiscreteGpu,
+                "intel-arc-b570-vulkan",
+            ),
+            (
+                "Battlemage",
+                0xe200,
+                VulkanDeviceType::DiscreteGpu,
+                "intel-arc-xe2-vulkan",
+            ),
+            (
+                "Arc A770",
+                0x56a0,
+                VulkanDeviceType::DiscreteGpu,
+                "intel-arc-alchemist-vulkan",
+            ),
+            (
+                "Core Ultra",
+                0x7d55,
+                VulkanDeviceType::IntegratedGpu,
+                "intel-core-ultra-xe-lpg-vulkan",
+            ),
+            (
+                "Core Ultra",
+                0x7d41,
+                VulkanDeviceType::IntegratedGpu,
+                "intel-core-ultra-xe-lpg-vulkan",
+            ),
+            (
+                "UHD Graphics",
+                0,
+                VulkanDeviceType::IntegratedGpu,
+                "intel-generic-vulkan",
+            ),
+        ] {
+            let device = sample_device(
+                name,
+                VENDOR_ID_INTEL,
+                pci_id,
+                kind,
+                24,
+                32,
+                32,
+                None,
+                VulkanCoopMatCaps::default(),
+            );
+            assert_eq!(device.recommended_profile_name(), profile);
+            assert_eq!(device.compiled_graph_driver_tag(), "vulkan-intel-w32");
+            assert_eq!(device.matrix_core_summary(), "f32-scalar");
+        }
     }
 
     #[test]
