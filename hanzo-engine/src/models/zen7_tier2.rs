@@ -2017,8 +2017,7 @@ impl PersistentWoodburyAlphaEdit {
         } else {
             k_new.clone()
         };
-        let w_zero = Mat::zeros(self.d_out, self.d_in);
-        self.rls.update_batch(&w_zero, &k_proj, v_new)?;
+        self.rls.update_residuals(&k_proj, v_new)?;
         let algebra_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let pred = self.rls.dw.matmul(k_new)?;
         let batch_residual_after = v_new.sub(&pred)?.frobenius_norm();
