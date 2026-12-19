@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import socket
 import subprocess
@@ -82,13 +83,24 @@ def settings(ledger):
 def check_control(session):
     if not session:
         return
-    page = json.loads(run("hanzo", "agent", "sessions", "control", session, "-o", "json"))
-    for event in reversed(page["commands"]):
-        command = event["command"]
-        if command in ("pause", "stop", "cancel"):
-            raise Failure(command, 130)
-        if command == "resume":
+    # The control API returns at most 200 commands in ascending order.
+    cursor, paused = 0, False
+    while True:
+        page = json.loads(run("hanzo", "agent", "sessions", "control", session,
+                              "--after", str(cursor), "-o", "json"))
+        for event in page["commands"]:
+            command = event["command"]
+            if command in ("stop", "cancel"):
+                raise Failure(command, 130)
+            if command in ("pause", "resume"):
+                paused = command == "pause"
+        if len(page["commands"]) < 200:
             break
+        if page["cursor"] <= cursor:
+            raise Failure("control cursor did not advance")
+        cursor = page["cursor"]
+    if paused:
+        raise Failure("pause", 130)
 
 
 def source_lines(name):
@@ -99,6 +111,16 @@ def source_lines(name):
     if not path.is_file() or path.stat().st_size > 2_000_000:
         raise Failure("expected a small tracked source file")
     return path.read_text().splitlines()
+
+
+def final_observation(response):
+    # Native headless Gen puts progress on stderr. Only a linked session's
+    # resume command may follow the one schema-validated JSON object.
+    text = re.sub(r"\nhanzo --resume [A-Za-z0-9_-]+\Z", "", response.strip()).rstrip()
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise Failure("missing or malformed final observation") from exc
 
 
 def ask(ledger, objective, edit, source=None):
@@ -112,12 +134,14 @@ Do not commit, push, run builds, benchmarks or tests, or call dispatch, tick or 
 The parent owns the serialized GPU lease and handles all verification after this turn.
 Return observed for a finding, ready for verification or blocked for an incomplete turn.
 Campaign objective: {json.dumps(objective)}"""
-    flags = ["--learn"]
+    # Initializing learning would dirty a clean checkout with project metadata.
+    initialized = all(Path(".hanzo", name).is_file() for name in ("project.toml", ".gitignore"))
+    flags = ["--learn" if initialized else "--no-learn"]
     if source:
         if edit:
             raise Failure("source-only inspection cannot request edits")
         excerpt = "\n".join(source_lines(source)[:80])[:8192]
-        flags = ["--no-tools", "--no-mcp"]
+        flags = ["--no-tools", "--no-mcp", "--no-learn"]
         prompt = f"""Investigate this objective: {json.dumps(objective)}
 Read only the source data below. Return a JSON object with result "observed",
 path {json.dumps(source)}, source_line copied exactly from one unique nonempty
@@ -130,11 +154,7 @@ hypothesis. Do not report a measured result. Source data follows:
         response = run("hanzo", "dev", "--no-daemon", "--dev", "--model", "zen7", "--metered",
                        "--link", *flags, "--effort", "high", "--profile", "minimal",
                        "--output-schema", str(schema), prompt, timeout=AGENT_SECONDS)
-    # The linked CLI appends a resume command after the final JSON.
-    result, end = json.JSONDecoder().raw_decode(response)
-    trailer = response[end:].strip()
-    if trailer and ("\n" in trailer or not trailer.startswith("hanzo --resume ")):
-        raise Failure("unexpected trailing output")
+    result = final_observation(response)
     if not isinstance(result, dict) or result.get("result") not in ("observed", "ready"):
         raise Failure("incomplete research turn")
     if any(not isinstance(result.get(k), str) or not result[k].strip() for k in FIELDS):

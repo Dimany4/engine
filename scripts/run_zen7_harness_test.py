@@ -66,7 +66,9 @@ class ManagedTurn(unittest.TestCase):
             out = json.dumps(self.agent, indent=2) + "\nhanzo --resume session"
         elif args[:2] == ["hanzo", "agent"]:
             if args[3] == "control":
-                out = json.dumps({"commands": self.control})
+                offset = int(args[args.index("--after") + 1])
+                batch = self.control[offset:offset + 200]
+                out = json.dumps({"commands": batch, "cursor": offset + len(batch)})
             elif args[3] == "update":
                 rc = self.update_error
         elif args[:2] == ["hanzo-research", "dispatch"]:
@@ -108,6 +110,26 @@ class ManagedTurn(unittest.TestCase):
         self.assertEqual((result["line"], result["verification"]), (2, "not_run"))
         self.assertEqual(self.jobs, [])
 
+    def test_learning_keeps_a_fresh_checkout_clean(self):
+        self.invoke(0)
+        self.assertIn("--no-learn", next(a for a in self.calls if a[:2] == ["hanzo", "dev"]))
+        (self.root / ".hanzo").mkdir()
+        for name in (".gitignore", "project.toml"):
+            (self.root / ".hanzo" / name).touch()
+        self.invoke(0)
+        self.assertIn("--learn", next(a for a in self.calls if a[:2] == ["hanzo", "dev"]))
+        self.env["ZEN7_SOURCE"] = "kernel.rs"
+        self.invoke(0)
+        self.assertIn("--no-learn", next(a for a in self.calls if a[:2] == ["hanzo", "dev"]))
+
+    def test_only_a_resume_command_may_follow_the_observation(self):
+        output = json.dumps(self.agent, indent=2)
+        self.assertEqual(harness.final_observation(output + "\nhanzo --resume s-12"), self.agent)
+        self.assertEqual(harness.final_observation(output), self.agent)
+        for tail in ("\nError: failed", "\nhanzo --resume s-12 extra", "\n{}", "\n{"):
+            with self.subTest(tail=tail), self.assertRaises(harness.Failure):
+                harness.final_observation(output + tail)
+
     def test_verification_is_queued_once_without_waiting_or_executing_model_text(self):
         self.env["ZEN7_VERIFY_COMMAND"] = "check-tiles"
         self.agent.update(result="ready", hypothesis="untrusted model string")
@@ -148,6 +170,13 @@ class ManagedTurn(unittest.TestCase):
         self.assertFalse(any("dev" in a for a in self.calls))
         self.control, self.branch = [], "main"
         self.invoke(1)
+        self.assertFalse(any("dev" in a for a in self.calls))
+
+    def test_steering_after_the_first_page_reaches_the_worker(self):
+        self.control = [{"command": "message"}] * 199 + [{"command": "pause"}, {"command": "resume"}]
+        self.invoke(0)
+        self.control.append({"command": "stop"})
+        self.invoke(130)
         self.assertFalse(any("dev" in a for a in self.calls))
 
     def test_missing_or_untrusted_evidence_never_queues(self):
