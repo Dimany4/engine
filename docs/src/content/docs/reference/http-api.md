@@ -281,6 +281,36 @@ Delete a session. Always returns 200 whether the session existed or not.
 
 Returns 200 when the server is up. Does not verify model load status.
 
+### `GET /v1/learning/identity`
+
+Select the loaded model with `?model=<id>`. The response includes the model ID,
+checkpoint and tokenizer digests, PLE fingerprint, engine version, revision,
+and project bindings visible to the caller. Digest values and their sources
+share a per-load cache. The first read can wait for a checkpoint scan.
+
+```sh
+curl -fsSG "$HANZO_ENGINE_URL/v1/learning/identity" \
+  --data-urlencode "model=$MODEL" | jq '{model_id, base_model_sha256, tokenizer_sha256, engine_version, git_rev, provenance}'
+```
+
+Look up each value's source in `provenance` before comparing runs.
+
+| Source | How the value was obtained |
+| --- | --- |
+| `pipeline_checkpoint` | Canonical digest over the files selected in the pipeline checkpoint directory |
+| `pipeline_file` | SHA-256 of one pipeline file, including a sibling tokenizer when applicable |
+| `configured_checkpoint` | Canonical digest over a directory selected by configuration |
+| `configured_file` | SHA-256 of a file selected by configuration |
+| `declared` | Digest from an environment override, or revision supplied at build time |
+| `checkout` | Git revision captured from the checkout at build time |
+
+`provenance.git_dirty` records whether Git reported tracked changes at build
+time. A missing or null source means unknown. To reproduce a run, check each
+digest against an independent manifest using the same algorithm. A declared
+digest alone cannot establish which bytes the engine loaded. This endpoint
+describes the model at lookup time. Record generation settings, per-request
+execution counters and the executable hash separately.
+
 ### `GET /v1/system/info`
 
 Returns system information (OS, memory, GPUs, hanzo version).

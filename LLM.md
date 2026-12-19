@@ -775,6 +775,12 @@ A learned policy implements `RoutePolicy` outside this repo; its fitted heads mo
 
 ## Observability: `/health`, `/metrics`, `/cache`, the request ledger
 
+`GET /v1/learning/identity` reports per-load hash sources in `provenance`. A
+`declared` hash came from a configured digest. Only a file or checkpoint source
+records a local read. Compare like digest algorithms. `git_rev` uses the engine
+build checkout with `provenance.git_dirty` when available. Earlier responses
+without provenance leave the source unknown.
+
 The bodies are built in `hanzo-server-core/src/observe.rs` from plain values, the handlers in
 `handlers.rs`.
 
