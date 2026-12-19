@@ -910,10 +910,7 @@ impl ServerBuilder {
             self.paged_ctxt_len,
             self.max_seqs,
         );
-        if effective_cache_type != PagedCacheType::Auto {
-            auto_profile.kv_cache_dtype =
-                crate::auto_profile::kv_cache_type_label(effective_cache_type).to_string();
-        }
+        auto_profile.set_effective_kv_cache_type(effective_cache_type);
         auto_profile.apply_runtime_defaults(&device);
         auto_profile.log_startup();
         let model_hint = model_id_hint(&model).unwrap_or_default();
@@ -1147,10 +1144,7 @@ impl ServerBuilder {
             self.paged_ctxt_len,
             self.max_seqs,
         );
-        if effective_cache_type != PagedCacheType::Auto {
-            auto_profile.kv_cache_dtype =
-                crate::auto_profile::kv_cache_type_label(effective_cache_type).to_string();
-        }
+        auto_profile.set_effective_kv_cache_type(effective_cache_type);
         auto_profile.apply_runtime_defaults(&device);
         auto_profile.log_startup();
         let multi_model_hint = model_id_hint(&model).unwrap_or_else(|| first_model.model_id.clone());

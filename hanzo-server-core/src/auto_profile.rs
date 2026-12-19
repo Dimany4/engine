@@ -669,6 +669,15 @@ impl AutoHardwareProfile {
         )
     }
 
+    /// Record the KV cache type the engine will actually use, so the startup banner
+    /// and `/observe` report it instead of the hardware recommendation. Below the
+    /// Q4/Q3 tiers `resolve_kv_cache_type` returns `Auto` (full precision), while
+    /// `kv_cache_dtype` may still hold the profile's recommendation (`F8E4M3` on
+    /// sm >= 89).
+    pub fn set_effective_kv_cache_type(&mut self, effective: PagedCacheType) {
+        self.kv_cache_dtype = kv_cache_type_label(effective).to_string();
+    }
+
     /// Deterministic testable core of [`Self::resolve_kv_cache_type`].
     pub fn resolve_kv_cache_type_with_env(
         &self,
@@ -928,6 +937,26 @@ mod tests {
         let global = SparseKvTierConfig::global().expect("global sparse kv tier config set");
         assert!(global.enabled);
         assert_eq!(global.page_size, 64);
+    }
+
+    #[test]
+    fn reported_kv_cache_dtype_follows_the_resolved_type() {
+        // Blackwell recommends F8E4M3, but a short-context, low-concurrency workload
+        // resolves to Auto (full precision); the profile must then report Auto.
+        let mut blackwell = AutoHardwareProfile::for_backend("cuda", Some(121), false);
+        assert_eq!(blackwell.kv_cache_dtype, "F8E4M3");
+        let effective =
+            blackwell.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(40_960), 4);
+        assert_eq!(effective, PagedCacheType::Auto);
+        blackwell.set_effective_kv_cache_type(effective);
+        assert_eq!(blackwell.kv_cache_dtype, "Auto");
+
+        // Long context resolves to Q4 and is reported as such.
+        let mut long_ctx = AutoHardwareProfile::for_backend("cuda", Some(121), false);
+        let effective =
+            long_ctx.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(131_072), 1);
+        long_ctx.set_effective_kv_cache_type(effective);
+        assert_eq!(long_ctx.kv_cache_dtype, "Q4");
     }
 
     #[test]
