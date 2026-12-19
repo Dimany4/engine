@@ -818,6 +818,14 @@ The rules are pure functions in `hanzo-server-core/src/controls.rs` (checked in 
   chunk before `[DONE]`); the finish chunk carries `timings`. Responses and Messages read usage from
   the engine's final chunk themselves, so framing lives only in the chat/completions SSE layer.
 
+## GGUF tokenization
+
+Zen 7 GGUF uses the tokenizer pre-split specified by its metadata. Combining
+marks stay with their base letters. The six infill and repository delimiters
+are atomic but survive special-token stripping. Set HANZO_TOKENIZER_GGUF
+and HANZO_TOKENIZER_JSON to matching local files to run the ignored
+compare_gguf_with_reference_tokenizer regression without network access.
+
 ## Working here
 
 `LLM.md` is the canonical guide. `CLAUDE.md` and `AGENTS.md` are symlinks to it and

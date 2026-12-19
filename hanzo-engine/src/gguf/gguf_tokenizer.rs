@@ -7,7 +7,6 @@ use crate::DEBUG;
 use ahash::AHashMap;
 use anyhow::Result;
 use hanzo_ml::quantized::gguf_file::Value;
-use itertools::Itertools;
 use tokenizers::pre_tokenizers::{
     sequence::Sequence,
     split::{Split, SplitPattern},
@@ -35,6 +34,7 @@ pub(crate) struct GgufTokenizerConversion {
 
 struct PropsGGUF {
     model: String,
+    pre: Option<String>,
     tokens: Vec<String>,
     added_tokens: Option<Vec<String>>,
     scores: Option<Vec<f32>>,
@@ -42,6 +42,13 @@ struct PropsGGUF {
     unk: Option<u32>,
     bos: Option<u32>,
     eos: u32,
+}
+
+impl PropsGGUF {
+    fn zen7_bpe(&self) -> bool {
+        self.model == "gpt2"
+            && matches!(self.pre.as_deref(), Some("zen7" | crate::legacy::GGUF_PRE))
+    }
 }
 
 impl TryFrom<ContentMetadata<'_>> for PropsGGUF {
@@ -53,6 +60,7 @@ impl TryFrom<ContentMetadata<'_>> for PropsGGUF {
 
         let props = Self {
             model: c.get_value("model")?,
+            pre: c.get_option_value("pre")?,
             tokens: c.get_value("tokens")?,
             added_tokens: c.get_value("added_tokens").ok(),
             scores: c.get_value("scores").ok(),
@@ -92,20 +100,11 @@ pub fn convert_gguf_to_hf_tokenizer<R: std::io::Seek + std::io::Read>(
         metadata: content.get_metadata(),
     };
 
-    let md_get = |s: &str| match metadata.metadata.get(s) {
-        None => hanzo_ml::bail!("cannot find {s} in metadata"),
-        Some(v) => Ok(v),
-    };
-
-    let mut token_types = Vec::<i32>::new();
-    if metadata.metadata.contains_key("tokenizer.ggml.token_type") {
-        let vtypes: &Vec<Value> = md_get("tokenizer.ggml.token_type")
-            .unwrap()
-            .to_vec()
-            .unwrap();
-        let v: Vec<i32> = vtypes.iter().map(|v| v.to_i32().unwrap()).collect();
-        token_types.extend(v);
-    }
+    let token_types = metadata
+        .metadata
+        .get("tokenizer.ggml.token_type")
+        .map(Value::to_vec)
+        .transpose()?;
 
     let props = PropsGGUF::try_from(metadata)?;
 
@@ -117,15 +116,34 @@ pub fn convert_gguf_to_hf_tokenizer<R: std::io::Seek + std::io::Read>(
         }
     };
 
-    // Token types other than `NORMAL` (1) are treated as special tokens.
-    // Batch them so `AddedVocabulary` refreshes its matchers once.
+    // GGUF exports the Zen 7 code delimiters as control tokens. The reference
+    // tokenizer keeps them atomic *and* visible when special tokens are stripped.
+    let mut code = Vec::new();
     let mut special = Vec::new();
-    if token_types.len() == props.tokens.len() {
-        for (i, ty) in token_types.iter().enumerate() {
-            if *ty != 1i32 {
-                special.push(AddedToken::from(props.tokens[i].clone(), true));
+    if let Some(types) = token_types.filter(|types| types.len() == props.tokens.len()) {
+        for (i, ty) in types.iter().enumerate() {
+            let kind = ty.to_i32()?;
+            let token = &props.tokens[i];
+            if kind == 3
+                && props.zen7_bpe()
+                && matches!(
+                    token.as_str(),
+                    "<|fim_prefix|>"
+                        | "<|fim_middle|>"
+                        | "<|fim_suffix|>"
+                        | "<|fim_pad|>"
+                        | "<|repo_name|>"
+                        | "<|file_sep|>"
+                )
+            {
+                code.push(AddedToken::from(token.clone(), false).normalized(false));
+            } else if kind != 1 {
+                special.push(AddedToken::from(token.clone(), true));
             }
         }
+    }
+    if !code.is_empty() {
+        tokenizer.add_tokens(&code);
     }
     let num_special_tokens = special.len();
     if !special.is_empty() {
@@ -221,21 +239,20 @@ fn unigram_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
 }
 
 fn bpe_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
-    // BPE merges have each string item as a space-delimited pair:
-    // https://github.com/hanzoai/engine/pull/397#discussion_r1631988370
     let merges = p
         .merges
         .as_ref()
-        .ok_or(anyhow::Error::msg("BPE tokenizer must include merges"))?
+        .ok_or_else(|| anyhow::anyhow!("BPE tokenizer must include merges"))?
         .iter()
-        .map(|merge| {
-            let split: (&str, &str) = merge
-                .splitn(2, ' ')
-                .collect_tuple()
-                .expect("Failed to convert split into 2-tuple");
-            (split.0.to_string(), split.1.to_string())
+        .enumerate()
+        .map(|(i, merge)| {
+            let (left, right) = merge
+                .split_once(' ')
+                .filter(|(l, r)| !l.is_empty() && !r.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("Invalid GGUF BPE merge at index {i}"))?;
+            Ok((left.to_owned(), right.to_owned()))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
 
     let mut vocab = AHashMap::new();
     for (i, token) in p.tokens.iter().enumerate() {
@@ -258,11 +275,18 @@ fn bpe_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
         None,
     )?;
 
+    // A combining mark split away from its base can prevent a learned BPE merge.
+    let pattern = if p.zen7_bpe() {
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    } else {
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    };
     let split = Split::new(
-        SplitPattern::Regex("(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+".to_string()),
+        SplitPattern::Regex(pattern.to_owned()),
         SplitDelimiterBehavior::Isolated,
         false,
-    ).unwrap();
+    )
+    .map_err(anyhow::Error::msg)?;
 
     // example:
     // "type": "ByteLevel",
@@ -594,6 +618,168 @@ mod tests {
             ("tokenizer.ggml.eos_token_id", &eos_id),
             ("tokenizer.ggml.unknown_token_id", &unk_id),
         ])
+    }
+
+    fn marked_vowel(
+        pre: Option<&str>,
+        malformed_merge: bool,
+        types: Option<&Value>,
+    ) -> Result<GgufTokenizerConversion> {
+        let bytes = gpt2_byte_to_char();
+        let (first, last) = (bytes[0xcc], bytes[0x81]);
+        let mut vocab: Vec<Value> = bytes
+            .into_iter()
+            .map(|c| Value::String(c.to_string()))
+            .collect();
+        vocab.push(Value::String(format!("e{first}")));
+        vocab.push(Value::String(format!("e{first}{last}")));
+        let tokens = Value::Array(vocab);
+        let merges = Value::Array(vec![
+            Value::String(if malformed_merge {
+                "missing".into()
+            } else {
+                format!("e {first}")
+            }),
+            Value::String(format!("e{first} {last}")),
+        ]);
+        let arch = Value::String("zen7".into());
+        let model = Value::String("gpt2".into());
+        let eos = Value::U32(0);
+        let mut metadata = vec![
+            ("general.architecture", &arch),
+            ("tokenizer.ggml.model", &model),
+            ("tokenizer.ggml.tokens", &tokens),
+            ("tokenizer.ggml.eos_token_id", &eos),
+            ("tokenizer.ggml.merges", &merges),
+        ];
+        let pre = pre.map(|s| Value::String(s.to_owned()));
+        if let Some(ref name) = pre {
+            metadata.push(("tokenizer.ggml.pre", name));
+        }
+        if let Some(types) = types {
+            metadata.push(("tokenizer.ggml.token_type", types));
+        }
+        build_gguf_tokenizer(&metadata)
+    }
+
+    #[test]
+    fn zen7_keeps_combining_marks_in_the_bpe_piece() -> Result<()> {
+        for pre in [
+            Some("zen7"),
+            Some(crate::legacy::GGUF_PRE),
+            None,
+            Some("gpt-2"),
+        ] {
+            let t = marked_vowel(pre, false, None)?.tokenizer;
+            let encoding = t.encode("e\u{301}", false).map_err(anyhow::Error::msg)?;
+            if matches!(pre, Some("zen7" | crate::legacy::GGUF_PRE)) {
+                assert_eq!(encoding.get_ids(), &[257]);
+            } else {
+                assert_eq!(encoding.get_ids(), &[101, 204, 129]);
+            }
+            assert_eq!(codec_roundtrip(&t, "e\u{301}", false)?, "e\u{301}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_metadata_returns_errors() {
+        assert!(marked_vowel(None, false, Some(&Value::U32(1))).is_err());
+        let result = marked_vowel(None, true, None);
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("merge at index 0"));
+    }
+
+    #[test]
+    fn zen7_preserves_fill_and_repository_markers() -> Result<()> {
+        let markers = [
+            "<|fim_prefix|>",
+            "<|fim_middle|>",
+            "<|fim_suffix|>",
+            "<|fim_pad|>",
+            "<|repo_name|>",
+            "<|file_sep|>",
+        ];
+        let arch = Value::String("gpt2".into());
+        let pre = Value::String("zen7".into());
+        let vocab = Value::Array(
+            std::iter::once("<|endoftext|>")
+                .chain(markers)
+                .chain(["<think>", "</think>", "<tool_call>"])
+                .map(|s| Value::String(s.into()))
+                .collect(),
+        );
+        let types = Value::Array(vec![Value::I32(3); 10]);
+        let merges = Value::Array(Vec::new());
+        let eos = Value::U32(0);
+        let tokenizer = build_gguf_tokenizer(&[
+            ("general.architecture", &arch),
+            ("tokenizer.ggml.model", &arch),
+            ("tokenizer.ggml.tokens", &vocab),
+            ("tokenizer.ggml.eos_token_id", &eos),
+            ("tokenizer.ggml.merges", &merges),
+            ("tokenizer.ggml.token_type", &types),
+            ("tokenizer.ggml.pre", &pre),
+        ])?
+        .tokenizer;
+        let s = markers.concat();
+        let enc = tokenizer
+            .encode(s.as_str(), false)
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(enc.get_ids(), &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            decode(&tokenizer, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], true)?,
+            s
+        );
+        Ok(())
+    }
+
+    /// Exercise real artifacts without downloading files during tests. The GGUF reader
+    /// only needs the vocabulary and tensor descriptors, not the tensor payload.
+    #[test]
+    #[ignore = "requires paths in HANZO_TOKENIZER_GGUF and HANZO_TOKENIZER_JSON"]
+    fn compare_gguf_with_reference_tokenizer() -> Result<()> {
+        let mut f =
+            std::io::BufReader::new(std::fs::File::open(std::env::var("HANZO_TOKENIZER_GGUF")?)?);
+        let mut readers = [&mut f];
+        let content = Content::from_readers(&mut readers)?;
+        let tokenizer = convert_gguf_to_hf_tokenizer(&content)?.tokenizer;
+        let reference = Tokenizer::from_file(std::env::var("HANZO_TOKENIZER_JSON")?)
+            .map_err(anyhow::Error::msg)?;
+        let mut samples = vec![get_test_passage()];
+        for s in [
+            "e\u{301} a\u{308} \u{3b1}\u{301}!",
+            "\u{905}\u{928}\u{941}\u{906}\u{928} \u{e44}\u{e17}\u{e22}",
+            "def solve():\r\n    return 100_000 + 1\n",
+            "<|repo_name|>a/b<|file_sep|>src/main.rs\n<|fim_prefix|>let x = <|fim_suffix|>;<|fim_middle|>",
+            "<|im_start|>assistant\n<think>ok</think>\n<tool_call>{}</tool_call><|im_end|>",
+        ] {
+            samples.push(s.to_owned());
+        }
+        let markers = reference.get_added_tokens_decoder();
+        for token in markers.values() {
+            samples.push(format!("A{}B", token.content));
+        }
+        for passage in samples {
+            let a = reference
+                .encode(passage.as_str(), false)
+                .map_err(anyhow::Error::msg)?;
+            let b = tokenizer
+                .encode(passage.as_str(), false)
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(b.get_ids(), a.get_ids(), "ids for {passage:?}");
+            for skip in [false, true] {
+                assert_eq!(
+                    decode(&tokenizer, b.get_ids(), skip)?,
+                    decode(&reference, a.get_ids(), skip)?,
+                    "decode for {passage:?}, skip={skip}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
