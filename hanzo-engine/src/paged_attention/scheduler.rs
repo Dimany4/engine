@@ -146,6 +146,8 @@ pub struct PagedAttentionScheduler {
     decode_debt_ns: f64,
     /// Whether the previous `schedule()` saw simultaneous decode and prefill demand.
     contended: bool,
+    /// A short admission must be followed by a resume before another bypass.
+    resume_due: bool,
     /// Phase and contention state of the most recently scheduled non-empty batch.
     last_scheduled: Option<(ScheduledPhase, bool)>,
     /// Whether `record_step_duration()` has already settled `last_scheduled`.
@@ -178,6 +180,7 @@ impl PagedAttentionScheduler {
             decode_share: resolve_default_decode_share(),
             decode_debt_ns: 0.0,
             contended: false,
+            resume_due: false,
             last_scheduled: None,
             last_step_recorded: false,
             max_recurrent_slots: None,
@@ -511,25 +514,14 @@ impl PagedAttentionScheduler {
             && (!has_prefill_work || first_contended || self.decode_debt_ns > 0.0);
 
         if !prefer_decode {
-            // 1. Continue yielded chunked prefill before admitting new waiting prompts.
-            if !self.prefilling.is_empty() {
-                let scheduled = self.select_in_progress_prefill();
-                if !scheduled.is_empty() {
-                    let num_cached_tokens: Vec<usize> = scheduled
-                        .iter()
-                        .map(|seq| get_mut_arcmutex!(seq).prefix_cache_len())
-                        .collect();
-                    self.last_scheduled = Some((ScheduledPhase::Prefill, contended));
-                    logger.set_num_running(self.running_len());
-                    logger.set_num_waiting(self.waiting.len());
-                    return PagedAttentionSchedulerOutput {
-                        scheduled,
-                        num_cached_tokens,
-                    };
-                }
-            }
-
-            // 2. Admit new prompts from `self.waiting`.
+            // Let late interactive requests start between long prefill rounds.
+            // Bound the search as well as the work (16 * 256 <= 4096 tokens).
+            // Never spend a decode turn or displace an active request for this.
+            let parked = !self.prefilling.is_empty();
+            let allow_short = parked
+                && !self.resume_due
+                && get_mut_arcmutex!(self.prefilling[0]).prefill_remaining() > 4096;
+            self.resume_due = false;
             let mut scheduled: VecDeque<Arc<Mutex<Sequence>>> = VecDeque::new();
             let mut for_waiting_again: VecDeque<Arc<Mutex<Sequence>>> = VecDeque::new();
             while !self.waiting.is_empty() {
@@ -541,7 +533,21 @@ impl PagedAttentionScheduler {
                 // Pop `seq` BEFORE any `_preempt()` call: `_preempt()` pushes the victim onto the
                 // front of `self.waiting`, so popping after preemption would pop the just-preempted
                 // (Waiting, blockless) victim instead of `seq`!
-                let seq = self.waiting.pop_front().unwrap();
+                let index = if parked {
+                    if !allow_short || scheduled.len() >= 16 {
+                        break;
+                    }
+                    let Some(pos) = self.waiting.iter().take(64).position(|s| {
+                        let g = get_mut_arcmutex!(s);
+                        !g.has_images() && g.get_toks().len() <= 256
+                    }) else {
+                        break;
+                    };
+                    pos
+                } else {
+                    0
+                };
+                let seq = self.waiting.remove(index).unwrap();
 
                 let inputs = {
                     let seq_guard = get_mut_arcmutex!(seq);
@@ -583,6 +589,12 @@ impl PagedAttentionScheduler {
                         }
                         // Reset waiting count on successful allocation
                         self.waiting_counts.remove(&seq_id);
+                    }
+                    None if parked => {
+                        // A bypass is optional. Preserve FIFO order and never
+                        // charge the timeout or evict a decoder on a KV miss.
+                        self.waiting.insert(index, seq);
+                        break;
                     }
                     None => {
                         // If we already admitted prompts in this pass, stop here instead of
@@ -701,6 +713,7 @@ impl PagedAttentionScheduler {
                 // have the same length (required for correct flash attention varlen operation).
                 let scheduled = self.bucket_and_preempt_sequences(scheduled);
 
+                self.resume_due = parked;
                 // Rebuild num_cached_tokens from the bucketed sequences.
                 // prefix_cache_len was set per-sequence above, so this stays aligned
                 // even after bucketing removes sequences from non-contiguous positions.
@@ -717,6 +730,22 @@ impl PagedAttentionScheduler {
                     scheduled: scheduled.into_iter().collect(),
                     num_cached_tokens,
                 };
+            }
+            if !self.prefilling.is_empty() {
+                let scheduled = self.select_in_progress_prefill();
+                if !scheduled.is_empty() {
+                    let num_cached_tokens: Vec<usize> = scheduled
+                        .iter()
+                        .map(|seq| get_mut_arcmutex!(seq).prefix_cache_len())
+                        .collect();
+                    self.last_scheduled = Some((ScheduledPhase::Prefill, contended));
+                    logger.set_num_running(self.running_len());
+                    logger.set_num_waiting(self.waiting.len());
+                    return PagedAttentionSchedulerOutput {
+                        scheduled,
+                        num_cached_tokens,
+                    };
+                }
             }
         }
 
@@ -1847,6 +1876,59 @@ mod continuous_batching_tests {
             get_mut_arcmutex!(out.scheduled[0]).prefill_chunk_offset(),
             3 * BLOCK_SIZE
         );
+    }
+
+    #[test]
+    fn late_short_prompts_bypass_long_prefill_without_starving_it() {
+        let mut sched = scheduler(20, 24_000);
+        sched.set_decode_share(0.5);
+        let (tx, _rx) = channel::<Response>(1);
+        let log = logger();
+        for (id, len) in [62_000, 65_536, 72_000, 78_000].into_iter().enumerate() {
+            sched.add_seq(waiting_seq(id, len, &tx));
+        }
+        let long = sched.schedule(&log);
+        assert_eq!(scheduled_ids(&long), vec![0]);
+        {
+            let mut g = get_mut_arcmutex!(long.scheduled[0]);
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(4096);
+        }
+        // One additional short arrival must wait for the long chunk to resume.
+        for id in 4..21 {
+            sched.add_seq(waiting_seq(id, 128, &tx));
+        }
+        let shorts = sched.schedule(&log);
+        assert_eq!(scheduled_ids(&shorts), (4..20).collect::<Vec<_>>());
+        for s in &shorts.scheduled {
+            let mut g = get_mut_arcmutex!(s);
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(128);
+            g.set_state(SequenceState::RunningCompletion);
+        }
+        let decode = sched.schedule(&log);
+        assert_eq!(scheduled_ids(&decode), scheduled_ids(&shorts));
+        let resumed = sched.schedule(&log);
+        assert_eq!(scheduled_ids(&resumed), vec![0]);
+        assert_eq!(get_mut_arcmutex!(resumed.scheduled[0]).prefill_chunk_offset(), 4096);
+    }
+
+    #[test]
+    fn short_bypass_kv_miss_resumes_long_without_charging_timeout() {
+        let mut sched = scheduler(4, 514);
+        let (tx, _rx) = channel::<Response>(1);
+        let log = logger();
+        sched.add_seq(waiting_seq(1, 8192, &tx));
+        let long = sched.schedule(&log);
+        {
+            let mut g = get_mut_arcmutex!(long.scheduled[0]);
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(1024);
+        }
+        sched.add_seq(waiting_seq(2, 128, &tx));
+        assert_eq!(scheduled_ids(&sched.schedule(&log)), vec![1]);
+        assert_eq!(sched.waiting_len(), 1);
+        assert!(!sched.waiting_counts.contains_key(&2));
     }
 
     #[test]
