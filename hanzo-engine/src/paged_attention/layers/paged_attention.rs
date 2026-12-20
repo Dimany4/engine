@@ -339,6 +339,14 @@ fn try_paged_lsa(
     let Some(lsa_cfg) = crate::attention::LsaConfig::global() else {
         return Ok(None);
     };
+    let policy_lsa_cfg;
+    let lsa_cfg: &crate::attention::LsaConfig = match crate::policy::active_qsa_top_k() {
+        Some(top_k) => {
+            policy_lsa_cfg = lsa_cfg.with_policy_top_k(top_k, kv_len);
+            &policy_lsa_cfg
+        }
+        None => &lsa_cfg,
+    };
     let (batch_size, attention_heads, seq_len, head_size) = query_4d.dims4()?;
     if batch_size != 1
         || !lsa_cfg.active_for_seq_len(kv_len)
@@ -430,7 +438,7 @@ fn try_paged_lsa(
             Ok((k_4d, v_4d))
         },
         sdpa_params,
-        &lsa_cfg,
+        lsa_cfg,
     )?;
 
     if !matches!(attention_mask, AttentionMask::None) {

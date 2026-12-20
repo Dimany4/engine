@@ -131,6 +131,8 @@ fn make_completion(
             total_completion_time_sec: 0.74,
             cached_prompt_tokens: 0,
             reasoning_tokens: 0,
+            reasoning_budget: None,
+            reasoning_forced_close: None,
             draft_tokens: 0,
             draft_accepted: 0,
             loop_telemetry: None,

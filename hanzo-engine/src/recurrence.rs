@@ -157,6 +157,20 @@ impl AdaptiveGateConfig {
         }
     }
 
+    /// Build an adaptive gate from an [`crate::policy::InferencePolicy`] when `early_halt_rms`
+    /// is configured, honoring `allow_pass0_exit` for pass-0 vs pass >= 1 halting.
+    pub fn from_policy(
+        policy: &crate::policy::InferencePolicy,
+        allow_pass0_exit: bool,
+    ) -> Option<Self> {
+        policy.early_halt_rms.map(|epsilon| Self {
+            epsilon,
+            allow_pass0_exit,
+            logit_margin_threshold: None,
+            logit_entropy_threshold: None,
+        })
+    }
+
     /// Build an adaptive gate from process environment variables:
     /// `ENGINE_ZEN7_LOOP_EPSILON` (or `ENGINE_ZEN7_AUTO_HALT_DELTA_RMS`),
     /// optional `ENGINE_ZEN7_LOOP_MARGIN`, optional `ENGINE_ZEN7_LOOP_ENTROPY`.

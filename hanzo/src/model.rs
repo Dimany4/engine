@@ -161,6 +161,7 @@ impl Model {
             memory_namespaces: None,
             passes: None,
             latent_edit: None,
+            inference_policy: None,
         }));
 
         self.runner.get_sender(model_id)?.send(request).await?;
@@ -226,6 +227,7 @@ impl Model {
             memory_namespaces: None,
             passes: None,
             latent_edit: None,
+            inference_policy: None,
         }));
 
         self.runner.get_sender(model_id)?.send(request).await?;
@@ -308,6 +310,7 @@ impl Model {
             memory_namespaces: None,
             passes: None,
             latent_edit: None,
+            inference_policy: None,
         }));
 
         self.runner.get_sender(model_id)?.send(request).await?;
@@ -482,6 +485,7 @@ impl Model {
             memory_namespaces: None,
             passes: None,
             latent_edit: None,
+            inference_policy: None,
         }));
 
         self.runner.get_sender(model_id)?.send(request).await?;
@@ -557,6 +561,7 @@ impl Model {
             memory_namespaces: None,
             passes: None,
             latent_edit: None,
+            inference_policy: None,
         }));
 
         self.runner.get_sender(model_id)?.send(request).await?;
@@ -645,6 +650,7 @@ impl Model {
                     memory_namespaces: None,
                     passes: None,
                     latent_edit: None,
+                    inference_policy: None,
                 }));
 
                 runner

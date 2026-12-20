@@ -316,6 +316,10 @@ pub struct NormalRequest {
     /// cancellation, or failure.
     #[serde(default, skip)]
     pub latent_edit: Option<Arc<crate::latent_edit::LatentEditPlan>>,
+    /// Optional per-request inference policy overrides (`loop_passes`, `early_halt_rms`,
+    /// `qsa_top_k`, `router_temp`, `effort_gate`). `None` runs the default engine hot path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_policy: Option<crate::policy::InferencePolicy>,
 }
 
 impl NormalRequest {
@@ -357,6 +361,7 @@ impl NormalRequest {
             memory_namespaces: None,
             passes: None,
             latent_edit: None,
+            inference_policy: None,
         }
     }
 }
