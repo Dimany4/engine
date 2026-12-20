@@ -528,22 +528,51 @@ impl Sdpa {
                     .values()
                     .all(|t| t.dim(0).is_ok_and(|n| n <= 2))
             });
-        if one_sequence && !explicitly_noncausal && sdpa_params.sliding_window.is_none() {
-            if let Some(lsa_cfg) = LsaConfig::global() {
+        let unlimited_qsa_global = crate::kv_cache::UnlimitedQsaConfig::global();
+        let lsa_global = LsaConfig::global();
+        let active_unlimited_qsa = lsa_global
+            .as_deref()
+            .and_then(|cfg| cfg.unlimited_qsa.clone())
+            .or_else(|| unlimited_qsa_global.as_deref().cloned());
+        if one_sequence && !explicitly_noncausal {
+            // Opt-in Unlimited QSA Sliding Window (`QSA-SW`): composes cleanly with BOTH
+            // `sliding_window: Some(W)` and `sliding_window: None` using pinned sinks, bounded
+            // evicted landmarks, and optional relative RoPE re-indexing. Default `None` keeps the
+            // baseline LSA / dense / sliding-window paths 100% bit-identical.
+            if let Some(uq_cfg) = active_unlimited_qsa {
                 let kv_len = k.dim(2)?;
-                let policy_cfg;
-                let effective_cfg: &LsaConfig = match crate::policy::active_qsa_top_k() {
-                    Some(top_k) => {
-                        policy_cfg = lsa_cfg.with_policy_top_k(top_k, kv_len);
-                        &policy_cfg
+                let effective_window = sdpa_params
+                    .sliding_window
+                    .map_or(uq_cfg.window_size, |sw| sw.min(uq_cfg.window_size));
+                let effective_uq = uq_cfg.with_window_size(effective_window);
+                if kv_len > effective_uq.sink_tokens + effective_uq.window_size {
+                    return crate::kv_cache::unlimited_qsa_sdpa(
+                        q,
+                        k,
+                        v,
+                        sdpa_params,
+                        &effective_uq,
+                    );
+                }
+            }
+
+            if sdpa_params.sliding_window.is_none() {
+                if let Some(lsa_cfg) = lsa_global {
+                    let kv_len = k.dim(2)?;
+                    let policy_cfg;
+                    let effective_cfg: &LsaConfig = match crate::policy::active_qsa_top_k() {
+                        Some(top_k) => {
+                            policy_cfg = lsa_cfg.with_policy_top_k(top_k, kv_len);
+                            &policy_cfg
+                        }
+                        None => &lsa_cfg,
+                    };
+                    let min_trigger = effective_cfg
+                        .min_seq_len
+                        .max(effective_cfg.window_size + effective_cfg.sink_size + effective_cfg.top_k);
+                    if kv_len > min_trigger {
+                        return lsa_sdpa(q, k, v, sdpa_params, effective_cfg, None);
                     }
-                    None => &lsa_cfg,
-                };
-                let min_trigger = effective_cfg
-                    .min_seq_len
-                    .max(effective_cfg.window_size + effective_cfg.sink_size + effective_cfg.top_k);
-                if kv_len > min_trigger {
-                    return lsa_sdpa(q, k, v, sdpa_params, effective_cfg, None);
                 }
             }
         }

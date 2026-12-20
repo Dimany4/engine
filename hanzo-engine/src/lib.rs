@@ -92,6 +92,10 @@ pub use kv_cache::{
     DEFAULT_SPARSE_KV_PAGE_SIZE, ENV_ENGINE_HYBRID_PREFIX_CACHE,
     ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_IDLE_FLEX_MS, ENV_ENGINE_KV_PHASE_POLICY,
     ENV_ENGINE_SPARSE_KV_HOT_PAGES, ENV_ENGINE_SPARSE_KV_NVME_DIR, ENV_ENGINE_SPARSE_KV_TIER,
+    apply_rope_in_place, estimate_zen7_kv_bytes, unlimited_qsa_sdpa, unrotate_rope_in_place,
+    ActiveKvView, EvictedKvBlock, EvictedLandmark, EvictionAbsorber, LandmarkEvictionPolicy,
+    NoopEvictionAbsorber, UnlimitedQsaAttentionOutput, UnlimitedQsaCache, UnlimitedQsaConfig,
+    UnlimitedQsaMemoryEstimate,
 };
 pub use models::compiled_graph::{
     compiled_graph_enabled, detect_hw_profile, dtype_to_quant_format,
