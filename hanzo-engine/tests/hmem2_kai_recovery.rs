@@ -137,6 +137,7 @@ fn make_completion(
             draft_accepted: 0,
             loop_telemetry: None,
             execution: None,
+            session_memory: None,
             latent_edit: None,
             ..Usage::default()
         },

@@ -349,6 +349,7 @@ async fn text_interactive_mode(hanzo: Arc<Hanzo>, do_search: bool, enable_thinki
             memory_namespaces: None,
             memory_banks: None,
             passes: None,
+            session_memory: None,
             latent_edit: None,
             inference_policy: None,
         }));
@@ -728,6 +729,7 @@ async fn multimodal_interactive_mode(
             memory_namespaces: None,
             memory_banks: None,
             passes: None,
+            session_memory: None,
             latent_edit: None,
             inference_policy: None,
         }));
@@ -931,6 +933,7 @@ async fn diffusion_interactive_mode(hanzo: Arc<Hanzo>, do_search: bool) {
             memory_namespaces: None,
             memory_banks: None,
             passes: None,
+            session_memory: None,
             latent_edit: None,
             inference_policy: None,
         }));
@@ -1036,6 +1039,7 @@ async fn speech_interactive_mode(hanzo: Arc<Hanzo>, do_search: bool) {
             memory_namespaces: None,
             memory_banks: None,
             passes: None,
+            session_memory: None,
             latent_edit: None,
             inference_policy: None,
         }));

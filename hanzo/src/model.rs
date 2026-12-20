@@ -161,6 +161,7 @@ impl Model {
             memory_namespaces: None,
             memory_banks: None,
             passes: None,
+            session_memory: None,
             latent_edit: None,
             inference_policy: None,
         }));
@@ -228,6 +229,7 @@ impl Model {
             memory_namespaces: None,
             memory_banks: None,
             passes: None,
+            session_memory: None,
             latent_edit: None,
             inference_policy: None,
         }));
@@ -312,6 +314,7 @@ impl Model {
             memory_namespaces: None,
             memory_banks: None,
             passes: None,
+            session_memory: None,
             latent_edit: None,
             inference_policy: None,
         }));
@@ -488,6 +491,7 @@ impl Model {
             memory_namespaces: None,
             memory_banks: None,
             passes: None,
+            session_memory: None,
             latent_edit: None,
             inference_policy: None,
         }));
@@ -565,6 +569,7 @@ impl Model {
             memory_namespaces: None,
             memory_banks: None,
             passes: None,
+            session_memory: None,
             latent_edit: None,
             inference_policy: None,
         }));
@@ -655,6 +660,7 @@ impl Model {
                     memory_namespaces: None,
                     memory_banks: None,
                     passes: None,
+                    session_memory: None,
                     latent_edit: None,
                     inference_policy: None,
                 }));

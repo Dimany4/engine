@@ -1968,6 +1968,12 @@ impl Pipeline for NormalPipeline {
         self.model.recurrence_required_recurrent_pools(passes)
     }
 
+    fn supports_session_memory(&self) -> bool {
+        self.model.supports_session_memory()
+            && !self.model.has_default_switch_linear_adapter()
+            && !self.model.has_default_compressed_delta_bundle()
+    }
+
     fn latent_edit_capabilities(&self) -> crate::latent_edit::LatentEditCapabilities {
         self.model.latent_edit_capabilities(&self.device())
     }
@@ -2063,9 +2069,10 @@ impl Pipeline for NormalPipeline {
             latent_edit_recorders,
         } = *inputs.downcast().expect("Downcast failed.");
         #[cfg(any(feature = "cuda", feature = "metal"))]
-        let latent_edit_active = latent_edits.iter().any(Option::is_some);
+        let dynamic_memory = latent_edits.iter().any(Option::is_some)
+            || memory_scopes.iter().any(|s| s.session.is_some());
         #[cfg(feature = "metal")]
-        let adapter_active = latent_edit_active
+        let adapter_active = dynamic_memory
             || self.model.has_default_switch_linear_adapter()
             || self.model.has_default_compressed_delta_bundle()
             || adapter_skus.iter().any(|s| {
@@ -2113,7 +2120,7 @@ impl Pipeline for NormalPipeline {
                     .map(|meta| (meta.0.get_kv_cache().clone(), meta.1.clone()));
 
                 #[cfg(feature = "cuda")]
-                if !return_raw_logits && !latent_edit_active {
+                if !return_raw_logits && !dynamic_memory {
                     let decode_scope = memory_scopes
                         .first()
                         .cloned()

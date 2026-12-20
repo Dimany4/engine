@@ -239,6 +239,7 @@ async fn fetch_embedding(
         memory_namespaces: None,
         memory_banks: None,
         passes: None,
+        session_memory: None,
         latent_edit: None,
         inference_policy: None,
     }));
@@ -288,6 +289,7 @@ async fn fetch_embedding_tokens(
         memory_namespaces: None,
         memory_banks: None,
         passes: None,
+        session_memory: None,
         latent_edit: None,
         inference_policy: None,
     }));
@@ -342,6 +344,7 @@ async fn fetch_embedding_image(
         memory_namespaces: None,
         memory_banks: None,
         passes: None,
+        session_memory: None,
         latent_edit: None,
         inference_policy: None,
     }));

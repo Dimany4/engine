@@ -1218,6 +1218,7 @@ pub async fn parse_request(
                         .loop_passes
                         .map(|p| hanzo_engine::recurrence::Passes::Count(usize::from(p)))
                 }),
+            session_memory: None,
             latent_edit: None,
             inference_policy: (!effective_policy.is_default()).then_some(effective_policy),
         })),
@@ -1430,26 +1431,29 @@ pub async fn chatcompletions(
         }
     }
 
-    // If the caller's authorized (org, project) — or authorized isolated eval_probe — has grounded
-    // `.hmem` facts mounted, attach bounded untrusted retrieval evidence strictly as a
-    // `user` reference turn (never a system prompt), skipping dense-only bindings cleanly.
-    if let Some(ref pinned) = dispatch.binding {
-        crate::learning::attach_project_memory_evidence(
-            pinned,
-            &state,
-            model_id.as_deref(),
-            &mut oairequest.messages,
-        );
-    }
+    // Do not inject project or personal retrieval into an isolated history.
+    if oairequest.session_memory.is_none() {
+        // If the caller's authorized (org, project) — or authorized isolated eval_probe — has grounded
+        // `.hmem` facts mounted, attach bounded untrusted retrieval evidence strictly as a
+        // `user` reference turn (never a system prompt), skipping dense-only bindings cleanly.
+        if let Some(ref pinned) = dispatch.binding {
+            crate::learning::attach_project_memory_evidence(
+                pinned,
+                &state,
+                model_id.as_deref(),
+                &mut oairequest.messages,
+            );
+        }
 
-    // If continuous learning is explicitly enabled and consented for this tenant, run Kai's
-    // selective retrieval gate (strict no-op when disabled/unconsented or on Grid/trivial tasks).
-    if let Either::Left(ref mut msgs) = oairequest.messages {
-        let _ = crate::hmem_control::attach_kai_selective_memory_evidence(
-            crate::hmem_control::global_hmem2_store(),
-            &headers,
-            msgs,
-        );
+        // If continuous learning is explicitly enabled and consented for this tenant, run Kai's
+        // selective retrieval gate (strict no-op when disabled/unconsented or on Grid/trivial tasks).
+        if let Either::Left(ref mut msgs) = oairequest.messages {
+            let _ = crate::hmem_control::attach_kai_selective_memory_evidence(
+                crate::hmem_control::global_hmem2_store(),
+                &headers,
+                msgs,
+            );
+        }
     }
 
     let requested_salt = oairequest.cache_salt.take();
@@ -1457,6 +1461,55 @@ pub async fn chatcompletions(
     let recovery_cfg = crate::hmem_control::AdaptiveRecoveryRequest::resolve(
         oairequest.adaptive_recovery.take().as_ref(),
     );
+    let session_memory = match oairequest.session_memory.take() {
+        None => None,
+        Some(spec) => {
+            if dispatch.binding.is_some()
+                || adaptive_req.is_some()
+                || recovery_cfg.enabled
+                || oairequest.latent_edit.is_some()
+                || requested_memory_banks.is_some()
+                || oairequest.n_choices != 1
+                || oairequest.tools.is_some()
+                || oairequest.enable_code_execution
+                || oairequest.web_search_options.is_some()
+                || oairequest.files.is_some()
+                || oairequest.session_id.is_some()
+                || oairequest.logit_bias.is_some()
+                || oairequest.truncate_sequence == Some(true)
+                || is_streaming
+            {
+                return ChatCompletionResponder::ValidationError(Box::new(JsonError::new(
+                    "session memory needs one non-streaming text request without tools, edits, retries, truncation or mounted banks".into(),
+                ))).into_response();
+            }
+            let text = match &oairequest.messages {
+                Either::Left(messages) => match messages.as_slice() {
+                    [user] if user.role == "user" => user.content.as_deref(),
+                    [system, user] if system.role == "system" && user.role == "user" => {
+                        user.content.as_deref()
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(Either::Left(text)) = text else {
+                return ChatCompletionResponder::ValidationError(Box::new(JsonError::new(
+                    "session memory requires one user message and optional system text".into(),
+                )))
+                .into_response();
+            };
+            match spec.history(text) {
+                Ok(history) => Some(history),
+                Err(e) => {
+                    return ChatCompletionResponder::ValidationError(Box::new(JsonError::new(
+                        e.to_string(),
+                    )))
+                    .into_response()
+                }
+            }
+        }
+    };
     let requested_latent_edit = oairequest.latent_edit.take();
     let resolved_latent_edit = if let Some(ref le_req) = requested_latent_edit {
         match crate::latent_edit::resolve_chat_latent_edit(
@@ -1671,6 +1724,7 @@ pub async fn chatcompletions(
     crate::learning::apply_project_dispatch_to_request(&mut request, &dispatch);
     if let Request::Normal(ref mut normal) = request {
         normal.memory_banks = scoped_memory_bank_keys;
+        normal.session_memory = session_memory;
     }
 
     if let Err(e) = send_request_with_model(&state, request, model_id.as_deref()).await {

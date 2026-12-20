@@ -690,6 +690,56 @@ impl Engine {
             )
         });
 
+        let memory_session = if let Some(history) = request.session_memory.as_ref() {
+            let opened = (|| -> anyhow::Result<_> {
+                let pipeline = get_mut_arcmutex!(self.pipeline);
+                anyhow::ensure!(
+                    pipeline.supports_session_memory()
+                        && request.sampling_params.n_choices == 1
+                        && !request.is_streaming
+                        && !request.truncate_sequence
+                        && !request.return_raw_logits
+                        && request.latent_edit.is_none()
+                        && request.memory_banks.is_none()
+                        && request.logits_processors.is_none()
+                        && !has_tools
+                        && is_chat
+                        && !auto_passes
+                        && seq_loop_mode != crate::recurrence::LoopMode::Adaptive
+                        && pipeline.drafter().is_none(),
+                    "incompatible model or decoding options for isolated session memory"
+                );
+                let measured = pipeline
+                    .measured()
+                    .ok_or_else(|| anyhow::anyhow!("session memory needs a measured model"))?;
+                anyhow::ensure!(
+                    measured.unmeasured().is_empty() && measured.mounted_sha256().is_none(),
+                    "session memory needs a clean model state"
+                );
+                let tokenizer = pipeline
+                    .tokenizer()
+                    .ok_or_else(|| anyhow::anyhow!("session memory needs an exact tokenizer"))?;
+                Ok(history.open(
+                    &tokenizer,
+                    &prompt_text,
+                    &prompt_tokens,
+                    &measured.identity_sha256(),
+                )?)
+            })();
+            match opened {
+                Ok(session) => Some(session),
+                Err(err) => {
+                    let _ = request
+                        .response
+                        .send(Response::ValidationError(err.to_string().into()))
+                        .await;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
         // Add sequences
         for response_index in 0..request.sampling_params.n_choices {
             let factory = get_mut_arcmutex!(self.pipeline)
@@ -873,6 +923,10 @@ impl Engine {
             if let Some(bank_ids) = request.memory_banks.as_ref() {
                 memory_scope = memory_scope.with_bank_ids(bank_ids.iter().cloned());
             }
+            if let Some(session) = &memory_session {
+                memory_scope = crate::memory::RequestMemoryScope::none();
+                memory_scope.session = Some(session.clone());
+            }
             seq.set_memory_scope(memory_scope);
 
             let (
@@ -910,6 +964,7 @@ impl Engine {
                     adapter: active_adapter_sku.clone(),
                     delta: delta_salt_tag.clone(),
                     memory: memory_salt_tag.clone(),
+                    session_memory: None,
                     drafter: attached_drafter.as_ref().map(|d| d.name().to_string()),
                     unmeasured: measured.as_ref().map(|m| m.unmeasured()).unwrap_or_default(),
                 },
@@ -961,6 +1016,12 @@ impl Engine {
             let salt = crate::memory::combine_cache_salt(salt, delta_salt_tag);
             let salt = crate::memory::combine_cache_salt(salt, latent_salt_tag);
             let salt = crate::memory::combine_cache_salt(salt, effective_policy.cache_salt_tag());
+            // No reusable KV or recurrent prefix may stand in for observing this history.
+            let salt = if memory_session.is_some() {
+                crate::memory::combine_cache_salt(salt, Some(uuid::Uuid::new_v4().to_string()))
+            } else {
+                salt
+            };
             seq.set_cache_salt(salt);
             if let Some(params) = animation_params {
                 seq.set_animation_params(params);
@@ -1035,7 +1096,8 @@ impl Engine {
                 seq.set_seed(seed.wrapping_add(response_index as u64));
             }
             seq.set_serial(
-                request.latent_edit.is_some()
+                memory_session.is_some()
+                    || request.latent_edit.is_some()
                     || should_force_serial_for_request(
                         request.sampling_params.serial,
                         passes,
@@ -1095,7 +1157,9 @@ impl Engine {
                 }
             }
 
-            let (prefill_cache, looked_up) = {
+            let (prefill_cache, looked_up) = if memory_session.is_some() {
+                (None, false)
+            } else {
                 let mut prefix_cacher = get_mut_arcmutex!(self.prefix_cacher);
                 let found = handle_seq_error!(
                     prefix_cacher.search_for_matching_cache(

@@ -3418,7 +3418,19 @@ impl ModelWeights {
         // For `graph_decode`, sparse rows were already staged externally and low-rank/contextual
         // banks are excluded from graph capture; pin an explicit empty selection so live mounts
         // after capture can never leak into `forward_with_selection`.
-        let overlay_selection = if graph_decode {
+        let session = scopes.iter().find_map(|scope| scope.session.as_ref());
+        if session.is_some()
+            && (graph_decode
+                || b_sz != 1
+                || scopes.len() != 1
+                || seqlen_offsets.len() != 1
+                || precomputed_ngram.is_some()
+                || latent_edits.iter().any(Option::is_some)
+                || adapter_skus.iter().any(Option::is_some))
+        {
+            hanzo_ml::bail!("incompatible session memory batch or execution path");
+        }
+        let overlay_selection = if graph_decode || session.is_some() {
             Some(crate::memory::OverlaySelection::empty_base(b_sz * seq_len))
         } else if let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() {
             let hw = ngram.head_width()?;
@@ -3966,7 +3978,14 @@ impl ModelWeights {
         } else {
             h
         };
+        if let Some(memory) = session {
+            memory.advance(&h, seqlen_offsets[0], &context_lens)?;
+        }
         let h = extract_logits(&h, context_lens)?;
+        let h = match session {
+            Some(memory) => memory.read(h)?,
+            None => h,
+        };
         let logits = self.output.forward(&h.contiguous()?)?;
         zen7_prof::end(t_qprof_head, &self.device, &zen7_prof::HEAD_NS)?;
         zen7_prof::end(t_total, &self.device, &zen7_prof::TOTAL_NS)?;
@@ -4047,6 +4066,9 @@ impl crate::pipeline::NormalModel for ModelWeights {
     }
     fn recurrence_required_recurrent_pools(&self, passes: usize) -> Option<usize> {
         self.recurrence_required_recurrent_pools(passes)
+    }
+    fn supports_session_memory(&self) -> bool {
+        true
     }
     fn latent_edit_capabilities(
         &self,

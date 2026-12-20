@@ -109,6 +109,9 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn recurrence_required_recurrent_pools(&self, _passes: usize) -> Option<usize> {
         None
     }
+    fn supports_session_memory(&self) -> bool {
+        false
+    }
     /// Capability descriptor for native request-scoped latent editing (`hanzoai/engine#311`).
     fn latent_edit_capabilities(
         &self,

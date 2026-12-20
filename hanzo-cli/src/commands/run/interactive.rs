@@ -229,6 +229,7 @@ async fn oneshot_text(
         memory_namespaces: None,
         memory_banks: None,
         passes: None,
+        session_memory: None,
         latent_edit: None,
         inference_policy: None,
     }));
@@ -411,6 +412,7 @@ async fn oneshot_multimodal(
         memory_namespaces: None,
         memory_banks: None,
         passes: None,
+        session_memory: None,
         latent_edit: None,
         inference_policy: None,
     }));
@@ -838,6 +840,7 @@ async fn text_interactive_mode(
             memory_namespaces: None,
             memory_banks: None,
             passes: None,
+            session_memory: None,
             latent_edit: None,
             inference_policy: None,
         }));
@@ -1498,6 +1501,7 @@ async fn multimodal_interactive_mode(
             memory_namespaces: None,
             memory_banks: None,
             passes: None,
+            session_memory: None,
             latent_edit: None,
             inference_policy: None,
         }));
@@ -1663,6 +1667,7 @@ async fn diffusion_interactive_mode(
             memory_namespaces: None,
             memory_banks: None,
             passes: None,
+            session_memory: None,
             latent_edit: None,
             inference_policy: None,
         }));
@@ -1781,6 +1786,7 @@ async fn speech_interactive_mode(
             memory_namespaces: None,
             memory_banks: None,
             passes: None,
+            session_memory: None,
             latent_edit: None,
             inference_policy: None,
         }));

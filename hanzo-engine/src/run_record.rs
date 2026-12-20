@@ -97,6 +97,9 @@ pub struct RunBinding {
     /// The memory snapshot and the scope it was read under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<String>,
+    /// Present only after a request-local memory forward pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_memory: Option<crate::memory::session::Evidence>,
     /// The speculative drafter attached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafter: Option<String>,
@@ -142,6 +145,8 @@ impl RunBinding {
             adapter: join(&self.adapter, &next.adapter),
             delta: join(&self.delta, &next.delta),
             memory: join(&self.memory, &next.memory),
+            // A multi-round transcript cannot attest to a single isolated session.
+            session_memory: None,
             drafter: join(&self.drafter, &next.drafter),
             unmeasured: Vec::new(),
         }
@@ -672,6 +677,7 @@ mod tests {
             adapter: Some("zen7-coder".into()),
             delta: Some("delta_bundle:x".into()),
             memory: Some("memory:y".into()),
+            session_memory: None,
             drafter: Some("mtp".into()),
             unmeasured: vec!["anymoe".into()],
         };

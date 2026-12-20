@@ -1491,14 +1491,21 @@ impl Sequence {
     /// The binding the run is recorded under: the one it was admitted under, with the model's
     /// identity taken again.
     fn recorded_binding(&self) -> crate::run_record::RunBinding {
-        match &self.measured {
+        let mut binding = match &self.measured {
             Some(m) => self.run_binding.clone().retaken(
                 m.identity_sha256(),
                 m.mounted_sha256(),
                 m.unmeasured(),
             ),
             None => self.run_binding.clone(),
+        };
+        if let Some(session) = &self.memory_scope.session {
+            binding.session_memory = session.evidence();
+            if binding.session_memory.is_none() {
+                binding.unmeasured.push("session_memory".to_string());
+            }
         }
+        binding
     }
 
     /// Everything outside the model that decides which token this sequence picks: the sampler's

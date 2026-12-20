@@ -751,6 +751,10 @@ pub struct ChatCompletionRequest {
     #[schema(example = json!(Option::None::<Vec<String>>))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_banks: Option<Vec<String>>,
+    /// Causal history, identified by length and digest. No inline learned parameters.
+    #[schema(value_type = Option<Object>)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_memory: Option<hanzo_engine::memory::session::SessionRequest>,
 }
 
 /// Function for ChatCompletionRequest.messages Schema generation to handle `Either`

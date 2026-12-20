@@ -313,6 +313,9 @@ pub struct NormalRequest {
     /// for this request via `RequestMemoryScope`.
     #[serde(default)]
     pub memory_banks: Option<Vec<String>>,
+    /// Only the serving layer can attach a validated history.
+    #[serde(skip)]
+    pub session_memory: Option<crate::memory::session::History>,
     /// Passes of a looped model's span: 1, 2, 3 or `auto`. `None` takes the server default.
     #[serde(default)]
     pub passes: Option<crate::recurrence::Passes>,
@@ -366,6 +369,7 @@ impl NormalRequest {
             memory_namespaces: None,
             memory_banks: None,
             passes: None,
+            session_memory: None,
             latent_edit: None,
             inference_policy: None,
         }

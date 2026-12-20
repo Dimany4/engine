@@ -264,6 +264,7 @@ async fn run_one_coupled_rep(
         memory_namespaces: memory_namespaces.map(|ns| ns.to_vec()),
         memory_banks: None,
         passes: None,
+        session_memory: None,
         latent_edit: None,
         inference_policy: None,
     }));

@@ -1587,6 +1587,9 @@ pub trait Pipeline:
         None
     }
 
+    fn supports_session_memory(&self) -> bool {
+        false
+    }
     /// Capability descriptor for native request-scoped latent editing (`hanzoai/engine#311`).
     fn latent_edit_capabilities(&self) -> crate::latent_edit::LatentEditCapabilities {
         let backend = crate::recurrence::device_backend_name(&self.device());

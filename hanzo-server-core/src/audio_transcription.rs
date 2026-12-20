@@ -154,6 +154,7 @@ async fn transcribe_inner(state: SharedState, req: Request) -> Result<String> {
         memory_namespaces: None,
         memory_banks: None,
         passes: None,
+        session_memory: None,
         latent_edit: None,
         inference_policy: None,
     }));
