@@ -81,6 +81,7 @@ pub(crate) fn unmeasured_state(label: &str) -> String {
 /// adapters mounted on it, and the adapter, delta bundle, memory snapshot and drafter the request
 /// used. A field is absent when the run used none.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "pyo3_macros", pyo3::pyclass(get_all))]
 pub struct RunBinding {
     /// `identity_sha256` of the model's identity (`/v1/learning/identity`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,6 +275,7 @@ fn sampling_digest(description: &str) -> [u8; 32] {
 
 /// The record a response carries in `usage.run` and `timings.run`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "pyo3_macros", pyo3::pyclass(get_all))]
 pub struct RunRecord {
     /// SHA-256 over the input ids; several choices or rounds fold into one value.
     pub input_ids_sha256: String,

@@ -25,6 +25,7 @@ pub const DEFAULT_MAX_DELTA_L2_NORM: f32 = 1024.0;
 /// Supported intervention stage within a native transformer forward pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "pyo3_macros", pyo3::pyclass(eq))]
 pub enum LatentEditStage {
     /// Residual stream entering transformer block `layer`.
     PreLayerInput,
@@ -391,6 +392,7 @@ impl LatentEditPlan {
 
 /// Per-layer applied effect recorded inside a request's [`LatentEditReceipt`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "pyo3_macros", pyo3::pyclass(get_all))]
 pub struct LatentEditLayerEffect {
     pub stage: LatentEditStage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -404,6 +406,7 @@ pub struct LatentEditLayerEffect {
 
 /// Auditable receipt surfaced in `Usage` and `timings.latent_edit` for every edited request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "pyo3_macros", pyo3::pyclass(get_all))]
 pub struct LatentEditReceipt {
     pub edit_id: String,
     pub effective_edit_id: String,

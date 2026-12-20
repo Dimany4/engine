@@ -166,6 +166,7 @@ generate_repr!(CompletionChunkChoice);
 
 /// Served request execution trace summary surfaced inside `Usage` and `timings.execution`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "pyo3_macros", pyo3::pyclass(get_all))]
 pub struct ExecutionUsageSummary {
     /// Engine admission to the first sampled token, including queueing and prefill.
     #[serde(default, skip_serializing_if = "Option::is_none")]

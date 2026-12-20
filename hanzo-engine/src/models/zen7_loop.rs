@@ -632,6 +632,7 @@ pub fn is_verbal_self_confidence_metric(metric_name: &str) -> bool {
 ///
 /// Verbal model self-confidence strings are explicitly excluded and rejected.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "pyo3_macros", pyo3::pyclass(eq))]
 pub enum MeasurableEscalationSignal {
     /// Strict JSON, grammar, or tool-call schema validation failure.
     FailedSchemaValidation { detail: String },
@@ -812,6 +813,7 @@ pub enum EscalationDecision {
 
 /// Telemetry record emitted for every selective adaptive recurrence escalation attempt.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "pyo3_macros", pyo3::pyclass(get_all))]
 pub struct EscalationTelemetryRecord {
     pub request_id: String,
     pub trigger: MeasurableEscalationSignal,

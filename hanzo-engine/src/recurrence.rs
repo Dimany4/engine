@@ -248,6 +248,7 @@ pub fn auto_max_passes(trained: usize, max: usize) -> usize {
 
 /// Per-lap observability statistics for one pass of a looped span.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "pyo3_macros", pyo3::pyclass(get_all))]
 pub struct LapStat {
     /// 0-indexed pass number (`0` = stock span pass, `1..` = recurrent refinement laps).
     pub pass: usize,
@@ -280,6 +281,7 @@ pub fn device_backend_name(dev: &Device) -> &'static str {
 
 /// Request-scoped per-lap loop telemetry attached to `Usage` and surfaced in `timings.loop`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "pyo3_macros", pyo3::pyclass(get_all))]
 pub struct LoopTelemetry {
     /// Execution backend that served the request (`"cuda"`, `"metal"`, `"rocm"`, `"vulkan"`, `"cpu"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

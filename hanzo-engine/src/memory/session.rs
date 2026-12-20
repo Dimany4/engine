@@ -19,6 +19,7 @@ const PAIRS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "pyo3_macros", pyo3::pyclass(eq))]
 pub enum Mode {
     Off,
     Fast,
@@ -41,6 +42,7 @@ impl Mode {
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "pyo3_macros", pyo3::pyclass(get_all))]
 pub struct SessionRequest {
     pub mode: Mode,
     pub history_bytes: usize,
@@ -191,6 +193,7 @@ impl History {
 /// Counts and digests from the forward pass. A skip is a real controller
 /// decision. It must never be relabeled as an applied update.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "pyo3_macros", pyo3::pyclass(get_all))]
 pub struct Evidence {
     #[serde(flatten)]
     pub request: SessionRequest,
