@@ -163,6 +163,7 @@ async fn animate_inner(state: SharedState, req: AnimateRequest) -> Result<Vec<u8
         files: None,
         cache_salt: None,
         memory_namespaces: None,
+        memory_banks: None,
         passes: None,
         latent_edit: None,
         inference_policy: None,

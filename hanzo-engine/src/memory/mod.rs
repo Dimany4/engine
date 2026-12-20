@@ -32,8 +32,8 @@ pub mod tier_policy;
 pub use hmem2::{
     canonical_json_bytes, canonical_json_string, constant_time_eq, format_utc_ms,
     is_valid_sha256_hex, now_unix_ms, sha256_hex, to_canonical_json_bytes, AuditEntry,
-    ContinuousLearningConfig, HmemError, HmemProvenance, HmemRecord, HmemScope, HmemStatus,
-    HmemStoreStatus, Hmem2Store, SemanticSkill, TenantIdentity, VerificationEvidence, VerifierKind,
+    ContinuousLearningConfig, Hmem2Store, HmemError, HmemProvenance, HmemRecord, HmemScope,
+    HmemStatus, HmemStoreStatus, SemanticSkill, TenantIdentity, VerificationEvidence, VerifierKind,
     VersionSnapshot, ENGINE_CONTINUOUS_LEARNING_ENV, ENGINE_LEARNING_CONSENT_ENV,
     HANZO_CONTINUOUS_LEARNING_ENV, HANZO_LEARNING_CONSENT_ENV,
 };
@@ -61,8 +61,8 @@ pub use tier_policy::{
     MemoryCompilationTier, Tier0StageOutput, Tier1StageOutput, Tier2StageOutput, Tier3Budget,
     Tier3StepOutput, Tier3StopReason, TierAcceptanceCriteria, TierAttemptRecord,
     TierDecisionReceipt, TierDecisionStatus, TierEscalationConfig, TierEscalationEngine,
-    TierProbeOutcome, TierProbeVerdict, TierResourceSpend, TierStageRunner,
-    TrainableVariableKind, TrainableVariableManifest, TrainableVariableSpec,
+    TierProbeOutcome, TierProbeVerdict, TierResourceSpend, TierStageRunner, TrainableVariableKind,
+    TrainableVariableManifest, TrainableVariableSpec,
 };
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -565,6 +565,23 @@ impl MemoryBank {
         Ok(())
     }
 
+    /// Verify optional `base_model_sha256` provenance compatibility against the live model digest.
+    pub fn check_base_model_sha256(&self, expected_base_model_sha256: Option<&str>) -> Result<()> {
+        if let (Some(want), Some(have)) = (
+            expected_base_model_sha256,
+            self.provenance.base_model_sha256.as_deref(),
+        ) {
+            if !want.eq_ignore_ascii_case(have) {
+                bail!(
+                    "MemoryBank {}/{} base_model_sha256 {have} != live model {want}",
+                    self.namespace,
+                    self.bank_id
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Insert or accumulate a sparse N-gram row delta. Returns `true` if the row already existed.
     pub fn insert_row(&mut self, row_id: u32, delta: &[f32]) -> Result<bool> {
         if delta.len() != self.head_width {
@@ -763,10 +780,14 @@ impl MemoryBank {
 /// - `RequestMemoryScope::public_only()`: only banks in the `"public"` namespace are visible.
 /// - `RequestMemoryScope::namespaces(["tenant/a", "public"])`: only banks whose `namespace` is
 ///   explicitly authorized may contribute to sparse rows OR low-rank projections.
+/// - `.with_bank_ids(["bank-a"])`: narrows the scope further to ONLY the listed bank IDs
+///   (matching bare `bank_id` or qualified `"{namespace}/{bank_id}"`) so concurrent requests from
+///   different tenants never share or leak mounted banks.
 /// - `RequestMemoryScope::all()`: explicit opt-in for dedicated single-tenant instances or tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestMemoryScope {
     allowed_namespaces: Option<HashSet<String>>,
+    allowed_bank_ids: Option<HashSet<String>>,
 }
 
 impl Default for RequestMemoryScope {
@@ -780,6 +801,7 @@ impl RequestMemoryScope {
     pub fn none() -> Self {
         Self {
             allowed_namespaces: Some(HashSet::new()),
+            allowed_bank_ids: None,
         }
     }
 
@@ -792,6 +814,7 @@ impl RequestMemoryScope {
     pub fn all() -> Self {
         Self {
             allowed_namespaces: None,
+            allowed_bank_ids: None,
         }
     }
 
@@ -802,7 +825,29 @@ impl RequestMemoryScope {
     {
         Self {
             allowed_namespaces: Some(iter.into_iter().map(Into::into).collect()),
+            allowed_bank_ids: None,
         }
+    }
+
+    /// Restrict this scope further to ONLY the specified bank IDs (bare `bank_id` or qualified
+    /// `"{namespace}/{bank_id}"`). Passing an empty iterator denies all banks (fail-closed).
+    pub fn with_bank_ids<I, S>(mut self, bank_ids: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_bank_ids = Some(bank_ids.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Convenience scope authorizing only specific bank IDs (regardless of namespace; prefer
+    /// `RequestMemoryScope::namespaces(...).with_bank_ids(...)` in multi-tenant serving).
+    pub fn banks<I, S>(bank_ids: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::all().with_bank_ids(bank_ids)
     }
 
     #[inline]
@@ -813,9 +858,29 @@ impl RequestMemoryScope {
         }
     }
 
+    /// Check BOTH tenant namespace authorization AND optional per-request bank-ID allowlist.
+    #[inline]
+    pub fn allows_bank(&self, namespace: &str, bank_id: &str) -> bool {
+        if !self.allows(namespace) {
+            return false;
+        }
+        match &self.allowed_bank_ids {
+            None => true,
+            Some(ids) => {
+                ids.contains(bank_id)
+                    || ids.iter().any(|entry| {
+                        entry.len() == namespace.len() + 1 + bank_id.len()
+                            && entry.starts_with(namespace)
+                            && entry.as_bytes()[namespace.len()] == b'/'
+                            && entry.ends_with(bank_id)
+                    })
+            }
+        }
+    }
+
     #[inline]
     pub fn is_all(&self) -> bool {
-        self.allowed_namespaces.is_none()
+        self.allowed_namespaces.is_none() && self.allowed_bank_ids.is_none()
     }
 
     #[inline]
@@ -823,6 +888,10 @@ impl RequestMemoryScope {
         self.allowed_namespaces
             .as_ref()
             .is_some_and(HashSet::is_empty)
+            || self
+                .allowed_bank_ids
+                .as_ref()
+                .is_some_and(HashSet::is_empty)
     }
 
     /// Returns `Some(&set)` when restricted to an explicit namespace allowlist (including empty
@@ -832,7 +901,13 @@ impl RequestMemoryScope {
         self.allowed_namespaces.as_ref()
     }
 
-    /// Domain-separated SHA-256 digest of the authorized namespace policy.
+    /// Returns `Some(&set)` when restricted to an explicit per-request bank-ID allowlist.
+    #[inline]
+    pub fn authorized_bank_ids(&self) -> Option<&HashSet<String>> {
+        self.allowed_bank_ids.as_ref()
+    }
+
+    /// Domain-separated SHA-256 digest of the authorized namespace and bank-ID policy.
     pub fn sha256(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(b"hanzo.hmem.scope.v1\0");
@@ -848,12 +923,21 @@ impl RequestMemoryScope {
                 }
             }
         }
+        if let Some(bank_ids) = &self.allowed_bank_ids {
+            h.update([2u8]);
+            let mut sorted: Vec<&str> = bank_ids.iter().map(String::as_str).collect();
+            sorted.sort_unstable();
+            h.update((sorted.len() as u64).to_le_bytes());
+            for id in sorted {
+                sha256_update_len_bytes(&mut h, id.as_bytes());
+            }
+        }
         h.finalize().into()
     }
 
     /// Deterministic 64-bit fingerprint derived from [`Self::sha256`] (`0` for `all()`).
     pub fn fingerprint(&self) -> u64 {
-        if self.allowed_namespaces.is_none() {
+        if self.is_all() {
             return 0;
         }
         let d = self.sha256();
@@ -1046,7 +1130,7 @@ impl OverlaySnapshot {
         let authorized: Vec<&Arc<MemoryBank>> = self
             .banks
             .iter()
-            .filter(|b| scope.allows(&b.namespace))
+            .filter(|b| scope.allows_bank(&b.namespace, &b.bank_id))
             .collect();
         if authorized.is_empty() {
             return None;
@@ -1099,12 +1183,12 @@ impl OverlaySnapshot {
                 let start = t * hidden;
                 h.get(start..start + hidden)
             });
-            // Fail-closed tenant & head_width filtering strictly BEFORE top-k ranking.
+            // Fail-closed tenant, bank-ID & head_width filtering strictly BEFORE top-k ranking.
             let mut scored: Vec<(usize, f32)> = self
                 .banks
                 .iter()
                 .enumerate()
-                .filter(|(_, b)| scope.allows(&b.namespace))
+                .filter(|(_, b)| scope.allows_bank(&b.namespace, &b.bank_id))
                 .filter(|(_, b)| head_width.is_none_or(|hw| b.head_width == hw))
                 .map(|(idx, b)| (idx, b.gate.evaluate(h_slice)))
                 .filter(|(_, w)| w.abs() > 1e-7)
@@ -1140,11 +1224,11 @@ impl OverlaySnapshot {
         let rms = ((h_f32.sqr()?.sum_keepdim(1)? / d_h as f64)? + 1e-6)?.sqrt()?;
         let h_norm = h_f32.broadcast_div(&rms)?;
 
-        // Fail-closed tenant & head_width filtering strictly BEFORE device routing and top-k ranking.
+        // Fail-closed tenant, bank-ID & head_width filtering strictly BEFORE device routing and top-k ranking.
         let mut eligible: Vec<(usize, Vec<f32>)> = Vec::new();
         let mut batched_ctx: Vec<(usize, Tensor, f32, f32, f32)> = Vec::new();
         for (idx, bank) in self.banks.iter().enumerate() {
-            if !scope.allows(&bank.namespace) {
+            if !scope.allows_bank(&bank.namespace, &bank.bank_id) {
                 continue;
             }
             if head_width.is_some_and(|hw| bank.head_width != hw) {
@@ -1960,6 +2044,10 @@ pub struct MountedBankSummary {
     pub has_low_rank_delta: bool,
     pub estimated_bytes: usize,
     pub content_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_model_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_model_sha256_compatible: Option<bool>,
     pub provenance: BankProvenance,
 }
 
@@ -1976,6 +2064,8 @@ impl MountedBankSummary {
             has_low_rank_delta: bank.value_proj_delta.is_some(),
             estimated_bytes: bank.estimated_bytes(),
             content_sha256: hex_lower_32(&bank.content_sha256()),
+            base_model_sha256: bank.provenance.base_model_sha256.clone(),
+            base_model_sha256_compatible: None,
             provenance: bank.provenance.clone(),
         }
     }
@@ -1987,9 +2077,12 @@ pub struct MemoryBanksStatus {
     pub model_id: String,
     pub supported: bool,
     pub mvcc_rev: u32,
+    pub overlay_rev: u32,
     pub active: bool,
     pub head_width: usize,
     pub ple_hash_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_model_sha256: Option<String>,
     pub top_k_banks: Option<usize>,
     pub total_sparse_rows: usize,
     pub total_estimated_bytes: usize,
@@ -2003,9 +2096,11 @@ impl MemoryBanksStatus {
             model_id: model_id.into(),
             supported: false,
             mvcc_rev: 0,
+            overlay_rev: 0,
             active: false,
             head_width: 0,
             ple_hash_fingerprint: String::new(),
+            base_model_sha256: None,
             top_k_banks: None,
             total_sparse_rows: 0,
             total_estimated_bytes: 0,
@@ -2021,6 +2116,7 @@ pub struct MemoryBankMutationResponse {
     pub model_id: String,
     pub action: String,
     pub mvcc_rev: u32,
+    pub overlay_rev: u32,
     pub active_banks: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bank_id: Option<String>,
@@ -2030,6 +2126,58 @@ pub struct MemoryBankMutationResponse {
     pub bank: Option<MountedBankSummary>,
     pub removed: bool,
 }
+
+/// Per-request `.hmem` memory metering telemetry surfaced as `x_hanzo_memory_usage` on
+/// `/v1/chat/completions` responses so the Cloud gateway / PoAI settler can meter creator and
+/// serving-node royalties per request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryUsageTelemetry {
+    pub banks: Vec<String>,
+    pub overlay_rev: u32,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub request_id: String,
+}
+
+/// Resolved per-request `.hmem` bank binding validated against a single MVCC snapshot and the
+/// caller's authorized tenant namespaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedRequestMemoryBanks {
+    pub overlay_rev: u32,
+    /// Canonical bank IDs (deduplicated, preserving request order) for metering telemetry.
+    pub bank_ids: Vec<String>,
+    /// Qualified `"{namespace}/{bank_id}"` keys pinned into `RequestMemoryScope`.
+    pub scoped_bank_keys: Vec<String>,
+}
+
+/// Fail-closed error returned when validating per-request `memory_banks` against mounted banks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemoryBankResolveError {
+    /// Model does not exist or does not support programmable `.hmem` overlays.
+    Unsupported(String),
+    /// Requested bank ID is not mounted or not authorized in the caller's tenant namespaces.
+    NotFound(String),
+    /// Bare `bank_id` matched multiple distinct authorized namespaces; caller must qualify it.
+    Ambiguous(String),
+    /// Internal snapshot lock error.
+    Internal(String),
+}
+
+impl std::fmt::Display for MemoryBankResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(msg) => write!(f, "{msg}"),
+            Self::NotFound(id) => write!(f, "requested memory bank '{id}' is not mounted"),
+            Self::Ambiguous(id) => write!(
+                f,
+                "requested memory bank '{id}' matches multiple authorized namespaces; specify '<namespace>/{id}'"
+            ),
+            Self::Internal(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for MemoryBankResolveError {}
 
 /// Lock-free-to-acquire handle shared between a running Zen 7 pipeline and `EngineInstance` so
 /// `/v1/memory/banks` can inspect and atomically swap `.hmem` banks without stalling inference.
@@ -2066,14 +2214,60 @@ impl LiveMemoryOverlayHandle {
             model_id: model_id.to_string(),
             supported: true,
             mvcc_rev: snap.rev,
+            overlay_rev: snap.rev,
             active: snap.is_active(),
             head_width: self.head_width,
             ple_hash_fingerprint: self.ple_hash_fingerprint.clone(),
+            base_model_sha256: None,
             top_k_banks: snap.top_k_banks,
             total_sparse_rows,
             total_estimated_bytes,
             content_digest_sha256: snap.content_digest_hex(),
             banks,
+        })
+    }
+
+    /// Load, validate compatibility (`head_width`, `ple_hash_fingerprint`, and optional
+    /// `base_model_sha256`), and atomically mount or hot-swap a `.hmem` bank into the live MVCC
+    /// overlay.
+    pub fn mount_hmem_path_checked(
+        &self,
+        model_id: &str,
+        path: &Path,
+        expected_base_model_sha256: Option<&str>,
+    ) -> Result<MemoryBankMutationResponse> {
+        if path.extension().and_then(|e| e.to_str()) != Some("hmem") {
+            bail!(
+                "refusing to mount non-.hmem path '{}': expected .hmem extension",
+                path.display()
+            );
+        }
+        let bank = MemoryBank::load_hmem(path)?;
+        bank.check_compatibility(self.head_width, Some(&self.ple_hash_fingerprint))?;
+        bank.check_base_model_sha256(expected_base_model_sha256)?;
+        let mut summary = MountedBankSummary::from_bank(&bank);
+        if let Some(live_sha) = expected_base_model_sha256 {
+            summary.base_model_sha256_compatible = Some(
+                summary
+                    .base_model_sha256
+                    .as_deref()
+                    .is_none_or(|b| b.eq_ignore_ascii_case(live_sha)),
+            );
+        }
+        let bank_id = bank.bank_id.clone();
+        let namespace = bank.namespace.clone();
+        let mvcc_rev = self.overlay.mount(bank)?;
+        let active_banks = self.overlay.active_count.load(Ordering::Acquire) as usize;
+        Ok(MemoryBankMutationResponse {
+            model_id: model_id.to_string(),
+            action: "mount".to_string(),
+            mvcc_rev,
+            overlay_rev: mvcc_rev,
+            active_banks,
+            bank_id: Some(bank_id),
+            namespace: Some(namespace),
+            bank: Some(summary),
+            removed: false,
         })
     }
 
@@ -2084,29 +2278,7 @@ impl LiveMemoryOverlayHandle {
         model_id: &str,
         path: &Path,
     ) -> Result<MemoryBankMutationResponse> {
-        if path.extension().and_then(|e| e.to_str()) != Some("hmem") {
-            bail!(
-                "refusing to mount non-.hmem path '{}': expected .hmem extension",
-                path.display()
-            );
-        }
-        let bank = MemoryBank::load_hmem(path)?;
-        bank.check_compatibility(self.head_width, Some(&self.ple_hash_fingerprint))?;
-        let summary = MountedBankSummary::from_bank(&bank);
-        let bank_id = bank.bank_id.clone();
-        let namespace = bank.namespace.clone();
-        let mvcc_rev = self.overlay.mount(bank)?;
-        let active_banks = self.overlay.active_count.load(Ordering::Acquire) as usize;
-        Ok(MemoryBankMutationResponse {
-            model_id: model_id.to_string(),
-            action: "mount".to_string(),
-            mvcc_rev,
-            active_banks,
-            bank_id: Some(bank_id),
-            namespace: Some(namespace),
-            bank: Some(summary),
-            removed: false,
-        })
+        self.mount_hmem_path_checked(model_id, path, None)
     }
 
     /// Unmount a bank by `bank_id` (and optional `namespace`). Restores base behavior if last bank.
@@ -2127,6 +2299,7 @@ impl LiveMemoryOverlayHandle {
             model_id: model_id.to_string(),
             action: "unmount".to_string(),
             mvcc_rev,
+            overlay_rev: mvcc_rev,
             active_banks,
             bank_id: Some(bank_id.to_string()),
             namespace: namespace.map(str::to_string),
@@ -2147,6 +2320,7 @@ impl LiveMemoryOverlayHandle {
             model_id: model_id.to_string(),
             action: "rollback".to_string(),
             mvcc_rev,
+            overlay_rev: mvcc_rev,
             active_banks,
             bank_id: None,
             namespace: None,
@@ -2155,12 +2329,60 @@ impl LiveMemoryOverlayHandle {
         })
     }
 
-    /// Query grounded `symbol_index` facts from mounted `.hmem` banks strictly filtered by
-    /// `scope.allows(&bank.namespace)`.
+    /// Validate and resolve per-request `requested_bank_ids` against a single atomic MVCC snapshot
+    /// strictly filtered by `scope` (caller's authorized tenant namespaces).
     ///
-    /// Never returns entries from unauthorized namespaces (fail-closed across projects/orgs).
-    /// Entries are deterministically ordered by lexical token overlap with `query_text`, then
-    /// `(namespace, bank_id, key)`.
+    /// Fails closed with [`MemoryBankResolveError::NotFound`] if any requested bank ID is not
+    /// mounted OR belongs only to an unauthorized tenant namespace.
+    pub fn resolve_request_banks(
+        &self,
+        scope: &RequestMemoryScope,
+        requested_bank_ids: &[String],
+    ) -> std::result::Result<ResolvedRequestMemoryBanks, MemoryBankResolveError> {
+        let snap = self
+            .overlay
+            .snapshot()
+            .map_err(|e| MemoryBankResolveError::Internal(e.to_string()))?;
+        let mut seen_keys = HashSet::new();
+        let mut bank_ids = Vec::with_capacity(requested_bank_ids.len());
+        let mut scoped_bank_keys = Vec::with_capacity(requested_bank_ids.len());
+
+        for raw_id in requested_bank_ids {
+            let req_id = raw_id.trim();
+            let mut matches = snap.banks.iter().filter(|b| {
+                scope.allows(&b.namespace)
+                    && (b.bank_id == req_id
+                        || (req_id.len() == b.namespace.len() + 1 + b.bank_id.len()
+                            && req_id.starts_with(&b.namespace)
+                            && req_id.as_bytes()[b.namespace.len()] == b'/'
+                            && req_id.ends_with(&b.bank_id)))
+            });
+            let Some(first) = matches.next() else {
+                return Err(MemoryBankResolveError::NotFound(req_id.to_string()));
+            };
+            if matches.next().is_some() {
+                return Err(MemoryBankResolveError::Ambiguous(req_id.to_string()));
+            }
+            let qualified = format!("{}/{}", first.namespace, first.bank_id);
+            if seen_keys.insert(qualified.clone()) {
+                bank_ids.push(first.bank_id.clone());
+                scoped_bank_keys.push(qualified);
+            }
+        }
+
+        Ok(ResolvedRequestMemoryBanks {
+            overlay_rev: snap.rev,
+            bank_ids,
+            scoped_bank_keys,
+        })
+    }
+
+    /// Query grounded `symbol_index` facts from mounted `.hmem` banks strictly filtered by
+    /// `scope.allows_bank(&bank.namespace, &bank.bank_id)`.
+    ///
+    /// Never returns entries from unauthorized namespaces or non-requested banks (fail-closed across
+    /// projects/orgs). Entries are deterministically ordered by lexical token overlap with
+    /// `query_text`, then `(namespace, bank_id, key)`.
     pub fn query_authorized_symbols(
         &self,
         scope: &RequestMemoryScope,
@@ -2181,7 +2403,7 @@ impl LiveMemoryOverlayHandle {
 
         let mut scored: Vec<(usize, AuthorizedSymbolHit)> = Vec::new();
         for bank in &snap.banks {
-            if !scope.allows(&bank.namespace) {
+            if !scope.allows_bank(&bank.namespace, &bank.bank_id) {
                 continue;
             }
             for (key, value) in &bank.symbol_index {
@@ -2840,7 +3062,10 @@ mod tests {
 
         // Mount order must NEVER affect snapshot content digest or cache salt!
         let scope_alpha = RequestMemoryScope::namespaces(["tenant/alpha"]);
-        assert_eq!(snap_fwd.content_digest_sha256, snap_rev.content_digest_sha256);
+        assert_eq!(
+            snap_fwd.content_digest_sha256,
+            snap_rev.content_digest_sha256
+        );
         assert_eq!(
             snap_fwd.cache_salt_tag(&scope_alpha),
             snap_rev.cache_salt_tag(&scope_alpha)
@@ -2903,10 +3128,8 @@ mod tests {
         let d_out = 64usize;
         let num_banks = 12usize; // 5 tenant/alpha + 5 tenant/beta + 2 public/distractor
 
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "zen7_mode_scale_test_{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("zen7_mode_scale_test_{}", std::process::id()));
         std::fs::create_dir_all(&tmp_dir).map_err(hanzo_ml::Error::wrap)?;
 
         let mut lookup_us_by_scale = Vec::new();
@@ -2917,7 +3140,11 @@ mod tests {
             // Build 10 domain banks (5 tenant/alpha, 5 tenant/beta) + 2 public distractor banks.
             for b in 0..num_banks {
                 let (ns, bank_id, n_facts) = if b < 5 {
-                    ("tenant/alpha", format!("domain-a-{b}"), facts_per_domain_bank)
+                    (
+                        "tenant/alpha",
+                        format!("domain-a-{b}"),
+                        facts_per_domain_bank,
+                    )
                 } else if b < 10 {
                     (
                         "tenant/beta",
@@ -3007,9 +3234,7 @@ mod tests {
             for (i, bank) in banks.iter().enumerate() {
                 let p = tmp_dir.join(format!("scale_{total_facts}_bank_{i}.hmem"));
                 bank.save_hmem(&p)?;
-                total_disk_bytes += std::fs::metadata(&p)
-                    .map_err(hanzo_ml::Error::wrap)?
-                    .len();
+                total_disk_bytes += std::fs::metadata(&p).map_err(hanzo_ml::Error::wrap)?.len();
                 paths.push(p);
             }
             let save_ms = t_save.elapsed().as_secs_f64() * 1000.0;
@@ -3310,5 +3535,127 @@ mod tests {
         assert!(max_diff < 1e-4, "GPU vs CPU low-rank max_diff={max_diff}");
         Ok(())
     }
-}
 
+    #[test]
+    fn request_memory_scope_bank_ids_isolate_concurrent_tenants_and_cache_salts() -> Result<()> {
+        let overlay = SparseMemoryOverlay::new();
+
+        // Two shared-marketplace ("public") banks and two private org banks mounted simultaneously.
+        let mut bank_legal = MemoryBank::new(
+            "legal-v1",
+            "public",
+            4,
+            RowQuant::F32,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        bank_legal.insert_row(7, &[1.0, 0.0, 0.0, 0.0])?;
+        bank_legal
+            .symbol_index
+            .insert("clause".into(), "public-legal".into());
+
+        let mut bank_med = MemoryBank::new(
+            "medical-v1",
+            "public",
+            4,
+            RowQuant::F32,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        bank_med.insert_row(7, &[0.0, 2.0, 0.0, 0.0])?;
+        bank_med
+            .symbol_index
+            .insert("triage".into(), "public-medical".into());
+
+        let mut bank_acme = MemoryBank::new(
+            "acme-secret",
+            "org/acme",
+            4,
+            RowQuant::F32,
+            MoDEGate::Constant { gain: 1.0 },
+        );
+        bank_acme.insert_row(7, &[0.0, 0.0, 3.0, 0.0])?;
+        bank_acme
+            .symbol_index
+            .insert("secret".into(), "acme-only".into());
+
+        overlay.mount(bank_legal)?;
+        overlay.mount(bank_med)?;
+        let rev = overlay.mount(bank_acme)?;
+        let handle = LiveMemoryOverlayHandle::new(Arc::new(overlay), 4, "fp-iso".into());
+
+        // Tenant A (org/acme) requests legal-v1 + acme-secret; Tenant B (org/beta) requests medical-v1.
+        let ns_a = RequestMemoryScope::namespaces(["public", "org/acme"]);
+        let ns_b = RequestMemoryScope::namespaces(["public", "org/beta"]);
+
+        let res_a = handle
+            .resolve_request_banks(&ns_a, &["legal-v1".into(), "acme-secret".into()])
+            .expect("tenant A authorized banks resolve");
+        assert_eq!(res_a.overlay_rev, rev);
+        assert_eq!(res_a.bank_ids, vec!["legal-v1", "acme-secret"]);
+        assert_eq!(
+            res_a.scoped_bank_keys,
+            vec!["public/legal-v1", "org/acme/acme-secret"]
+        );
+
+        let res_b = handle
+            .resolve_request_banks(&ns_b, &["medical-v1".into()])
+            .expect("tenant B authorized bank resolves");
+        assert_eq!(res_b.overlay_rev, rev);
+        assert_eq!(res_b.bank_ids, vec!["medical-v1"]);
+        assert_eq!(res_b.scoped_bank_keys, vec!["public/medical-v1"]);
+
+        // Tenant B guessing Tenant A's private bank_id OR unknown bank fails closed with NotFound.
+        assert_eq!(
+            handle.resolve_request_banks(&ns_b, &["acme-secret".into()]),
+            Err(MemoryBankResolveError::NotFound("acme-secret".into()))
+        );
+        assert_eq!(
+            handle.resolve_request_banks(&ns_b, &["nonexistent-bank".into()]),
+            Err(MemoryBankResolveError::NotFound("nonexistent-bank".into()))
+        );
+
+        let scope_a = ns_a.with_bank_ids(res_a.scoped_bank_keys.clone());
+        let scope_b = ns_b.with_bank_ids(res_b.scoped_bank_keys.clone());
+        let scope_empty = RequestMemoryScope::public_only().with_bank_ids(Vec::<String>::new());
+
+        // Single mixed batch [Tenant A, Tenant B, Empty opt-out] on the SAME snapshot!
+        let snap = handle.overlay.snapshot()?;
+        let sel = OverlaySelection::from_batch(
+            &handle.overlay,
+            3,
+            1,
+            Some(4),
+            None,
+            &[
+                Some(Arc::clone(&snap)),
+                Some(Arc::clone(&snap)),
+                Some(Arc::clone(&snap)),
+            ],
+            &[scope_a.clone(), scope_b.clone(), scope_empty.clone()],
+        )?
+        .expect("mixed batch selection");
+        let base = sel
+            .snapshot
+            .eval_row_deltas_selected(&sel, &[7u32, 7u32, 7u32], 1, 4, 3, 1, &Device::Cpu)?
+            .expect("row deltas")
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        // Row 0 (Tenant A): legal-v1 [1,0,0,0] + acme-secret [0,0,3,0] = [1,0,3,0] (ZERO medical-v1)
+        assert_eq!(&base[0..4], &[1.0, 0.0, 3.0, 0.0]);
+        // Row 1 (Tenant B): medical-v1 [0,2,0,0] (ZERO legal-v1, ZERO acme-secret)
+        assert_eq!(&base[4..8], &[0.0, 2.0, 0.0, 0.0]);
+        // Row 2 (Explicit empty allowlist): pure base [0,0,0,0]
+        assert_eq!(&base[8..12], &[0.0, 0.0, 0.0, 0.0]);
+
+        // KV prefix-cache salts are strictly disjoint across Tenant A, Tenant B, and opt-out.
+        let salt_a = snap.cache_salt_tag(&scope_a).expect("tenant A salt");
+        let salt_b = snap.cache_salt_tag(&scope_b).expect("tenant B salt");
+        assert_ne!(salt_a, salt_b);
+        assert_eq!(snap.cache_salt_tag(&scope_empty), None);
+
+        // Authorized symbol queries also obey bank-ID scoping strictly.
+        let syms_b = handle.query_authorized_symbols(&scope_b, "clause triage secret", 10);
+        assert_eq!(syms_b.len(), 1);
+        assert_eq!(syms_b[0].bank_id, "medical-v1");
+        Ok(())
+    }
+}

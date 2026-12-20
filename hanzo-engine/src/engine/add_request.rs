@@ -861,7 +861,7 @@ impl Engine {
                 eos_toks,
             );
 
-            let memory_scope = match request.memory_namespaces.as_ref() {
+            let mut memory_scope = match request.memory_namespaces.as_ref() {
                 Some(ns) => crate::memory::RequestMemoryScope::namespaces(ns.iter().cloned()),
                 None if std::env::var("HANZO_MEMORY_ALLOW_UNSCOPED").ok().as_deref()
                     == Some("1") =>
@@ -870,6 +870,9 @@ impl Engine {
                 }
                 None => crate::memory::RequestMemoryScope::public_only(),
             };
+            if let Some(bank_ids) = request.memory_banks.as_ref() {
+                memory_scope = memory_scope.with_bank_ids(bank_ids.iter().cloned());
+            }
             seq.set_memory_scope(memory_scope);
 
             let (

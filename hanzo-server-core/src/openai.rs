@@ -745,6 +745,12 @@ pub struct ChatCompletionRequest {
     #[schema(value_type = Option<Object>)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference_policy: Option<hanzo_engine::InferencePolicy>,
+    /// Optional per-request allowlist of mounted `.hmem` memory bank IDs (or `<namespace>/<bank_id>`).
+    /// Binds ONLY the listed banks to this request via `RequestMemoryScope` and fails closed
+    /// (HTTP 404/400) if any requested bank is not mounted or unauthorized for this tenant.
+    #[schema(example = json!(Option::None::<Vec<String>>))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_banks: Option<Vec<String>>,
 }
 
 /// Function for ChatCompletionRequest.messages Schema generation to handle `Either`

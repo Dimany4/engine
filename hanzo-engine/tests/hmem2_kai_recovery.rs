@@ -138,6 +138,7 @@ fn make_completion(
             loop_telemetry: None,
             execution: None,
             latent_edit: None,
+            ..Usage::default()
         },
         agentic_tool_calls: None,
         session_id: None,
