@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{AdapterPaths, ModelPaths};
-use crate::models::zen7_adapters::{fold_canonical, is_canonical, sha256_file_streaming};
+use crate::models::zen7_adapters::{fold_canonical, is_canonical_meta, sha256_file_streaming};
 use crate::topology::Topology;
 
 /// What a file is to the model.
@@ -118,6 +118,13 @@ fn hash_files(files: Vec<(Role, PathBuf, bool)>) -> Result<Vec<Opened>> {
             })
         })
         .collect()
+}
+
+/// Whether a measured file is part of the checkpoint digest adapter manifests pin.
+fn in_base(f: &Opened) -> bool {
+    f.is_file()
+        && (f.role == Role::Weights
+            || (matches!(f.role, Role::Config | Role::Tokenizer) && is_canonical_meta(&f.name)))
 }
 
 /// What a pipeline was configured with besides the files its paths name.
@@ -283,8 +290,8 @@ impl Measured {
         let mut files = hash_files(want)?;
         // The checkpoint digest folds files by name, so two of them under one name would be one.
         let mut folded = BTreeSet::new();
-        for f in files.iter().filter(|f| f.role != Role::Adapter) {
-            if (f.role == Role::Weights || is_canonical(&f.name)) && !folded.insert(f.name.as_str()) {
+        for f in files.iter().filter(|f| in_base(f)) {
+            if !folded.insert(f.name.as_str()) {
                 bail!("two files of the checkpoint are named {}", f.name);
             }
         }
@@ -320,14 +327,14 @@ impl Measured {
     }
 
     /// `canonical_base_sha256` over the files the loader opened that make up the checkpoint: the
-    /// digest adapter manifests pin. Every weight file counts, whatever its extension, with the
-    /// config and tokenizer files that say how to read them.
+    /// digest adapter manifests pin, the same fold the directory scan computes. Every weight file
+    /// counts, whatever its extension, with `config.json` and the tokenizer files. The rest of
+    /// what the loader read is in `config_sha256` and `artifacts`.
     pub fn base_sha256(&self) -> String {
         let named: Vec<(String, String)> = self
             .files
             .iter()
-            .filter(|f| f.is_file() && f.role != Role::Adapter)
-            .filter(|f| f.role == Role::Weights || is_canonical(&f.name))
+            .filter(|f| in_base(f))
             .map(|f| (f.name.clone(), f.sha256.clone()))
             .collect();
         fold_canonical(&named)
@@ -631,14 +638,16 @@ mod tests {
     }
 
     #[test]
-    fn a_quantization_recipe_beside_the_config_is_part_of_the_base_digest() {
+    fn the_base_digest_is_the_directory_scan_a_recipe_beside_the_config_moves_the_config_digest_only() {
         let dir = tempfile::tempdir().unwrap();
         let plain = Measured::of(checkpoint(dir.path()).as_ref(), &[], None, None, Default::default()).unwrap();
         write(dir.path(), "hf_quant_config.json", b"{\"quant_algo\":\"NVFP4\"}");
         let quantized = Measured::of(checkpoint_at(dir.path()).as_ref(), &[], None, None, Default::default()).unwrap();
-        assert_ne!(plain.base_sha256(), quantized.base_sha256());
+        // Adapter manifests pin the scan's digest, which names no recipe file.
         let scanned = crate::models::zen7_adapters::compute_canonical_base_sha256(dir.path()).unwrap();
+        assert_eq!(plain.base_sha256(), scanned);
         assert_eq!(quantized.base_sha256(), scanned);
+        assert_ne!(plain.config_sha256(), quantized.config_sha256());
     }
 
     #[test]

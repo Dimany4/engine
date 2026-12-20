@@ -289,7 +289,7 @@ taken from a directory shared with another model.
 
 | Field | Value |
 | --- | --- |
-| `base_model_sha256` | The canonical checkpoint digest: every weight file the loader opened (`.safetensors`, `.gguf`, `.uqff`, `.bin`, `.pt`, `.pth`), `config.json`, `hf_quant_config.json`, `tokenizer.json`, `tokenizer_config.json`, folded by name |
+| `base_model_sha256` | The canonical checkpoint digest: every weight file the loader opened (`.safetensors`, `.gguf`, `.uqff`, `.bin`, `.pt`, `.pth`), `config.json`, `tokenizer.json`, `tokenizer_config.json`, folded by name; the fold adapter manifests pin, equal to the directory scan for a safetensors or gguf checkpoint |
 | `weights_sha256`, `weights_scheme` | The weights alone: the bytes of one file (`file`), or the digest of the `<hex>  <name>` manifest of several in path order (`sharded-manifest`) |
 | `tokenizer_sha256` | SHA-256 of the tokenizer file; null only when the loader opened none because the tokenizer is inside the weights |
 | `config_sha256` | The config files: `config.json`, the sibling `hf_quant_config.json`, `generation_config.json` |

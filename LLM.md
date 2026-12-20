@@ -783,9 +783,11 @@ checkpoint digest adapter manifests pin), `weights_sha256` with `weights_scheme`
 loaded tokenizer renders with, an override included), `quantization` (the in-situ type, the
 layers a topology quantizes, updated by `/re_isq`) and `artifacts` (every file opened, with
 its role). Nothing is declared, read from the environment or taken from a shared directory.
-`base_model_sha256` folds the canonical metadata files and every weight file the loader opened,
-whatever its extension (`.bin`, `.pt`, `.pth`, `.uqff`, `.gguf`, `.safetensors`), plus
-`hf_quant_config.json`; a UQFF load reports `quantization` `UQFF`. A file replaced after it was
+`base_model_sha256` folds `config.json`, the tokenizer files and every weight file the loader
+opened, whatever its extension (`.bin`, `.pt`, `.pth`, `.uqff`, `.gguf`, `.safetensors`); for a
+safetensors or gguf checkpoint it is the directory scan (`compute_canonical_base_sha256`) adapter
+manifests pin. The quantization recipe (`hf_quant_config.json`) is in `config_sha256` and
+`artifacts`. A UQFF load reports `quantization` `UQFF`. A file replaced after it was
 hashed fails the load. The sampler-side files the loader applies (imatrix, calibration file,
 matformer config and slice, LoRA and X-LoRA configs) are `config` or `adapter` artifacts.
 A registered adapter SKU (`zen7-coder`, a `+` stack, a compressed-delta bundle) is measured
