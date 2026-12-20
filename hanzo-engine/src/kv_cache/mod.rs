@@ -1470,6 +1470,19 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
             // For recurrent layers: No copying needed!
             // The pool is accessed directly via state_indices during forward.
         }
+
+        // Restore per-sequence Unlimited QSA Sliding Window state (if any) so sequential or
+        // interleaved requests never inherit stale eviction/landmark metadata.
+        if !modify_draft_cache {
+            if let Some(first) = seqs.first() {
+                let saved = first.qsa_sliding();
+                if saved.is_empty() {
+                    hybrid_cache.reset_qsa_sliding();
+                } else {
+                    hybrid_cache.qsa_sliding = saved.to_vec();
+                }
+            }
+        }
     }
 
     fn clone_out_cache(&self, pipeline: &T, seqs: &mut [&mut Sequence], modify_draft_cache: bool) {
@@ -1549,6 +1562,13 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
             // For recurrent layers: No splitting needed!
             // The pool was updated in-place during forward via scatter operations.
         }
+
+        // Persist per-layer Unlimited QSA Sliding Window state back onto the sequence(s).
+        if !modify_draft_cache && !hybrid_cache.qsa_sliding.is_empty() {
+            for seq in seqs.iter_mut() {
+                *seq.qsa_sliding_mut() = hybrid_cache.qsa_sliding.clone();
+            }
+        }
     }
 
     fn set_none_cache(
@@ -1558,7 +1578,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
         modify_draft_cache: bool,
         _load_preallocated_cache: bool,
     ) {
-        // Reset attention KV caches in sequences
+        // Reset attention KV caches and Unlimited QSA Sliding Window state in sequences
         for seq in seqs.iter_mut() {
             let seq_cache = if modify_draft_cache {
                 seq.normal_draft_cache()
@@ -1568,16 +1588,22 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
             for kv in seq_cache.iter_mut().flatten() {
                 kv.reset();
             }
+            if !modify_draft_cache {
+                seq.qsa_sliding_mut().clear();
+            }
         }
-        // Reset ONLY attention KV caches and the recurrent slots owned by `seqs`.
-        // Never call `hybrid_cache.reset()` here: `RecurrentStatePool::reset()` zeroes every
-        // slot in the pool and refills `free_slots = 0..capacity`, which clobbers live/waiting
-        // concurrent sequences' recurrent states and causes slot aliasing under `--max-seqs > 1`.
+        // Reset ONLY attention KV caches, Unlimited QSA Sliding Window state, and the recurrent
+        // slots owned by `seqs`. Never call `hybrid_cache.reset()` here: `RecurrentStatePool::reset()`
+        // zeroes every slot in the pool and refills `free_slots = 0..capacity`, which clobbers
+        // live/waiting concurrent sequences' recurrent states and causes slot aliasing under `--max-seqs > 1`.
         let mut hybrid_cache = pipeline.cache().hybrid();
         for layer in &mut hybrid_cache.caches {
             if let HybridLayerCache::Attention(kv) = layer {
                 kv.reset();
             }
+        }
+        if !modify_draft_cache {
+            hybrid_cache.reset_qsa_sliding();
         }
 
         // Ensure every sequence in this prompt batch has a dedicated recurrent slot, and zero

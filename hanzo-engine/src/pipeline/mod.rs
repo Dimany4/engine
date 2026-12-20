@@ -915,9 +915,21 @@ pub struct GeneralMetadata {
     pub cache_engine: Option<CacheEngine>,
     pub model_metadata: Option<Arc<dyn ModelConfigLike + Send + Sync>>,
     pub modalities: Modalities,
+    /// True when the loaded model carries QSA sparse-attention indexers capable of O(1)
+    /// Unlimited QSA Sliding Window streaming on the eager hybrid cache path (Zen 6 / Zen 7).
+    pub qsa_sliding_capable: bool,
 }
 
 impl GeneralMetadata {
+    /// Whether this pipeline is actively streaming through O(1) Unlimited QSA Sliding Window
+    /// (requires a QSA-equipped Zen 6 / Zen 7 model running on the eager hybrid cache path
+    /// without PagedAttention, plus an active [`crate::kv_cache::QsaSlidingWindowConfig`]).
+    pub fn qsa_unlimited_window_active(&self) -> bool {
+        self.qsa_sliding_capable
+            && self.cache_config.is_none()
+            && crate::kv_cache::QsaSlidingWindowConfig::global().is_some()
+    }
+
     /// The longest sequence this pipeline can hold: the model's window, or the paged KV pool when
     /// that is smaller. A prompt past it can never be scheduled, so admission refuses it.
     pub fn context_len(&self) -> usize {
@@ -3016,6 +3028,7 @@ mod tests {
                 input: vec![],
                 output: vec![],
             },
+            qsa_sliding_capable: false,
         };
 
         let base_meta = make_meta(
@@ -3439,6 +3452,7 @@ mod resumable_chunked_prefill_tests {
                         input: vec![SupportedModality::Text],
                         output: vec![SupportedModality::Text],
                     },
+                    qsa_sliding_capable: false,
                 }),
                 mapper: DummyDeviceMapper {
                     nm_device: Device::Cpu,

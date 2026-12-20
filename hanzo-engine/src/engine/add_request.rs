@@ -479,15 +479,20 @@ impl Engine {
             return;
         }
 
-        let (category, context) = {
+        let (category, context, unlimited_qsa) = {
             let pipeline = get_mut_arcmutex!(self.pipeline);
-            (pipeline.category(), pipeline.get_metadata().context_len())
+            let meta = pipeline.get_metadata();
+            (
+                pipeline.category(),
+                meta.context_len(),
+                meta.qsa_unlimited_window_active(),
+            )
         };
         let generates = matches!(
             category,
             ModelCategory::Text | ModelCategory::Multimodal { .. }
         );
-        if generates && truncate_sequence && prompt_tokens.len() >= context {
+        if generates && !unlimited_qsa && truncate_sequence && prompt_tokens.len() >= context {
             // Truncate from the start, keeping room for the requested tokens, or for one.
             let prompt_len = prompt_tokens.len();
             let sampling_max = request
@@ -513,10 +518,11 @@ impl Engine {
             warn!("Prompt for request {} was {currently_over} tokens over the model maximum length. The last {currently_over} tokens were truncated to make space for generation.", request.id);
         }
         if generates {
-            if let Err(e) = check_fit(
+            if let Err(e) = check_fit_with_unlimited(
                 prompt_tokens.len(),
                 context,
                 request.sampling_params.max_len,
+                unlimited_qsa,
             ) {
                 request
                     .response
@@ -1058,10 +1064,11 @@ impl Engine {
                     pipeline.device_mapper(),
                 );
                 // Media expand in the prompt: check the fit on the length the model reads.
-                if let Err(e) = check_fit(
+                if let Err(e) = check_fit_with_unlimited(
                     seq.get_toks().len(),
                     context,
                     request.sampling_params.max_len,
+                    unlimited_qsa,
                 ) {
                     if let Some(slot) = seq.recurrent_state_idx() {
                         if pipeline.cache().is_hybrid() {
@@ -1346,7 +1353,17 @@ fn unreadable_input(
 
 /// Refuses a prompt, or a `max_tokens`, the context cannot hold. `prompt` is the
 /// whole prompt the model reads, media expansion and a forced call's opening included.
-fn check_fit(prompt: usize, context: usize, max_tokens: Option<usize>) -> Result<(), String> {
+/// When `unlimited_qsa` is `true` (Unlimited QSA Sliding Window active on the eager hybrid path),
+/// sequences of arbitrary `prompt + max_tokens` length are admitted into O(1) sliding streaming.
+fn check_fit_with_unlimited(
+    prompt: usize,
+    context: usize,
+    max_tokens: Option<usize>,
+    unlimited_qsa: bool,
+) -> Result<(), String> {
+    if unlimited_qsa {
+        return Ok(());
+    }
     if prompt >= context {
         return Err(format!(
             "the prompt does not fit: it is {prompt} tokens and the context is {context}, {} tokens over. Shorten the prompt, or raise the context.",
@@ -1360,6 +1377,11 @@ fn check_fit(prompt: usize, context: usize, max_tokens: Option<usize>) -> Result
         )),
         _ => Ok(()),
     }
+}
+
+#[cfg(test)]
+fn check_fit(prompt: usize, context: usize, max_tokens: Option<usize>) -> Result<(), String> {
+    check_fit_with_unlimited(prompt, context, max_tokens, false)
 }
 
 #[cfg(test)]
@@ -1486,5 +1508,115 @@ mod tests {
         }
         // Explicit out-of-range passes=9 on a max=3 server still fails closed.
         assert!(resolve_passes(Some(lim3), Some(3), Some(Passes::Count(9)), None).is_err());
+    }
+
+    #[test]
+    fn qsa_unlimited_window_admits_beyond_max_seq_len_and_guards_when_off() {
+        use super::check_fit_with_unlimited;
+        use crate::kv_cache::QsaSlidingWindowConfig;
+        use crate::paged_attention::{CacheConfig, PagedCacheType};
+        use crate::pipeline::{GeneralMetadata, Modalities, ModelKind};
+        use hanzo_ml::DType;
+
+        let make_meta = |qsa_sliding_capable: bool, paged: bool| GeneralMetadata {
+            max_seq_len: 64,
+            llg_factory: None,
+            no_kv_cache: false,
+            no_prefix_cache: false,
+            num_hidden_layers: 4,
+            eos_tok: vec![1],
+            kind: ModelKind::Normal,
+            is_xlora: false,
+            activation_dtype: DType::BF16,
+            sliding_window: None,
+            cache_config: if paged {
+                Some(CacheConfig {
+                    block_size: 16,
+                    num_gpu_blocks: 64,
+                    cache_type: PagedCacheType::Auto,
+                })
+            } else {
+                None
+            },
+            cache_engine: None,
+            model_metadata: None,
+            modalities: Modalities {
+                input: vec![SupportedModality::Text],
+                output: vec![SupportedModality::Text],
+            },
+            qsa_sliding_capable,
+        };
+
+        // 1. Default OFF: `qsa_unlimited_window_active()` is false and standard `max_seq_len` guard rejects.
+        {
+            let _off = QsaSlidingWindowConfig::scoped_test_override(None);
+            let zen7_eager = make_meta(true, false);
+            assert!(!zen7_eager.qsa_unlimited_window_active());
+            assert!(check_fit_with_unlimited(
+                1024,
+                zen7_eager.context_len(),
+                Some(256),
+                zen7_eager.qsa_unlimited_window_active()
+            )
+            .is_err());
+            assert!(check_fit_with_unlimited(
+                32,
+                zen7_eager.context_len(),
+                Some(128),
+                zen7_eager.qsa_unlimited_window_active()
+            )
+            .is_err());
+        }
+
+        // 2. ON (`QsaSlidingWindowConfig::zen7()`):
+        //    - QSA-capable eager hybrid model admits `prompt_len > max_seq_len` and `prompt_len + max_tokens > max_seq_len`.
+        //    - Non-QSA model or PagedAttention pipeline STILL enforces `max_seq_len` guard!
+        {
+            let _on =
+                QsaSlidingWindowConfig::scoped_test_override(Some(QsaSlidingWindowConfig::zen7()));
+            let zen7_eager = make_meta(true, false);
+            let zen7_paged = make_meta(true, true);
+            let non_qsa_eager = make_meta(false, false);
+
+            assert!(zen7_eager.qsa_unlimited_window_active());
+            assert!(!zen7_paged.qsa_unlimited_window_active());
+            assert!(!non_qsa_eager.qsa_unlimited_window_active());
+
+            // 16x past max_seq_len (and realistic 500k prompt + 16k output past 262k) admitted!
+            assert_eq!(
+                check_fit_with_unlimited(
+                    1024,
+                    zen7_eager.context_len(),
+                    Some(1024),
+                    zen7_eager.qsa_unlimited_window_active()
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                check_fit_with_unlimited(
+                    500_000,
+                    262_144,
+                    Some(16_384),
+                    zen7_eager.qsa_unlimited_window_active()
+                ),
+                Ok(())
+            );
+
+            // Non-QSA and PagedAttention pipelines still fail closed past `max_seq_len`.
+            assert!(check_fit_with_unlimited(
+                1024,
+                zen7_paged.context_len(),
+                Some(64),
+                zen7_paged.qsa_unlimited_window_active()
+            )
+            .is_err());
+            assert!(check_fit_with_unlimited(
+                1024,
+                non_qsa_eager.context_len(),
+                Some(64),
+                non_qsa_eager.qsa_unlimited_window_active()
+            )
+            .is_err());
+        }
     }
 }

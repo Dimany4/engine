@@ -3354,6 +3354,24 @@ pub(crate) fn forward_sliding(
     forward_sliding_with_deltas(attn, indexer, u, kv, index, sliding, 0, &[])
 }
 
+/// Ensures an eager [`KvCache::Normal`] can hold up to `cap` tokens in O(1) bounded memory
+/// without triggering `SingleCache::append` growth past `max_seq_len` (e.g., when `cap` is not a
+/// multiple of `NormalCache::CACHE_GROW_SIZE`, such as Zen 7's default `5184`).
+fn ensure_sliding_cache_capacity(cache: &mut KvCache, cap: usize) {
+    if let KvCache::Normal { k, v } = cache {
+        let grow = crate::kv_cache::NormalCache::CACHE_GROW_SIZE;
+        let padded_max = cap.max(1).next_multiple_of(grow);
+        for single in [k, v] {
+            if single.all_data.is_none() {
+                single.capacity_seq_len = cap.max(1);
+                single.max_seq_len = single.max_seq_len.max(cap.max(1));
+            } else {
+                single.max_seq_len = single.max_seq_len.max(padded_max);
+            }
+        }
+    }
+}
+
 /// [`forward_sliding`] with optional per-batch-row [`hanzo_quant::CompressedDeltaBundle`]
 /// residuals on `self_attn.{q_proj, k_proj, v_proj, o_proj}`.
 #[allow(clippy::too_many_arguments)]
@@ -3385,6 +3403,9 @@ pub(crate) fn forward_sliding_with_deltas(
             cfg.ratio
         );
     }
+
+    ensure_sliding_cache_capacity(kv, sliding.zones.capacity);
+    ensure_sliding_cache_capacity(index, sliding.zones.capacity);
 
     let (heads, kv_heads, head_dim) = attn.heads();
     let mut consumed = 0usize;

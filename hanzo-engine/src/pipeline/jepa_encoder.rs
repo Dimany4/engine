@@ -280,6 +280,7 @@ impl JepaEncoderLoader {
                 input: vec![SupportedModality::Vision],
                 output: vec![SupportedModality::Embedding],
             },
+            qsa_sliding_capable: false,
         });
         info!(
             "I-JEPA encoder loaded: {} layers, hidden {}, {num_patches} patches.",

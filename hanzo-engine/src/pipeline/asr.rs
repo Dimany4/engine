@@ -336,6 +336,7 @@ impl Loader for AsrLoader {
                     input: vec![SupportedModality::Audio],
                     output: vec![SupportedModality::Text],
                 },
+                qsa_sliding_capable: false,
             }),
             dummy_cache: EitherCache::Full(Cache::new(0, false)),
         })))

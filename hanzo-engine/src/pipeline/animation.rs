@@ -156,6 +156,7 @@ impl AnimationPipeline {
                     input: vec![SupportedModality::Vision, SupportedModality::Audio],
                     output: vec![SupportedModality::Vision],
                 },
+                qsa_sliding_capable: false,
             }),
             dummy_cache: EitherCache::Full(Cache::new(0, false)),
         }

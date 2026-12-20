@@ -331,11 +331,43 @@ impl QsaSlidingWindowConfig {
 
     /// Read the active global [`QsaSlidingWindowConfig`], or `None` when disabled.
     pub fn global() -> Option<Self> {
+        #[cfg(test)]
+        if let Some(local) = THREAD_LOCAL_QSA_SLIDING.with(|cell| *cell.borrow()) {
+            return local.filter(|cfg| cfg.enabled);
+        }
         global_qsa_sliding_slot()
             .read()
             .ok()
             .and_then(|guard| *guard)
             .filter(|cfg| cfg.enabled)
+    }
+
+    /// Thread-local RAII override for parallel unit tests so enabling/disabling QSA sliding window
+    /// on one test thread never perturbs sibling tests running concurrently.
+    #[cfg(test)]
+    pub(crate) fn scoped_test_override(cfg: Option<Self>) -> ScopedQsaSlidingOverride {
+        let prev = THREAD_LOCAL_QSA_SLIDING.with(|cell| cell.replace(Some(cfg)));
+        ScopedQsaSlidingOverride { prev }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_LOCAL_QSA_SLIDING: std::cell::RefCell<Option<Option<QsaSlidingWindowConfig>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct ScopedQsaSlidingOverride {
+    prev: Option<Option<QsaSlidingWindowConfig>>,
+}
+
+#[cfg(test)]
+impl Drop for ScopedQsaSlidingOverride {
+    fn drop(&mut self) {
+        THREAD_LOCAL_QSA_SLIDING.with(|cell| {
+            let _ = cell.replace(self.prev);
+        });
     }
 }
 

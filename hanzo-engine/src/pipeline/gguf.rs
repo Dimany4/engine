@@ -1339,6 +1339,10 @@ impl Loader for GGUFLoader {
             model.graph_single_seq_only(),
         );
         admission_lease.commit();
+        let qsa_sliding_capable = matches!(model, Model::Zen6(ref m) if m.has_qsa());
+        let qsa_unlimited_active = qsa_sliding_capable
+            && cache_config.is_none()
+            && crate::kv_cache::QsaSlidingWindowConfig::global().is_some();
         Ok(Arc::new(Mutex::new(GGUFPipeline {
             model,
             tokenizer: tokenizer.into(),
@@ -1358,7 +1362,7 @@ impl Loader for GGUFLoader {
                 max_seq_len,
                 llg_factory: Some(llg_factory),
                 no_kv_cache: self.no_kv_cache,
-                no_prefix_cache: false,
+                no_prefix_cache: qsa_unlimited_active,
                 num_hidden_layers,
                 eos_tok: eos,
                 kind: self.kind.clone(),
@@ -1372,6 +1376,7 @@ impl Loader for GGUFLoader {
                     input: vec![SupportedModality::Text],
                     output: vec![SupportedModality::Text],
                 },
+                qsa_sliding_capable,
             }),
             generation_defaults,
             mapper: pipeline_mapper,

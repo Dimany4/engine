@@ -403,6 +403,7 @@ impl Loader for GGMLLoader {
                     input: vec![SupportedModality::Text],
                     output: vec![SupportedModality::Text],
                 },
+                qsa_sliding_capable: false,
             }),
             generation_defaults,
         })))

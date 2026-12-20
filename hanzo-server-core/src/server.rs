@@ -917,6 +917,12 @@ impl ServerBuilder {
         } else if let Some(ref lsa) = self.lsa {
             lsa.clone().install();
         }
+        let effective_qsa_sliding = self
+            .qsa_sliding_window
+            .or_else(hanzo_engine::QsaSlidingWindowConfig::global);
+        if let Some(qsa_sw) = effective_qsa_sliding {
+            qsa_sw.install();
+        }
         let mut auto_profile = crate::auto_profile::AutoHardwareProfile::detect_for_device(&device);
         let effective_cache_type = auto_profile.resolve_kv_cache_type(
             self.paged_cache_type,
@@ -927,7 +933,10 @@ impl ServerBuilder {
         auto_profile.apply_runtime_defaults(&device);
         auto_profile.log_startup();
         let model_hint = model_id_hint(&model).unwrap_or_default();
-        let effective_dflash = if self.draft_model.is_some() || self.mtp_config.is_some() {
+        let effective_dflash = if self.draft_model.is_some()
+            || self.mtp_config.is_some()
+            || effective_qsa_sliding.is_some()
+        {
             self.dflash.clone()
         } else {
             crate::auto_profile::auto_discover_dflash_for_model(
@@ -937,10 +946,11 @@ impl ServerBuilder {
             )
         };
         let mapper = init_mapper(&self.num_device_layers, &auto_device_map_params);
-        let paged_attn = crate::auto_profile::auto_paged_attn_for_dflash(
+        let paged_attn = resolve_qsa_sliding_paged_attn(
             &device,
             self.paged_attn,
             effective_dflash.is_some(),
+            effective_qsa_sliding,
         );
 
         let cache_config = init_cache_config(
@@ -1153,7 +1163,10 @@ impl ServerBuilder {
         } else if let Some(ref lsa) = self.lsa {
             lsa.clone().install();
         }
-        if let Some(qsa_sw) = self.qsa_sliding_window {
+        let effective_qsa_sliding = self
+            .qsa_sliding_window
+            .or_else(hanzo_engine::QsaSlidingWindowConfig::global);
+        if let Some(qsa_sw) = effective_qsa_sliding {
             qsa_sw.install();
         }
         let mut auto_profile = crate::auto_profile::AutoHardwareProfile::detect_for_device(&device);
@@ -1166,7 +1179,10 @@ impl ServerBuilder {
         auto_profile.apply_runtime_defaults(&device);
         auto_profile.log_startup();
         let multi_model_hint = model_id_hint(&model).unwrap_or_else(|| first_model.model_id.clone());
-        let effective_dflash = if self.draft_model.is_some() || self.mtp_config.is_some() {
+        let effective_dflash = if self.draft_model.is_some()
+            || self.mtp_config.is_some()
+            || effective_qsa_sliding.is_some()
+        {
             self.dflash.clone()
         } else {
             crate::auto_profile::auto_discover_dflash_for_model(
@@ -1182,10 +1198,11 @@ impl ServerBuilder {
                 .or(self.num_device_layers.clone()),
             &auto_device_map_params,
         );
-        let paged_attn = crate::auto_profile::auto_paged_attn_for_dflash(
+        let paged_attn = resolve_qsa_sliding_paged_attn(
             &device,
             self.paged_attn,
             effective_dflash.is_some(),
+            effective_qsa_sliding,
         );
 
         let cache_config = init_cache_config(
@@ -2129,6 +2146,35 @@ fn collect_switch_linear_adapter_layers(
     map
 }
 
+/// Resolve effective PagedAttention setting when Unlimited QSA Sliding Window is configured.
+/// When `qsa_sw` is active, routes cleanly through the O(1) eager hybrid sliding path (disabling
+/// PagedAttention) with a concise startup log; when `None`, defers to standard hardware/DFlash
+/// PagedAttention resolution unchanged.
+fn resolve_qsa_sliding_paged_attn(
+    device: &Device,
+    explicit_paged_attn: Option<bool>,
+    dflash_attached: bool,
+    qsa_sw: Option<hanzo_engine::QsaSlidingWindowConfig>,
+) -> bool {
+    if let Some(cfg) = qsa_sw {
+        if explicit_paged_attn == Some(true) {
+            warn!(
+                "QSA unlimited sliding window active (sink={}, landmarks={}, window={}) \
+                 -> overriding `--paged-attn on` and routing through eager hybrid sliding path",
+                cfg.sink_tokens, cfg.landmark_tokens, cfg.window_tokens
+            );
+        } else {
+            info!(
+                "QSA unlimited sliding window active (sink={}, landmarks={}, window={}) \
+                 -> routing through eager hybrid sliding path (PagedAttention disabled)",
+                cfg.sink_tokens, cfg.landmark_tokens, cfg.window_tokens
+            );
+        }
+        return false;
+    }
+    crate::auto_profile::auto_paged_attn_for_dflash(device, explicit_paged_attn, dflash_attached)
+}
+
 #[cfg(test)]
 mod switch_linear_multi_model_tests {
     use super::*;
@@ -2226,5 +2272,29 @@ mod switch_linear_multi_model_tests {
         };
         assert!(base_model_key(&legacy).is_none());
         assert!(switch_linear_adapter_path(&legacy).is_none());
+    }
+
+    #[test]
+    fn qsa_unlimited_window_auto_routes_to_eager_hybrid_sliding_path() {
+        let cpu = Device::Cpu;
+        let sw = hanzo_engine::QsaSlidingWindowConfig::zen7();
+        // When Unlimited QSA Sliding Window is ON, PagedAttention is disabled even if
+        // explicit `--paged-attn on` or `dflash_attached = true` was passed.
+        assert!(!resolve_qsa_sliding_paged_attn(&cpu, None, false, Some(sw)));
+        assert!(!resolve_qsa_sliding_paged_attn(
+            &cpu,
+            Some(true),
+            true,
+            Some(sw)
+        ));
+        assert!(!resolve_qsa_sliding_paged_attn(
+            &cpu,
+            Some(false),
+            false,
+            Some(sw)
+        ));
+
+        // When OFF, behavior delegates unchanged to standard hardware resolution.
+        assert!(!resolve_qsa_sliding_paged_attn(&cpu, None, false, None));
     }
 }

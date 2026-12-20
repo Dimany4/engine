@@ -687,6 +687,7 @@ impl Loader for EmbeddingLoader {
                     input: vec![SupportedModality::Text],
                     output: vec![SupportedModality::Embedding],
                 },
+                qsa_sliding_capable: false,
             }),
             topology: self.config.topology.clone(),
             silent,

@@ -230,6 +230,11 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
     fn recurrent_pool_generation(&self) -> u64 {
         0
     }
+    /// Whether this model carries QSA sparse-attention indexers capable of O(1) Unlimited QSA
+    /// Sliding Window streaming on the eager hybrid cache path (Zen 6 / Zen 7).
+    fn supports_qsa_sliding_window(&self) -> bool {
+        false
+    }
     /// Effective recurrence pass count for single-sequence decode graph keying.
     #[cfg(feature = "cuda")]
     fn effective_decode_passes(&self, _passes: &[usize]) -> usize {

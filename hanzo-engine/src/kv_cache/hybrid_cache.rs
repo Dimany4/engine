@@ -887,10 +887,8 @@ impl HybridCache {
                     .saturating_add(sw_cfg.landmark_tokens)
                     .saturating_add(sw_cfg.window_tokens)
                     .max(1);
-                (
-                    config.max_seq_len.max(est_cap),
-                    est_cap.min(Self::CACHE_GROW_SIZE),
-                )
+                let padded_max = est_cap.next_multiple_of(Self::CACHE_GROW_SIZE);
+                (config.max_seq_len.max(padded_max), est_cap)
             }
             None => (config.max_seq_len, Self::CACHE_GROW_SIZE),
         };
@@ -1182,6 +1180,11 @@ impl HybridCache {
         for cache in &mut self.caches {
             cache.reset();
         }
+        self.reset_qsa_sliding();
+    }
+
+    /// Reset all per-layer Unlimited QSA Sliding Window metadata without touching recurrent pools.
+    pub fn reset_qsa_sliding(&mut self) {
         for state in self.qsa_sliding.iter_mut().flatten() {
             state.reset();
         }

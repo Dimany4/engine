@@ -2007,6 +2007,11 @@ impl ModelWeights {
         if seqlen_offsets.is_empty() {
             return Some(DecodeGraphFallbackReason::Other);
         }
+        // Unlimited QSA Sliding Window performs dynamic cache compaction and inverse partial-RoPE
+        // rotation inside eager `forward_sliding_with_deltas`, which is not graph-captureable.
+        if self.qsa.is_some() && crate::kv_cache::QsaSlidingWindowConfig::global().is_some() {
+            return Some(DecodeGraphFallbackReason::Other);
+        }
         if seqlen_offsets.iter().any(|&o| o == 0) {
             return Some(DecodeGraphFallbackReason::OffsetZero);
         }
@@ -4241,6 +4246,9 @@ impl crate::pipeline::NormalModel for ModelWeights {
     }
     fn config(&self) -> &crate::paged_attention::ModelConfigMetadata {
         self.meta.as_ref().expect("a safetensors zen6").inner()
+    }
+    fn supports_qsa_sliding_window(&self) -> bool {
+        self.has_qsa()
     }
     #[cfg(any(feature = "cuda", feature = "metal"))]
     fn supports_cuda_decode_graphs(&self) -> bool {
@@ -13315,6 +13323,184 @@ pub(crate) mod tests {
             row1_diff_from_base < 1e-4,
             "mixed batch unedited row 1 leaked edit from row 0 (diff={row1_diff_from_base:e})"
         );
+        Ok(())
+    }
+
+    /// End-to-end proof for the native Safetensors / MLX / BF16 / NVFP4 Zen 7 door
+    /// (`Zen6Loader` -> `ModelWeights::new` -> `NormalModel`): streams `T = 1,024` tokens
+    /// (`16x` past `max_seq_len = 64`) through full Zen 7 hybrid layers (`3 GDN + 1 QSA` +
+    /// PLE n-gram + hyper-connections + MoE) with strictly O(1) bounded KV & QSA index caches,
+    /// exact monotonic GDN recurrent state continuity, landmark promotions, and zero NaN/Inf/OOB.
+    #[test]
+    fn safetensors_zen7_qsa_sliding_streams_16x_past_max_seq_len() -> Result<()> {
+        use crate::kv_cache::QsaSlidingWindowConfig;
+        use crate::pipeline::NormalModel;
+
+        let dev = Device::Cpu;
+        let dtype = DType::BF16;
+
+        // Enable Unlimited QSA Sliding Window scoped to this test thread:
+        // S = 8 sinks, L = 8 landmarks, W = 32 recent window -> total cap = 48 (< max_seq_len = 64).
+        let sw_cfg = QsaSlidingWindowConfig::zen7()
+            .with_sink_tokens(8)
+            .with_landmark_tokens(8)
+            .with_window_tokens(32);
+        let _guard = QsaSlidingWindowConfig::scoped_test_override(Some(sw_cfg));
+
+        // Build a real native Safetensors Zen 7 checkpoint (NVFP4 + FP8 + BF16 + PLE + QSA)
+        // with a deliberately small `max_position_embeddings = 64` and 3 GDN + 1 QSA layers.
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let files = tiny_checkpoint(dir.path())?;
+        let mut cfg = tiny_config();
+        cfg.text_config.max_position_embeddings = 64;
+        assert_eq!(
+            cfg.text_config.layer_types,
+            vec![
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "full_attention"
+            ]
+        );
+
+        let (vb, _) = Recorder::over(&files, dtype, &dev)?;
+        let model = ModelWeights::new(
+            &cfg,
+            vb,
+            &files,
+            Box::new(DummyDeviceMapper {
+                nm_device: dev.clone(),
+            }),
+            AttentionImplementation::Eager,
+            dtype,
+        )?;
+        assert_eq!(model.max_seq_len, 64);
+        assert!(model.has_qsa());
+        assert!(NormalModel::supports_qsa_sliding_window(&model));
+        assert!(
+            !model.can_use_decode_graph(&[1]),
+            "CUDA/ROCm decode graphs must stay disabled while Unlimited QSA Sliding Window is active"
+        );
+
+        {
+            let mut cache = model.cache.hybrid();
+            let slot = cache.allocate_seq().expect("a free recurrent slot") as u32;
+            cache.set_state_indices(Some(Tensor::new(&[slot], &dev)?));
+            cache.set_state_indices_host(Some(vec![slot]));
+        }
+
+        // Stream T = 1,024 tokens (16x past max_seq_len = 64):
+        // chunked prefill (2x32) + streaming multi-token chunks (14x64 + 32) + 32 single-token decode steps.
+        const TOTAL_TOKENS: usize = 1024;
+        let vocab = cfg.text_config.vocab_size as u32;
+        let toks: Vec<u32> = (0..TOTAL_TOKENS)
+            .map(|i| ((i * 37 + 13) as u32) % vocab)
+            .collect();
+        let mut chunks: Vec<usize> = vec![32, 32];
+        chunks.extend(std::iter::repeat_n(64, 14));
+        chunks.push(32);
+        chunks.extend(std::iter::repeat_n(1, 32));
+        assert_eq!(chunks.iter().sum::<usize>(), TOTAL_TOKENS);
+
+        let mut at = 0usize;
+        for &len in &chunks {
+            let ids = Tensor::new(&toks[at..at + len], &dev)?.unsqueeze(0)?;
+            let prior = vec![toks[at.saturating_sub(2)..at].to_vec()];
+            let logits = model
+                .forward(&ids, &prior, &[at], vec![(len - 1, 1)], None)?
+                .to_dtype(DType::F32)?;
+            assert_eq!(logits.dims(), &[1, 1, cfg.text_config.vocab_size]);
+            let vals = logits.flatten_all()?.to_vec1::<f32>()?;
+            assert!(
+                vals.iter().all(|v| v.is_finite()),
+                "non-finite logits at global offset {at} (len={len})"
+            );
+            at += len;
+        }
+        assert_eq!(at, TOTAL_TOKENS);
+
+        // Verify strictly O(1) bounded KV & QSA index cache, exact monotonic GDN continuity across
+        // all 3 GDN layers to 1,024, and active sliding evictions + landmark promotions.
+        {
+            let cache = model.cache.hybrid();
+            assert_eq!(cache.caches.len(), 6); // 3 GDN + 1 QSA + 1 PLE side + 1 QSA index side
+
+            for gdn_layer in 0..3 {
+                match &cache.caches[gdn_layer] {
+                    HybridLayerCache::Recurrent(pool) => {
+                        assert_eq!(
+                            pool.get_seqlen_offset(0),
+                            TOTAL_TOKENS,
+                            "GDN layer {gdn_layer} must advance monotonically to {TOTAL_TOKENS}"
+                        );
+                        let slot0 = Tensor::new(&[0u32], &dev)?;
+                        let state_vals = pool
+                            .gather_recurrent_state(&slot0)?
+                            .to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?;
+                        assert!(
+                            state_vals.iter().all(|v| v.is_finite()),
+                            "GDN layer {gdn_layer} recurrent state must remain finite at T={TOTAL_TOKENS}"
+                        );
+                    }
+                    other => panic!("expected GDN recurrent layer at {gdn_layer}, got {other:?}"),
+                }
+            }
+
+            let kv_len = match &cache.caches[3] {
+                HybridLayerCache::Attention(kv) => kv.current_seq_len(),
+                other => panic!("expected QSA attention layer at 3, got {other:?}"),
+            };
+            let idx_len = match &cache.caches[5] {
+                HybridLayerCache::Attention(idx) => idx.current_seq_len(),
+                other => panic!("expected QSA index side cache at 5, got {other:?}"),
+            };
+            assert!(
+                kv_len <= 48 && kv_len > 0,
+                "QSA KV cache must stay strictly O(1) bounded <= 48 at T={TOTAL_TOKENS}, got {kv_len}"
+            );
+            assert_eq!(
+                idx_len, kv_len,
+                "QSA compressed index cache length must stay synchronized with KV cache"
+            );
+
+            let sliding = cache
+                .qsa_sliding
+                .first()
+                .and_then(|s| s.as_ref())
+                .expect("QSA sliding state must be populated for attention ordinal 0");
+            assert_eq!(sliding.global_tokens_seen, TOTAL_TOKENS as u64);
+            assert!(
+                sliding.evictions > 0,
+                "streaming 16x past max_seq_len must trigger sliding evictions"
+            );
+            assert!(
+                sliding.landmark_promotions > 0,
+                "QSA heavy-hitter landmark promotion must engage across 16x streaming"
+            );
+        }
+
+        // Verify clean reset for a subsequent request with zero state contamination.
+        {
+            let mut cache = model.cache.hybrid();
+            cache.reset();
+            let slot = cache.allocate_seq().expect("re-allocated slot") as u32;
+            cache.set_state_indices(Some(Tensor::new(&[slot], &dev)?));
+            cache.set_state_indices_host(Some(vec![slot]));
+        }
+        let ids2 = Tensor::new(&toks[..16], &dev)?.unsqueeze(0)?;
+        let logits2 = model
+            .forward(&ids2, &[Vec::new()], &[0], vec![(15, 1)], None)?
+            .to_dtype(DType::F32)?;
+        assert!(logits2.flatten_all()?.to_vec1::<f32>()?.iter().all(|v| v.is_finite()));
+        {
+            let cache = model.cache.hybrid();
+            let sliding = cache.qsa_sliding[0].as_ref().unwrap();
+            assert_eq!(sliding.global_tokens_seen, 16);
+            assert_eq!(sliding.evictions, 0);
+        }
+
         Ok(())
     }
 }
