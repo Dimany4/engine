@@ -123,8 +123,7 @@ fn hash_files(files: Vec<(Role, PathBuf, bool)>) -> Result<Vec<Opened>> {
 /// Whether a measured file is part of the checkpoint digest adapter manifests pin.
 fn in_base(f: &Opened) -> bool {
     f.is_file()
-        && (f.role == Role::Weights
-            || (matches!(f.role, Role::Config | Role::Tokenizer) && is_canonical_meta(&f.name)))
+        && (f.role == Role::Weights || (f.role != Role::Adapter && is_canonical_meta(&f.name)))
 }
 
 /// What a pipeline was configured with besides the files its paths name.
