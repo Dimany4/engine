@@ -269,10 +269,11 @@ opt-level = 3
 opt-level = 1
 
 [patch.crates-io]
-hanzo-flash-attn = { git = "https://github.com/hanzoai/ml.git", rev = "685c26fc2dc7058af21a46237a9299c1a30c6345" }
-hanzo-kernel = { git = "https://github.com/hanzoai/ml.git", rev = "685c26fc2dc7058af21a46237a9299c1a30c6345" }
-hanzo-kernel-macros = { git = "https://github.com/hanzoai/ml.git", rev = "685c26fc2dc7058af21a46237a9299c1a30c6345" }
-hanzo-metal-kernels = { git = "https://github.com/hanzoai/ml.git", rev = "685c26fc2dc7058af21a46237a9299c1a30c6345" }
-hanzo-ml = { git = "https://github.com/hanzoai/ml.git", rev = "685c26fc2dc7058af21a46237a9299c1a30c6345" }
-
-
+# Interleaved RoPE is a hanzo-nn custom op. Keep its dispatch and the
+# generated backend bindings on the same source revision.
+hanzo-flash-attn = { git = "https://git.hanzo.ai/hanzoai/ml.git", rev = "f92c96cf144fec3eb9ed5e9937dd87b620c8ef12" }
+hanzo-kernel = { git = "https://git.hanzo.ai/hanzoai/ml.git", rev = "f92c96cf144fec3eb9ed5e9937dd87b620c8ef12" }
+hanzo-kernel-macros = { git = "https://git.hanzo.ai/hanzoai/ml.git", rev = "f92c96cf144fec3eb9ed5e9937dd87b620c8ef12" }
+hanzo-metal-kernels = { git = "https://git.hanzo.ai/hanzoai/ml.git", rev = "f92c96cf144fec3eb9ed5e9937dd87b620c8ef12" }
+hanzo-ml = { git = "https://git.hanzo.ai/hanzoai/ml.git", rev = "f92c96cf144fec3eb9ed5e9937dd87b620c8ef12" }
+hanzo-nn = { git = "https://git.hanzo.ai/hanzoai/ml.git", rev = "f92c96cf144fec3eb9ed5e9937dd87b620c8ef12" }
