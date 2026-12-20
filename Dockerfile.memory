@@ -1,0 +1,11 @@
+# Native memory and inference checks. The output contains no executable or model.
+FROM rust:1-trixie AS check
+WORKDIR /src
+ENV CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 \
+    CARGO_BUILD_JOBS=4 CARGO_NET_RETRY=5 CARGO_NET_GIT_FETCH_WITH_CLI=true RUSTFLAGS=""
+COPY . .
+RUN cargo test --locked -p hanzo-engine -p hanzo-server-core --lib -- \
+        memory:: memory_banks:: session_memory run_record:: kv_isolation tenant::tests \
+    && cp Cargo.lock /verified.lock
+FROM scratch
+COPY --from=check /verified.lock /Cargo.lock
