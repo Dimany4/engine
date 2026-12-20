@@ -193,11 +193,22 @@ fn adapter_settings(adapters: &AdapterPaths) -> Vec<Opened> {
             adapter_configs,
             xlora_order,
             xlora_config,
+            lora_preload_adapter_info: preload,
             ..
         } => {
             for ((a, b), c) in adapter_configs.iter().flatten() {
-                let bytes = serde_json::to_vec(c).unwrap_or_default();
-                out.push(Opened::setting(Role::Adapter, format!("xlora/{a}/{b}/config"), &bytes));
+                out.push(Opened::setting(
+                    Role::Adapter,
+                    format!("xlora/{a}/{b}/config"),
+                    c.describe().as_bytes(),
+                ));
+            }
+            for (name, (_, c)) in preload.iter().flatten().collect::<BTreeMap<_, _>>() {
+                out.push(Opened::setting(
+                    Role::Adapter,
+                    format!("xlora/preload/{name}/config"),
+                    c.describe().as_bytes(),
+                ));
             }
             if let Some(o) = xlora_order {
                 let layers: BTreeMap<_, _> = o.layers.iter().flatten().collect();
@@ -270,10 +281,14 @@ impl Measured {
             AdapterPaths::XLora {
                 adapter_safetensors,
                 classifier_path,
+                lora_preload_adapter_info,
                 ..
             } => {
                 for (_, p) in adapter_safetensors.iter().flatten() {
                     want.push((Role::Adapter, p.clone(), true));
+                }
+                for (path, _) in lora_preload_adapter_info.iter().flat_map(|m| m.values()) {
+                    want.push((Role::Adapter, path.clone(), false));
                 }
                 optional(Role::Adapter, classifier_path.as_ref(), &mut want);
             }

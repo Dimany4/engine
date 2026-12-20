@@ -59,6 +59,18 @@ pub struct LoraConfig {
     target_modules: HashSet<String>,
 }
 
+impl LoraConfig {
+    /// Every setting that shapes the adapter, as one stable string.
+    pub(crate) fn describe(&self) -> String {
+        let mut targets: Vec<&String> = self.target_modules.iter().collect();
+        targets.sort();
+        format!(
+            "r={};alpha={:?};dropout={:?};targets={targets:?}",
+            self.rank, self.alpha, self.dropout
+        )
+    }
+}
+
 fn apply_scalings_to_x(x: Tensor, scalings_layer: &Tensor, adapter: usize) -> Result<Tensor> {
     let scalings = scalings_layer.i((.., .., adapter))?.unsqueeze(D::Minus1)?;
     let res = x.broadcast_mul(&scalings)?;
