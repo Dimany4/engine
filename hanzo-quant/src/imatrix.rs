@@ -116,3 +116,45 @@ impl CollectedImatrixData {
         Ok(Self(entries))
     }
 }
+
+/// Load a GGUF-format `.imatrix` through the pinned file, so what is read is what was measured:
+/// per entry a name, a call count and the values, each divided by the calls when there were any.
+pub fn load_gguf_imatrix(fname: &Path) -> Result<HashMap<String, Vec<f32>>> {
+    let buf = crate::pinned::read(fname)?;
+    let mut cursor = Cursor::new(buf.as_slice());
+    let short = |what: &str| hanzo_ml::Error::msg(format!("{}: truncated at {what}", fname.display()));
+    let int = |what: &str, cursor: &mut Cursor<&[u8]>| -> Result<usize> {
+        let n = cursor.read_i32::<LittleEndian>().map_err(|_| short(what))?;
+        usize::try_from(n).map_err(|_| hanzo_ml::Error::msg(format!("{}: negative {what}", fname.display())))
+    };
+    let left = |cursor: &Cursor<&[u8]>| buf.len() - cursor.position() as usize;
+
+    let entries = int("number of entries", &mut cursor)?;
+    if entries < 1 {
+        hanzo_ml::bail!("No data in file {}", fname.display());
+    }
+    let mut all = HashMap::new();
+    for _ in 0..entries {
+        let len = int("name length", &mut cursor)?;
+        if len > left(&cursor) {
+            return Err(short("a name"));
+        }
+        let mut name = vec![0u8; len];
+        std::io::Read::read_exact(&mut cursor, &mut name).map_err(|_| short("a name"))?;
+        let name = String::from_utf8(name)
+            .map_err(|e| hanzo_ml::Error::msg(format!("{}: invalid name: {e}", fname.display())))?;
+        let ncall = int("call count", &mut cursor)?;
+        let nval = int("value count", &mut cursor)?;
+        if nval < 1 || nval > left(&cursor) / 4 {
+            hanzo_ml::bail!("{}: invalid value count {nval} for {name}", fname.display());
+        }
+        let mut data = Vec::with_capacity(nval);
+        for _ in 0..nval {
+            let v = cursor.read_f32::<LittleEndian>().map_err(|_| short("a value"))?;
+            data.push(if ncall == 0 { v } else { v / ncall as f32 });
+        }
+        all.insert(name, data);
+    }
+    Ok(all)
+}
+

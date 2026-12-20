@@ -1077,8 +1077,10 @@ mod resident_tests {
         let a = dir.path().join("a.safetensors");
         let dev = Device::Cpu;
         write_tensor(&a, &Tensor::new(&[1f32, 2., 3., 4.], &dev)?.reshape((2, 2))?)?;
-        let pin = crate::pinned::Pinned::open(&a)?;
+        let (load, other) = (crate::pinned::Load::new(), crate::pinned::Load::new());
+        let pin = crate::pinned::Pinned::open(load, &crate::pinned::Dir::of(&a)?, &a)?;
         pin.set_digest([7; 32]);
+        let scope = load.enter();
         let first = unsafe { MmapedSafetensors::new(&a)? };
         assert_eq!(first.identity[0], Some(pin.resident()), "keyed by what was measured");
         first.load("w", &dev, Some(DType::F32))?;
@@ -1096,8 +1098,10 @@ mod resident_tests {
             "a shard that is not what was measured is never read"
         );
 
-        let again = crate::pinned::Pinned::open(&a)?;
+        drop(scope);
+        let again = crate::pinned::Pinned::open(other, &crate::pinned::Dir::of(&a)?, &a)?;
         again.set_digest([8; 32]);
+        let _scope = other.enter();
         let second = unsafe { MmapedSafetensors::new(&a)? };
         assert_ne!(second.identity[0], first.identity[0], "the second load is another key");
         second.load("w", &dev, Some(DType::F32))?;

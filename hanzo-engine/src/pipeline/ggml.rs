@@ -282,6 +282,7 @@ impl Loader for GGMLLoader {
                 ..Default::default()
             },
         )?;
+        let _scope = measured.enter();
 
         info!(
             "Loading model `{}` on {}.",

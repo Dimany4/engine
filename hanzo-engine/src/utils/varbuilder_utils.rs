@@ -37,14 +37,38 @@ impl TensorLoaderBackend for SafetensorBackend {
     }
 }
 
-struct PickleBackend(PthTensors);
+/// Runs `work` on a new thread, in the load this thread has entered.
+fn spawn_in_load<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+    let load = hanzo_quant::pinned::current();
+    thread::spawn(move || {
+        let _scope = load.map(|l| l.enter());
+        work()
+    })
+}
+
+/// A pickle checkpoint read by a library that opens its path on every tensor. The path names the
+/// measured file itself, and the pin that backs it lives as long as the checkpoint.
+struct PickleBackend {
+    tensors: PthTensors,
+    _pin: Option<Arc<hanzo_quant::pinned::Pinned>>,
+}
+
+impl PickleBackend {
+    fn open(path: &std::path::Path) -> Result<Self> {
+        let (named, pin) = hanzo_quant::pinned::reopenable(path)?;
+        Ok(Self {
+            tensors: PthTensors::new(named, None)?,
+            _pin: pin,
+        })
+    }
+}
 
 impl TensorLoaderBackend for PickleBackend {
     fn get_names(&self) -> Vec<String> {
-        self.0.tensor_infos().keys().cloned().collect::<Vec<_>>()
+        self.tensors.tensor_infos().keys().cloned().collect::<Vec<_>>()
     }
     fn load_name(&self, name: &str, device: &Device, _dtype: Option<DType>) -> Result<Tensor> {
-        self.0
+        self.tensors
             .get(name)?
             .ok_or(hanzo_ml::Error::Msg(format!(
                 "Could not load tensor {name}"
@@ -101,7 +125,7 @@ pub(crate) fn from_mmaped_safetensors(
         let get_device_for_tensor = get_device_for_tensor.clone();
         if let Some(regexes) = make_dummy_regexes.clone() {
             let predicate = predicate.clone();
-            handles.push(thread::spawn(Box::new(move || {
+            handles.push(spawn_in_load(move || {
                 let loader = Common::new();
                 loader.load_tensors_from_path(
                     &path,
@@ -113,10 +137,10 @@ pub(crate) fn from_mmaped_safetensors(
                     predicate,
                     |key| regexes.iter().any(|r| r.is_match(key)),
                 )
-            })));
+            }));
         } else {
             let predicate = predicate.clone();
-            handles.push(thread::spawn(Box::new(move || {
+            handles.push(spawn_in_load(move || {
                 let loader = Common::new();
                 loader.load_tensors_from_path(
                     &path,
@@ -128,7 +152,7 @@ pub(crate) fn from_mmaped_safetensors(
                     predicate,
                     |_| false,
                 )
-            })));
+            }));
         }
     }
     for (i, path) in xlora_paths.into_iter().enumerate() {
@@ -137,7 +161,7 @@ pub(crate) fn from_mmaped_safetensors(
         let get_device_for_tensor = get_device_for_tensor.clone();
         if let Some(regexes) = make_dummy_regexes.clone() {
             let predicate = predicate.clone();
-            handles.push(thread::spawn(Box::new(move || {
+            handles.push(spawn_in_load(move || {
                 let loader = XLora::new(i + 1);
                 loader.load_tensors_from_path(
                     &path,
@@ -149,10 +173,10 @@ pub(crate) fn from_mmaped_safetensors(
                     predicate,
                     |key| regexes.iter().any(|r| r.is_match(key)),
                 )
-            })));
+            }));
         } else {
             let predicate = predicate.clone();
-            handles.push(thread::spawn(Box::new(move || {
+            handles.push(spawn_in_load(move || {
                 let loader = XLora::new(i + 1);
                 loader.load_tensors_from_path(
                     &path,
@@ -164,7 +188,7 @@ pub(crate) fn from_mmaped_safetensors(
                     predicate,
                     |_| false,
                 )
-            })));
+            }));
         }
     }
 
@@ -245,9 +269,7 @@ trait LoadTensors {
             "safetensors" => Box::new(SafetensorBackend(unsafe {
                 MmapedSafetensors::new(path)?
             })),
-            "pth" | "pt" | "bin" => Box::new(PickleBackend(
-                hanzo_ml::pickle::PthTensors::new(path, None)?
-            )),
+            "pth" | "pt" | "bin" => Box::new(PickleBackend::open(path)?),
             other => hanzo_ml::bail!("Unexpected extension `{other}`, this should have been handled by `get_model_paths`."),
         };
 

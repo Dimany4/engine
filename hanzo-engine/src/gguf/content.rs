@@ -325,7 +325,7 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
                     // A measured file is keyed by its measured SHA-256 and refused once it has
                     // changed; a digest an earlier run left in a sidecar is never trusted for it.
                     let file_id = hanzo_quant::pinned::resident(path).map_err(hanzo_ml::Error::wrap)?;
-                    let digest = if hanzo_quant::pinned::pin(path).is_some() {
+                    let digest = if hanzo_quant::pinned::pin(path).map_err(hanzo_ml::Error::wrap)?.is_some() {
                         None
                     } else {
                         if sidecar.is_none() {

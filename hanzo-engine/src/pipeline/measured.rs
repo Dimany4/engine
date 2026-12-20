@@ -1,10 +1,12 @@
 //! What a loaded model is, measured from the files its loader opened.
 //!
-//! A loader names every file it reads (`ModelPaths`). Each is opened once, hashed from that open
-//! file, and pinned (`hanzo_quant::pinned`): the loader's reads of the same path return the file
-//! that was hashed, and are refused if it has been modified since. A model that is serving has an
-//! identity before the pipeline is handed back. No digest is declared, configured, or taken from
-//! a directory shared with another model.
+//! A loader names every file it reads (`ModelPaths`). Each is opened once, from a directory opened
+//! once, hashed from that open file, and pinned to this load (`hanzo_quant::pinned`): the loader's
+//! reads of the same path, once it has entered the load (`Measured::enter`), return the file that
+//! was hashed, and are refused if it has been modified since. A library that takes a path opens
+//! the file by its descriptor (`pinned::reopenable`). A model that is serving has an identity
+//! before the pipeline is handed back. No digest is declared, configured, or taken from a
+//! directory shared with another model.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -13,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{anyhow, bail, Context, Result};
-use hanzo_quant::pinned::Pinned;
+use hanzo_quant::pinned::{Dir, Load, Pinned, Scope};
 use hanzo_quant::IsqType;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -72,10 +74,34 @@ impl Opened {
     }
 }
 
-/// Open each of `files` once and hash it from that open file, in parallel. A file that changes
-/// while it is read is refused. A file that is not there fails the call when `needed`, else is
-/// skipped.
-fn hash_files(files: Vec<(Role, PathBuf, bool)>) -> Result<Vec<Opened>> {
+/// What one load pins: the load, and the directories its files are opened from, each opened once
+/// so that every file of the load comes from the same directory whatever the paths name later.
+struct Pins {
+    load: Load,
+    dirs: BTreeMap<PathBuf, Arc<Dir>>,
+}
+
+impl Pins {
+    fn new() -> Self {
+        Self { load: Load::new(), dirs: BTreeMap::new() }
+    }
+
+    /// The directory `file` is in, opened on first use.
+    fn dir(&mut self, file: &Path) -> std::io::Result<Arc<Dir>> {
+        let parent = file.parent().unwrap_or(Path::new("")).to_path_buf();
+        if let Some(dir) = self.dirs.get(&parent) {
+            return Ok(dir.clone());
+        }
+        let dir = Dir::of(file)?;
+        self.dirs.insert(parent, dir.clone());
+        Ok(dir)
+    }
+}
+
+/// Open each of `files` once, from its directory, and hash it from that open file, in parallel. A
+/// file that changes while it is read is refused. A file that is not there fails the call when
+/// `needed`, else is skipped.
+fn hash_files(pins: &mut Pins, files: Vec<(Role, PathBuf, bool)>) -> Result<Vec<Opened>> {
     let mut seen = BTreeSet::new();
     let mut present = Vec::new();
     for (role, path, needed) in files {
@@ -83,19 +109,21 @@ fn hash_files(files: Vec<(Role, PathBuf, bool)>) -> Result<Vec<Opened>> {
             continue;
         }
         if path.is_file() {
-            present.push((role, path));
+            let dir = pins.dir(&path).with_context(|| format!("opening the directory of {}", path.display()))?;
+            present.push((role, path, dir));
         } else if needed {
             bail!("the loader names {} and it is not a file", path.display());
         }
     }
-    present.sort();
+    present.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let load = pins.load;
     present
         .into_par_iter()
-        .map(|(role, path)| {
-            let pinned = Pinned::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        .map(|(role, path, dir)| {
+            let pinned = Pinned::open(load, &dir, &path).with_context(|| format!("opening {}", path.display()))?;
             if role == Role::Weights && pinned.is_held() {
                 bail!(
-                    "{} is on a network or FUSE filesystem, where weights that are mapped can \
+                    "{} is not on a local filesystem, where weights that are mapped can \
                      change between reads; copy it to a local disk",
                     path.display()
                 );
@@ -160,7 +188,7 @@ fn adapter_wants(weights: &Path) -> Vec<(Role, PathBuf, bool)> {
 /// The adapter files of one registered SKU: the weights file and the manifest and config beside
 /// it. The weights file is required.
 pub fn adapter_files(weights: &Path) -> Result<Vec<Opened>> {
-    hash_files(adapter_wants(weights))
+    hash_files(&mut Pins::new(), adapter_wants(weights))
 }
 
 /// The digest of `weights` among measured adapter `files`.
@@ -186,7 +214,7 @@ pub fn measure_dir(dir: &Path) -> Result<Vec<Opened>> {
     if !want.iter().any(|(role, ..)| *role == Role::Weights) {
         bail!("{} holds no weights", dir.display());
     }
-    hash_files(want)
+    hash_files(&mut Pins::new(), want)
 }
 
 /// The weights at `path`: one file, or every weights file of a directory with its config and
@@ -195,15 +223,23 @@ pub fn measure_path(path: &Path) -> Result<Vec<Opened>> {
     if path.is_dir() {
         measure_dir(path)
     } else {
-        hash_files(vec![(Role::Weights, path.to_path_buf(), true)])
+        hash_files(&mut Pins::new(), vec![(Role::Weights, path.to_path_buf(), true)])
     }
+}
+
+/// A file a loader may read that was not there when it was measured, and the directory it would
+/// be in.
+struct Absent {
+    dir: Option<Arc<Dir>>,
+    path: PathBuf,
 }
 
 /// The files of one loaded model and the quantization it serves with.
 pub struct Measured {
+    load: Load,
     files: RwLock<Vec<Opened>>,
     /// Files a loader may read that were not there when it was measured; they must still not be.
-    absent: Vec<PathBuf>,
+    absent: Vec<Absent>,
     /// The weights were precomputed quantized shards (UQFF).
     uqff: bool,
     /// The in-situ quantization type, replaced by every requantization that succeeds.
@@ -333,6 +369,9 @@ impl Measured {
         }
         let dir = paths.get_weight_filenames().first().and_then(|p| p.parent());
         let config = paths.get_config_filename().clone();
+        let mut pins = Pins::new();
+        // What the discovery below reads is read as this load.
+        let _scope = pins.load.enter();
 
         // The files the sidecar discovery reads are pinned before it reads them, so it names
         // the sidecar from the bytes that were hashed.
@@ -349,8 +388,8 @@ impl Measured {
             }
         }
         first.push((Role::Config, config.clone(), false));
-        let mut absent: Vec<PathBuf> = first.iter().filter(|(_, p, _)| !p.is_file()).map(|(_, p, _)| p.clone()).collect();
-        let mut files = hash_files(first)?;
+        let mut missing: Vec<PathBuf> = first.iter().filter(|(_, p, _)| !p.is_file()).map(|(_, p, _)| p.clone()).collect();
+        let mut files = hash_files(&mut pins, first)?;
 
         let mut want: Vec<(Role, PathBuf, bool)> = Vec::new();
         for p in &weights {
@@ -427,8 +466,8 @@ impl Measured {
         }
 
         want.retain(|(_, p, _)| !files.iter().any(|f| f.path == *p));
-        absent.extend(want.iter().filter(|(_, p, needed)| !needed && !p.is_file()).map(|(_, p, _)| p.clone()));
-        files.extend(hash_files(want)?);
+        missing.extend(want.iter().filter(|(_, p, needed)| !needed && !p.is_file()).map(|(_, p, _)| p.clone()));
+        files.extend(hash_files(&mut pins, want)?);
         // The checkpoint digest folds files by name, so two of them under one name would be one.
         let mut folded = BTreeSet::new();
         for f in files.iter().filter(|f| in_base(f)) {
@@ -450,18 +489,12 @@ impl Measured {
         if let Some(t) = settings.chat_template.filter(|t| !t.ends_with(".json")) {
             files.push(Opened::setting(Role::Template, "chat_template", t.as_bytes()));
         }
-        // What a loader reads by the path, in a library that takes no open file: after the load
-        // it can be checked, and during it cannot, so a run says so.
-        let mut by_path: Vec<(String, String)> = Vec::new();
-        for f in files.iter().filter(|f| f.role == Role::Weights) {
-            if matches!(f.path.extension().and_then(|e| e.to_str()), Some("pth" | "pt" | "bin")) {
-                by_path.push((format!("pickle/{}", f.name), "read by the pickle reader, by path".to_string()));
-            }
-        }
-        if let Some(imatrix) = settings.imatrix.filter(|p| p.extension().is_none_or(|e| e != "cimatrix")) {
-            by_path.push(("imatrix".to_string(), format!("{} read by the GGUF imatrix reader, by path", imatrix.display())));
-        }
+        let absent = missing
+            .into_iter()
+            .map(|path| Absent { dir: pins.dir(&path).ok(), path })
+            .collect();
         let measured = Self {
+            load: pins.load,
             files: RwLock::new(files),
             absent,
             uqff: !uqff.is_empty(),
@@ -474,10 +507,13 @@ impl Measured {
             Ok(merged) => recipe_of(&merged),
             Err(_) => None,
         };
-        for (label, description) in by_path {
-            measured.attach_unmeasured(&label, &description);
-        }
         Ok(Arc::new(Self { recipe, ..measured }))
+    }
+
+    /// Reads on this thread, and on the threads the loader starts with `pinned::current`, find
+    /// this load's files until the guard drops.
+    pub fn enter(&self) -> Scope {
+        self.load.enter()
     }
 
     /// Every file and setting measured, in the order they were measured.
@@ -518,7 +554,7 @@ impl Measured {
 
     /// Whether every file is the one that was hashed, and no file a loader may read has appeared
     /// that was not there. The loader reads through the pinned files, which are refused once
-    /// modified; what a library reads by path is caught here, once the load is done.
+    /// modified; this says so for the files and for the paths that name them.
     pub fn unchanged(&self) -> Result<()> {
         let files = self.files.read().expect("files lock");
         for f in files.iter() {
@@ -526,8 +562,17 @@ impl Measured {
                 pinned.check()?;
             }
         }
-        if let Some(p) = self.absent.iter().find(|p| p.exists()) {
-            bail!("{} appeared after the model was measured without it", p.display());
+        // A name is looked up in the directory that was opened, as well as by its path, so a path
+        // that leads elsewhere does not hide a file that appeared where the loader looked.
+        let appeared = |a: &&Absent| {
+            a.path.exists()
+                || a.dir
+                    .as_ref()
+                    .zip(a.path.file_name())
+                    .is_some_and(|(dir, name)| dir.has(name).unwrap_or(true))
+        };
+        if let Some(a) = self.absent.iter().find(appeared) {
+            bail!("{} appeared after the model was measured without it", a.path.display());
         }
         Ok(())
     }
@@ -1093,6 +1138,35 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
 
+    /// The checkpoint of `checkpoint` in `a`, the same files with other weights in `b`, and `link`
+    /// at `a`: a path that can be made to lead to other bytes without touching a file.
+    #[cfg(unix)]
+    fn linked(root: &std::path::Path) -> (PathBuf, PathBuf) {
+        let (a, b, link) = (root.join("a"), root.join("b"), root.join("model"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        for (d, w) in [(&a, b"w1"), (&b, b"zz")] {
+            write(d, "model-00001.safetensors", w);
+            write(d, "model-00002.safetensors", b"w2");
+            write(d, "tokenizer.json", b"tok");
+            write(d, "config.json", b"cfg");
+            write(d, "tokenizer_config.json", b"tcfg");
+        }
+        point(&link, &a);
+        (link, b)
+    }
+
+    #[cfg(unix)]
+    fn point(link: &std::path::Path, at: &std::path::Path) {
+        let _ = std::fs::remove_file(link);
+        std::os::unix::fs::symlink(at, link).unwrap();
+    }
+
+    /// The pin of the measured file called `name`.
+    fn pin_of(m: &Measured, name: &str) -> Arc<Pinned> {
+        m.files().into_iter().find(|f| f.name == name).and_then(|f| f.pinned).unwrap()
+    }
+
     #[test]
     fn a_same_length_rewrite_with_the_modification_time_restored_is_caught() {
         use std::io::Write;
@@ -1141,7 +1215,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let weights = dir.path().join("model-00001.safetensors");
         let first = Measured::of(checkpoint(dir.path()).as_ref(), &[], None, None, Default::default()).unwrap();
-        let key = hanzo_quant::pinned::pin(&weights).unwrap().resident();
+        let key = pin_of(&first, "model-00001.safetensors").resident();
         let identity = first.identity_sha256();
         rewrite_in_place(&weights, b"XX");
         assert!(first.unchanged().is_err(), "the first load is refused");
@@ -1149,7 +1223,7 @@ mod tests {
         assert_ne!(second.identity_sha256(), identity);
         let rewritten = second.files().into_iter().find(|f| f.name == "model-00001.safetensors").unwrap();
         assert_eq!(rewritten.sha256, sha(b"XX"));
-        let rekeyed = hanzo_quant::pinned::pin(&weights).unwrap().resident();
+        let rekeyed = pin_of(&second, "model-00001.safetensors").resident();
         assert_ne!(rekeyed, key, "weights resident for the old bytes are never handed to the new");
         assert_eq!(rekeyed.size, key.size, "the length did not move: only the bytes did");
         second.unchanged().unwrap();
@@ -1159,29 +1233,16 @@ mod tests {
     #[test]
     fn a_directory_swapped_to_other_bytes_and_back_is_never_read_as_the_other_bytes() {
         let root = tempfile::tempdir().unwrap();
-        let (a, b) = (root.path().join("a"), root.path().join("b"));
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
-        // Two checkpoints of the same names and lengths; the loader is given the link.
-        for (d, w) in [(&a, b"w1"), (&b, b"zz")] {
-            write(d, "model-00001.safetensors", w);
-            write(d, "model-00002.safetensors", b"w2");
-            write(d, "tokenizer.json", b"tok");
-            write(d, "config.json", b"cfg");
-            write(d, "tokenizer_config.json", b"tcfg");
-        }
-        let link = root.path().join("model");
-        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let (link, other) = linked(root.path());
+        let a = std::fs::read_link(&link).unwrap();
         let m = Measured::of(checkpoint_at(&link).as_ref(), &[], None, None, Default::default()).unwrap();
         let weights = link.join("model-00001.safetensors");
 
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(&b, &link).unwrap();
+        point(&link, &other);
         assert_eq!(hanzo_quant::pinned::read(&weights).unwrap(), b"w1", "while it names the other");
         assert!(m.unchanged().is_err(), "and the swap is named");
 
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(&a, &link).unwrap();
+        point(&link, &a);
         assert_eq!(hanzo_quant::pinned::read(&weights).unwrap(), b"w1", "after it names the first again");
         m.unchanged().unwrap();
     }
@@ -1299,27 +1360,137 @@ mod tests {
         assert!(err.is_err());
     }
 
+    /// A GGUF-format imatrix of one entry: its name, calls, and values.
+    fn gguf_imatrix(name: &str, calls: i32, values: &[f32]) -> Vec<u8> {
+        let mut b = 1i32.to_le_bytes().to_vec();
+        b.extend((name.len() as i32).to_le_bytes());
+        b.extend(name.as_bytes());
+        b.extend(calls.to_le_bytes());
+        b.extend((values.len() as i32).to_le_bytes());
+        for v in values {
+            b.extend(v.to_le_bytes());
+        }
+        b
+    }
+
     #[test]
-    fn what_a_library_reads_by_path_is_named_unmeasured() {
+    fn nothing_a_loader_reads_is_left_to_a_path() {
         let dir = tempfile::tempdir().unwrap();
         let pickle = Measured::of(pickle(dir.path(), "model.bin", b"w").as_ref(), &[], None, None, Default::default()).unwrap();
-        assert_eq!(pickle.unmeasured(), ["pickle/model.bin"]);
+        assert!(pickle.unmeasured().is_empty(), "a pickle is opened through its descriptor");
         let safe = tempfile::tempdir().unwrap();
-        let imatrix = write(safe.path(), "data.imatrix", b"i");
-        let collected = write(safe.path(), "data.cimatrix", b"c");
-        let of = |imatrix: &std::path::Path| {
-            Measured::of(
-                checkpoint(safe.path()).as_ref(),
-                &[],
-                None,
-                None,
-                Settings { imatrix: Some(imatrix), ..Default::default() },
-            )
-            .unwrap()
-        };
-        assert_eq!(of(&imatrix).unmeasured(), ["imatrix"]);
-        assert!(of(&collected).unmeasured().is_empty(), "a collected imatrix is read through the pinned file");
+        let imatrix = write(safe.path(), "data.imatrix", &gguf_imatrix("blk.0.attn", 1, &[1.0]));
+        let m = Measured::of(
+            checkpoint(safe.path()).as_ref(),
+            &[],
+            None,
+            None,
+            Settings { imatrix: Some(&imatrix), ..Default::default() },
+        )
+        .unwrap();
+        assert!(m.unmeasured().is_empty(), "a GGUF imatrix is read through the pinned file");
         assert!(Measured::of(checkpoint(dir.path()).as_ref(), &[], None, None, Default::default()).unwrap().unmeasured().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_loads_of_one_path_each_read_the_file_they_measured() {
+        let root = tempfile::tempdir().unwrap();
+        let (link, other) = linked(root.path());
+        let weights = link.join("model-00001.safetensors");
+        let first = Measured::of(checkpoint_at(&link).as_ref(), &[], None, None, Default::default()).unwrap();
+        // The path leads to other files of the same names, and a second load measures those.
+        point(&link, &other);
+        let second = Measured::of(checkpoint_at(&link).as_ref(), &[], None, None, Default::default()).unwrap();
+        assert_ne!(first.identity_sha256(), second.identity_sha256());
+        {
+            let _in = first.enter();
+            assert_eq!(hanzo_quant::pinned::read(&weights).unwrap(), b"w1", "the first load reads what it hashed");
+        }
+        {
+            let _in = second.enter();
+            assert_eq!(hanzo_quant::pinned::read(&weights).unwrap(), b"zz");
+        }
+        assert!(
+            hanzo_quant::pinned::read(&weights).is_err(),
+            "outside both loads the path is not answered with either one's file"
+        );
+        assert!(first.unchanged().is_err(), "and the first load is named as no longer what the path leads to");
+        second.unchanged().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_imatrix_is_read_through_the_file_that_was_measured() {
+        let root = tempfile::tempdir().unwrap();
+        let (link, other) = linked(root.path());
+        let a = std::fs::read_link(&link).unwrap();
+        write(&a, "data.imatrix", &gguf_imatrix("blk.0.attn", 2, &[4.0, 6.0]));
+        write(&other, "data.imatrix", &gguf_imatrix("blk.0.attn", 1, &[99.0, 99.0]));
+        let imatrix = link.join("data.imatrix");
+        let m = Measured::of(
+            checkpoint_at(&link).as_ref(),
+            &[],
+            None,
+            None,
+            Settings { imatrix: Some(&imatrix), ..Default::default() },
+        )
+        .unwrap();
+        // The path leads to another imatrix after this one was hashed.
+        point(&link, &other);
+        let _in = m.enter();
+        assert_eq!(
+            hanzo_quant::load_gguf_imatrix(&imatrix).unwrap()["blk.0.attn"],
+            [2.0, 3.0],
+            "the measured values, divided by their calls"
+        );
+        assert!(m.unchanged().is_err(), "and the swap is named");
+    }
+
+    #[test]
+    fn a_truncated_imatrix_is_an_error_and_not_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let whole = gguf_imatrix("blk.0.attn", 1, &[1.0, 2.0]);
+        for cut in [0, 3, 10, whole.len() - 1] {
+            let torn = write(dir.path(), "torn.imatrix", &whole[..cut]);
+            assert!(hanzo_quant::load_gguf_imatrix(&torn).is_err(), "cut at {cut}");
+        }
+        let vast = write(dir.path(), "vast.imatrix", &[1, 0, 0, 0, 2, 0, 0, 0, b'a', b'b', 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0x7F]);
+        assert!(hanzo_quant::load_gguf_imatrix(&vast).is_err(), "a count past the end of the file");
+        let ok = write(dir.path(), "ok.imatrix", &whole);
+        assert_eq!(hanzo_quant::load_gguf_imatrix(&ok).unwrap()["blk.0.attn"], [1.0, 2.0]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pickle_is_opened_again_through_the_file_that_was_measured() {
+        let root = tempfile::tempdir().unwrap();
+        let (link, other) = linked(root.path());
+        let a = std::fs::read_link(&link).unwrap();
+        write(&a, "model.bin", b"measured");
+        write(&other, "model.bin", b"swapped!");
+        let paths = LocalModelPaths::new(
+            link.join("tokenizer.json"),
+            link.join("config.json"),
+            link.join("tokenizer_config.json"),
+            vec![link.join("model.bin")],
+            AdapterPaths::None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let m = Measured::of(&paths, &[], None, None, Default::default()).unwrap();
+        point(&link, &other);
+        let _in = m.enter();
+        let weights = link.join("model.bin");
+        assert_eq!(std::fs::read(&weights).unwrap(), b"swapped!", "the path leads to the other file");
+        let (named, pin) = hanzo_quant::pinned::reopenable(&weights).unwrap();
+        assert!(pin.is_some());
+        assert_ne!(named, weights, "the library is not given the path");
+        assert_eq!(std::fs::read(&named).unwrap(), b"measured", "every time it opens it");
+        assert_eq!(std::fs::read(&named).unwrap(), b"measured");
+        assert!(m.unchanged().is_err());
     }
 
     #[test]
