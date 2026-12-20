@@ -64,6 +64,7 @@ fn test_streaming_tool_call_deltas_and_done_lifecycle() {
         structured: false,
         structured_schema: None,
         memory_metering: None,
+        served: None,
     };
     let mut first_call = FirstCall::new(framing.single_call);
 
@@ -180,6 +181,7 @@ fn test_shape_framing_and_first_call_parallel_control() {
         structured: false,
         structured_schema: None,
         memory_metering: None,
+        served: None,
     };
     let usage = Usage {
         completion_tokens: 10,

@@ -854,6 +854,16 @@ record that lists any is not reproducible from the model identity and the ids al
 token. The engine signs nothing and holds no key: the node that owns the identity derives the
 A-Chain `PromptHash` from the request's plan (gen `spec/fixtures/preimage.json`).
 
+`POST /v1/chat/completions` states who served it in `served_identity`:
+`{"engine":{"checkpoint_sha256","adapter_sha256","binary_sha256"}}`, each key the field of
+`GET /v1/learning/identity?model=<id>` it is named for (`base_model_sha256`, `adapter_sha256`,
+`binary_sha256`), read by `Hanzo::served_digests` from the same measured load, not computed again.
+`adapter_sha256` is there only when a registered adapter SKU or `+` stack served it, `binary_sha256`
+only when the executable could be read; with no checkpoint (409 `unmeasured` above) there is no
+`served_identity`. A finished body carries it as a top-level key; a stream carries it on the chunk
+that carries the usage and, with `include_usage`, on the usage chunk after it. `/v1/completions` and
+`/v1/responses` do not carry it. `usage.run` is unchanged.
+
 The bodies are built in `hanzo-server-core/src/observe.rs` from plain values, the handlers in
 `handlers.rs`.
 
