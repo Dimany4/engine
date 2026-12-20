@@ -3792,6 +3792,41 @@ impl RotaryEmbedding {
         })
     }
 
+    // Shared offsets use a 2-D table. For different positions, preserve the
+    // batch axis so each stream reads its own rows in a single RoPE dispatch.
+    fn offset_tables(&self, q: &Tensor, seqlen_offsets: &[usize]) -> Result<(Tensor, Tensor)> {
+        let (batch, _, time, _) = q.dims4()?;
+        if seqlen_offsets.is_empty() || (seqlen_offsets.len() != 1 && seqlen_offsets.len() != batch)
+        {
+            hanzo_ml::bail!(
+                "RoPE requires one shared offset or one per stream, got {} for batch {batch}",
+                seqlen_offsets.len()
+            );
+        }
+        let rows = self.cos.dim(0)?;
+        if time > rows || seqlen_offsets.iter().any(|&start| start > rows - time) {
+            hanzo_ml::bail!(
+                "RoPE offsets out of range for {time} tokens and {rows} cached positions"
+            );
+        }
+        let offsets = if seqlen_offsets
+            .iter()
+            .all(|&start| start == seqlen_offsets[0])
+        {
+            &seqlen_offsets[..1]
+        } else {
+            seqlen_offsets
+        };
+        let (cos, sin) = selected_rope_cache(&self.cos, &self.sin, batch, time, offsets)?;
+        let (cos, sin) = match_rope_dtype(cos, sin, q)?;
+        if offsets.len() == 1 {
+            Ok((cos, sin))
+        } else {
+            let shape = (batch, time, cos.dim(1)?);
+            Ok((cos.reshape(shape)?, sin.reshape(shape)?))
+        }
+    }
+
     pub fn forward(
         &self,
         q: &Tensor,
@@ -3799,33 +3834,27 @@ impl RotaryEmbedding {
         seqlen_offsets: &[usize],
     ) -> Result<(Tensor, Tensor)> {
         let (b_sz, qh, seq_len, n_embd) = q.dims4()?;
-        let (_b_sz, kh, _seq_len, __n_embd) = k.dims4()?;
+        let (kb, kh, kt, kd) = k.dims4()?;
+        if (kb, kt, kd) != (b_sz, seq_len, n_embd) {
+            hanzo_ml::bail!("q/k RoPE shape mismatch {:?} {:?}", q.shape(), k.shape());
+        }
+        if q.dtype() != k.dtype() || !q.device().same_device(k.device()) {
+            hanzo_ml::bail!("q/k RoPE requires one dtype and device");
+        }
 
-        let rope = if self.is_gpt_neox {
-            hanzo_nn::rotary_emb::rope
-        } else {
-            hanzo_nn::rotary_emb::rope_i
-        };
-
-        if cfg!(feature = "cuda") && qh == kh {
-            let (cos, sin) = if seqlen_offsets.len() == 1 {
-                (
-                    self.cos.narrow(0, seqlen_offsets[0], seq_len)?,
-                    self.sin.narrow(0, seqlen_offsets[0], seq_len)?,
-                )
+        let (cos, sin) = self.offset_tables(q, seqlen_offsets)?;
+        // The in-place kernel needs one row per token, including the batch.
+        // Use the shared-table kernel instead of duplicating a broadcast cache.
+        if cfg!(feature = "cuda")
+            && q.device().is_cuda()
+            && qh == kh
+            && (b_sz == 1 || cos.rank() == 3)
+        {
+            let (cos, sin) = if cos.rank() == 3 {
+                (cos.flatten(0, 1)?, sin.flatten(0, 1)?)
             } else {
-                let mut cos_s = Vec::new();
-                let mut sin_s = Vec::new();
-                for offset in seqlen_offsets {
-                    cos_s.push(self.cos.narrow(0, *offset, seq_len)?);
-                    sin_s.push(self.sin.narrow(0, *offset, seq_len)?);
-                }
-                (Tensor::cat(&cos_s, 0)?, Tensor::cat(&sin_s, 0)?)
+                (cos, sin)
             };
-            // The f32 rope cache is dtype-strict against the (now single-dtype) bf16/f16 query; match
-            // it so the single-dtype residual path feeds a consistent dtype, like `qk_rms_norm_rope`.
-            let (cos, sin) = match_rope_dtype(cos, sin, q)?;
-
             let q_embed = q.transpose(1, 2)?.flatten(0, 1)?;
             let k_embed = k.transpose(1, 2)?.flatten(0, 1)?;
             hanzo_quant::rotary::apply_rotary_inplace(
@@ -3846,49 +3875,18 @@ impl RotaryEmbedding {
                 k = k.contiguous()?;
             }
             Ok((q, k))
-        } else if seqlen_offsets.len() == 1 {
-            let cos = self.cos.narrow(0, seqlen_offsets[0], seq_len)?;
-            let sin = self.sin.narrow(0, seqlen_offsets[0], seq_len)?;
-            let (cos, sin) = match_rope_dtype(cos, sin, q)?;
-            let q_embed = rope(&q.contiguous()?, &cos, &sin)?;
-            let k_embed = rope(&k.contiguous()?, &cos, &sin)?;
-            Ok((q_embed, k_embed))
         } else {
-            let mut q_embeds = Vec::new();
-            let mut k_embeds = Vec::new();
-            for (i, offset) in seqlen_offsets.iter().enumerate() {
-                let cos = self.cos.narrow(0, *offset, seq_len)?;
-                let sin = self.sin.narrow(0, *offset, seq_len)?;
-                let (cos, sin) = match_rope_dtype(cos, sin, q)?;
-                let q_embed = rope(&q.i(i)?.unsqueeze(0)?.contiguous()?, &cos, &sin)?;
-                let k_embed = rope(&k.i(i)?.unsqueeze(0)?.contiguous()?, &cos, &sin)?;
-                q_embeds.push(q_embed);
-                k_embeds.push(k_embed);
-            }
-            Ok((Tensor::cat(&q_embeds, 0)?, Tensor::cat(&k_embeds, 0)?))
+            let rope = rope_fn(self.is_gpt_neox);
+            Ok((
+                rope(&q.contiguous()?, &cos, &sin)?,
+                rope(&k.contiguous()?, &cos, &sin)?,
+            ))
         }
     }
 
     pub fn forward_q(&self, q: &Tensor, seqlen_offsets: &[usize]) -> Result<Tensor> {
-        let (_b_sz, _qh, seq_len, _n_embd) = q.dims4()?;
-        let rope = if self.is_gpt_neox {
-            hanzo_nn::rotary_emb::rope
-        } else {
-            hanzo_nn::rotary_emb::rope_i
-        };
-        if seqlen_offsets.len() == 1 {
-            let cos = self.cos.narrow(0, seqlen_offsets[0], seq_len)?;
-            let sin = self.sin.narrow(0, seqlen_offsets[0], seq_len)?;
-            rope(&q.contiguous()?, &cos, &sin)
-        } else {
-            let mut q_embeds = Vec::new();
-            for (i, offset) in seqlen_offsets.iter().enumerate() {
-                let cos = self.cos.narrow(0, *offset, seq_len)?;
-                let sin = self.sin.narrow(0, *offset, seq_len)?;
-                q_embeds.push(rope(&q.i(i)?.unsqueeze(0)?.contiguous()?, &cos, &sin)?);
-            }
-            Tensor::cat(&q_embeds, 0)
-        }
+        let (cos, sin) = self.offset_tables(q, seqlen_offsets)?;
+        rope_fn(self.is_gpt_neox)(&q.contiguous()?, &cos, &sin)
     }
 }
 
