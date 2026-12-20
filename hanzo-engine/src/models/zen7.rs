@@ -38,8 +38,11 @@ pub use hanzo_ml::ple_ngram::{
     SparseMemoryOverlay,
 };
 
-use crate::kv_cache::CacheProvenance;
-use hanzo_ml::Result;
+use crate::kv_cache::{
+    estimate_zen7_kv_bytes, CacheProvenance, UnlimitedQsaConfig, UnlimitedQsaMemoryEstimate,
+    Zen7ArchDims,
+};
+use hanzo_ml::{DType, Result};
 
 /// Execution / quantization representation of a Zen 7 model artifact.
 ///
@@ -278,6 +281,32 @@ impl Zen7Profile {
     ) -> Result<(CacheProvenance, ModeVerificationReport)> {
         session.bind_request(self.profile_key(), authorized_private_ns, base_provenance)
     }
+
+    /// Return the recommended opt-in [`UnlimitedQsaConfig`] for this Zen 7 profile's 10
+    /// full-attention layers (`sink_tokens=16`, `window_size=8192`, `landmark_budget=1024`,
+    /// `block_size=64`, `top_k_landmarks=64`, `rope_reindex=true`, `rotary_dim=64`).
+    pub fn default_unlimited_qsa_config(&self) -> UnlimitedQsaConfig {
+        UnlimitedQsaConfig::zen7_default()
+    }
+
+    /// Estimate constant `O(1)` Unlimited QSA-SW vs linear `O(N)` KV memory across Zen 7's
+    /// 40-layer hybrid architecture (30 GDN recurrent + 10 QSA full-attention layers).
+    pub fn estimate_unlimited_qsa_memory(
+        &self,
+        total_tokens: usize,
+        kv_dtype: DType,
+        cfg: &UnlimitedQsaConfig,
+    ) -> UnlimitedQsaMemoryEstimate {
+        let dims = Zen7ArchDims::default();
+        estimate_zen7_kv_bytes(
+            dims.kv_layers,
+            dims.kv_heads,
+            dims.kv_head_dim,
+            total_tokens,
+            kv_dtype,
+            cfg,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -439,5 +468,26 @@ mod tests {
         assert_eq!(unmounted.overlay_rev, None);
         assert_eq!(unmounted.isolation_digest(), base.isolation_digest());
         Ok(())
+    }
+
+    #[test]
+    fn zen7_profile_unlimited_qsa_defaults_and_1m_memory_budget() {
+        let cfg = Zen7Profile::General.default_unlimited_qsa_config();
+        assert!(cfg.validate().is_ok());
+        assert!(cfg.rope_reindex);
+        assert_eq!(cfg.rotary_dim, 64);
+        assert_eq!(cfg.window_size, 8_192);
+
+        let est_1m =
+            Zen7Profile::General.estimate_unlimited_qsa_memory(1_048_576, DType::BF16, &cfg);
+        let est_10m =
+            Zen7Profile::General.estimate_unlimited_qsa_memory(10_485_760, DType::BF16, &cfg);
+        assert_eq!(est_1m.attention_layers, 10);
+        assert_eq!(est_1m.linear_kv_bytes, 20 * 1024 * 1024 * 1024);
+        assert_eq!(
+            est_1m.total_hybrid_constant_bytes(),
+            est_10m.total_hybrid_constant_bytes()
+        );
+        assert!(est_1m.total_hybrid_constant_bytes() < 512 * 1024 * 1024);
     }
 }

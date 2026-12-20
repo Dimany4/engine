@@ -98,6 +98,11 @@ pub struct LsaConfig {
     pub min_seq_len: usize,
     /// Optional path to a `.safetensors` file holding distilled `<layer>.W_Q_idx` and `<layer>.W_K_idx` maps.
     pub projections_path: Option<PathBuf>,
+    /// Optional Unlimited QSA Sliding Window configuration (default `None` — 100% opt-in).
+    /// When `Some`, allows QSA/LSA to compose cleanly with `sliding_window` in constant `O(1)`
+    /// memory via pinned sinks, bounded evicted landmarks, and optional relative RoPE re-indexing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlimited_qsa: Option<crate::kv_cache::UnlimitedQsaConfig>,
 }
 
 impl Default for LsaConfig {
@@ -122,6 +127,7 @@ impl Default for LsaConfig {
             pca_index_dim: None,
             min_seq_len: 8192,
             projections_path: None,
+            unlimited_qsa: None,
         }
     }
 }
@@ -513,6 +519,18 @@ impl LsaConfig {
         self
     }
 
+    /// Opt in to Unlimited QSA Sliding Window Attention (`QSA-SW`) on this [`LsaConfig`].
+    pub fn with_unlimited_qsa(mut self, cfg: crate::kv_cache::UnlimitedQsaConfig) -> Self {
+        self.unlimited_qsa = Some(cfg);
+        self
+    }
+
+    /// Returns `true` when Unlimited QSA-SW is enabled on this config or globally, allowing
+    /// QSA/LSA to compose with `SdpaParams::sliding_window` instead of mutually excluding it.
+    pub fn allows_sliding_window_composition(&self) -> bool {
+        self.unlimited_qsa.is_some() || crate::kv_cache::UnlimitedQsaConfig::global().is_some()
+    }
+
     /// Parse an `LsaConfig` from a TOML string.
     pub fn from_toml_str(toml_str: &str) -> std::result::Result<Self, toml::de::Error> {
         toml::from_str(toml_str)
@@ -621,6 +639,9 @@ impl LsaConfig {
             if dim == 0 || dim > 4_096 {
                 return Err(format!("pca_index_dim must be in 1..=4096, got {dim}"));
             }
+        }
+        if let Some(ref uq) = self.unlimited_qsa {
+            uq.validate()?;
         }
         Ok(())
     }

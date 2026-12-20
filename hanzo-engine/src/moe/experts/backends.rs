@@ -8,7 +8,7 @@ use hanzo_quant::{
 use std::sync::Arc;
 
 use crate::cuda::moe;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal", feature = "rocm"))]
 use crate::layers::Activation;
 
 use super::checkpoint::ExpertCheckpoint;
@@ -491,7 +491,203 @@ impl FastExpertsWeights {
             return Ok(result);
         }
 
+        #[cfg(feature = "metal")]
+        if let Some(result) = self.forward_metal(forward, config)? {
+            return Ok(result);
+        }
+
+        #[cfg(feature = "rocm")]
+        if let Some(result) = self.forward_rocm(forward, config)? {
+            return Ok(result);
+        }
+
         self.forward_gather(forward, config)
+    }
+
+    /// Native Apple Metal fused indexed sparse MoE fast path (both MLX affine Q4_G64 and dense
+    /// F32/F16/BF16). Returns `Ok(Some)` when handled natively or `Ok(None)` to fall back to
+    /// `forward_gather`.
+    #[cfg(feature = "metal")]
+    pub(super) fn forward_metal(
+        &self,
+        forward: &MoEForward,
+        config: MoEForwardConfig,
+    ) -> Result<Option<Tensor>> {
+        use crate::metal::moe::{
+            metal_indexed_moe_available, MetalIndexedMoeConfig, MetalIndexedMoeDispatch,
+        };
+
+        if !forward.xs.device().is_metal() || !metal_indexed_moe_available() {
+            return Ok(None);
+        }
+        if !matches!(config.act, Activation::Silu | Activation::Swish) {
+            return Ok(None);
+        }
+
+        if let (Some(gate_afq), Some(up_afq), Some(down_afq)) = (
+            self.fused_gate_proj.afq_inner(),
+            self.fused_up_proj.afq_inner(),
+            self.fused_down_proj.afq_inner(),
+        ) {
+            if gate_afq.w_q.rank() == 3 {
+                let inter_dim = gate_afq.w_q.dim(1)?;
+                let moe_cfg = MetalIndexedMoeConfig::new(
+                    config.num_experts,
+                    config.num_experts_per_tok,
+                    forward.shape.hidden_dim,
+                    inter_dim,
+                )
+                .with_swiglu_limit(config.swiglu_limit);
+                if let Ok(dispatch) = MetalIndexedMoeDispatch::new(moe_cfg) {
+                    if let Some(out) = dispatch.try_forward_q4_group64(
+                        forward.xs_flat,
+                        &gate_afq,
+                        &up_afq,
+                        &down_afq,
+                        forward.topk_ids,
+                        forward.topk_weights,
+                    )? {
+                        return if out.dtype() == forward.original_dtype {
+                            Ok(Some(out))
+                        } else {
+                            Ok(Some(out.to_dtype(forward.original_dtype)?))
+                        };
+                    }
+                }
+            }
+        }
+
+        if let (Some((gate_w, None)), Some((up_w, None)), Some((down_w, None))) = (
+            self.fused_gate_proj.unquant_weight_bias(),
+            self.fused_up_proj.unquant_weight_bias(),
+            self.fused_down_proj.unquant_weight_bias(),
+        ) {
+            if gate_w.rank() == 3 {
+                let inter_dim = gate_w.dim(1)?;
+                let moe_cfg = MetalIndexedMoeConfig::new(
+                    config.num_experts,
+                    config.num_experts_per_tok,
+                    forward.shape.hidden_dim,
+                    inter_dim,
+                )
+                .with_swiglu_limit(config.swiglu_limit);
+                if let Ok(dispatch) = MetalIndexedMoeDispatch::new(moe_cfg) {
+                    if let Some(out) = dispatch.try_forward_unquantized(
+                        forward.xs_flat,
+                        &gate_w,
+                        &up_w,
+                        &down_w,
+                        forward.topk_ids,
+                        forward.topk_weights,
+                    )? {
+                        return if out.dtype() == forward.original_dtype {
+                            Ok(Some(out))
+                        } else {
+                            Ok(Some(out.to_dtype(forward.original_dtype)?))
+                        };
+                    }
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Native AMD ROCm fused indexed sparse MoE fast path (both MLX affine Q4_G64 and dense
+    /// F32/F16/BF16, wavefront-32 on RDNA3/3.5 `gfx1151` and wavefront-64 on CDNA). Returns
+    /// `Ok(Some)` when handled natively or `Ok(None)` to fall back to `forward_gather`.
+    #[cfg(feature = "rocm")]
+    pub(super) fn forward_rocm(
+        &self,
+        forward: &MoEForward,
+        config: MoEForwardConfig,
+    ) -> Result<Option<Tensor>> {
+        use crate::rocm::device_info::rocm_device_info;
+        use crate::rocm::moe::{
+            rocm_indexed_moe_available, RocmIndexedMoeConfig, RocmIndexedMoeDispatch,
+            ROCM_INDEXED_MOE_WAVEFRONT_RDNA,
+        };
+
+        if !forward.xs.device().is_rocm() || !rocm_indexed_moe_available() {
+            return Ok(None);
+        }
+        if !matches!(config.act, Activation::Silu | Activation::Swish) {
+            return Ok(None);
+        }
+
+        let wavefront_size = rocm_device_info(forward.xs.device())
+            .map(|info| info.wavefront_size as usize)
+            .unwrap_or(ROCM_INDEXED_MOE_WAVEFRONT_RDNA);
+
+        if let (Some(gate_afq), Some(up_afq), Some(down_afq)) = (
+            self.fused_gate_proj.afq_inner(),
+            self.fused_up_proj.afq_inner(),
+            self.fused_down_proj.afq_inner(),
+        ) {
+            if gate_afq.w_q.rank() == 3 {
+                let inter_dim = gate_afq.w_q.dim(1)?;
+                let moe_cfg = RocmIndexedMoeConfig::new(
+                    config.num_experts,
+                    config.num_experts_per_tok,
+                    forward.shape.hidden_dim,
+                    inter_dim,
+                )
+                .with_swiglu_limit(config.swiglu_limit)
+                .with_wavefront_size(wavefront_size);
+                if let Ok(dispatch) = RocmIndexedMoeDispatch::new(moe_cfg) {
+                    if let Some(out) = dispatch.try_forward_q4_group64(
+                        forward.xs_flat,
+                        &gate_afq,
+                        &up_afq,
+                        &down_afq,
+                        forward.topk_ids,
+                        forward.topk_weights,
+                    )? {
+                        return if out.dtype() == forward.original_dtype {
+                            Ok(Some(out))
+                        } else {
+                            Ok(Some(out.to_dtype(forward.original_dtype)?))
+                        };
+                    }
+                }
+            }
+        }
+
+        if let (Some((gate_w, None)), Some((up_w, None)), Some((down_w, None))) = (
+            self.fused_gate_proj.unquant_weight_bias(),
+            self.fused_up_proj.unquant_weight_bias(),
+            self.fused_down_proj.unquant_weight_bias(),
+        ) {
+            if gate_w.rank() == 3 {
+                let inter_dim = gate_w.dim(1)?;
+                let moe_cfg = RocmIndexedMoeConfig::new(
+                    config.num_experts,
+                    config.num_experts_per_tok,
+                    forward.shape.hidden_dim,
+                    inter_dim,
+                )
+                .with_swiglu_limit(config.swiglu_limit)
+                .with_wavefront_size(wavefront_size);
+                if let Ok(dispatch) = RocmIndexedMoeDispatch::new(moe_cfg) {
+                    if let Some(out) = dispatch.try_forward_unquantized(
+                        forward.xs_flat,
+                        &gate_w,
+                        &up_w,
+                        &down_w,
+                        forward.topk_ids,
+                        forward.topk_weights,
+                    )? {
+                        return if out.dtype() == forward.original_dtype {
+                            Ok(Some(out))
+                        } else {
+                            Ok(Some(out.to_dtype(forward.original_dtype)?))
+                        };
+                    }
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     #[cfg(feature = "cuda")]
@@ -529,7 +725,7 @@ impl FastExpertsWeights {
         forward: &MoEForward,
         config: MoEForwardConfig,
     ) -> Result<Tensor> {
-        let ys = if forward.xs.device().is_cuda() {
+        let ys = if !forward.xs.device().is_metal() {
             let xs =
                 forward
                     .xs_flat
@@ -1114,6 +1310,82 @@ mod tests {
             assert!(w.fused_down_proj.dummy_info().is_some());
             assert!(!w.sharded);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fast_experts_cpu_forward_matches_rocm_reference_and_feature_gate() -> Result<()> {
+        use crate::layers::Activation;
+        use crate::moe::experts::forward::{MoEForward, MoEForwardConfig, MoEForwardShape};
+        use crate::rocm::moe::{
+            rocm_cpu_indexed_moe_reference, rocm_indexed_moe_available, RocmIndexedMoeConfig,
+        };
+
+        // Pure feature-gate cleanliness: on CPU-only builds without `--features rocm`,
+        // `rocm_indexed_moe_available()` is false and `FastExpertsWeights::forward_impl`
+        // executes cleanly via `forward_gather` with exact parity against the ROCm reference.
+        if std::env::var(crate::rocm::moe::ENV_DISABLE_ROCM_INDEXED_MOE).is_err() {
+            assert_eq!(rocm_indexed_moe_available(), cfg!(feature = "rocm"));
+        }
+
+        let num_experts = 8usize;
+        let top_k = 2usize;
+        let hidden = 16usize;
+        let inter = 12usize;
+        let num_tokens = 3usize;
+
+        let gate_w = Tensor::randn(0f32, 0.25f32, (num_experts, inter, hidden), &Device::Cpu)?;
+        let up_w = Tensor::randn(0f32, 0.25f32, (num_experts, inter, hidden), &Device::Cpu)?;
+        let down_w = Tensor::randn(0f32, 0.25f32, (num_experts, hidden, inter), &Device::Cpu)?;
+
+        let wrap = |w: Tensor| -> Result<Arc<dyn QuantMethod>> {
+            Ok(Arc::new(UnquantLinear::new(
+                QuantMethodConfig::Unquantized(Linear::new(w, None)),
+            )?))
+        };
+        let fast = FastExpertsWeights {
+            fused_gate_proj: wrap(gate_w.clone())?,
+            fused_up_proj: wrap(up_w.clone())?,
+            fused_down_proj: wrap(down_w.clone())?,
+            sharded: false,
+        };
+
+        let xs = Tensor::randn(0f32, 0.5f32, (1, num_tokens, hidden), &Device::Cpu)?;
+        let xs_flat = xs.reshape((num_tokens, hidden))?;
+        let topk_ids = Tensor::new(&[[0u32, 5], [2, 7], [1, 4]], &Device::Cpu)?;
+        let topk_weights = Tensor::new(&[[0.6f32, 0.4], [0.7, 0.3], [0.25, 0.75]], &Device::Cpu)?;
+
+        let fwd = MoEForward {
+            xs: &xs,
+            xs_flat: &xs_flat,
+            topk_weights: &topk_weights,
+            topk_ids: &topk_ids,
+            original_dtype: DType::F32,
+            shape: MoEForwardShape::new(1, num_tokens, hidden),
+        };
+        let fwd_cfg = MoEForwardConfig {
+            num_experts,
+            num_experts_per_tok: top_k,
+            act: Activation::Silu,
+            swiglu_limit: Some(2.0),
+        };
+        let got = fast.forward_impl(&fwd, fwd_cfg)?;
+
+        let rocm_cfg = RocmIndexedMoeConfig::new(num_experts, top_k, hidden, inter)
+            .with_swiglu_limit(Some(2.0))
+            .with_gcn_arch("gfx1151");
+        let want_vec = rocm_cpu_indexed_moe_reference(
+            &rocm_cfg,
+            &xs_flat.flatten_all()?.to_vec1::<f32>()?,
+            &gate_w.flatten_all()?.to_vec1::<f32>()?,
+            &up_w.flatten_all()?.to_vec1::<f32>()?,
+            &down_w.flatten_all()?.to_vec1::<f32>()?,
+            &topk_ids.flatten_all()?.to_vec1::<u32>()?,
+            &topk_weights.flatten_all()?.to_vec1::<f32>()?,
+            num_tokens,
+        )?;
+        let want = Tensor::from_vec(want_vec, (num_tokens, hidden), &Device::Cpu)?;
+        assert_close(&got, &want);
         Ok(())
     }
 }

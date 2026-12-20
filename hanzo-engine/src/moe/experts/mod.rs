@@ -33,7 +33,10 @@ pub struct MoEExperts {
     act: Activation,
     /// SwiGLU clamp limit (DeepSeek-V4); `None` = plain gated activation.
     swiglu_limit: Option<f32>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "cuda", feature = "metal", feature = "rocm")),
+        allow(dead_code)
+    )]
     num_experts: usize,
     num_experts_per_tok: usize,
     all_reduce: SumAllReduce,

@@ -12,10 +12,14 @@ use crate::{
 mod full_cache;
 mod hybrid_cache;
 mod hybrid_contract;
+pub mod latent_mvcc;
+pub mod nullspace_consolidator;
 pub mod phase_policy;
 mod rotating_cache;
 mod single_cache;
 pub mod sparse_tier;
+pub mod ttt_absorber;
+pub mod unlimited_qsa;
 
 pub use full_cache::{EitherCache, LayerCaches};
 pub use hybrid_cache::{
@@ -51,6 +55,30 @@ pub use sparse_tier::{
     DEFAULT_NVME_COLD_BUDGET_BYTES, DEFAULT_SPARSE_KV_HOT_PAGES_PER_SESSION,
     DEFAULT_SPARSE_KV_MIN_OFFLOAD_CONTEXT, DEFAULT_SPARSE_KV_PAGE_SIZE, ENV_ENGINE_IDLE_FLEX_MS,
     ENV_ENGINE_SPARSE_KV_HOT_PAGES, ENV_ENGINE_SPARSE_KV_NVME_DIR, ENV_ENGINE_SPARSE_KV_TIER,
+};
+pub use latent_mvcc::{
+    compute_effective_rank, ExternalVerificationReceipt, GdnRecurrentSummary, JinLatentHealth,
+    LatentCommitEntry, LatentMvccError, LatentWorkspaceMvcc, LatentWorkspaceRegistry,
+    LatentWorkspaceState, ManifestGuard, ManifestGuardViolation, PromotionTier,
+    QsaCacheSnapshotMeta, QuantFormatTag, TenantWorkspaceId, WriteTargetSpec,
+    PROTECTED_DENSE_WRITE_PREFIXES,
+};
+pub use nullspace_consolidator::{
+    is_routed_expert_tensor_name, ConsolidationConfig, ConsolidationOutcome, ConsolidatorStats,
+    NullSpaceError, NullSpaceProjector, NullSpaceProjectorConfig, NullSpaceProjectorDiagnostics,
+    ProjectionSide, RoutedExpertTarget, RoutedExpertWeights, SparseExpertNullSpaceConsolidator,
+    StagedConsolidation, TttConsolidationExtractionMode,
+};
+pub use ttt_absorber::{
+    fuse_qsa_and_ttt, fuse_qsa_and_ttt_detailed, kai_fusion_weight, kai_fusion_weight_with_config,
+    CausalStepReport, KaiFusionConfig, KaiFusionOutput, TttAbsorberConfig, TttAnalyticalGradients,
+    TttEvictionAbsorber, TttFastWeights, TttRuntimeState, TttWeightsSnapshot,
+};
+pub use unlimited_qsa::{
+    apply_rope_in_place, estimate_zen7_kv_bytes, unlimited_qsa_sdpa, unrotate_rope_in_place,
+    ActiveKvView, EvictedKvBlock, EvictedLandmark, EvictionAbsorber, LandmarkEvictionPolicy,
+    NoopEvictionAbsorber, TttFusedAttentionOutput, UnlimitedQsaAttentionOutput, UnlimitedQsaCache,
+    UnlimitedQsaConfig, UnlimitedQsaMemoryEstimate,
 };
 
 pub trait CacheManager<T: CacheManagerMixin + MetadataMixin + ?Sized> {

@@ -45,6 +45,15 @@ mod device_map;
 mod engine;
 mod lora;
 mod metal;
+pub use metal::moe::{
+    cpu_indexed_moe_gemv_reference, cpu_indexed_moe_q4_g64_gemv_reference,
+    cpu_indexed_moe_q4_g64_reference, cpu_indexed_moe_reference,
+    cpu_indexed_moe_swiglu_combine_reference, dequantize_afq_q4_group64,
+    metal_indexed_moe_available, pack_afq_q4_group64, swiglu_elem_f32, MetalDispatchGrid,
+    MetalIndexedMoeConfig, MetalIndexedMoeDispatch, ENV_DISABLE_METAL_INDEXED_MOE,
+    METAL_INDEXED_MOE_COMBINE_TG, METAL_INDEXED_MOE_Q4_GROUP_SIZE, METAL_INDEXED_MOE_Q4_PER_U32,
+    METAL_INDEXED_MOE_ROWS_PER_TG, METAL_INDEXED_MOE_SIMD_WIDTH, METAL_INDEXED_MOE_SOURCE,
+};
 mod model_loader;
 mod moe;
 mod ops;
@@ -85,14 +94,29 @@ pub use kv_cache::{
     KvPhasePointMetrics, KvPhasePolicy, MultiUserVramReport, PageId, PageTier,
     PleResidencyController, PleResidencyStats, PleResidencyTier, ProvenanceIsolationReport,
     RecurrentPrecisionFloor, RestoreOutcome, SessionResidencyState, SharedPrefixAttachment,
-    SparseKvTierConfig, SparseKvTierStats, SummaryStats, TieredQsaSelection, TieredSparseKvManager,
-    TurnReuseMetrics, Zen7ArchDims, DEFAULT_GPU_HOT_BUDGET_BYTES, DEFAULT_HOST_WARM_BUDGET_BYTES,
-    DEFAULT_IDLE_FLEX_THRESHOLD_MS, DEFAULT_MIN_FP8_DECODE_CTX, DEFAULT_NVME_COLD_BUDGET_BYTES,
-    DEFAULT_PLE_GPU_BUDGET_BYTES, DEFAULT_SPARSE_KV_HOT_PAGES_PER_SESSION,
-    DEFAULT_SPARSE_KV_MIN_OFFLOAD_CONTEXT, DEFAULT_SPARSE_KV_PAGE_SIZE,
-    ENV_ENGINE_HYBRID_PREFIX_CACHE, ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_IDLE_FLEX_MS,
-    ENV_ENGINE_KV_PHASE_POLICY, ENV_ENGINE_SPARSE_KV_HOT_PAGES, ENV_ENGINE_SPARSE_KV_NVME_DIR,
-    ENV_ENGINE_SPARSE_KV_TIER,
+    SparseKvTierConfig, SparseKvTierStats, SummaryStats, TieredQsaSelection,
+    TieredSparseKvManager, TurnReuseMetrics, Zen7ArchDims, DEFAULT_GPU_HOT_BUDGET_BYTES,
+    DEFAULT_HOST_WARM_BUDGET_BYTES, DEFAULT_IDLE_FLEX_THRESHOLD_MS, DEFAULT_MIN_FP8_DECODE_CTX,
+    DEFAULT_NVME_COLD_BUDGET_BYTES, DEFAULT_PLE_GPU_BUDGET_BYTES,
+    DEFAULT_SPARSE_KV_HOT_PAGES_PER_SESSION, DEFAULT_SPARSE_KV_MIN_OFFLOAD_CONTEXT,
+    DEFAULT_SPARSE_KV_PAGE_SIZE, ENV_ENGINE_HYBRID_PREFIX_CACHE,
+    ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_IDLE_FLEX_MS, ENV_ENGINE_KV_PHASE_POLICY,
+    ENV_ENGINE_SPARSE_KV_HOT_PAGES, ENV_ENGINE_SPARSE_KV_NVME_DIR, ENV_ENGINE_SPARSE_KV_TIER,
+    apply_rope_in_place, compute_effective_rank, estimate_zen7_kv_bytes, fuse_qsa_and_ttt,
+    fuse_qsa_and_ttt_detailed, is_routed_expert_tensor_name, kai_fusion_weight,
+    kai_fusion_weight_with_config, unlimited_qsa_sdpa, unrotate_rope_in_place, ActiveKvView,
+    CausalStepReport, ConsolidationConfig, ConsolidationOutcome, ConsolidatorStats, EvictedKvBlock,
+    EvictedLandmark, EvictionAbsorber, ExternalVerificationReceipt, GdnRecurrentSummary,
+    JinLatentHealth, KaiFusionConfig, KaiFusionOutput, LandmarkEvictionPolicy, LatentCommitEntry,
+    LatentMvccError, LatentWorkspaceMvcc, LatentWorkspaceRegistry, LatentWorkspaceState,
+    ManifestGuard, ManifestGuardViolation, NoopEvictionAbsorber, NullSpaceError,
+    NullSpaceProjector, NullSpaceProjectorConfig, NullSpaceProjectorDiagnostics, ProjectionSide,
+    PromotionTier, QsaCacheSnapshotMeta, QuantFormatTag, RoutedExpertTarget, RoutedExpertWeights,
+    SparseExpertNullSpaceConsolidator, StagedConsolidation, TenantWorkspaceId, TttAbsorberConfig,
+    TttAnalyticalGradients, TttConsolidationExtractionMode, TttEvictionAbsorber, TttFastWeights,
+    TttFusedAttentionOutput, TttRuntimeState, TttWeightsSnapshot, UnlimitedQsaAttentionOutput,
+    UnlimitedQsaCache, UnlimitedQsaConfig, UnlimitedQsaMemoryEstimate, WriteTargetSpec,
+    PROTECTED_DENSE_WRITE_PREFIXES,
 };
 pub use models::compiled_graph::{
     compiled_graph_enabled, detect_hw_profile, dtype_to_quant_format,
@@ -514,6 +538,14 @@ pub use utils::memory_usage::MemoryUsage;
 pub use utils::normal::{
     cuda_device_compute_cap, cuda_device_selection_info, log_selected_cuda_device,
     CudaDeviceSelectionInfo, ModelDType, TryIntoDType,
+};
+pub use rocm::moe::{
+    cpu_rocm_safe_cmp_mask, cpu_rocm_safe_max_reduce, rocm_cpu_indexed_moe_q4_g64_reference,
+    rocm_cpu_indexed_moe_reference, rocm_indexed_moe_available, rocm_wavefront_size_for_arch,
+    RocmDispatchGrid, RocmIndexedMoeConfig, RocmIndexedMoeDispatch, RocmSafeCmpOp,
+    ENV_DISABLE_ROCM_INDEXED_MOE, ROCM_INDEXED_MOE_COMBINE_BLOCK, ROCM_INDEXED_MOE_Q4_GROUP_SIZE,
+    ROCM_INDEXED_MOE_Q4_PER_U32, ROCM_INDEXED_MOE_ROWS_PER_BLOCK, ROCM_INDEXED_MOE_SOURCE,
+    ROCM_INDEXED_MOE_WAVEFRONT_CDNA, ROCM_INDEXED_MOE_WAVEFRONT_RDNA,
 };
 pub use utils::{paged_attn_default, paged_attn_supported, using_flash_attn};
 pub use vulkan::device_info::{
