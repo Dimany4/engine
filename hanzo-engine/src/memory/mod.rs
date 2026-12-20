@@ -21,6 +21,8 @@
 //! BOTH sparse-row overlay lookup and low-rank `ple_value` projection deltas so coupled edits
 //! always share identical bank selection, tenant authorization, and MoDE gains.
 
+pub mod fast_weights;
+pub mod gate;
 pub mod hierarchical;
 pub mod hmem2;
 pub mod hmempkg;
@@ -28,6 +30,13 @@ pub mod kai_governance;
 pub mod router;
 pub mod solver;
 pub mod tier_policy;
+
+pub use fast_weights::{
+    build_null_projector, FastWeightUpdateStats, FastWeightsConfig, NullSpaceFastWeights,
+};
+pub use gate::{
+    DomainUtilityState, GateAction, GateConfig, GateFeatures, LearnedHmemGate, MemoryEntryMeta,
+};
 
 pub use hmem2::{
     canonical_json_bytes, canonical_json_string, constant_time_eq, format_utc_ms,
@@ -68,7 +77,7 @@ pub use tier_policy::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use hanzo_ml::{bail, DType, Device, DeviceLocation, Result, Tensor};
@@ -788,6 +797,10 @@ impl MemoryBank {
 pub struct RequestMemoryScope {
     allowed_namespaces: Option<HashSet<String>>,
     allowed_bank_ids: Option<HashSet<String>>,
+    domain: Option<String>,
+    session_id: Option<String>,
+    fast_weights_enabled: bool,
+    hmem_gate_enabled: bool,
 }
 
 impl Default for RequestMemoryScope {
@@ -802,6 +815,10 @@ impl RequestMemoryScope {
         Self {
             allowed_namespaces: Some(HashSet::new()),
             allowed_bank_ids: None,
+            domain: None,
+            session_id: None,
+            fast_weights_enabled: false,
+            hmem_gate_enabled: false,
         }
     }
 
@@ -815,6 +832,10 @@ impl RequestMemoryScope {
         Self {
             allowed_namespaces: None,
             allowed_bank_ids: None,
+            domain: None,
+            session_id: None,
+            fast_weights_enabled: false,
+            hmem_gate_enabled: false,
         }
     }
 
@@ -826,6 +847,10 @@ impl RequestMemoryScope {
         Self {
             allowed_namespaces: Some(iter.into_iter().map(Into::into).collect()),
             allowed_bank_ids: None,
+            domain: None,
+            session_id: None,
+            fast_weights_enabled: false,
+            hmem_gate_enabled: false,
         }
     }
 
@@ -838,6 +863,50 @@ impl RequestMemoryScope {
     {
         self.allowed_bank_ids = Some(bank_ids.into_iter().map(Into::into).collect());
         self
+    }
+
+    /// Tag this request with a domain key for [`LearnedHmemGate`] utility-EMA routing.
+    pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
+        self.domain = Some(domain.into());
+        self
+    }
+
+    /// Tag this request with a session identifier for session-scoped [`NullSpaceFastWeights`].
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    /// Toggle Tier-3 [`NullSpaceFastWeights`] application for this request (default `false`).
+    pub fn with_fast_weights(mut self, enabled: bool) -> Self {
+        self.fast_weights_enabled = enabled;
+        self
+    }
+
+    /// Toggle Tier-4 [`LearnedHmemGate`] read gating for this request (default `false`).
+    pub fn with_hmem_gate(mut self, enabled: bool) -> Self {
+        self.hmem_gate_enabled = enabled;
+        self
+    }
+
+    #[inline]
+    pub fn domain(&self) -> Option<&str> {
+        self.domain.as_deref()
+    }
+
+    #[inline]
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    #[inline]
+    pub fn fast_weights_enabled(&self) -> bool {
+        self.fast_weights_enabled
+    }
+
+    #[inline]
+    pub fn hmem_gate_enabled(&self) -> bool {
+        self.hmem_gate_enabled
     }
 
     /// Convenience scope authorizing only specific bank IDs (regardless of namespace; prefer
@@ -880,7 +949,12 @@ impl RequestMemoryScope {
 
     #[inline]
     pub fn is_all(&self) -> bool {
-        self.allowed_namespaces.is_none() && self.allowed_bank_ids.is_none()
+        self.allowed_namespaces.is_none()
+            && self.allowed_bank_ids.is_none()
+            && self.domain.is_none()
+            && self.session_id.is_none()
+            && !self.fast_weights_enabled
+            && !self.hmem_gate_enabled
     }
 
     #[inline]
@@ -931,6 +1005,19 @@ impl RequestMemoryScope {
             for id in sorted {
                 sha256_update_len_bytes(&mut h, id.as_bytes());
             }
+        }
+        if self.domain.is_some()
+            || self.session_id.is_some()
+            || self.fast_weights_enabled
+            || self.hmem_gate_enabled
+        {
+            h.update([3u8]);
+            sha256_update_opt_str(&mut h, self.domain.as_deref());
+            sha256_update_opt_str(&mut h, self.session_id.as_deref());
+            h.update([
+                u8::from(self.fast_weights_enabled),
+                u8::from(self.hmem_gate_enabled),
+            ]);
         }
         h.finalize().into()
     }
@@ -1715,7 +1802,11 @@ impl OverlayInner {
 pub struct SparseMemoryOverlay {
     rev: AtomicU32,
     active_count: AtomicU32,
+    gate_active: AtomicBool,
+    fast_weights_active: AtomicBool,
     inner: RwLock<OverlayInner>,
+    gate: RwLock<Option<LearnedHmemGate>>,
+    session_fast_weights: RwLock<HashMap<String, NullSpaceFastWeights>>,
 }
 
 impl Default for SparseMemoryOverlay {
@@ -1736,13 +1827,154 @@ impl SparseMemoryOverlay {
         Self {
             rev: AtomicU32::new(0),
             active_count: AtomicU32::new(0),
+            gate_active: AtomicBool::new(false),
+            fast_weights_active: AtomicBool::new(false),
             inner: RwLock::new(OverlayInner {
                 current: base,
                 history,
                 max_history,
                 max_mounted_bytes: None,
             }),
+            gate: RwLock::new(None),
+            session_fast_weights: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Lock-free fast-path check for Tier-4 [`LearnedHmemGate`].
+    #[inline]
+    pub fn has_learned_gate(&self) -> bool {
+        self.gate_active.load(Ordering::Relaxed)
+    }
+
+    /// Install or remove the optional Tier-4 [`LearnedHmemGate`] controller.
+    pub fn set_learned_gate(&self, gate: Option<LearnedHmemGate>) -> Result<()> {
+        let active = gate.is_some();
+        let mut g = self
+            .gate
+            .write()
+            .map_err(|_| hanzo_ml::Error::msg("SparseMemoryOverlay gate lock poisoned"))?;
+        *g = gate;
+        self.gate_active.store(active, Ordering::Release);
+        Ok(())
+    }
+
+    /// Zero-overhead gated read decision: returns [`GateAction::Read`] without taking any lock
+    /// when `scope.hmem_gate_enabled()` or [`Self::has_learned_gate`] is false.
+    #[inline]
+    pub fn decide_gate(
+        &self,
+        scope: &RequestMemoryScope,
+        query_entropy: f32,
+        semantic_salience: f32,
+        interference_risk: f32,
+    ) -> GateAction {
+        if !scope.hmem_gate_enabled() || !self.has_learned_gate() {
+            return GateAction::Read;
+        }
+        let Ok(mut g) = self.gate.write() else {
+            return GateAction::Read;
+        };
+        match g.as_mut() {
+            Some(ctrl) => ctrl.decide_domain(
+                scope.domain().unwrap_or("default"),
+                query_entropy,
+                semantic_salience,
+                interference_risk,
+            ),
+            None => GateAction::Read,
+        }
+    }
+
+    /// Record a utility outcome for `domain` when a [`LearnedHmemGate`] is attached.
+    pub fn record_gate_outcome(&self, domain: &str, utility_delta: f32) -> Result<()> {
+        if !self.has_learned_gate() {
+            return Ok(());
+        }
+        let mut g = self
+            .gate
+            .write()
+            .map_err(|_| hanzo_ml::Error::msg("SparseMemoryOverlay gate lock poisoned"))?;
+        if let Some(ctrl) = g.as_mut() {
+            ctrl.record_outcome(domain, utility_delta);
+        }
+        Ok(())
+    }
+
+    /// Lock-free fast-path check for Tier-3 session [`NullSpaceFastWeights`].
+    #[inline]
+    pub fn has_fast_weights(&self) -> bool {
+        self.fast_weights_active.load(Ordering::Relaxed)
+    }
+
+    /// Attach session-scoped [`NullSpaceFastWeights`] for `session_id`.
+    pub fn attach_fast_weights(
+        &self,
+        session_id: impl Into<String>,
+        fast_weights: NullSpaceFastWeights,
+    ) -> Result<()> {
+        let mut map = self
+            .session_fast_weights
+            .write()
+            .map_err(|_| hanzo_ml::Error::msg("SparseMemoryOverlay fast_weights lock poisoned"))?;
+        map.insert(session_id.into(), fast_weights);
+        self.fast_weights_active.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Detach session-scoped [`NullSpaceFastWeights`] for `session_id`.
+    pub fn detach_fast_weights(&self, session_id: &str) -> Result<Option<NullSpaceFastWeights>> {
+        let mut map = self
+            .session_fast_weights
+            .write()
+            .map_err(|_| hanzo_ml::Error::msg("SparseMemoryOverlay fast_weights lock poisoned"))?;
+        let removed = map.remove(session_id);
+        self.fast_weights_active
+            .store(!map.is_empty(), Ordering::Release);
+        Ok(removed)
+    }
+
+    /// Mutate attached session [`NullSpaceFastWeights`] in place (for online updates/rollbacks).
+    pub fn with_fast_weights_mut<R, F>(&self, session_id: &str, f: F) -> Result<Option<R>>
+    where
+        F: FnOnce(&mut NullSpaceFastWeights) -> R,
+    {
+        if !self.has_fast_weights() {
+            return Ok(None);
+        }
+        let mut map = self
+            .session_fast_weights
+            .write()
+            .map_err(|_| hanzo_ml::Error::msg("SparseMemoryOverlay fast_weights lock poisoned"))?;
+        Ok(map.get_mut(session_id).map(f))
+    }
+
+    /// Zero-overhead session fast-weight application (`out += ΔW_fast x`).
+    /// Returns `Ok(false)` with zero locks/allocations when disabled on `scope` or unattached.
+    #[inline]
+    pub fn apply_session_fast_weights(
+        &self,
+        scope: &RequestMemoryScope,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<bool> {
+        if !scope.fast_weights_enabled() || !self.has_fast_weights() {
+            return Ok(false);
+        }
+        let Some(sid) = scope.session_id() else {
+            return Ok(false);
+        };
+        let map = self
+            .session_fast_weights
+            .read()
+            .map_err(|_| hanzo_ml::Error::msg("SparseMemoryOverlay fast_weights lock poisoned"))?;
+        let Some(fw) = map.get(sid) else {
+            return Ok(false);
+        };
+        if fw.is_zero() {
+            return Ok(false);
+        }
+        fw.apply_add(x, out);
+        Ok(true)
     }
 
     /// Configure an optional admission limit on total `mounted_bytes` across active banks.
@@ -3656,6 +3888,55 @@ mod tests {
         let syms_b = handle.query_authorized_symbols(&scope_b, "clause triage secret", 10);
         assert_eq!(syms_b.len(), 1);
         assert_eq!(syms_b[0].bank_id, "medical-v1");
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_zen8_gate_and_fast_weights_hooks_zero_overhead_toggle() -> Result<()> {
+        let overlay = SparseMemoryOverlay::new();
+        let baseline = RequestMemoryScope::all();
+        assert!(!overlay.has_learned_gate());
+        assert!(!overlay.has_fast_weights());
+        assert_eq!(
+            overlay.decide_gate(&baseline, 0.2, 0.1, 0.9),
+            GateAction::Read
+        );
+        let mut out = [0.0f32; 4];
+        assert!(!overlay.apply_session_fast_weights(&baseline, &[1.0; 4], &mut out)?);
+        assert_eq!(baseline.fingerprint(), 0);
+
+        // Attach gate + session fast weights and toggle via treatment RequestMemoryScope.
+        let mut gate = LearnedHmemGate::new();
+        for _ in 0..4 {
+            gate.record_outcome("grid", -0.5);
+        }
+        overlay.set_learned_gate(Some(gate))?;
+        let mut fw = NullSpaceFastWeights::new(FastWeightsConfig::new(4, 4, 4), None)?;
+        fw.update_woodbury(&[1.0, 0.0, 0.0, 0.0], &[2.0, -1.0, 0.5, 0.25])?;
+        overlay.attach_fast_weights("sess-1", fw)?;
+
+        let treatment = RequestMemoryScope::all()
+            .with_hmem_gate(true)
+            .with_domain("grid")
+            .with_fast_weights(true)
+            .with_session_id("sess-1");
+        assert_ne!(treatment.sha256(), baseline.sha256());
+        assert_eq!(
+            overlay.decide_gate(&treatment, 0.9, 0.9, 0.0),
+            GateAction::Skip
+        );
+        assert_eq!(
+            overlay.decide_gate(&baseline, 0.9, 0.9, 0.0),
+            GateAction::Read
+        );
+
+        assert!(overlay.apply_session_fast_weights(&treatment, &[1.0, 0.0, 0.0, 0.0], &mut out)?);
+        assert!((out[0] - 2.0).abs() < 1e-3);
+        assert!((out[1] + 1.0).abs() < 1e-3);
+
+        let detached = overlay.detach_fast_weights("sess-1")?;
+        assert!(detached.is_some());
+        assert!(!overlay.has_fast_weights());
         Ok(())
     }
 }
