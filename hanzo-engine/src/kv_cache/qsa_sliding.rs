@@ -597,6 +597,20 @@ pub struct QsaSlidingLayerState {
     inv_freq_host: Option<Vec<f32>>,
 }
 
+/// Per-cycle eviction report returned by [`QsaSlidingLayerState::evict_if_needed_with_report`],
+/// telling downstream fast-weight absorbers (such as Zen 8 Eviction-to-TTT-MLP) exactly how many
+/// tokens were evicted from Zone 2 and which groups were NOT promoted to Zone 1 landmarks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QsaEvictionReport {
+    /// Total tokens evicted from Zone 2 (`evict_groups * ratio`; `0` when no eviction occurred).
+    pub delta: usize,
+    /// Number of compressed QSA groups evicted from Zone 2.
+    pub evict_groups: usize,
+    /// Per-evicted-group promotion mask (`len == evict_groups`): `true` if the group was promoted
+    /// into Zone 1 landmarks, `false` if truly evicted and eligible for Zen 8 TTT consolidation.
+    pub promoted_groups: Vec<bool>,
+}
+
 impl QsaSlidingLayerState {
     /// Create a fresh sliding-window state for a QSA layer with compression group size `ratio`.
     pub fn new(cfg: QsaSlidingWindowConfig, ratio: usize) -> Result<Self> {
@@ -725,9 +739,23 @@ impl QsaSlidingLayerState {
         incoming_len: usize,
         rotary: &Qwen3VLRotaryEmbedding,
     ) -> Result<usize> {
+        Ok(self
+            .evict_if_needed_with_report(kv, index, incoming_len, rotary)?
+            .delta)
+    }
+
+    /// Same as [`Self::evict_if_needed`], returning a [`QsaEvictionReport`] detailing which evicted
+    /// Zone 2 groups were promoted into Zone 1 landmarks vs truly evicted.
+    pub fn evict_if_needed_with_report(
+        &mut self,
+        kv: &mut KvCache,
+        index: &mut KvCache,
+        incoming_len: usize,
+        rotary: &Qwen3VLRotaryEmbedding,
+    ) -> Result<QsaEvictionReport> {
         let cur_len = kv.current_seq_len();
         if cur_len + incoming_len <= self.zones.capacity {
-            return Ok(0);
+            return Ok(QsaEvictionReport::default());
         }
 
         let r = self.zones.ratio;
@@ -764,8 +792,9 @@ impl QsaSlidingLayerState {
         let g_s = self.zones.sink_groups();
         let g_l = self.zones.landmark_groups();
         let g_z2 = self.zones.window_start_group();
+        let mut promoted_groups = vec![false; evict_groups];
         if g_l > 0 {
-            for e in 0..evict_groups {
+            for (e, promoted_flag) in promoted_groups.iter_mut().enumerate() {
                 let src_group = g_z2 + e;
                 let cand_prio = self.group_priority(src_group);
                 let mut min_lm = g_s;
@@ -815,6 +844,7 @@ impl QsaSlidingLayerState {
                     self.group_scored[min_lm] = self.group_scored[src_group];
                     self.group_global_start[min_lm] = self.group_global_start[src_group];
                     self.landmark_promotions += 1;
+                    *promoted_flag = true;
                 }
             }
         }
@@ -874,7 +904,11 @@ impl QsaSlidingLayerState {
 
         self.evictions += 1;
         self.evicted_tokens += delta as u64;
-        Ok(delta)
+        Ok(QsaEvictionReport {
+            delta,
+            evict_groups,
+            promoted_groups,
+        })
     }
 }
 

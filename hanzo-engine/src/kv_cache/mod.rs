@@ -17,6 +17,7 @@ pub mod qsa_sliding;
 mod rotating_cache;
 mod single_cache;
 pub mod sparse_tier;
+pub mod zen8_ttt;
 
 pub use full_cache::{EitherCache, LayerCaches};
 pub use hybrid_cache::{
@@ -42,7 +43,12 @@ pub use phase_policy::{
 };
 pub use qsa_sliding::{
     bounded_logical_positions, map_global_pos_to_logical, rerotate_partial_rope,
-    rerotate_partial_rope_neg_delta, AlignedQsaZones, QsaSlidingLayerState, QsaSlidingWindowConfig,
+    rerotate_partial_rope_neg_delta, AlignedQsaZones, QsaEvictionReport, QsaSlidingLayerState,
+    QsaSlidingWindowConfig,
+};
+pub use zen8_ttt::{
+    KaiConsolidationDecision, Zen8TttConfig, Zen8TttLayerState, Zen8TttLayerWeights,
+    Zen8TttOverlay, Zen8TttSnapshot,
 };
 pub use rotating_cache::{RotatingCache, RotatingCacheSnapshot};
 pub use single_cache::{SingleCache, SingleCacheSnapshot};
@@ -1471,8 +1477,8 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
             // The pool is accessed directly via state_indices during forward.
         }
 
-        // Restore per-sequence Unlimited QSA Sliding Window state (if any) so sequential or
-        // interleaved requests never inherit stale eviction/landmark metadata.
+        // Restore per-sequence Unlimited QSA Sliding Window & Zen 8 TTT fast-weight state (if any)
+        // so sequential or interleaved requests never inherit stale eviction/fast-weight state.
         if !modify_draft_cache {
             if let Some(first) = seqs.first() {
                 let saved = first.qsa_sliding();
@@ -1480,6 +1486,12 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
                     hybrid_cache.reset_qsa_sliding();
                 } else {
                     hybrid_cache.qsa_sliding = saved.to_vec();
+                }
+                let saved_ttt = first.zen8_ttt();
+                if saved_ttt.is_empty() {
+                    hybrid_cache.reset_zen8_ttt();
+                } else {
+                    hybrid_cache.zen8_ttt = saved_ttt.to_vec();
                 }
             }
         }
@@ -1563,10 +1575,16 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
             // The pool was updated in-place during forward via scatter operations.
         }
 
-        // Persist per-layer Unlimited QSA Sliding Window state back onto the sequence(s).
+        // Persist per-layer Unlimited QSA Sliding Window & Zen 8 TTT fast-weight state back onto
+        // the sequence(s).
         if !modify_draft_cache && !hybrid_cache.qsa_sliding.is_empty() {
             for seq in seqs.iter_mut() {
                 *seq.qsa_sliding_mut() = hybrid_cache.qsa_sliding.clone();
+            }
+        }
+        if !modify_draft_cache && !hybrid_cache.zen8_ttt.is_empty() {
+            for seq in seqs.iter_mut() {
+                *seq.zen8_ttt_mut() = hybrid_cache.zen8_ttt.clone();
             }
         }
     }
@@ -1590,6 +1608,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
             }
             if !modify_draft_cache {
                 seq.qsa_sliding_mut().clear();
+                seq.zen8_ttt_mut().clear();
             }
         }
         // Reset ONLY attention KV caches, Unlimited QSA Sliding Window state, and the recurrent
@@ -1604,6 +1623,7 @@ impl<T: CacheManagerMixin + MetadataMixin + ?Sized> CacheManager<T> for HybridCa
         }
         if !modify_draft_cache {
             hybrid_cache.reset_qsa_sliding();
+            hybrid_cache.reset_zen8_ttt();
         }
 
         // Ensure every sequence in this prompt batch has a dedicated recurrent slot, and zero

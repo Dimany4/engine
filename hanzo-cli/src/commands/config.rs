@@ -107,6 +107,7 @@ pub(crate) async fn start_serve_config(
         .with_lsa_optional(runtime.lsa_config())
         .with_no_lsa(runtime.no_lsa)
         .with_qsa_sliding_window_optional(runtime.qsa_sliding_window_config())
+        .with_zen8_ttt_optional(runtime.zen8_ttt_config())
         .with_paged_attn_cache_type(paged_cache_type);
 
     for config in model_configs {
@@ -283,6 +284,7 @@ async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {
         .with_lsa_optional(runtime.lsa_config())
         .with_no_lsa(runtime.no_lsa)
         .with_qsa_sliding_window_optional(runtime.qsa_sliding_window_config())
+        .with_zen8_ttt_optional(runtime.zen8_ttt_config())
         .with_paged_attn_cache_type(paged_cache_type);
 
     for config in model_configs {
@@ -615,5 +617,30 @@ no_lsa = true");
         assert_eq!(cfg.window_tokens, 8192);
         assert_eq!(cfg.prefill_chunk_tokens, Some(2048));
         assert_eq!(cfg.effective_prefill_chunk_tokens(), 2048);
+    }
+
+    #[test]
+    fn zen8_ttt_eviction_and_overlay_flags_parse_from_toml_and_default_off() {
+        let default_rt = RuntimeOptions::default();
+        assert!(!default_rt.zen8_ttt_eviction);
+        assert!(default_rt.zen8_overlay.is_none());
+        assert!(default_rt.zen8_ttt_config().is_none());
+
+        let rt = runtime_of(
+            "zen8_ttt_eviction = true\nzen8_overlay = \"/tmp/zen8_satori_v1_overlay.safetensors\"\nzen8_ttt_ff_dim = 256\nzen8_kai_tau_gen = 0.3\nzen8_kai_surprise_floor = 0.08\nzen8_inner_lr = 0.9\nzen8_max_gate = 2.5",
+        );
+        let cfg = rt
+            .zen8_ttt_config()
+            .expect("zen8_ttt_eviction = true must produce Zen8TttConfig");
+        assert!(cfg.enabled);
+        assert_eq!(
+            cfg.overlay_path.as_deref(),
+            Some(std::path::Path::new("/tmp/zen8_satori_v1_overlay.safetensors"))
+        );
+        assert_eq!(cfg.mem_ff_dim, 256);
+        assert!((cfg.kai_tau_gen - 0.3).abs() < 1e-6);
+        assert!((cfg.kai_surprise_floor - 0.08).abs() < 1e-6);
+        assert!((cfg.inner_lr - 0.9).abs() < 1e-6);
+        assert!((cfg.max_gate - 2.5).abs() < 1e-6);
     }
 }

@@ -88,6 +88,7 @@ pub async fn run_bench(
         .with_lsa_optional(runtime.lsa_config())
         .with_no_lsa(runtime.no_lsa)
         .with_qsa_sliding_window_optional(runtime.qsa_sliding_window_config())
+        .with_zen8_ttt_optional(runtime.zen8_ttt_config())
         .set_paged_attn(paged_attn)
         .with_cpu(cpu)
         .with_seed_optional(global.seed)

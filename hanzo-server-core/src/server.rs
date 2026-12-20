@@ -318,6 +318,9 @@ pub struct ServerBuilder {
     /// Optional Unlimited QSA Sliding Window config (opt-in; default OFF).
     qsa_sliding_window: Option<hanzo_engine::QsaSlidingWindowConfig>,
 
+    /// Optional Zen 8 Kai-Gated Eviction-to-TTT-MLP config (opt-in; default OFF).
+    zen8_ttt: Option<hanzo_engine::Zen8TttConfig>,
+
     /// Draft tokens proposed per target verification step.
     gamma: usize,
 
@@ -369,6 +372,7 @@ impl Default for ServerBuilder {
             lsa: None,
             no_lsa: false,
             qsa_sliding_window: None,
+            zen8_ttt: None,
             gamma: defaults::GAMMA,
             disable_eos_stop: false,
             code_exec_config: None,
@@ -776,6 +780,21 @@ impl ServerBuilder {
         self
     }
 
+    /// Configure Zen 8 Kai-Gated Eviction-to-TTT-MLP fast-weight absorption (opt-in; default OFF).
+    pub fn with_zen8_ttt(mut self, zen8_ttt: hanzo_engine::Zen8TttConfig) -> Self {
+        self.zen8_ttt = Some(zen8_ttt);
+        self
+    }
+
+    /// Optionally configure Zen 8 Kai-Gated Eviction-to-TTT-MLP (opt-in; default OFF).
+    pub fn with_zen8_ttt_optional(
+        mut self,
+        zen8_ttt: Option<hanzo_engine::Zen8TttConfig>,
+    ) -> Self {
+        self.zen8_ttt = zen8_ttt;
+        self
+    }
+
     /// Disable EOS token stopping (generate until max_len regardless of EOS).
     pub fn with_disable_eos_stop(mut self, disable: bool) -> Self {
         self.disable_eos_stop = disable;
@@ -917,9 +936,21 @@ impl ServerBuilder {
         } else if let Some(ref lsa) = self.lsa {
             lsa.clone().install();
         }
+        let effective_zen8_ttt = self
+            .zen8_ttt
+            .clone()
+            .or_else(hanzo_engine::Zen8TttConfig::global);
+        if let Some(ref zen8_ttt) = effective_zen8_ttt {
+            zen8_ttt.clone().install();
+        }
         let effective_qsa_sliding = self
             .qsa_sliding_window
-            .or_else(hanzo_engine::QsaSlidingWindowConfig::global);
+            .or_else(hanzo_engine::QsaSlidingWindowConfig::global)
+            .or_else(|| {
+                effective_zen8_ttt
+                    .as_ref()
+                    .map(|_| hanzo_engine::QsaSlidingWindowConfig::zen7())
+            });
         if let Some(qsa_sw) = effective_qsa_sliding {
             qsa_sw.install();
         }
@@ -975,7 +1006,8 @@ impl ServerBuilder {
             .with_chat_template(self.chat_template)
             .with_jinja_explicit(self.jinja_explicit)
             .with_lsa_optional(self.lsa.clone())
-            .with_qsa_sliding_window_optional(self.qsa_sliding_window)
+            .with_qsa_sliding_window_optional(effective_qsa_sliding)
+            .with_zen8_ttt_optional(self.zen8_ttt.clone())
             .build()?;
 
         hanzo_instance_info(&*loader);
@@ -1153,6 +1185,7 @@ impl ServerBuilder {
             )
             .with_lsa_optional(self.lsa.clone())
             .with_qsa_sliding_window_optional(self.qsa_sliding_window)
+            .with_zen8_ttt_optional(self.zen8_ttt.clone())
             .with_switch_linear_adapter_layers(first_adapter_layers)
             .build()?;
 
@@ -1163,9 +1196,21 @@ impl ServerBuilder {
         } else if let Some(ref lsa) = self.lsa {
             lsa.clone().install();
         }
+        let effective_zen8_ttt = self
+            .zen8_ttt
+            .clone()
+            .or_else(hanzo_engine::Zen8TttConfig::global);
+        if let Some(ref zen8_ttt) = effective_zen8_ttt {
+            zen8_ttt.clone().install();
+        }
         let effective_qsa_sliding = self
             .qsa_sliding_window
-            .or_else(hanzo_engine::QsaSlidingWindowConfig::global);
+            .or_else(hanzo_engine::QsaSlidingWindowConfig::global)
+            .or_else(|| {
+                effective_zen8_ttt
+                    .as_ref()
+                    .map(|_| hanzo_engine::QsaSlidingWindowConfig::zen7())
+            });
         if let Some(qsa_sw) = effective_qsa_sliding {
             qsa_sw.install();
         }
@@ -1456,6 +1501,7 @@ impl ServerBuilder {
                 )
                 .with_lsa_optional(self.lsa.clone())
                 .with_qsa_sliding_window_optional(self.qsa_sliding_window)
+                .with_zen8_ttt_optional(self.zen8_ttt.clone())
                 .with_switch_linear_adapter_layers(adapter_layers)
                 .build()?;
 

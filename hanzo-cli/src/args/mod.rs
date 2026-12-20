@@ -1065,6 +1065,43 @@ pub struct RuntimeOptions {
     #[serde(default)]
     pub qsa_prefill_chunk: Option<usize>,
 
+    /// Enable Zen 8 Kai-Gated Eviction-to-TTT-MLP fast-weight absorption on Unlimited QSA Sliding
+    /// Window (`HANZO_ZEN8_TTT_EVICTION=1`; default OFF).
+    #[arg(long = "zen8-ttt-eviction", default_value_t = false)]
+    #[serde(default)]
+    pub zen8_ttt_eviction: bool,
+
+    /// Path to a `zen8_satori_v1_overlay.safetensors` sidecar checkpoint (`HANZO_ZEN8_OVERLAY`;
+    /// implies `--zen8-ttt-eviction` when set).
+    #[arg(long = "zen8-overlay", value_name = "PATH")]
+    #[serde(default)]
+    pub zen8_overlay: Option<PathBuf>,
+
+    /// Optional sparse TTT-MLP hidden width per head (default `128`; overridden by overlay).
+    #[arg(long = "zen8-ttt-ff-dim")]
+    #[serde(default)]
+    pub zen8_ttt_ff_dim: Option<usize>,
+
+    /// Optional Kai unsupervised cross-half epistemic generalization threshold `Delta_gen` (default `0.25`).
+    #[arg(long = "zen8-kai-tau-gen")]
+    #[serde(default)]
+    pub zen8_kai_tau_gen: Option<f32>,
+
+    /// Optional Kai low-surprise RMS short-circuit floor (default `0.05`).
+    #[arg(long = "zen8-kai-surprise-floor")]
+    #[serde(default)]
+    pub zen8_kai_surprise_floor: Option<f32>,
+
+    /// Optional normalized LMS inner learning rate (default `0.8`).
+    #[arg(long = "zen8-inner-lr")]
+    #[serde(default)]
+    pub zen8_inner_lr: Option<f32>,
+
+    /// Optional maximum query-conditioned readout gate scale (default `3.5`).
+    #[arg(long = "zen8-max-gate")]
+    #[serde(default)]
+    pub zen8_max_gate: Option<f32>,
+
     /// Programmable Zen 7 `.hmem` memory bank(s) to mount at startup (repeatable; merges with `HANZO_MEMORY_BANKS`).
     #[arg(long = "memory-bank", value_name = "PATH")]
     #[serde(default)]
@@ -1307,6 +1344,36 @@ pub struct BenchRuntimeOptions {
     /// `--qsa-unlimited-window` when set).
     #[arg(long = "qsa-prefill-chunk")]
     pub qsa_prefill_chunk: Option<usize>,
+
+    /// Enable Zen 8 Kai-Gated Eviction-to-TTT-MLP fast-weight absorption on Unlimited QSA Sliding
+    /// Window (`HANZO_ZEN8_TTT_EVICTION=1`; default OFF).
+    #[arg(long = "zen8-ttt-eviction", default_value_t = false)]
+    pub zen8_ttt_eviction: bool,
+
+    /// Path to a `zen8_satori_v1_overlay.safetensors` sidecar checkpoint (`HANZO_ZEN8_OVERLAY`;
+    /// implies `--zen8-ttt-eviction` when set).
+    #[arg(long = "zen8-overlay", value_name = "PATH")]
+    pub zen8_overlay: Option<PathBuf>,
+
+    /// Optional sparse TTT-MLP hidden width per head (default `128`; overridden by overlay).
+    #[arg(long = "zen8-ttt-ff-dim")]
+    pub zen8_ttt_ff_dim: Option<usize>,
+
+    /// Optional Kai unsupervised cross-half epistemic generalization threshold `Delta_gen` (default `0.25`).
+    #[arg(long = "zen8-kai-tau-gen")]
+    pub zen8_kai_tau_gen: Option<f32>,
+
+    /// Optional Kai low-surprise RMS short-circuit floor (default `0.05`).
+    #[arg(long = "zen8-kai-surprise-floor")]
+    pub zen8_kai_surprise_floor: Option<f32>,
+
+    /// Optional normalized LMS inner learning rate (default `0.8`).
+    #[arg(long = "zen8-inner-lr")]
+    pub zen8_inner_lr: Option<f32>,
+
+    /// Optional maximum query-conditioned readout gate scale (default `3.5`).
+    #[arg(long = "zen8-max-gate")]
+    pub zen8_max_gate: Option<f32>,
 }
 
 impl BenchRuntimeOptions {
@@ -1360,6 +1427,18 @@ impl BenchRuntimeOptions {
             self.qsa_sink_tokens,
             self.qsa_landmark_tokens,
             self.qsa_prefill_chunk,
+        )
+    }
+
+    pub fn zen8_ttt_config(&self) -> Option<hanzo_engine::Zen8TttConfig> {
+        build_zen8_ttt_config(
+            self.zen8_ttt_eviction,
+            self.zen8_overlay.clone(),
+            self.zen8_ttt_ff_dim,
+            self.zen8_kai_tau_gen,
+            self.zen8_kai_surprise_floor,
+            self.zen8_inner_lr,
+            self.zen8_max_gate,
         )
     }
 }
@@ -1452,6 +1531,57 @@ impl RuntimeOptions {
             self.qsa_prefill_chunk,
         )
     }
+
+    pub fn zen8_ttt_config(&self) -> Option<hanzo_engine::Zen8TttConfig> {
+        build_zen8_ttt_config(
+            self.zen8_ttt_eviction,
+            self.zen8_overlay.clone(),
+            self.zen8_ttt_ff_dim,
+            self.zen8_kai_tau_gen,
+            self.zen8_kai_surprise_floor,
+            self.zen8_inner_lr,
+            self.zen8_max_gate,
+        )
+    }
+}
+
+fn build_zen8_ttt_config(
+    enabled: bool,
+    overlay_path: Option<PathBuf>,
+    mem_ff_dim: Option<usize>,
+    kai_tau_gen: Option<f32>,
+    kai_surprise_floor: Option<f32>,
+    inner_lr: Option<f32>,
+    max_gate: Option<f32>,
+) -> Option<hanzo_engine::Zen8TttConfig> {
+    if !enabled
+        && overlay_path.is_none()
+        && mem_ff_dim.is_none()
+        && kai_tau_gen.is_none()
+        && kai_surprise_floor.is_none()
+        && inner_lr.is_none()
+        && max_gate.is_none()
+    {
+        return None;
+    }
+    let mut cfg = hanzo_engine::Zen8TttConfig::zen8();
+    cfg.overlay_path = overlay_path;
+    if let Some(ff) = mem_ff_dim {
+        cfg.mem_ff_dim = ff;
+    }
+    if let Some(tau) = kai_tau_gen {
+        cfg.kai_tau_gen = tau;
+    }
+    if let Some(floor) = kai_surprise_floor {
+        cfg.kai_surprise_floor = floor;
+    }
+    if let Some(lr) = inner_lr {
+        cfg.inner_lr = lr;
+    }
+    if let Some(mg) = max_gate {
+        cfg.max_gate = mg;
+    }
+    Some(cfg)
 }
 
 fn build_qsa_sliding_window_config(
@@ -1609,6 +1739,13 @@ impl Default for RuntimeOptions {
             qsa_sink_tokens: None,
             qsa_landmark_tokens: None,
             qsa_prefill_chunk: None,
+            zen8_ttt_eviction: false,
+            zen8_overlay: None,
+            zen8_ttt_ff_dim: None,
+            zen8_kai_tau_gen: None,
+            zen8_kai_surprise_floor: None,
+            zen8_inner_lr: None,
+            zen8_max_gate: None,
             memory_banks: Vec::new(),
             mcp_config: None,
             agent: false,
