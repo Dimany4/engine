@@ -534,6 +534,14 @@ pub use rocm::device_info::{
     classify_rocm_device, log_selected_rocm_device, parse_kfd_topology, parse_rocm_smi_output,
     query_rocm_device_info, rocm_device_info, KfdNodeInfo, RocmDeviceInfo, RocmSmiEntry,
 };
+pub use rocm::moe::{
+    cpu_rocm_safe_cmp_mask, cpu_rocm_safe_max_reduce, rocm_cpu_indexed_moe_q4_g64_reference,
+    rocm_cpu_indexed_moe_reference, rocm_indexed_moe_available, rocm_wavefront_size_for_arch,
+    RocmDispatchGrid, RocmIndexedMoeConfig, RocmIndexedMoeDispatch, RocmSafeCmpOp,
+    ENV_DISABLE_ROCM_INDEXED_MOE, ROCM_INDEXED_MOE_COMBINE_BLOCK, ROCM_INDEXED_MOE_Q4_GROUP_SIZE,
+    ROCM_INDEXED_MOE_Q4_PER_U32, ROCM_INDEXED_MOE_ROWS_PER_BLOCK, ROCM_INDEXED_MOE_SOURCE,
+    ROCM_INDEXED_MOE_WAVEFRONT_CDNA, ROCM_INDEXED_MOE_WAVEFRONT_RDNA,
+};
 pub use utils::{paged_attn_default, paged_attn_supported, using_flash_attn};
 pub use vulkan::device_info::{
     classify_intel_arch, log_selected_vulkan_device, vulkan_device_info, IntelGpuArch,

@@ -127,6 +127,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/rocm/sort.hip.cpp");
         println!("cargo:rerun-if-changed=src/rocm/qsa.hip.cpp");
         println!("cargo:rerun-if-changed=src/rocm/gdn.hip.cpp");
+        println!("cargo:rerun-if-changed=src/rocm/moe.hip.cpp");
         println!("cargo:rerun-if-env-changed=ROCM_PATH");
         println!("cargo:rerun-if-env-changed=HIP_PATH");
         println!("cargo:rerun-if-env-changed=HANZO_ROCM_ARCHS");
@@ -166,6 +167,7 @@ fn main() {
             ("src/rocm/sort.hip.cpp", "sort.hip.o"),
             ("src/rocm/qsa.hip.cpp", "qsa.hip.o"),
             ("src/rocm/gdn.hip.cpp", "gdn.hip.o"),
+            ("src/rocm/moe.hip.cpp", "moe.hip.o"),
         ];
         let mut objs = Vec::with_capacity(hip_sources.len());
         for (src, obj_name) in hip_sources {

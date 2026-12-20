@@ -37,7 +37,7 @@ pub(super) enum MoEExpertsBackend {
     /// cuTile JIT grouped GEMM over raw ENK tensors (CUDA bf16, GeLU).
     #[cfg(feature = "cutile")]
     Cutile,
-    /// Gather-based (Metal, ISQ, pre-quantized).
+    /// Gather-based / native indexed sparse MoE (Metal, ROCm, ISQ, pre-quantized).
     Fast,
     /// Loop-based fallback (quantized / CPU).
     Slow,
@@ -93,6 +93,7 @@ impl MoEExpertsBackend {
             return forced;
         }
         if c.device.is_metal()
+            || c.device.is_rocm()
             || (c.device.is_cuda() && (c.loading_isq || c.quantized || c.immediate_isq))
         {
             return Self::Fast;
