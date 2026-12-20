@@ -13,6 +13,7 @@ mod full_cache;
 mod hybrid_cache;
 mod hybrid_contract;
 pub mod latent_mvcc;
+pub mod nullspace_consolidator;
 pub mod phase_policy;
 mod rotating_cache;
 mod single_cache;
@@ -61,6 +62,12 @@ pub use latent_mvcc::{
     LatentWorkspaceState, ManifestGuard, ManifestGuardViolation, PromotionTier,
     QsaCacheSnapshotMeta, QuantFormatTag, TenantWorkspaceId, WriteTargetSpec,
     PROTECTED_DENSE_WRITE_PREFIXES,
+};
+pub use nullspace_consolidator::{
+    is_routed_expert_tensor_name, ConsolidationConfig, ConsolidationOutcome, ConsolidatorStats,
+    NullSpaceError, NullSpaceProjector, NullSpaceProjectorConfig, NullSpaceProjectorDiagnostics,
+    ProjectionSide, RoutedExpertTarget, RoutedExpertWeights, SparseExpertNullSpaceConsolidator,
+    StagedConsolidation, TttConsolidationExtractionMode,
 };
 pub use ttt_absorber::{
     fuse_qsa_and_ttt, fuse_qsa_and_ttt_detailed, kai_fusion_weight, kai_fusion_weight_with_config,
