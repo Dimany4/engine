@@ -25,12 +25,7 @@ use hanzo_ml::{DType, Device, Result, Tensor};
 use sha2::{Digest, Sha256};
 
 const STREAM_CHUNK_BYTES: usize = 8 * 1024 * 1024;
-const CANONICAL_META_FILES: &[&str] = &[
-    "config.json",
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "hf_quant_config.json",
-];
+const CANONICAL_META_FILES: &[&str] = &["config.json", "tokenizer.json", "tokenizer_config.json"];
 const RELEASE_MANIFEST_FILENAME: &str = "zen_release_manifest.json";
 const ADAPTER_MANIFEST_FILENAME: &str = "zen_adapter_manifest.json";
 const ADAPTER_CONFIG_FILENAME: &str = "adapter_config.json";
@@ -164,12 +159,16 @@ fn hash_checkpoint(
     Ok(fold_canonical(&named))
 }
 
+/// Whether a file is one of the config and tokenizer files `canonical_base_sha256` folds.
+pub(crate) fn is_canonical_meta(name: &str) -> bool {
+    CANONICAL_META_FILES.contains(&name)
+}
+
 /// Whether a checkpoint file belongs to `canonical_base_sha256`.
 pub(crate) fn is_canonical(name: &str) -> bool {
-    CANONICAL_META_FILES.contains(&name)
+    is_canonical_meta(name)
         || (name.ends_with(".safetensors") && name != "adapters.safetensors")
         || name.ends_with(".gguf")
-        || name.ends_with(".uqff")
 }
 
 /// `canonical_base_sha256`: the canonical files' names and digests, sorted by name, folded. The
