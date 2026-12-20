@@ -8,7 +8,7 @@ use hanzo_quant::{
 use std::sync::Arc;
 
 use crate::cuda::moe;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::layers::Activation;
 
 use super::checkpoint::ExpertCheckpoint;
@@ -491,7 +491,101 @@ impl FastExpertsWeights {
             return Ok(result);
         }
 
+        #[cfg(feature = "metal")]
+        if let Some(result) = self.forward_metal(forward, config)? {
+            return Ok(result);
+        }
+
         self.forward_gather(forward, config)
+    }
+
+    /// Native Apple Metal fused indexed sparse MoE fast path (both MLX affine Q4_G64 and dense
+    /// F32/F16/BF16). Returns `Ok(Some)` when handled natively or `Ok(None)` to fall back to
+    /// `forward_gather`.
+    #[cfg(feature = "metal")]
+    pub(super) fn forward_metal(
+        &self,
+        forward: &MoEForward,
+        config: MoEForwardConfig,
+    ) -> Result<Option<Tensor>> {
+        use crate::metal::moe::{
+            metal_indexed_moe_available, MetalIndexedMoeConfig, MetalIndexedMoeDispatch,
+        };
+
+        if !forward.xs.device().is_metal() || !metal_indexed_moe_available() {
+            return Ok(None);
+        }
+        if !matches!(config.act, Activation::Silu | Activation::Swish) {
+            return Ok(None);
+        }
+
+        if let (Some(gate_afq), Some(up_afq), Some(down_afq)) = (
+            self.fused_gate_proj.afq_inner(),
+            self.fused_up_proj.afq_inner(),
+            self.fused_down_proj.afq_inner(),
+        ) {
+            if gate_afq.w_q.rank() == 3 {
+                let inter_dim = gate_afq.w_q.dim(1)?;
+                let moe_cfg = MetalIndexedMoeConfig::new(
+                    config.num_experts,
+                    config.num_experts_per_tok,
+                    forward.shape.hidden_dim,
+                    inter_dim,
+                )
+                .with_swiglu_limit(config.swiglu_limit);
+                if let Ok(dispatch) = MetalIndexedMoeDispatch::new(moe_cfg) {
+                    if let Some(out) = dispatch.try_forward_q4_group64(
+                        forward.xs_flat,
+                        &gate_afq,
+                        &up_afq,
+                        &down_afq,
+                        forward.topk_ids,
+                        forward.topk_weights,
+                    )? {
+                        return if out.dtype() == forward.original_dtype {
+                            Ok(Some(out))
+                        } else {
+                            Ok(Some(out.to_dtype(forward.original_dtype)?))
+                        };
+                    }
+                }
+            }
+        }
+
+        if let (Some((gate_w, None)), Some((up_w, None)), Some((down_w, None))) = (
+            self.fused_gate_proj.unquant_weight_bias(),
+            self.fused_up_proj.unquant_weight_bias(),
+            self.fused_down_proj.unquant_weight_bias(),
+        ) {
+            if gate_w.rank() == 3 {
+                let inter_dim = gate_w.dim(1)?;
+                let moe_cfg = MetalIndexedMoeConfig::new(
+                    config.num_experts,
+                    config.num_experts_per_tok,
+                    forward.shape.hidden_dim,
+                    inter_dim,
+                )
+                .with_swiglu_limit(config.swiglu_limit);
+                if let Ok(dispatch) = MetalIndexedMoeDispatch::new(moe_cfg) {
+                    if let Some(out) = dispatch.try_forward_unquantized(
+                        forward.xs_flat,
+                        &gate_w,
+                        &up_w,
+                        &down_w,
+                        forward.topk_ids,
+                        forward.topk_weights,
+                    )? {
+                        return if out.dtype() == forward.original_dtype {
+                            Ok(Some(out))
+                        } else {
+                            Ok(Some(out.to_dtype(forward.original_dtype)?))
+                        };
+                    }
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     #[cfg(feature = "cuda")]

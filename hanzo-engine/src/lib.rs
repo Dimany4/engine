@@ -44,6 +44,15 @@ mod device_map;
 mod engine;
 mod lora;
 mod metal;
+pub use metal::moe::{
+    cpu_indexed_moe_gemv_reference, cpu_indexed_moe_q4_g64_gemv_reference,
+    cpu_indexed_moe_q4_g64_reference, cpu_indexed_moe_reference,
+    cpu_indexed_moe_swiglu_combine_reference, dequantize_afq_q4_group64,
+    metal_indexed_moe_available, pack_afq_q4_group64, swiglu_elem_f32, MetalDispatchGrid,
+    MetalIndexedMoeConfig, MetalIndexedMoeDispatch, ENV_DISABLE_METAL_INDEXED_MOE,
+    METAL_INDEXED_MOE_COMBINE_TG, METAL_INDEXED_MOE_Q4_GROUP_SIZE, METAL_INDEXED_MOE_Q4_PER_U32,
+    METAL_INDEXED_MOE_ROWS_PER_TG, METAL_INDEXED_MOE_SIMD_WIDTH, METAL_INDEXED_MOE_SOURCE,
+};
 mod model_loader;
 mod moe;
 mod ops;
