@@ -235,6 +235,13 @@ pub struct Usage {
     /// request produced no token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<crate::run_record::RunRecord>,
+    /// Pinned MVCC `.hmem` overlay revision active for this request (surfaced via
+    /// `x_hanzo_memory_usage` and `X-Hanzo-Memory-Overlay-Rev` in HTTP framing).
+    #[serde(skip)]
+    pub memory_overlay_rev: Option<u32>,
+    /// Canonical mounted `.hmem` bank IDs authorized and active for this request.
+    #[serde(skip)]
+    pub memory_active_banks: Vec<String>,
 }
 
 generate_repr!(Usage);

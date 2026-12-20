@@ -3372,6 +3372,7 @@ dependencies = [
  "regex",
  "regex-automata",
  "reqwest 0.13.4",
+ "ring",
  "rubato",
  "rust-mcp-schema",
  "rustc-hash 2.1.3",

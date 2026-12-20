@@ -337,8 +337,10 @@ pub fn parse_request(
             files: None,
             cache_salt: None,
             memory_namespaces: None,
+            memory_banks: None,
             passes: None,
             latent_edit: None,
+            inference_policy: None,
         })),
         is_streaming,
     ))
@@ -376,6 +378,7 @@ pub async fn completions(
         single_call: false,
         structured: false,
         structured_schema: None,
+        memory_metering: None,
     };
 
     let headers = crate::tenant::sanitize_ingress_headers(&headers);

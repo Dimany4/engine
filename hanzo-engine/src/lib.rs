@@ -52,6 +52,12 @@ pub mod poi;
 pub mod poi_forward;
 pub mod poi_graph;
 pub mod poi_transcript;
+pub mod policy;
+pub use policy::{
+    clear_default_inference_policy, default_inference_policy, enter_step_policy, logprob_margin,
+    logprob_margin_batch, logprob_margin_batch_into, rms_delta_f32, set_default_inference_policy,
+    summarize_logprob_margins, InferencePolicy, LogprobMarginSummary, StepPolicyGuard,
+};
 pub mod recurrence;
 pub mod resident_registry;
 pub(crate) mod rocm;
@@ -79,14 +85,14 @@ pub use kv_cache::{
     KvPhasePointMetrics, KvPhasePolicy, MultiUserVramReport, PageId, PageTier,
     PleResidencyController, PleResidencyStats, PleResidencyTier, ProvenanceIsolationReport,
     RecurrentPrecisionFloor, RestoreOutcome, SessionResidencyState, SharedPrefixAttachment,
-    SparseKvTierConfig, SparseKvTierStats, SummaryStats, TieredQsaSelection,
-    TieredSparseKvManager, TurnReuseMetrics, Zen7ArchDims, DEFAULT_GPU_HOT_BUDGET_BYTES,
-    DEFAULT_HOST_WARM_BUDGET_BYTES, DEFAULT_IDLE_FLEX_THRESHOLD_MS, DEFAULT_MIN_FP8_DECODE_CTX,
-    DEFAULT_NVME_COLD_BUDGET_BYTES, DEFAULT_PLE_GPU_BUDGET_BYTES,
-    DEFAULT_SPARSE_KV_HOT_PAGES_PER_SESSION, DEFAULT_SPARSE_KV_MIN_OFFLOAD_CONTEXT,
-    DEFAULT_SPARSE_KV_PAGE_SIZE, ENV_ENGINE_HYBRID_PREFIX_CACHE,
-    ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_IDLE_FLEX_MS, ENV_ENGINE_KV_PHASE_POLICY,
-    ENV_ENGINE_SPARSE_KV_HOT_PAGES, ENV_ENGINE_SPARSE_KV_NVME_DIR, ENV_ENGINE_SPARSE_KV_TIER,
+    SparseKvTierConfig, SparseKvTierStats, SummaryStats, TieredQsaSelection, TieredSparseKvManager,
+    TurnReuseMetrics, Zen7ArchDims, DEFAULT_GPU_HOT_BUDGET_BYTES, DEFAULT_HOST_WARM_BUDGET_BYTES,
+    DEFAULT_IDLE_FLEX_THRESHOLD_MS, DEFAULT_MIN_FP8_DECODE_CTX, DEFAULT_NVME_COLD_BUDGET_BYTES,
+    DEFAULT_PLE_GPU_BUDGET_BYTES, DEFAULT_SPARSE_KV_HOT_PAGES_PER_SESSION,
+    DEFAULT_SPARSE_KV_MIN_OFFLOAD_CONTEXT, DEFAULT_SPARSE_KV_PAGE_SIZE,
+    ENV_ENGINE_HYBRID_PREFIX_CACHE, ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_IDLE_FLEX_MS,
+    ENV_ENGINE_KV_PHASE_POLICY, ENV_ENGINE_SPARSE_KV_HOT_PAGES, ENV_ENGINE_SPARSE_KV_NVME_DIR,
+    ENV_ENGINE_SPARSE_KV_TIER,
 };
 pub use models::compiled_graph::{
     compiled_graph_enabled, detect_hw_profile, dtype_to_quant_format,
@@ -107,6 +113,7 @@ mod model_selected;
 pub use model_selected::ModelSelected;
 pub use toml_selector::{get_toml_selected_model_device_map_params, get_toml_selected_model_dtype};
 
+pub mod adaptive_recovery;
 mod amoe;
 pub mod attention;
 pub use attention::{
@@ -477,6 +484,10 @@ pub use request::{
     SearchContextSize, TokenizationRequest, WebSearchOptions, WebSearchUserLocation,
 };
 pub use response::*;
+pub use rocm::device_info::{
+    classify_rocm_device, log_selected_rocm_device, parse_kfd_topology, parse_rocm_smi_output,
+    query_rocm_device_info, rocm_device_info, KfdNodeInfo, RocmDeviceInfo, RocmSmiEntry,
+};
 pub use sampler::{
     CustomLogitsProcessor, DrySamplingParams, ModelGenerationDefaults, SamplingParams, StopTokens,
     TopLogprob,
@@ -503,10 +514,6 @@ pub use utils::memory_usage::MemoryUsage;
 pub use utils::normal::{
     cuda_device_compute_cap, cuda_device_selection_info, log_selected_cuda_device,
     CudaDeviceSelectionInfo, ModelDType, TryIntoDType,
-};
-pub use rocm::device_info::{
-    classify_rocm_device, log_selected_rocm_device, parse_kfd_topology, parse_rocm_smi_output,
-    query_rocm_device_info, rocm_device_info, KfdNodeInfo, RocmDeviceInfo, RocmSmiEntry,
 };
 pub use utils::{paged_attn_default, paged_attn_supported, using_flash_attn};
 pub use vulkan::device_info::{
@@ -1452,8 +1459,10 @@ impl Hanzo {
                     files: None,
                     cache_salt: None,
                     memory_namespaces: None,
+                    memory_banks: None,
                     passes: None,
                     latent_edit: None,
+                    inference_policy: None,
                 }));
                 debug!("Beginning dummy run.");
                 let start = Instant::now();
@@ -1925,13 +1934,50 @@ impl Hanzo {
         model_id: Option<&str>,
         path: &std::path::Path,
     ) -> Result<memory::MemoryBankMutationResponse, String> {
+        self.mount_memory_bank_checked(model_id, path, None)
+    }
+
+    /// Validate (including optional `base_model_sha256` provenance check) and atomically mount
+    /// or hot-swap a `.hmem` bank file into a live model's MVCC `SparseMemoryOverlay`.
+    pub fn mount_memory_bank_checked(
+        &self,
+        model_id: Option<&str>,
+        path: &std::path::Path,
+        expected_base_model_sha256: Option<&str>,
+    ) -> Result<memory::MemoryBankMutationResponse, String> {
         let (resolved, maybe_handle) = self.resolve_memory_overlay_handle(model_id)?;
         let handle = maybe_handle.ok_or_else(|| {
             format!("Model '{resolved}' does not support programmable .hmem memory overlays")
         })?;
         handle
-            .mount_hmem_path(&resolved, path)
+            .mount_hmem_path_checked(&resolved, path, expected_base_model_sha256)
             .map_err(|e| e.to_string())
+    }
+
+    /// Resolve and fail-closed validate per-request `memory_banks` IDs against a loaded model's
+    /// live MVCC `SparseMemoryOverlay` and the caller's authorized tenant namespaces.
+    pub fn resolve_request_memory_banks(
+        &self,
+        model_id: Option<&str>,
+        authorized_namespaces: &[String],
+        requested_bank_ids: &[String],
+    ) -> Result<memory::ResolvedRequestMemoryBanks, memory::MemoryBankResolveError> {
+        let (resolved, maybe_handle) = self
+            .resolve_memory_overlay_handle(model_id)
+            .map_err(memory::MemoryBankResolveError::Unsupported)?;
+        let Some(handle) = maybe_handle else {
+            if let Some(first) = requested_bank_ids.first() {
+                return Err(memory::MemoryBankResolveError::NotFound(first.clone()));
+            }
+            return Ok(memory::ResolvedRequestMemoryBanks {
+                overlay_rev: 0,
+                bank_ids: Vec::new(),
+                scoped_bank_keys: Vec::new(),
+            });
+        };
+        let _ = resolved;
+        let scope = memory::RequestMemoryScope::namespaces(authorized_namespaces.iter().cloned());
+        handle.resolve_request_banks(&scope, requested_bank_ids)
     }
 
     /// Unmount a `.hmem` bank from a live model by `bank_id` (and optional `namespace`).

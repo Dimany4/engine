@@ -734,6 +734,23 @@ pub struct ChatCompletionRequest {
     #[schema(value_type = Option<Object>)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latent_edit: Option<crate::latent_edit::RequestLatentEdit>,
+    /// Optional deterministic adaptive recovery configuration (default OFF; when omitted and
+    /// `ENGINE_ADAPTIVE_RECOVERY` / `HANZO_ADAPTIVE_RECOVERY` are unset, outputs remain
+    /// bit-identical to pure baseline inference).
+    #[schema(value_type = Option<Object>)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_recovery: Option<crate::hmem_control::AdaptiveRecoveryRequest>,
+    /// Optional per-request inference policy overrides (`loop_passes`, `early_halt_rms`,
+    /// `qsa_top_k`, `router_temp`, `effort_gate`). Defaults to `None` (baseline fast path).
+    #[schema(value_type = Option<Object>)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_policy: Option<hanzo_engine::InferencePolicy>,
+    /// Optional per-request allowlist of mounted `.hmem` memory bank IDs (or `<namespace>/<bank_id>`).
+    /// Binds ONLY the listed banks to this request via `RequestMemoryScope` and fails closed
+    /// (HTTP 404/400) if any requested bank is not mounted or unauthorized for this tenant.
+    #[schema(example = json!(Option::None::<Vec<String>>))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_banks: Option<Vec<String>>,
 }
 
 /// Function for ChatCompletionRequest.messages Schema generation to handle `Either`
@@ -1415,4 +1432,42 @@ pub struct ResponsesDeltaContent {
     #[serde(rename = "type")]
     pub content_type: String,
     pub text: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_completion_request_inference_policy_serde_roundtrip() {
+        // Omitted inference_policy remains 100% backwards-compatible.
+        let minimal = r#"{"model":"zen7","messages":[{"role":"user","content":"hi"}]}"#;
+        let req: ChatCompletionRequest = serde_json::from_str(minimal).unwrap();
+        assert!(req.inference_policy.is_none());
+
+        // Full inference_policy round-trips cleanly.
+        let with_policy = r#"{
+            "model": "zen7",
+            "messages": [{"role": "user", "content": "prove it"}],
+            "inference_policy": {
+                "loop_passes": 3,
+                "early_halt_rms": 0.04,
+                "qsa_top_k": 4096,
+                "router_temp": 0.85,
+                "effort_gate": 0.75
+            }
+        }"#;
+        let req2: ChatCompletionRequest = serde_json::from_str(with_policy).unwrap();
+        let pol = req2.inference_policy.expect("policy present");
+        assert_eq!(pol.loop_passes, Some(3));
+        assert_eq!(pol.early_halt_rms, Some(0.04));
+        assert_eq!(pol.qsa_top_k, Some(4096));
+        assert_eq!(pol.router_temp, Some(0.85));
+        assert_eq!(pol.effort_gate, Some(0.75));
+        assert!(pol.validate().is_ok());
+
+        let serialized = serde_json::to_string(&req2).unwrap();
+        let req3: ChatCompletionRequest = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(req3.inference_policy, Some(pol));
+    }
 }

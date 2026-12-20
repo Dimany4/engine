@@ -531,11 +531,19 @@ impl Sdpa {
         if one_sequence && !explicitly_noncausal && sdpa_params.sliding_window.is_none() {
             if let Some(lsa_cfg) = LsaConfig::global() {
                 let kv_len = k.dim(2)?;
-                let min_trigger = lsa_cfg
+                let policy_cfg;
+                let effective_cfg: &LsaConfig = match crate::policy::active_qsa_top_k() {
+                    Some(top_k) => {
+                        policy_cfg = lsa_cfg.with_policy_top_k(top_k, kv_len);
+                        &policy_cfg
+                    }
+                    None => &lsa_cfg,
+                };
+                let min_trigger = effective_cfg
                     .min_seq_len
-                    .max(lsa_cfg.window_size + lsa_cfg.sink_size + lsa_cfg.top_k);
+                    .max(effective_cfg.window_size + effective_cfg.sink_size + effective_cfg.top_k);
                 if kv_len > min_trigger {
-                    return lsa_sdpa(q, k, v, sdpa_params, &lsa_cfg, None);
+                    return lsa_sdpa(q, k, v, sdpa_params, effective_cfg, None);
                 }
             }
         }

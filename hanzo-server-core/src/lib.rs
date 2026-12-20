@@ -246,6 +246,7 @@ pub mod error;
 pub mod files;
 pub mod handler_core;
 mod handlers;
+pub mod hmem_control;
 pub mod iam;
 pub mod image_generation;
 pub mod latent_edit;

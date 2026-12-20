@@ -496,6 +496,41 @@ impl ChatCompletionResponder {
             other => other,
         }
     }
+
+    /// Applies per-request framing, emits `x_hanzo_memory_usage` metering telemetry when `.hmem`
+    /// banks were requested or active, and attaches `X-Hanzo-Memory-Overlay-Rev` response header.
+    pub fn into_framed_response(self, framing: &Framing) -> axum::response::Response {
+        match self.framed(framing) {
+            ChatCompletionResponder::Sse(s) => {
+                let mut resp = s.into_response();
+                crate::memory_banks::attach_memory_overlay_header(
+                    resp.headers_mut(),
+                    framing.memory_metering.as_ref().map(|m| m.overlay_rev),
+                );
+                resp
+            }
+            ChatCompletionResponder::Json(s) => {
+                let overlay_rev = s
+                    .usage
+                    .memory_overlay_rev
+                    .or_else(|| framing.memory_metering.as_ref().map(|m| m.overlay_rev));
+                let mut resp =
+                    Json(shape::body_with_framing(&s, &s.usage, framing)).into_response();
+                crate::memory_banks::attach_memory_overlay_header(resp.headers_mut(), overlay_rev);
+                resp
+            }
+            ChatCompletionResponder::InternalError(e) => {
+                error_response(e.as_ref(), http::StatusCode::INTERNAL_SERVER_ERROR)
+            }
+            ChatCompletionResponder::ValidationError(e) => {
+                error_response(e.as_ref(), http::StatusCode::BAD_REQUEST)
+            }
+            ChatCompletionResponder::ModelError(msg, response) => model_error_response(
+                &msg,
+                shape::body_with_framing(&response, &response.usage, framing),
+            ),
+        }
+    }
 }
 
 /// Parses and validates a chat completion request.
@@ -1087,14 +1122,24 @@ pub async fn parse_request(
         config.drafter.as_ref().map(|drafter| drafter.name()),
     )?;
     let logits_bias = controls::logit_bias(oairequest.logit_bias.as_ref(), config.vocab_size)?;
+    let effective_policy = oairequest
+        .inference_policy
+        .unwrap_or_default()
+        .merge_with_default(&defaults.inference_policy())
+        .validate()
+        .map_err(anyhow::Error::msg)?;
     let max_len =
         controls::resolve_budget(max_tokens, defaults.max_tokens, defaults.max_tokens_cap)?;
-    let thinking_budget = controls::thinking_budget(
+    let mut thinking_budget = controls::thinking_budget(
         template.thinking,
         reasoning.max_thinking_tokens,
         max_len,
         defaults,
     );
+    if effective_policy.effort_gate.is_some() && reasoning.max_thinking_tokens.is_none() {
+        let gated_budget = effective_policy.effective_reasoning_budget(max_len);
+        thinking_budget = Some(thinking_budget.map_or(gated_budget, |b| b.min(gated_budget)));
+    }
 
     let dry_params = get_dry_sampling_params(
         oairequest.dry_multiplier,
@@ -1170,11 +1215,20 @@ pub async fn parse_request(
             truncate_sequence: oairequest.truncate_sequence.unwrap_or(false),
             cache_salt: None,
             memory_namespaces: None,
-            passes: oairequest.passes.or_else(|| {
-                (oairequest.loop_mode == Some(hanzo_engine::recurrence::LoopMode::Adaptive))
-                    .then_some(hanzo_engine::recurrence::Passes::Adaptive)
-            }),
+            memory_banks: None,
+            passes: oairequest
+                .passes
+                .or_else(|| {
+                    (oairequest.loop_mode == Some(hanzo_engine::recurrence::LoopMode::Adaptive))
+                        .then_some(hanzo_engine::recurrence::Passes::Adaptive)
+                })
+                .or_else(|| {
+                    effective_policy
+                        .loop_passes
+                        .map(|p| hanzo_engine::recurrence::Passes::Count(usize::from(p)))
+                }),
             latent_edit: None,
+            inference_policy: (!effective_policy.is_default()).then_some(effective_policy),
         })),
         is_streaming,
     ))
@@ -1258,7 +1312,7 @@ pub async fn chatcompletions(
         Some(ResponseFormat::JsonObject) => Some(json!({"type": "object"})),
         _ => None,
     };
-    let framing = Framing {
+    let mut framing = Framing {
         model: defaults.served_name_for_request(&oairequest.model),
         include_usage: oairequest
             .stream_options
@@ -1268,6 +1322,7 @@ pub async fn chatcompletions(
         single_call: oairequest.parallel_tool_calls == Some(false),
         structured: structured_schema.is_some(),
         structured_schema,
+        memory_metering: None,
     };
     if matches!(oairequest.agent_permission, Some(AgentPermission::Ask)) && !is_streaming {
         return ChatCompletionResponder::ValidationError(Box::new(JsonError::new(
@@ -1312,14 +1367,63 @@ pub async fn chatcompletions(
 
     let model_id = dispatch.effective_model_id.clone();
 
+    let validated_policy = match oairequest
+        .inference_policy
+        .unwrap_or_default()
+        .merge_with_default(&defaults.inference_policy())
+        .validate()
+    {
+        Ok(p) => p,
+        Err(msg) => {
+            return ChatCompletionResponder::ValidationError(Box::new(JsonError::new(msg)))
+                .into_response();
+        }
+    };
+
+    // Per-request tenant-isolated `.hmem` bank activation & metering (`memory_banks` JSON field
+    // and/or `X-Hanzo-Memory-Banks` header). Fails closed (HTTP 404/400) if any requested bank ID
+    // is invalid, not mounted, or unauthorized for the caller's tenant namespaces.
+    let requested_memory_banks = match crate::memory_banks::parse_requested_memory_banks(
+        oairequest.memory_banks.take().as_deref(),
+        &headers,
+    ) {
+        Ok(banks) => banks,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    let resolved_memory_banks = match crate::memory_banks::resolve_chat_memory_banks(
+        &state,
+        model_id.as_deref(),
+        &headers,
+        requested_memory_banks.as_deref(),
+    ) {
+        Ok(resolved) => resolved,
+        Err((status, body)) => return (status, body).into_response(),
+    };
+    if let Some(ref resolved) = resolved_memory_banks {
+        framing.memory_metering = Some(crate::shape::MemoryMeteringContext {
+            banks: resolved.bank_ids.clone(),
+            overlay_rev: resolved.overlay_rev,
+        });
+    }
+    let scoped_memory_bank_keys = resolved_memory_banks
+        .as_ref()
+        .map(|r| r.scoped_bank_keys.clone());
+
     // Fail-closed capability admission for explicit execution modes (`speculative`,
     // `masked_diffusion`, `sparse_attention`), loop pass requests (`passes`), and selective
     // `adaptive_recurrence` before dispatching any inference work.
     let model_cfg = state.config(model_id.as_deref()).ok();
-    let effective_passes = oairequest.passes.or_else(|| {
-        (oairequest.loop_mode == Some(hanzo_engine::recurrence::LoopMode::Adaptive))
-            .then_some(hanzo_engine::recurrence::Passes::Adaptive)
-    });
+    let effective_passes = oairequest
+        .passes
+        .or_else(|| {
+            (oairequest.loop_mode == Some(hanzo_engine::recurrence::LoopMode::Adaptive))
+                .then_some(hanzo_engine::recurrence::Passes::Adaptive)
+        })
+        .or_else(|| {
+            validated_policy
+                .loop_passes
+                .map(|p| hanzo_engine::recurrence::Passes::Count(usize::from(p)))
+        });
     if let Some(ref cfg) = model_cfg {
         if let Err(msg) = crate::adaptive_inference::validate_execution_capabilities(
             model_id.as_deref().unwrap_or("default"),
@@ -1346,8 +1450,21 @@ pub async fn chatcompletions(
         );
     }
 
+    // If continuous learning is explicitly enabled and consented for this tenant, run Kai's
+    // selective retrieval gate (strict no-op when disabled/unconsented or on Grid/trivial tasks).
+    if let Either::Left(ref mut msgs) = oairequest.messages {
+        let _ = crate::hmem_control::attach_kai_selective_memory_evidence(
+            crate::hmem_control::global_hmem2_store(),
+            &headers,
+            msgs,
+        );
+    }
+
     let requested_salt = oairequest.cache_salt.take();
     let adaptive_req = oairequest.adaptive_recurrence.take();
+    let recovery_cfg = crate::hmem_control::AdaptiveRecoveryRequest::resolve(
+        oairequest.adaptive_recovery.take().as_ref(),
+    );
     let requested_latent_edit = oairequest.latent_edit.take();
     let resolved_latent_edit = if let Some(ref le_req) = requested_latent_edit {
         match crate::latent_edit::resolve_chat_latent_edit(
@@ -1396,6 +1513,7 @@ pub async fn chatcompletions(
                     let model_id_c = model_id.clone();
                     let tool_url_c = agentic_defaults.tool_dispatch_url.clone();
                     let latent_edit_c = resolved_latent_edit.clone();
+                    let memory_banks_c = scoped_memory_bank_keys.clone();
                     async move {
                         let (tx_pass, mut rx_pass) = create_response_channel(None);
                         let (mut req, _) = parse_request(
@@ -1414,6 +1532,9 @@ pub async fn chatcompletions(
                         }
                         crate::tenant::partition_for_headers(&mut req, &headers_c, salt_c);
                         crate::learning::apply_project_dispatch_to_request(&mut req, &dispatch_c);
+                        if let Request::Normal(ref mut normal) = req {
+                            normal.memory_banks = memory_banks_c;
+                        }
                         send_request_with_model(&state_c, req, model_id_c.as_deref())
                             .await
                             .map_err(|e| handle_error(state_c.clone(), e.into()))?;
@@ -1427,14 +1548,106 @@ pub async fn chatcompletions(
             .await;
 
             let mut resp = match result {
-                Ok(completed) => ChatCompletionResponder::Json(completed)
-                    .framed(&framing)
-                    .into_response(),
-                Err(responder) => responder.framed(&framing).into_response(),
+                Ok(completed) => {
+                    ChatCompletionResponder::Json(completed).into_framed_response(&framing)
+                }
+                Err(responder) => responder.into_framed_response(&framing),
             };
             crate::learning::attach_delta_attribution_headers(resp.headers_mut(), &dispatch);
             return resp;
         }
+    }
+
+    // Deterministic Adaptive Recovery Hook (strictly gated behind `recovery_cfg.enabled`,
+    // default OFF so frozen benchmark / HMEM=OFF mode executes the exact untouched baseline path).
+    if !is_streaming && recovery_cfg.enabled {
+        let hook = hanzo_engine::adaptive_recovery::AdaptiveRecoveryHook::new(recovery_cfg);
+        let base_max_tokens = oairequest.max_tokens.and_then(|v| usize::try_from(v).ok());
+        let base_req = oairequest;
+        let result = hook
+            .execute_completion_with_recovery(base_max_tokens, |directive| {
+                let mut attempt_req = base_req.clone();
+                if let Some(dir) = directive {
+                    attempt_req.presence_penalty = Some(
+                        attempt_req
+                            .presence_penalty
+                            .unwrap_or(0.0)
+                            .max(dir.presence_penalty),
+                    );
+                    if let Some(rec_max) = dir.recommended_max_tokens {
+                        if let Ok(rec_i64) = i64::try_from(rec_max) {
+                            attempt_req.max_tokens = Some(rec_i64);
+                        }
+                    }
+                    if dir.force_close_think {
+                        attempt_req.enable_thinking = Some(false);
+                    }
+                    if let Either::Left(ref mut msgs) = attempt_req.messages {
+                        if let Ok(hint_content) =
+                            serde_json::from_value::<crate::openai::MessageContent>(
+                                serde_json::Value::String(dir.recovery_hint),
+                            )
+                        {
+                            msgs.push(crate::openai::Message {
+                                content: Some(hint_content),
+                                role: "user".to_string(),
+                                name: Some("adaptive_recovery".to_string()),
+                                tool_calls: None,
+                                tool_call_id: None,
+                                reasoning_content: None,
+                            });
+                        }
+                    }
+                }
+                let state_c = state.clone();
+                let defaults_c = defaults.clone();
+                let headers_c = headers.clone();
+                let salt_c = requested_salt.clone();
+                let dispatch_c = dispatch.clone();
+                let model_id_c = model_id.clone();
+                let tool_url_c = agentic_defaults.tool_dispatch_url.clone();
+                let latent_edit_c = resolved_latent_edit.clone();
+                let memory_banks_c = scoped_memory_bank_keys.clone();
+                async move {
+                    let (tx_r, mut rx_r) = create_response_channel(None);
+                    let (mut req, _) = parse_request(
+                        attempt_req,
+                        state_c.clone(),
+                        &defaults_c,
+                        tx_r,
+                        tool_url_c,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| handle_request_error(state_c.clone(), e))?;
+                    if let Request::Normal(ref mut normal) = req {
+                        normal.latent_edit = latent_edit_c;
+                    }
+                    crate::tenant::partition_for_headers(&mut req, &headers_c, salt_c);
+                    crate::learning::apply_project_dispatch_to_request(&mut req, &dispatch_c);
+                    if let Request::Normal(ref mut normal) = req {
+                        normal.memory_banks = memory_banks_c;
+                    }
+                    send_request_with_model(&state_c, req, model_id_c.as_deref())
+                        .await
+                        .map_err(|e| handle_error(state_c.clone(), e.into()))?;
+                    match process_non_streaming_response(&mut rx_r, state_c).await {
+                        ChatCompletionResponder::Json(resp) => Ok(resp),
+                        other => Err(other),
+                    }
+                }
+            })
+            .await;
+
+        let mut resp = match result {
+            Ok((completed, _report)) => {
+                ChatCompletionResponder::Json(completed).into_framed_response(&framing)
+            }
+            Err(responder) => responder.into_framed_response(&framing),
+        };
+        crate::learning::attach_delta_attribution_headers(resp.headers_mut(), &dispatch);
+        return resp;
     }
 
     // tool_dispatch_url is server-level only (not settable per-request via HTTP API) for security
@@ -1460,19 +1673,36 @@ pub async fn chatcompletions(
     }
     crate::tenant::partition_for_headers(&mut request, &headers, requested_salt);
     crate::learning::apply_project_dispatch_to_request(&mut request, &dispatch);
+    if let Request::Normal(ref mut normal) = request {
+        normal.memory_banks = scoped_memory_bank_keys;
+    }
 
     if let Err(e) = send_request_with_model(&state, request, model_id.as_deref()).await {
         return handle_error(state, e.into()).into_response();
     }
 
     let mut resp = if is_streaming {
-        ChatCompletionResponder::Sse(create_streamer(rx, state, None, None, framing))
-            .into_response()
+        let stream_overlay_rev = framing
+            .memory_metering
+            .as_ref()
+            .map(|m| m.overlay_rev)
+            .or_else(|| {
+                state
+                    .list_memory_banks(model_id.as_deref())
+                    .ok()
+                    .filter(|s| s.active)
+                    .map(|s| s.overlay_rev)
+            });
+        let on_chunk = crate::hmem_control::build_stream_recovery_callback(recovery_cfg);
+        let mut r =
+            ChatCompletionResponder::Sse(create_streamer(rx, state, on_chunk, None, framing))
+                .into_response();
+        crate::memory_banks::attach_memory_overlay_header(r.headers_mut(), stream_overlay_rev);
+        r
     } else {
         process_non_streaming_response(&mut rx, state)
             .await
-            .framed(&framing)
-            .into_response()
+            .into_framed_response(&framing)
     };
     crate::learning::attach_delta_attribution_headers(resp.headers_mut(), &dispatch);
     resp
