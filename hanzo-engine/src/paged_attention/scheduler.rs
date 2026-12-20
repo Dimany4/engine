@@ -766,7 +766,12 @@ impl PagedAttentionScheduler {
             && TERMINATE_ALL_NEXT_STEP.load(Ordering::SeqCst)
         {
             self.prefilling.iter().for_each(|seq| {
-                get_mut_arcmutex!(seq).set_state(SequenceState::Done(StopReason::Canceled));
+                let mut seq_guard = get_mut_arcmutex!(seq);
+                if let Some(slot) = seq_guard.recurrent_state_idx() {
+                    seq_guard.set_recurrent_state_idx(None);
+                    self.preempted_recurrent_indices.push(slot);
+                }
+                seq_guard.set_state(SequenceState::Done(StopReason::Canceled));
             });
             TERMINATE_ALL_NEXT_STEP.store(false, Ordering::SeqCst);
             self.free_finished_sequence_groups();

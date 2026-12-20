@@ -28,7 +28,7 @@ use std::{
     ops::Deref,
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, LazyLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -108,6 +108,101 @@ impl FromStr for SearchEmbeddingModel {
 }
 
 const SEED: u64 = 0;
+/// Minimum interval between repeated hot-loop backpressure warnings.
+const BACKPRESSURE_WARN_INTERVAL_SECS: u64 = 5;
+/// Brief yield duration when the engine loop makes zero forward progress (e.g. saturated
+/// recurrent pool with no active decode/prefill), preventing 100% CPU busy-spinning while
+/// keeping active decode/prefill completely untouched.
+const EMPTY_STEP_BACKOFF: Duration = Duration::from_millis(5);
+
+/// Monotonic process-local epoch for lock-free warning rate limiters.
+static WARN_RATE_LIMIT_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Lock-free rate limiter for hot-loop warning logs.
+///
+/// Emits the first event immediately and suppresses subsequent events until at least
+/// `interval_ms` milliseconds have elapsed, returning the exact count of suppressed
+/// events on the next permitted emission.
+pub(crate) struct WarnRateLimiter {
+    /// Monotonic timestamp (ms since `WARN_RATE_LIMIT_EPOCH`, biased by +1 so `0` means never emitted).
+    last_emit_ms: AtomicU64,
+    /// Events suppressed since the previous permitted emission.
+    suppressed: AtomicU64,
+    interval_ms: u64,
+}
+
+impl WarnRateLimiter {
+    /// Create a rate limiter with an interval in seconds (const-constructible for `static`s).
+    pub(crate) const fn from_secs(secs: u64) -> Self {
+        Self {
+            last_emit_ms: AtomicU64::new(0),
+            suppressed: AtomicU64::new(0),
+            interval_ms: secs.saturating_mul(1000),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(interval: Duration) -> Self {
+        Self {
+            last_emit_ms: AtomicU64::new(0),
+            suppressed: AtomicU64::new(0),
+            interval_ms: u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
+    /// Check whether a warning may be emitted now using the process-local monotonic clock.
+    /// Returns `Some(suppressed)` when allowed, or `None` when suppressed.
+    #[inline]
+    pub(crate) fn check(&self) -> Option<u64> {
+        let now_ms = u64::try_from(WARN_RATE_LIMIT_EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.check_at(now_ms)
+    }
+
+    /// Deterministic timestamp-injected variant for lock-free checking and unit tests.
+    #[inline]
+    pub(crate) fn check_at(&self, now_ms: u64) -> Option<u64> {
+        let stamped = now_ms.saturating_add(1);
+        loop {
+            let last = self.last_emit_ms.load(Ordering::Relaxed);
+            if last != 0 && stamped.saturating_sub(last) < self.interval_ms {
+                self.suppressed.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            if self
+                .last_emit_ms
+                .compare_exchange(last, stamped, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some(self.suppressed.swap(0, Ordering::AcqRel));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn pending_suppressed(&self) -> u64 {
+        self.suppressed.load(Ordering::Relaxed)
+    }
+}
+
+static RECURRENT_POOL_WARN_LIMITER: WarnRateLimiter =
+    WarnRateLimiter::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS);
+static RECURRENT_PREFIX_SNAPSHOT_WARN_LIMITER: WarnRateLimiter =
+    WarnRateLimiter::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS);
+static KV_FALLBACK_REQUEUE_WARN_LIMITER: WarnRateLimiter =
+    WarnRateLimiter::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS);
+
+/// Decide whether the engine loop should yield briefly after a zero-progress scheduling tick.
+///
+/// - Normal active forward steps reset `consecutive_empty_steps` to `0` and never call this.
+/// - When active sequences exist (`has_active == true`), the first requeue retries immediately
+///   (0 ms) so decode or in-progress prefill runs on the very next tick; backoff only kicks in
+///   if 2+ consecutive ticks produce zero forward work.
+/// - When no active sequences exist (`has_active == false`), backs off immediately so a
+///   saturated pool with requeued waiting prompts never busy-spins at 100% CPU.
+#[inline]
+fn should_backoff_empty_step(has_active: bool, consecutive_empty_steps: u32) -> bool {
+    !has_active || consecutive_empty_steps >= 2
+}
 /// Terminate all sequences on the next scheduling step. Be sure to reset this.
 /// This is a global flag for terminating all engines at once (e.g., Ctrl+C).
 pub static TERMINATE_ALL_NEXT_STEP: AtomicBool = AtomicBool::new(false);
@@ -434,6 +529,7 @@ impl Engine {
 
         let rng = Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(SEED)));
         let mut last_completion_ids: Vec<usize> = vec![];
+        let mut consecutive_empty_steps: u32 = 0;
         'lp: loop {
             self.logger.beat(Phase::Loop);
             let should_terminate = || {
@@ -488,6 +584,7 @@ impl Engine {
             };
 
             if scheduler_idle {
+                consecutive_empty_steps = 0;
                 if should_terminate() {
                     self.replicate_request_to_daemons(&Request::Terminate);
                     break 'lp;
@@ -539,6 +636,7 @@ impl Engine {
                     output: mut scheduled,
                 } => {
                     if !scheduled.completion.is_empty() {
+                        consecutive_empty_steps = 0;
                         let current_completion_ids: Vec<usize> =
                             scheduled.completion.iter().map(|seq| *seq.id()).collect();
                         self.logger.beat(Phase::Decode);
@@ -598,6 +696,7 @@ impl Engine {
                     }
 
                     if !scheduled.prompt.is_empty() {
+                        consecutive_empty_steps = 0;
                         // Mirror the paged-attn arm: prime timing fields before step()
                         // so update_time_info called from inside sampling sees them.
                         let pre_step_now = SystemTime::now()
@@ -765,8 +864,11 @@ impl Engine {
                                                 admitted.push(seq);
                                             } else {
                                                 deferred_ids.push(*seq_guard.id());
-                                                new_slot_cap =
-                                                    Some(hybrid_cache.min_recurrent_capacity().max(1));
+                                                new_slot_cap = Some(
+                                                    hybrid_cache
+                                                        .effective_recurrent_capacity()
+                                                        .max(1),
+                                                );
                                                 drop(seq_guard);
                                             }
                                         } else {
@@ -780,15 +882,37 @@ impl Engine {
                                     scheduler.set_max_recurrent_slots(Some(cap));
                                 }
                                 if !deferred_ids.is_empty() {
-                                    tracing::warn!(
-                                        deferred = deferred_ids.len(),
-                                        cap = new_slot_cap.unwrap_or(0),
-                                        "Recurrent state pool at capacity; requeueing excess prompt(s) cleanly to waiting queue"
-                                    );
+                                    let cap = new_slot_cap.unwrap_or(0);
+                                    if let Some(suppressed) = RECURRENT_POOL_WARN_LIMITER.check() {
+                                        tracing::warn!(
+                                            deferred = deferred_ids.len(),
+                                            cap,
+                                            suppressed,
+                                            "Recurrent state pool at capacity; requeueing excess prompt(s) cleanly to waiting queue"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            deferred = deferred_ids.len(),
+                                            cap,
+                                            "Recurrent state pool at capacity; requeueing excess prompt(s) cleanly to waiting queue"
+                                        );
+                                    }
                                     scheduler.requeue_prefill_ids(&deferred_ids);
                                 }
                                 if output.scheduled.is_empty() {
+                                    let has_active = scheduler.running_len() > 0;
+                                    consecutive_empty_steps =
+                                        consecutive_empty_steps.saturating_add(1);
                                     drop(scheduler);
+                                    if should_backoff_empty_step(
+                                        has_active,
+                                        consecutive_empty_steps,
+                                    ) {
+                                        select! {
+                                            _ = tokio::time::sleep(EMPTY_STEP_BACKOFF) => {}
+                                            _ = self.pending_notify.notified() => {}
+                                        }
+                                    }
                                     continue 'lp;
                                 }
                             }
@@ -965,12 +1089,29 @@ impl Engine {
                                                         seq.set_recurrent_snapshot_target(None);
                                                     }
                                                 } else {
-                                                    tracing::warn!(
-                                                        "No recurrent prefix snapshot for sequence {} at cached prefix length {}; recomputing full prompt and capturing snapshot at {}.",
-                                                        seq.id(),
-                                                        cached_prefix_len,
-                                                        cached_prefix_len
-                                                    );
+                                                    if let Some(suppressed) =
+                                                        RECURRENT_PREFIX_SNAPSHOT_WARN_LIMITER
+                                                            .check()
+                                                    {
+                                                        tracing::warn!(
+                                                            seq_id = seq.id(),
+                                                            cached_prefix_len,
+                                                            suppressed,
+                                                            "No recurrent prefix snapshot for sequence {} at cached prefix length {}; recomputing full prompt and capturing snapshot at {}.",
+                                                            seq.id(),
+                                                            cached_prefix_len,
+                                                            cached_prefix_len
+                                                        );
+                                                    } else {
+                                                        tracing::debug!(
+                                                            seq_id = seq.id(),
+                                                            cached_prefix_len,
+                                                            "No recurrent prefix snapshot for sequence {} at cached prefix length {}; recomputing full prompt and capturing snapshot at {}.",
+                                                            seq.id(),
+                                                            cached_prefix_len,
+                                                            cached_prefix_len
+                                                        );
+                                                    }
                                                     seq.set_recurrent_snapshot_target(Some(
                                                         cached_prefix_len,
                                                     ));
@@ -990,10 +1131,22 @@ impl Engine {
                                             drop(kv_mgr);
 
                                             if !realloc_ok {
-                                                tracing::warn!(
-                                                    "KV cache temporarily full during recurrent-prefix fallback for sequence {}; requeueing to waiting queue.",
-                                                    seq_id
-                                                );
+                                                if let Some(suppressed) =
+                                                    KV_FALLBACK_REQUEUE_WARN_LIMITER.check()
+                                                {
+                                                    tracing::warn!(
+                                                        seq_id,
+                                                        suppressed,
+                                                        "KV cache temporarily full during recurrent-prefix fallback for sequence {}; requeueing to waiting queue.",
+                                                        seq_id
+                                                    );
+                                                } else {
+                                                    tracing::debug!(
+                                                        seq_id,
+                                                        "KV cache temporarily full during recurrent-prefix fallback for sequence {}; requeueing to waiting queue.",
+                                                        seq_id
+                                                    );
+                                                }
                                                 fallback_requeue_ids.push(seq_id);
                                             } else if let Some(slot_idx) = seq.recurrent_state_idx() {
                                                 if hybrid_cache.recurrent_offset(slot_idx) != Some(0) {
@@ -1030,11 +1183,25 @@ impl Engine {
                                     !fallback_requeue_ids.contains(get_mut_arcmutex!(s).id())
                                 });
                                 if output.scheduled.is_empty() {
+                                    let has_active = scheduler.running_len() > 0;
+                                    consecutive_empty_steps =
+                                        consecutive_empty_steps.saturating_add(1);
                                     drop(scheduler);
+                                    if should_backoff_empty_step(
+                                        has_active,
+                                        consecutive_empty_steps,
+                                    ) {
+                                        select! {
+                                            _ = tokio::time::sleep(EMPTY_STEP_BACKOFF) => {}
+                                            _ = self.pending_notify.notified() => {}
+                                        }
+                                    }
                                     continue 'lp;
                                 }
                             }
                         }
+
+                        consecutive_empty_steps = 0;
 
                         let mut guards = output
                             .scheduled
@@ -1263,6 +1430,18 @@ impl Engine {
                             // A prefill's large temporaries go back to the box; decode reuses small ones.
                             get_mut_arcmutex!(self.pipeline).device().trim();
                         }
+                    } else if scheduler.waiting_len() > 0 {
+                        let has_active = scheduler.running_len() > 0;
+                        consecutive_empty_steps = consecutive_empty_steps.saturating_add(1);
+                        if should_backoff_empty_step(has_active, consecutive_empty_steps) {
+                            self.reap_finished_sequences(&mut *scheduler);
+                            drop(scheduler);
+                            select! {
+                                _ = tokio::time::sleep(EMPTY_STEP_BACKOFF) => {}
+                                _ = self.pending_notify.notified() => {}
+                            }
+                            continue 'lp;
+                        }
                     }
                 }
             }
@@ -1371,8 +1550,13 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::after_prompt_step;
+    use super::{
+        after_prompt_step, should_backoff_empty_step, WarnRateLimiter,
+        BACKPRESSURE_WARN_INTERVAL_SECS,
+    };
     use crate::sequence::{test_sequence, SequenceState, StopReason};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     /// A running sequence goes on to decode; one its prompt step finished stays finished, so it is
     /// never decoded again nor finished twice.
@@ -1390,5 +1574,115 @@ mod tests {
             seq.getstate(),
             SequenceState::Done(StopReason::Length(1))
         ));
+    }
+
+    /// 10,000 consecutive full-pool events within 100 ms emit <= 1 warning log, track the
+    /// exact suppressed count (9,999), and emit again with `suppressed = 9999` once the
+    /// 5-second rate-limit window elapses.
+    #[test]
+    fn warn_rate_limiter_suppresses_burst_and_reports_count_after_window() {
+        let limiter = WarnRateLimiter::new(Duration::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS));
+        let mut emitted = Vec::new();
+        for i in 0..10_000u64 {
+            // Spread 10,000 events across a 100 ms burst (0..100 ms).
+            let now_ms = i / 100;
+            if let Some(suppressed) = limiter.check_at(now_ms) {
+                emitted.push((now_ms, suppressed));
+            }
+        }
+        assert_eq!(
+            emitted,
+            vec![(0, 0)],
+            "10,000 events within 100 ms must emit exactly once"
+        );
+        assert_eq!(limiter.pending_suppressed(), 9_999);
+
+        // Just before the 5,000 ms window closes: still suppressed.
+        assert_eq!(limiter.check_at(4_999), None);
+        assert_eq!(limiter.pending_suppressed(), 10_000);
+
+        // Exactly at 5,000 ms: emits again with the exact suppressed count and resets counter.
+        // Verify with a fresh 10,000-event burst that the post-window emission reports 9,999.
+        let limiter_exact =
+            WarnRateLimiter::new(Duration::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS));
+        let mut burst_emits = 0u64;
+        for i in 0..10_000u64 {
+            if limiter_exact.check_at(i / 100).is_some() {
+                burst_emits += 1;
+            }
+        }
+        assert_eq!(burst_emits, 1);
+        assert_eq!(limiter_exact.check_at(5_000), Some(9_999));
+        assert_eq!(limiter_exact.pending_suppressed(), 0);
+        // Subsequent event inside the new window is suppressed again.
+        assert_eq!(limiter_exact.check_at(5_001), None);
+        assert_eq!(limiter_exact.pending_suppressed(), 1);
+        assert_eq!(limiter_exact.check_at(10_000), Some(1));
+    }
+
+    /// Real monotonic clock check: 10,000 back-to-back calls emit exactly 1 warning.
+    #[test]
+    fn warn_rate_limiter_real_clock_caps_rapid_burst() {
+        let limiter = WarnRateLimiter::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS);
+        let mut emits = 0u64;
+        for _ in 0..10_000 {
+            if let Some(suppressed) = limiter.check() {
+                assert_eq!(suppressed, 0);
+                emits += 1;
+            }
+        }
+        assert_eq!(emits, 1);
+        assert_eq!(limiter.pending_suppressed(), 9_999);
+    }
+
+    /// Multi-threaded contention preserves exact event conservation.
+    #[test]
+    fn warn_rate_limiter_concurrent_conservation() {
+        let limiter = Arc::new(WarnRateLimiter::from_secs(BACKPRESSURE_WARN_INTERVAL_SECS));
+        let threads = 8;
+        let per_thread = 1_250u64;
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let lim = Arc::clone(&limiter);
+                std::thread::spawn(move || {
+                    let mut emitted = 0u64;
+                    let mut reported_suppressed = 0u64;
+                    for _ in 0..per_thread {
+                        if let Some(sup) = lim.check() {
+                            emitted += 1;
+                            reported_suppressed += sup;
+                        }
+                    }
+                    (emitted, reported_suppressed)
+                })
+            })
+            .collect();
+
+        let (mut total_emitted, mut total_reported) = (0u64, 0u64);
+        for h in handles {
+            let (e, r) = h.join().unwrap();
+            total_emitted += e;
+            total_reported += r;
+        }
+        assert_eq!(total_emitted, 1);
+        assert_eq!(
+            total_emitted + total_reported + limiter.pending_suppressed(),
+            threads as u64 * per_thread
+        );
+    }
+
+    /// Backoff never fires on the first requeue when active decode/prefill exists,
+    /// immediately backs off when no active sequences exist, and breaks any multi-tick
+    /// zero-progress spin loop.
+    #[test]
+    fn empty_step_backoff_policy_preserves_active_latency_and_stops_spins() {
+        // Active decode/prefill present: first empty requeue retries immediately (0 ms).
+        assert!(!should_backoff_empty_step(true, 1));
+        // Repeated zero-progress ticks with active work still back off to prevent spin.
+        assert!(should_backoff_empty_step(true, 2));
+        assert!(should_backoff_empty_step(true, 10));
+        // No active decode/prefill: back off immediately so saturated pool never spins.
+        assert!(should_backoff_empty_step(false, 1));
+        assert!(should_backoff_empty_step(false, 2));
     }
 }
