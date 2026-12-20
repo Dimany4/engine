@@ -1203,15 +1203,19 @@ mod tests {
         let named = |weights: &str| format!("{{\"zen7_loop\": {{\"weights_file\": \"{weights}\"}}}}");
         let config = write(dir.path(), "config.json", named("loop_a.safetensors").as_bytes());
         let m = Measured::of(checkpoint_at(dir.path()).as_ref(), &[], None, None, Default::default()).unwrap();
-        // Another config replaces the measured one after it was hashed.
-        let other = write(dir.path(), "config.next", named("loop_b.safetensors").as_bytes());
-        std::fs::rename(&other, &config).unwrap();
         let files = m.files();
         assert!(files.iter().any(|f| f.name == "loop_a.safetensors"));
         assert!(!files.iter().any(|f| f.name == "loop_b.safetensors"));
         let sidecar = crate::models::zen7_loop::sidecar_files(dir.path());
         assert!(sidecar.iter().any(|p| p.ends_with("loop_a.safetensors")), "{sidecar:?}");
+
+        // Another config replaces the measured one after it was hashed: the loader is not
+        // pointed at the weights it names, and the swap is named.
+        let other = write(dir.path(), "config.next", named("loop_b.safetensors").as_bytes());
+        std::fs::rename(&other, &config).unwrap();
+        let sidecar = crate::models::zen7_loop::sidecar_files(dir.path());
         assert!(!sidecar.iter().any(|p| p.ends_with("loop_b.safetensors")), "{sidecar:?}");
+        assert!(m.unchanged().is_err());
     }
 
     #[test]
