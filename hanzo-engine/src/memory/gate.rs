@@ -191,7 +191,13 @@ impl LearnedHmemGate {
                 st.recovery_probes += 1;
                 return GateAction::Read;
             }
-            st.utility_ema
+            // A single poor read can suppress all future reads and strand a domain
+            // below its evidence threshold. Until then score on the query alone.
+            if st.observations >= self.config.min_obs_for_bypass {
+                st.utility_ema
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
@@ -357,6 +363,32 @@ mod tests {
             staleness,
             superseded: false,
         }
+    }
+
+    #[test]
+    fn a_bad_first_read_cannot_prevent_recovery_probes() {
+        let mut gate = LearnedHmemGate::new();
+        let cfg = gate.config.clone();
+        for _ in 0..cfg.min_obs_for_bypass {
+            assert_eq!(gate.decide_domain("test", 0.0, 0.0, 1.0), GateAction::Skip);
+            assert_eq!(
+                gate.decide_domain("test", 0.6, 0.70, 0.15),
+                GateAction::Read
+            );
+            gate.record_outcome("test", -0.30);
+        }
+        assert!(gate.is_domain_bypassed("test"));
+        for _ in 0..cfg.cooldown_steps {
+            assert_eq!(
+                gate.decide_domain("test", 0.6, 0.70, 0.15),
+                GateAction::Skip
+            );
+        }
+        assert_eq!(
+            gate.decide_domain("test", 0.6, 0.70, 0.15),
+            GateAction::Read
+        );
+        assert_eq!(gate.domain_state("test").unwrap().recovery_probes, 1);
     }
 
     #[test]
