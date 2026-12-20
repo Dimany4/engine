@@ -1058,6 +1058,13 @@ pub struct RuntimeOptions {
     #[serde(default)]
     pub qsa_landmark_tokens: Option<usize>,
 
+    /// Maximum eager prefill chunk size in tokens for Unlimited QSA Sliding Window
+    /// (default `window_tokens.clamp(512, 4096)`; env `HANZO_QSA_PREFILL_CHUNK`; implies
+    /// `--qsa-unlimited-window` when set).
+    #[arg(long = "qsa-prefill-chunk")]
+    #[serde(default)]
+    pub qsa_prefill_chunk: Option<usize>,
+
     /// Programmable Zen 7 `.hmem` memory bank(s) to mount at startup (repeatable; merges with `HANZO_MEMORY_BANKS`).
     #[arg(long = "memory-bank", value_name = "PATH")]
     #[serde(default)]
@@ -1294,6 +1301,12 @@ pub struct BenchRuntimeOptions {
     /// (default `1024`, `0` disables landmarks; implies `--qsa-unlimited-window` when set).
     #[arg(long = "qsa-landmark-tokens")]
     pub qsa_landmark_tokens: Option<usize>,
+
+    /// Maximum eager prefill chunk size in tokens for Unlimited QSA Sliding Window
+    /// (default `window_tokens.clamp(512, 4096)`; env `HANZO_QSA_PREFILL_CHUNK`; implies
+    /// `--qsa-unlimited-window` when set).
+    #[arg(long = "qsa-prefill-chunk")]
+    pub qsa_prefill_chunk: Option<usize>,
 }
 
 impl BenchRuntimeOptions {
@@ -1346,6 +1359,7 @@ impl BenchRuntimeOptions {
             self.qsa_window_tokens,
             self.qsa_sink_tokens,
             self.qsa_landmark_tokens,
+            self.qsa_prefill_chunk,
         )
     }
 }
@@ -1435,6 +1449,7 @@ impl RuntimeOptions {
             self.qsa_window_tokens,
             self.qsa_sink_tokens,
             self.qsa_landmark_tokens,
+            self.qsa_prefill_chunk,
         )
     }
 }
@@ -1444,11 +1459,13 @@ fn build_qsa_sliding_window_config(
     window_tokens: Option<usize>,
     sink_tokens: Option<usize>,
     landmark_tokens: Option<usize>,
+    prefill_chunk: Option<usize>,
 ) -> Option<hanzo_engine::QsaSlidingWindowConfig> {
     if !enabled
         && window_tokens.is_none()
         && sink_tokens.is_none()
         && landmark_tokens.is_none()
+        && prefill_chunk.is_none()
     {
         return None;
     }
@@ -1461,6 +1478,9 @@ fn build_qsa_sliding_window_config(
     }
     if let Some(l) = landmark_tokens {
         cfg.landmark_tokens = l;
+    }
+    if let Some(c) = prefill_chunk {
+        cfg.prefill_chunk_tokens = Some(c);
     }
     Some(cfg)
 }
@@ -1588,6 +1608,7 @@ impl Default for RuntimeOptions {
             qsa_window_tokens: None,
             qsa_sink_tokens: None,
             qsa_landmark_tokens: None,
+            qsa_prefill_chunk: None,
             memory_banks: Vec::new(),
             mcp_config: None,
             agent: false,

@@ -3370,6 +3370,240 @@ impl ModelWeights {
         latent_edit_recorders: &[Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
+        // Bounded-memory chunked eager prefill for Unlimited QSA Sliding Window:
+        // when eager prompt length exceeds `prefill_chunk`, stream contiguous chunks through all
+        // layers (advancing GDN/PLE recurrent states monotonically and updating QSA sliding KV
+        // caches in-place), discarding intermediate activations and skipping `lm_head` on chunks
+        // that produce no requested logits. This keeps BOTH persistent KV VRAM AND peak temporary
+        // prefill activation VRAM strictly O(1) across arbitrarily long single-turn prompts.
+        if let Some(sw_cfg) = crate::kv_cache::QsaSlidingWindowConfig::global() {
+            let prefill_chunk = sw_cfg.effective_prefill_chunk_tokens();
+            if metadata.is_none()
+                && self.qsa.is_some()
+                && !graph_decode
+                && precomputed_ngram.is_none()
+                && seq_len > prefill_chunk
+                && context_lens.len() == b_sz
+                && self.ckpt.lock().expect("ckpt").is_none()
+                && self.taps.lock().expect("taps").is_none()
+                && self
+                    .capture_layer_mids
+                    .lock()
+                    .expect("capture_layer_mids")
+                    .is_none()
+                && self.mtp.lock().is_ok_and(|slot| slot.is_none())
+                && self.spec_capture.layers_for(b_sz).is_empty()
+                && !self.cache.hybrid().records_trail(seq_len)
+            {
+                return self.forward_chunked_qsa_eager_prefill(
+                    input_ids,
+                    prior,
+                    seqlen_offsets,
+                    context_lens,
+                    prefill_chunk,
+                    scopes,
+                    pinned_snapshots,
+                    passes,
+                    adapter_skus,
+                    latent_edits,
+                    latent_edit_recorders,
+                );
+            }
+        }
+        match self.forward_single_chunk(
+            input_ids,
+            prior,
+            precomputed_ngram,
+            None,
+            seqlen_offsets,
+            metadata,
+            graph_decode,
+            scopes,
+            pinned_snapshots,
+            passes,
+            adapter_skus,
+            latent_edits,
+            latent_edit_recorders,
+            ChunkLogitRequest::Full(context_lens),
+        )? {
+            ChunkLogitOutput::Full(logits) => Ok(logits),
+            ChunkLogitOutput::Skipped | ChunkLogitOutput::PerBatch(_) => {
+                hanzo_ml::bail!("unexpected chunk logit mode in unchunked forward_inner")
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_chunked_qsa_eager_prefill(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        prefill_chunk: usize,
+        scopes: &[crate::memory::RequestMemoryScope],
+        pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+        latent_edits: &[Option<Arc<crate::latent_edit::LatentEditPlan>>],
+        latent_edit_recorders: &[Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
+    ) -> Result<Tensor> {
+        let (b_sz, seq_len) = input_ids.dims2()?;
+        let full_host_ids: Vec<Vec<u32>> = input_ids.to_vec2::<u32>()?;
+        let prior_span = self.layers[self.ngram_layer]
+            .ngram
+            .as_ref()
+            .map_or(0, |n| n.prior_len());
+
+        let mut per_batch_logits: Vec<Vec<Tensor>> = vec![Vec::new(); b_sz];
+        let mut full_result: Option<Tensor> = None;
+
+        let mut chunk_start = 0usize;
+        while chunk_start < seq_len {
+            let chunk_end = (chunk_start + prefill_chunk).min(seq_len);
+            let chunk_len = chunk_end - chunk_start;
+            let chunk_ids = input_ids.narrow(1, chunk_start, chunk_len)?.contiguous()?;
+            let chunk_host_ids: Vec<Vec<u32>> = (0..b_sz)
+                .map(|b| full_host_ids[b][chunk_start..chunk_end].to_vec())
+                .collect();
+            let chunk_prior: Vec<Vec<u32>> = if chunk_start == 0 {
+                prior.to_vec()
+            } else {
+                (0..b_sz)
+                    .map(|b| {
+                        if prior_span == 0 {
+                            return Vec::new();
+                        }
+                        if chunk_start >= prior_span {
+                            full_host_ids[b][chunk_start - prior_span..chunk_start].to_vec()
+                        } else {
+                            let need_from_prior = prior_span - chunk_start;
+                            let p = prior.get(b).map(Vec::as_slice).unwrap_or(&[]);
+                            let take_from = p.len().saturating_sub(need_from_prior);
+                            let mut v = Vec::with_capacity((p.len() - take_from) + chunk_start);
+                            v.extend_from_slice(&p[take_from..]);
+                            v.extend_from_slice(&full_host_ids[b][..chunk_start]);
+                            v
+                        }
+                    })
+                    .collect()
+            };
+            let chunk_offsets: Vec<usize> =
+                seqlen_offsets.iter().map(|&o| o + chunk_start).collect();
+
+            let mut chunk_slices: Vec<Option<(usize, usize)>> = Vec::with_capacity(b_sz);
+            let mut any_logits_needed = false;
+            let mut all_full_match = true;
+            for &(req_start, req_len) in &context_lens {
+                let req_end = req_start.saturating_add(req_len);
+                let ov_start = req_start.max(chunk_start);
+                let ov_end = req_end.min(chunk_end);
+                if ov_end > ov_start {
+                    any_logits_needed = true;
+                    chunk_slices.push(Some((ov_start - chunk_start, ov_end - ov_start)));
+                    if ov_start != req_start || ov_end != req_end {
+                        all_full_match = false;
+                    }
+                } else {
+                    chunk_slices.push(None);
+                    all_full_match = false;
+                }
+            }
+
+            let logit_req = if !any_logits_needed {
+                ChunkLogitRequest::Skip
+            } else if all_full_match
+                && full_result.is_none()
+                && per_batch_logits.iter().all(Vec::is_empty)
+            {
+                ChunkLogitRequest::Full(
+                    chunk_slices
+                        .into_iter()
+                        .map(|opt| opt.expect("all_full_match guarantees Some"))
+                        .collect(),
+                )
+            } else {
+                ChunkLogitRequest::PerBatch(chunk_slices)
+            };
+
+            let out = self.forward_single_chunk(
+                &chunk_ids,
+                &chunk_prior,
+                None,
+                Some(&chunk_host_ids),
+                &chunk_offsets,
+                None,
+                false,
+                scopes,
+                pinned_snapshots,
+                passes,
+                adapter_skus,
+                latent_edits,
+                latent_edit_recorders,
+                logit_req,
+            )?;
+
+            match out {
+                ChunkLogitOutput::Full(logits) => {
+                    full_result = Some(logits);
+                }
+                ChunkLogitOutput::Skipped => {}
+                ChunkLogitOutput::PerBatch(parts) => {
+                    for (b, part) in parts.into_iter().enumerate() {
+                        if let Some(t) = part {
+                            per_batch_logits[b].push(t);
+                        }
+                    }
+                }
+            }
+
+            drop(chunk_ids);
+            if chunk_end < seq_len {
+                // Drain completed chunk work on GPU/Metal before the next chunk allocates so
+                // temporary prefill activations are deterministically reclaimed and peak VRAM
+                // remains strictly O(prefill_chunk).
+                self.device.synchronize()?;
+            }
+            chunk_start = chunk_end;
+        }
+
+        if let Some(logits) = full_result {
+            return Ok(logits);
+        }
+
+        let mut rows = Vec::with_capacity(b_sz);
+        for parts in per_batch_logits {
+            if parts.is_empty() {
+                hanzo_ml::bail!("chunked QSA eager prefill produced no logits for a batch row");
+            }
+            if parts.len() == 1 {
+                rows.push(parts.into_iter().next().unwrap());
+            } else {
+                rows.push(Tensor::cat(&parts, 1)?);
+            }
+        }
+        Tensor::cat(&rows, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_single_chunk(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        precomputed_ngram: Option<&Tensor>,
+        host_ids_override: Option<&[Vec<u32>]>,
+        seqlen_offsets: &[usize],
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        graph_decode: bool,
+        scopes: &[crate::memory::RequestMemoryScope],
+        pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+        latent_edits: &[Option<Arc<crate::latent_edit::LatentEditPlan>>],
+        latent_edit_recorders: &[Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
+        logit_req: ChunkLogitRequest,
+    ) -> Result<ChunkLogitOutput> {
+        let (b_sz, seq_len) = input_ids.dims2()?;
         // Pin any SwitchLinear MoE LoRA adapters for the full forward pass (RAII AdapterPin
         // protects resident adapters from LRU eviction while in-flight).
         let mut _adapter_pins: Vec<crate::models::zen7_adapters::AdapterPin> = Vec::new();
@@ -3474,18 +3708,24 @@ impl ModelWeights {
                 let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
                     hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
                 };
-                let host_ids: Vec<Vec<u32>> = match metadata
-                    .as_ref()
-                    .and_then(|(_, meta)| meta.decode_tokens_cpu.as_deref())
-                {
-                    Some(toks) if seq_len == 1 && toks.len() == b_sz => {
-                        toks.iter().map(|&t| vec![t]).collect()
-                    }
-                    _ => input_ids.to_vec2::<u32>()?,
+                let owned_host_ids;
+                let host_ids: &[Vec<u32>] = if let Some(pre) = host_ids_override {
+                    pre
+                } else {
+                    owned_host_ids = match metadata
+                        .as_ref()
+                        .and_then(|(_, meta)| meta.decode_tokens_cpu.as_deref())
+                    {
+                        Some(toks) if seq_len == 1 && toks.len() == b_sz => {
+                            toks.iter().map(|&t| vec![t]).collect()
+                        }
+                        _ => input_ids.to_vec2::<u32>()?,
+                    };
+                    &owned_host_ids
                 };
                 owned_g = ngram.embed_selected(
                     prior,
-                    &host_ids,
+                    host_ids,
                     e.device(),
                     overlay_selection.as_ref(),
                 )?;
@@ -3766,7 +4006,11 @@ impl ModelWeights {
                     .clone();
             }
             *self.ckpt.lock().expect("ckpt") = ckpt;
-            return Tensor::zeros(1, DType::F32, &self.device);
+            return Ok(ChunkLogitOutput::Full(Tensor::zeros(
+                1,
+                DType::F32,
+                &self.device,
+            )?));
         }
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         let mut stock_span_t0: Option<std::time::Instant> = None;
@@ -3949,6 +4193,13 @@ impl ModelWeights {
             }
         }
 
+        if matches!(logit_req, ChunkLogitRequest::Skip) {
+            drop(x);
+            drop(pending);
+            zen7_prof::end(t_total, &self.device, &zen7_prof::TOTAL_NS)?;
+            return Ok(ChunkLogitOutput::Skipped);
+        }
+
         let mut x = x.to_device(&self.device)?;
         let mut pending = match pending {
             Some(p) if !p.y.device().same_device(&self.device) => {
@@ -3982,7 +4233,9 @@ impl ModelWeights {
         } else {
             self.head.mix_from_x_deferred(x, pending)?
         };
-        self.observe(input_ids, &x_final, seqlen_offsets, &context_lens)?;
+        if let ChunkLogitRequest::Full(ref context_lens) = logit_req {
+            self.observe(input_ids, &x_final, seqlen_offsets, context_lens)?;
+        }
         if !capture_layers.is_empty() {
             let last_layer = self.layers.len().saturating_sub(1);
             for (slot_idx, &lid) in capture_layers.iter().enumerate() {
@@ -4025,8 +4278,27 @@ impl ModelWeights {
         } else {
             h
         };
-        let h = extract_logits(&h, context_lens)?;
-        let logits = self.output.forward(&h.contiguous()?)?;
+        let out = match logit_req {
+            ChunkLogitRequest::Full(context_lens) => {
+                let h = extract_logits(&h, context_lens)?;
+                let logits = self.output.forward(&h.contiguous()?)?;
+                trace("logits", 0, &logits)?;
+                ChunkLogitOutput::Full(logits)
+            }
+            ChunkLogitRequest::PerBatch(slices) => {
+                let mut parts = Vec::with_capacity(slices.len());
+                for (b, slice) in slices.into_iter().enumerate() {
+                    if let Some((start, len)) = slice {
+                        let hb = h.narrow(0, b, 1)?.narrow(1, start, len)?.contiguous()?;
+                        parts.push(Some(self.output.forward(&hb)?));
+                    } else {
+                        parts.push(None);
+                    }
+                }
+                ChunkLogitOutput::PerBatch(parts)
+            }
+            ChunkLogitRequest::Skip => unreachable!("Skip handled before head"),
+        };
         zen7_prof::end(t_qprof_head, &self.device, &zen7_prof::HEAD_NS)?;
         zen7_prof::end(t_total, &self.device, &zen7_prof::TOTAL_NS)?;
         if qprof {
@@ -4043,9 +4315,20 @@ impl ModelWeights {
                 t_ngram as f64 / 1e6,
             );
         }
-        trace("logits", 0, &logits)?;
-        Ok(logits)
+        Ok(out)
     }
+}
+
+enum ChunkLogitRequest {
+    Full(Vec<(usize, usize)>),
+    Skip,
+    PerBatch(Vec<Option<(usize, usize)>>),
+}
+
+enum ChunkLogitOutput {
+    Full(Tensor),
+    Skipped,
+    PerBatch(Vec<Option<Tensor>>),
 }
 
 impl crate::pipeline::IsqModel for ModelWeights {
@@ -13500,6 +13783,277 @@ pub(crate) mod tests {
             assert_eq!(sliding.global_tokens_seen, 16);
             assert_eq!(sliding.evictions, 0);
         }
+
+        Ok(())
+    }
+
+    /// Proves bounded-memory chunked eager prefill (`prefill_chunk = 128`) produces bit/near-identical
+    /// logits (`< 1e-4`), identical GDN recurrent states, and identical QSA sliding-window states
+    /// (`global_tokens_seen`, `evictions`, `landmark_promotions`, bounded KV length) vs unchunked
+    /// prefill while streaming a single giant `1,024`-token prompt (`16x` past `max_seq_len = 64`),
+    /// and continues cleanly into single-token decode at offset `1,024` as well as full-sequence
+    /// multi-chunk logit extraction.
+    #[test]
+    fn safetensors_zen7_chunked_eager_prefill_matches_unchunked_16x_past_max_seq_len() -> Result<()>
+    {
+        use crate::kv_cache::QsaSlidingWindowConfig;
+
+        let dev = Device::Cpu;
+        let dtype = DType::F32;
+
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let files = tiny_checkpoint(dir.path())?;
+        let mut cfg = tiny_config();
+        cfg.text_config.max_position_embeddings = 64;
+
+        let load_model = || -> Result<ModelWeights> {
+            let (vb, _) = Recorder::over(&files, dtype, &dev)?;
+            let model = ModelWeights::new(
+                &cfg,
+                vb,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                AttentionImplementation::Eager,
+                dtype,
+            )?;
+            {
+                let mut cache = model.cache.hybrid();
+                let slot = cache.allocate_seq().expect("free recurrent slot") as u32;
+                cache.set_state_indices(Some(Tensor::new(&[slot], &dev)?));
+                cache.set_state_indices_host(Some(vec![slot]));
+            }
+            Ok(model)
+        };
+
+        const TOTAL_TOKENS: usize = 1024;
+        let vocab = cfg.text_config.vocab_size as u32;
+        let toks: Vec<u32> = (0..TOTAL_TOKENS)
+            .map(|i| ((i * 37 + 13) as u32) % vocab)
+            .collect();
+        let next_tok = ((TOTAL_TOKENS * 37 + 13) as u32) % vocab;
+        let prompt_ids = Tensor::new(toks.as_slice(), &dev)?.unsqueeze(0)?;
+        let decode_ids = Tensor::new(&[next_tok], &dev)?.unsqueeze(0)?;
+        let decode_prior = vec![toks[TOTAL_TOKENS - 2..TOTAL_TOKENS].to_vec()];
+
+        // 1. Reference unchunked single-shot prefill (`prefill_chunk = 2048 > 1024`).
+        let sw_unchunked = QsaSlidingWindowConfig::zen7()
+            .with_sink_tokens(8)
+            .with_landmark_tokens(8)
+            .with_window_tokens(32)
+            .with_prefill_chunk_tokens(Some(2048));
+        let (ref_logits, ref_decode_logits, ref_gdn_states, ref_sliding_stats, ref_kv_len) = {
+            let _guard = QsaSlidingWindowConfig::scoped_test_override(Some(sw_unchunked));
+            let model = load_model()?;
+            let logits = model
+                .forward(
+                    &prompt_ids,
+                    &[Vec::new()],
+                    &[0],
+                    vec![(TOTAL_TOKENS - 1, 1)],
+                    None,
+                )?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert!(logits.iter().all(|v| v.is_finite()));
+
+            let (gdn_states, stats, kv_len) = {
+                let cache = model.cache.hybrid();
+                let slot0 = Tensor::new(&[0u32], &dev)?;
+                let mut gdn = Vec::new();
+                for l in 0..3 {
+                    let HybridLayerCache::Recurrent(pool) = &cache.caches[l] else {
+                        panic!("expected GDN layer {l}");
+                    };
+                    assert_eq!(pool.get_seqlen_offset(0), TOTAL_TOKENS);
+                    gdn.push(
+                        pool.gather_recurrent_state(&slot0)?
+                            .to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?,
+                    );
+                }
+                let HybridLayerCache::Attention(kv) = &cache.caches[3] else {
+                    panic!("expected QSA attention layer");
+                };
+                let st = cache.qsa_sliding[0].as_ref().unwrap();
+                (
+                    gdn,
+                    (
+                        st.global_tokens_seen,
+                        st.evictions,
+                        st.evicted_tokens,
+                        st.landmark_promotions,
+                    ),
+                    kv.current_seq_len(),
+                )
+            };
+
+            let dec = model
+                .forward(
+                    &decode_ids,
+                    &decode_prior,
+                    &[TOTAL_TOKENS],
+                    vec![(0, 1)],
+                    None,
+                )?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            (logits, dec, gdn_states, stats, kv_len)
+        };
+
+        // 2. Chunked eager prefill (`prefill_chunk = 128` -> 8 sequential 128-token chunks inside ONE forward).
+        let sw_chunked = QsaSlidingWindowConfig::zen7()
+            .with_sink_tokens(8)
+            .with_landmark_tokens(8)
+            .with_window_tokens(32)
+            .with_prefill_chunk_tokens(Some(128));
+        {
+            let _guard = QsaSlidingWindowConfig::scoped_test_override(Some(sw_chunked));
+            let model = load_model()?;
+            let chunked_logits = model
+                .forward(
+                    &prompt_ids,
+                    &[Vec::new()],
+                    &[0],
+                    vec![(TOTAL_TOKENS - 1, 1)],
+                    None,
+                )?
+                .to_dtype(DType::F32)?;
+            assert_eq!(chunked_logits.dims(), &[1, 1, cfg.text_config.vocab_size]);
+            let chunked_vals = chunked_logits.flatten_all()?.to_vec1::<f32>()?;
+            assert!(chunked_vals.iter().all(|v| v.is_finite()));
+
+            let max_logit_diff = ref_logits
+                .iter()
+                .zip(&chunked_vals)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_logit_diff < 1e-4,
+                "chunked vs unchunked prefill logits diverged: max_abs_diff={max_logit_diff}"
+            );
+
+            {
+                let cache = model.cache.hybrid();
+                let slot0 = Tensor::new(&[0u32], &dev)?;
+                for l in 0..3 {
+                    let HybridLayerCache::Recurrent(pool) = &cache.caches[l] else {
+                        panic!("expected GDN layer {l}");
+                    };
+                    assert_eq!(pool.get_seqlen_offset(0), TOTAL_TOKENS);
+                    let state = pool
+                        .gather_recurrent_state(&slot0)?
+                        .to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let max_state_diff = ref_gdn_states[l]
+                        .iter()
+                        .zip(&state)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_state_diff < 1e-4,
+                        "GDN layer {l} state diverged: max_abs_diff={max_state_diff}"
+                    );
+                }
+                let HybridLayerCache::Attention(kv) = &cache.caches[3] else {
+                    panic!("expected QSA attention layer");
+                };
+                assert_eq!(kv.current_seq_len(), ref_kv_len);
+                assert!(kv.current_seq_len() <= 48);
+                let st = cache.qsa_sliding[0].as_ref().unwrap();
+                assert_eq!(st.global_tokens_seen, TOTAL_TOKENS as u64);
+                assert_eq!(
+                    (
+                        st.global_tokens_seen,
+                        st.evictions,
+                        st.evicted_tokens,
+                        st.landmark_promotions,
+                    ),
+                    ref_sliding_stats
+                );
+                assert!(st.evictions > 0);
+                assert!(st.landmark_promotions > 0);
+            }
+
+            // Follow-up single-token decode step at offset 1,024 must match unchunked identically.
+            let chunked_dec = model
+                .forward(
+                    &decode_ids,
+                    &decode_prior,
+                    &[TOTAL_TOKENS],
+                    vec![(0, 1)],
+                    None,
+                )?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let max_dec_diff = ref_decode_logits
+                .iter()
+                .zip(&chunked_dec)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_dec_diff < 1e-4,
+                "post-prefill decode logits diverged: max_abs_diff={max_dec_diff}"
+            );
+            {
+                let cache = model.cache.hybrid();
+                for l in 0..3 {
+                    let HybridLayerCache::Recurrent(pool) = &cache.caches[l] else {
+                        panic!("expected GDN layer {l}");
+                    };
+                    assert_eq!(pool.get_seqlen_offset(0), TOTAL_TOKENS + 1);
+                }
+                let st = cache.qsa_sliding[0].as_ref().unwrap();
+                assert_eq!(st.global_tokens_seen, (TOTAL_TOKENS + 1) as u64);
+            }
+        }
+
+        // 3. Multi-chunk full-sequence logit extraction (`context_lens = [(0, 1024)]` -> PerBatch path).
+        let ref_all = {
+            let _guard = QsaSlidingWindowConfig::scoped_test_override(Some(sw_unchunked));
+            let model = load_model()?;
+            model
+                .forward(
+                    &prompt_ids,
+                    &[Vec::new()],
+                    &[0],
+                    vec![(0, TOTAL_TOKENS)],
+                    None,
+                )?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+        };
+        let chunked_all = {
+            let _guard = QsaSlidingWindowConfig::scoped_test_override(Some(sw_chunked));
+            let model = load_model()?;
+            let t = model
+                .forward(
+                    &prompt_ids,
+                    &[Vec::new()],
+                    &[0],
+                    vec![(0, TOTAL_TOKENS)],
+                    None,
+                )?
+                .to_dtype(DType::F32)?;
+            assert_eq!(t.dims(), &[1, TOTAL_TOKENS, cfg.text_config.vocab_size]);
+            t.flatten_all()?.to_vec1::<f32>()?
+        };
+        let max_all_diff = ref_all
+            .iter()
+            .zip(&chunked_all)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_all_diff < 1e-4,
+            "full-sequence chunked vs unchunked logits diverged: max_abs_diff={max_all_diff}"
+        );
 
         Ok(())
     }

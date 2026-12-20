@@ -1198,6 +1198,12 @@ impl Ngram {
         Ok((channels, (kernel - 1) * self.hash.order()))
     }
 
+    /// Number of preceding tokens read by the n-gram hash (`ngram_size - 1`).
+    #[inline]
+    pub(crate) fn prior_len(&self) -> usize {
+        self.hash.order().saturating_sub(1)
+    }
+
     /// The side pool that carries the history across forwards: conv only, in `dtype`; served,
     /// that is the model dtype.
     pub(crate) fn pool(&self, dtype: DType) -> Result<RecurrentLayerConfig> {

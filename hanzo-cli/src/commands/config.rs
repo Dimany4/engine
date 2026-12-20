@@ -604,7 +604,7 @@ no_lsa = true");
         assert!(default_rt.qsa_sliding_window_config().is_none());
 
         let rt = runtime_of(
-            "qsa_unlimited_window = true\nqsa_sink_tokens = 32\nqsa_landmark_tokens = 512\nqsa_window_tokens = 8192",
+            "qsa_unlimited_window = true\nqsa_sink_tokens = 32\nqsa_landmark_tokens = 512\nqsa_window_tokens = 8192\nqsa_prefill_chunk = 2048",
         );
         let cfg = rt
             .qsa_sliding_window_config()
@@ -613,5 +613,7 @@ no_lsa = true");
         assert_eq!(cfg.sink_tokens, 32);
         assert_eq!(cfg.landmark_tokens, 512);
         assert_eq!(cfg.window_tokens, 8192);
+        assert_eq!(cfg.prefill_chunk_tokens, Some(2048));
+        assert_eq!(cfg.effective_prefill_chunk_tokens(), 2048);
     }
 }

@@ -59,10 +59,17 @@ pub const ENV_ENGINE_QSA_LANDMARK_TOKENS: &str = "ENGINE_QSA_LANDMARK_TOKENS";
 pub const ENV_QSA_WINDOW_TOKENS: &str = "HANZO_QSA_WINDOW_TOKENS";
 pub const ENV_ENGINE_QSA_WINDOW_TOKENS: &str = "ENGINE_QSA_WINDOW_TOKENS";
 
+/// Env var overriding the bounded eager prefill chunk size for Unlimited QSA Sliding Window
+/// (defaults to `window_tokens.clamp(512, 4096)` when unset).
+pub const ENV_QSA_PREFILL_CHUNK: &str = "HANZO_QSA_PREFILL_CHUNK";
+pub const ENV_ENGINE_QSA_PREFILL_CHUNK: &str = "ENGINE_QSA_PREFILL_CHUNK";
+
 pub const DEFAULT_QSA_SINK_TOKENS: usize = 64;
 pub const DEFAULT_QSA_LANDMARK_TOKENS: usize = 1024;
 pub const DEFAULT_QSA_WINDOW_TOKENS: usize = 4096;
 pub const DEFAULT_QSA_LANDMARK_EMA_DECAY: f32 = 0.9;
+pub const MIN_AUTO_QSA_PREFILL_CHUNK: usize = 512;
+pub const MAX_AUTO_QSA_PREFILL_CHUNK: usize = 4096;
 
 fn default_sink_tokens() -> usize {
     DEFAULT_QSA_SINK_TOKENS
@@ -99,6 +106,11 @@ pub struct QsaSlidingWindowConfig {
     /// EMA decay in `[0.0, 1.0)` for per-group QSA indexer relevance scores. Default: `0.9`.
     #[serde(default = "default_landmark_ema_decay")]
     pub landmark_ema_decay: f32,
+    /// Optional maximum eager prefill chunk size in tokens. When `None`, defaults to
+    /// `window_tokens.clamp(512, 4096)` (or `HANZO_QSA_PREFILL_CHUNK` / `ENGINE_QSA_PREFILL_CHUNK`
+    /// if set), keeping both persistent KV VRAM and temporary prefill activation VRAM strictly O(1).
+    #[serde(default)]
+    pub prefill_chunk_tokens: Option<usize>,
 }
 
 impl Default for QsaSlidingWindowConfig {
@@ -109,6 +121,7 @@ impl Default for QsaSlidingWindowConfig {
             landmark_tokens: DEFAULT_QSA_LANDMARK_TOKENS,
             window_tokens: DEFAULT_QSA_WINDOW_TOKENS,
             landmark_ema_decay: DEFAULT_QSA_LANDMARK_EMA_DECAY,
+            prefill_chunk_tokens: None,
         }
     }
 }
@@ -224,10 +237,41 @@ impl QsaSlidingWindowConfig {
         self
     }
 
+    /// Set the bounded eager prefill chunk size in tokens (`None` uses the automatic default
+    /// `window_tokens.clamp(512, 4096)` or `HANZO_QSA_PREFILL_CHUNK`).
+    pub fn with_prefill_chunk_tokens(mut self, prefill_chunk_tokens: Option<usize>) -> Self {
+        self.prefill_chunk_tokens = prefill_chunk_tokens;
+        self
+    }
+
+    /// Resolve the effective eager prefill chunk size in tokens (strictly `>= 1`).
+    ///
+    /// Precedence:
+    /// 1. Explicit `self.prefill_chunk_tokens` (when `Some(n)` with `n > 0`).
+    /// 2. Runtime env var `ENGINE_QSA_PREFILL_CHUNK` / `HANZO_QSA_PREFILL_CHUNK` (when `> 0`).
+    /// 3. Automatic default: `self.window_tokens.clamp(512, 4096)`.
+    pub fn effective_prefill_chunk_tokens(&self) -> usize {
+        if let Some(chunk) = self.prefill_chunk_tokens.filter(|&c| c > 0) {
+            return chunk;
+        }
+        if let Ok(v) = crate::engine_env_var(ENV_ENGINE_QSA_PREFILL_CHUNK, ENV_QSA_PREFILL_CHUNK) {
+            if let Ok(c) = v.trim().parse::<usize>() {
+                if c > 0 {
+                    return c;
+                }
+            }
+        }
+        self.window_tokens
+            .clamp(MIN_AUTO_QSA_PREFILL_CHUNK, MAX_AUTO_QSA_PREFILL_CHUNK)
+    }
+
     /// Validate configuration invariants.
     pub fn validate(&self) -> Result<()> {
         if self.window_tokens == 0 {
             hanzo_ml::bail!("QsaSlidingWindowConfig: window_tokens must be > 0");
+        }
+        if self.prefill_chunk_tokens == Some(0) {
+            hanzo_ml::bail!("QsaSlidingWindowConfig: prefill_chunk_tokens must be > 0 when set");
         }
         if !self.landmark_ema_decay.is_finite()
             || self.landmark_ema_decay < 0.0
@@ -301,6 +345,13 @@ impl QsaSlidingWindowConfig {
             if let Ok(w) = v.trim().parse::<usize>() {
                 if w > 0 {
                     cfg.window_tokens = w;
+                }
+            }
+        }
+        if let Ok(v) = crate::engine_env_var(ENV_ENGINE_QSA_PREFILL_CHUNK, ENV_QSA_PREFILL_CHUNK) {
+            if let Ok(c) = v.trim().parse::<usize>() {
+                if c > 0 {
+                    cfg.prefill_chunk_tokens = Some(c);
                 }
             }
         }
@@ -956,6 +1007,7 @@ mod tests {
             landmark_tokens: 30,
             window_tokens: 61,
             landmark_ema_decay: 0.9,
+            prefill_chunk_tokens: None,
         }
         .aligned_zones(4)?;
         assert_eq!(unaligned.sink, 16);
@@ -964,16 +1016,48 @@ mod tests {
         assert_eq!(unaligned.capacity, 112);
 
         let toml_cfg = QsaSlidingWindowConfig::from_toml_str(
-            "enabled = true\nsink_tokens = 32\nlandmark_tokens = 256\nwindow_tokens = 2048\n",
+            "enabled = true\nsink_tokens = 32\nlandmark_tokens = 256\nwindow_tokens = 2048\nprefill_chunk_tokens = 1024\n",
         )
         .map_err(hanzo_ml::Error::msg)?;
         assert!(toml_cfg.enabled);
         assert_eq!(toml_cfg.sink_tokens, 32);
         assert_eq!(toml_cfg.landmark_tokens, 256);
         assert_eq!(toml_cfg.window_tokens, 2048);
+        assert_eq!(toml_cfg.prefill_chunk_tokens, Some(1024));
+        assert_eq!(toml_cfg.effective_prefill_chunk_tokens(), 1024);
+
+        // Automatic prefill chunk clamps window_tokens to [512, 4096].
+        assert_eq!(
+            QsaSlidingWindowConfig::zen7()
+                .with_window_tokens(64)
+                .effective_prefill_chunk_tokens(),
+            512
+        );
+        assert_eq!(
+            QsaSlidingWindowConfig::zen7()
+                .with_window_tokens(2048)
+                .effective_prefill_chunk_tokens(),
+            2048
+        );
+        assert_eq!(
+            QsaSlidingWindowConfig::zen7()
+                .with_window_tokens(16384)
+                .effective_prefill_chunk_tokens(),
+            4096
+        );
+        assert_eq!(
+            QsaSlidingWindowConfig::zen7()
+                .with_prefill_chunk_tokens(Some(128))
+                .effective_prefill_chunk_tokens(),
+            128
+        );
 
         assert!(QsaSlidingWindowConfig::zen7()
             .with_window_tokens(0)
+            .validate()
+            .is_err());
+        assert!(QsaSlidingWindowConfig::zen7()
+            .with_prefill_chunk_tokens(Some(0))
             .validate()
             .is_err());
         assert!(QsaSlidingWindowConfig::zen7()
