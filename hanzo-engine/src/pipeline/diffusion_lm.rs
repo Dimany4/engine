@@ -160,9 +160,10 @@ impl Loader for DiffusionLmLoader {
 
         let measured =
             crate::pipeline::Measured::of(&**paths, &[], in_situ_quant, None, Default::default())?;
-        let config_json = std::fs::read_to_string(paths.get_config_filename())?;
+        let config_json = measured.config_text(paths.get_config_filename())?;
         let config: llada::Config = serde_json::from_str(&config_json)?;
         let dtype = dtype.try_into_dtype(&[device])?;
+        measured.applied("dtype", &format!("{dtype:?}"));
 
         let vb = from_mmaped_safetensors(
             paths.get_weight_filenames().to_vec(),

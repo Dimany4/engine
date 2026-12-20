@@ -251,7 +251,7 @@ impl CompressedDeltaBundle {
     /// Load a compact correction `.safetensors` file directly into device-ready residuals
     /// without materializing dense `[N, K]` delta matrices.
     pub fn load(path: impl AsRef<Path>, dev: &Device) -> Result<Self> {
-        let bytes = std::fs::read(path.as_ref()).map_err(|e| {
+        let bytes = crate::pinned::read(path.as_ref()).map_err(|e| {
             hanzo_ml::Error::msg(format!(
                 "failed to read compressed delta bundle {}: {e}",
                 path.as_ref().display()

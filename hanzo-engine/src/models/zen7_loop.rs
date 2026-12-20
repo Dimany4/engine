@@ -26,7 +26,7 @@
 //! non-zero is refused.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use hanzo_ml::{DType, Device, Result, Tensor, D};
 use serde::{Deserialize, Serialize};
@@ -313,7 +313,7 @@ pub(crate) fn default_zen7_35b_config(weights_file: String) -> LoopConfig {
 pub(crate) fn discover_in_dir(dir: &Path, shape: &Shape) -> Result<Option<LoopConfig>> {
     let config_json = dir.join("config.json");
     if config_json.is_file() {
-        let raw = std::fs::read_to_string(&config_json).map_err(|e| {
+        let raw = read_text(&config_json).map_err(|e| {
             hanzo_ml::Error::Msg(format!("zen7 loop config {}: {e}", config_json.display()))
         })?;
         let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
@@ -334,7 +334,7 @@ pub(crate) fn discover_in_dir(dir: &Path, shape: &Shape) -> Result<Option<LoopCo
 
     let sidecar_json = dir.join("zen7_loop.json");
     if sidecar_json.is_file() {
-        let raw = std::fs::read_to_string(&sidecar_json).map_err(|e| {
+        let raw = read_text(&sidecar_json).map_err(|e| {
             hanzo_ml::Error::Msg(format!("zen7 loop config {}: {e}", sidecar_json.display()))
         })?;
         let cfg: LoopConfig = serde_json::from_str(&raw).map_err(|e| {
@@ -353,6 +353,29 @@ pub(crate) fn discover_in_dir(dir: &Path, shape: &Shape) -> Result<Option<LoopCo
     }
 
     Ok(None)
+}
+
+/// The text of `path`, read through the file that was measured when `path` was.
+fn read_text(path: &Path) -> std::io::Result<String> {
+    String::from_utf8(hanzo_quant::pinned::read(path)?)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// The files `discover_in_dir` can load from `dir`, those that exist: the config that names the
+/// loop, the default weights file, and the weights file either config names.
+pub(crate) fn sidecar_files(dir: &Path) -> Vec<PathBuf> {
+    let named = |file: &str, key: &[&str]| -> Option<String> {
+        let raw = read_text(&dir.join(file)).ok()?;
+        let mut v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        for k in key {
+            v = v.get(*k)?.clone();
+        }
+        v.as_str().map(str::to_string)
+    };
+    let mut names = vec!["zen7_loop.json".to_string(), "zen7_loop_weights.safetensors".to_string()];
+    names.extend(named("config.json", &["zen7_loop", "weights_file"]));
+    names.extend(named("zen7_loop.json", &["weights_file"]));
+    names.into_iter().map(|n| dir.join(n)).filter(|p| p.is_file()).collect()
 }
 
 /// Discover a [`LoopConfig`] matching an explicit loop weights safetensors file path.
@@ -404,7 +427,7 @@ impl Zen7Loop {
         device: &Device,
     ) -> Result<Self> {
         cfg.check(&shape)?;
-        let bytes = std::fs::read(path).map_err(|e| {
+        let bytes = hanzo_quant::pinned::read(path).map_err(|e| {
             hanzo_ml::Error::Msg(format!("zen7 loop weights {}: {e}", path.display()))
         })?;
         let sha256 = hex(&Sha256::digest(&bytes));

@@ -1497,6 +1497,9 @@ impl Hanzo {
         // Create engines map with the first engine
         let mut engines = HashMap::new();
         engines.insert(id.clone(), engine_instance);
+        std::thread::spawn(|| {
+            hash_running_binary();
+        });
 
         Arc::new(Self {
             engines: RwLock::new(engines),
@@ -1824,7 +1827,9 @@ impl Hanzo {
             .resolve_alias(base_model_id)
             .map_err(|e| e.to_string())?;
         let measured = measure_adapter(&spec.safetensors_path).await?;
-        let pipeline = {
+        let mut spec = spec;
+        spec.content_sha256 = pipeline::measured::adapter_digest(&measured, &spec.safetensors_path);
+        let (pipeline, identity) = {
             let engines = self
                 .engines
                 .read()
@@ -1837,7 +1842,7 @@ impl Hanzo {
             let inst = engines
                 .get(&resolved_base)
                 .ok_or_else(|| format!("Base model '{resolved_base}' not found"))?;
-            inst.reboot_state.pipeline.clone()
+            (inst.reboot_state.pipeline.clone(), inst.measured.clone())
         };
 
         pipeline
@@ -1848,6 +1853,9 @@ impl Hanzo {
                 format!("Failed to attach SwitchLinear adapter '{sku}' onto '{resolved_base}': {e}")
             })?;
 
+        if let Some(identity) = &identity {
+            identity.mount(&sku, &measured);
+        }
         self.adapter_files
             .write()
             .map_err(|_| "Failed to acquire write lock on adapter_files")?
@@ -1975,7 +1983,10 @@ impl Hanzo {
             .resolve_alias(base_model_id)
             .map_err(|e| e.to_string())?;
         let measured = measure_adapter(&spec.safetensors_path).await?;
-        let pipeline = {
+        let mut spec = spec;
+        spec.content_sha256 = pipeline::measured::adapter_digest(&measured, &spec.safetensors_path)
+            .ok_or_else(|| format!("{} was not measured", spec.safetensors_path.display()))?;
+        let (pipeline, identity) = {
             let engines = self
                 .engines
                 .read()
@@ -1988,7 +1999,7 @@ impl Hanzo {
             let inst = engines
                 .get(&resolved_base)
                 .ok_or_else(|| format!("Base model '{resolved_base}' not found"))?;
-            inst.reboot_state.pipeline.clone()
+            (inst.reboot_state.pipeline.clone(), inst.measured.clone())
         };
 
         pipeline
@@ -2012,6 +2023,9 @@ impl Hanzo {
                 if !entry.iter().any(|e| e.name == f.name && e.sha256 == f.sha256) {
                     entry.push(f);
                 }
+            }
+            if let Some(identity) = &identity {
+                identity.mount(&sku, entry);
             }
         }
         if sku != resolved_base {
@@ -2045,7 +2059,7 @@ impl Hanzo {
                 .unwrap_or_else(|| sku.to_string())
         };
         let resolved_base = self.resolve_alias(&base_id).map_err(|e| e.to_string())?;
-        let pipeline = {
+        let (pipeline, identity) = {
             let engines = self
                 .engines
                 .read()
@@ -2053,9 +2067,12 @@ impl Hanzo {
             let Some(inst) = engines.get(&resolved_base) else {
                 return Ok(false);
             };
-            inst.reboot_state.pipeline.clone()
+            (inst.reboot_state.pipeline.clone(), inst.measured.clone())
         };
         let removed = pipeline.lock().await.unmount_compressed_delta_bundle(sku);
+        if let Some(identity) = &identity {
+            identity.unmount(sku);
+        }
         if let Ok(mut files) = self.adapter_files.write() {
             files.remove(sku);
         }
@@ -2279,6 +2296,7 @@ impl Hanzo {
             git_rev,
             git_dirty: bench_stats::BUILD_GIT_DIRTY.parse().ok(),
             binary_sha256: binary_sha256().await,
+            identity_sha256: Some(measured.identity_sha256()),
             weights_sha256: Some(weights_sha256),
             weights_scheme: Some(weights_scheme.to_string()),
             config_sha256: measured.config_sha256(),
@@ -3210,6 +3228,10 @@ pub struct LearningModelIdentity {
     /// SHA-256 of the running engine executable; `None` when it could not be read.
     #[serde(default)]
     pub binary_sha256: Option<String>,
+    /// One digest of everything measured about the model and its quantization: the digest a run
+    /// record names (`usage.run.identity_sha256`) so the run is bound to the model that ran.
+    #[serde(default)]
+    pub identity_sha256: Option<String>,
     /// The weights alone: the bytes of one file, or the digest of the `"<hex>  <name>\n"` manifest
     /// of several.
     #[serde(default)]
@@ -3246,23 +3268,28 @@ pub struct ArtifactDigest {
     pub sha256: String,
 }
 
-/// The files of every adapter SKU in `requested`, in stack order. A part that is neither a
-/// measured SKU nor the base itself is returned as the error: its name would otherwise stand
-/// for an identity it does not have.
+/// The files of every adapter SKU in `requested`, in stack order. A stack of more than one part
+/// names each file by its position and part (`0/a/adapter.safetensors`), so `a+b` and `b+a`, and
+/// `a` and `a+a`, are different stacks. A part that is neither a measured SKU nor the base itself
+/// is returned as the error: its name would otherwise stand for an identity it does not have.
 fn stack_adapters(
     requested: &str,
     files: &HashMap<String, Vec<pipeline::measured::Opened>>,
     is_sku: impl Fn(&str) -> bool,
     is_base: impl Fn(&str) -> bool,
 ) -> Result<Vec<pipeline::measured::Opened>, String> {
+    let parts = models::zen7_adapters::parse_delta_stack_skus(requested);
+    let stacked = parts.len() > 1;
     let mut out: Vec<pipeline::measured::Opened> = Vec::new();
-    for part in models::zen7_adapters::parse_delta_stack_skus(requested) {
+    for (i, part) in parts.into_iter().enumerate() {
         match files.get(part) {
             Some(measured) => {
                 for f in measured {
-                    if !out.iter().any(|o| o.name == f.name && o.sha256 == f.sha256) {
-                        out.push(f.clone());
+                    let mut f = f.clone();
+                    if stacked {
+                        f.name = format!("{i}/{part}/{}", f.name);
                     }
+                    out.push(f);
                 }
             }
             None if is_sku(part) || !is_base(part) => return Err(part.to_string()),
@@ -3291,21 +3318,23 @@ async fn measure_adapter(weights: &std::path::Path) -> Result<Vec<pipeline::meas
         .map_err(|e| e.to_string())
 }
 
-/// SHA-256 of the running executable, hashed once.
-async fn binary_sha256() -> Option<String> {
-    static BINARY: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+/// SHA-256 of the running executable, hashed once. It is read from the process's own image, so
+/// an executable replaced on disk since the process started is not the one measured.
+fn hash_running_binary() -> Option<String> {
+    static BINARY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     BINARY
-        .get_or_init(|| async {
-            tokio::task::spawn_blocking(|| {
-                let exe = std::env::current_exe().ok()?;
-                models::zen7_adapters::sha256_file_streaming(&exe).ok()
-            })
-            .await
-            .ok()
-            .flatten()
+        .get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            let exe = std::fs::File::open("/proc/self/exe");
+            #[cfg(not(target_os = "linux"))]
+            let exe = std::env::current_exe().and_then(std::fs::File::open);
+            models::zen7_adapters::sha256_reader(&mut exe.ok()?).ok()
         })
-        .await
         .clone()
+}
+
+async fn binary_sha256() -> Option<String> {
+    tokio::task::spawn_blocking(hash_running_binary).await.ok().flatten()
 }
 
 /// SHA-256 of the chat template the loaded tokenizer renders prompts with, read from the loaded
@@ -3402,11 +3431,35 @@ mod loaded_identity_tests {
         let stack = of("zen7-coder+zen7-x").unwrap();
         assert_eq!(
             stack.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
-            ["coder.safetensors", "x.safetensors"]
+            ["0/zen7-coder/coder.safetensors", "1/zen7-x/x.safetensors"]
         );
         let reversed = of("zen7-x+zen7-coder").unwrap();
-        assert_eq!(reversed[0].name, "x.safetensors", "stack order is kept");
+        assert_eq!(reversed[0].name, "0/zen7-x/x.safetensors", "stack order is kept");
         assert_eq!(of("zen7+zen7-coder").unwrap().len(), 1, "the base may be named in a stack");
+    }
+
+    #[test]
+    fn a_stack_is_its_order_and_its_multiplicity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = std::collections::HashMap::new();
+        files.insert("zen7-coder".to_string(), measured_adapter(dir.path(), "coder.safetensors", b"coder"));
+        files.insert("zen7-x".to_string(), measured_adapter(dir.path(), "x.safetensors", b"x"));
+        let of = |req: &str| {
+            let stack = super::stack_adapters(req, &files, |p| p.starts_with("zen7-"), |p| p == "zen7").unwrap();
+            let named: Vec<(String, String)> = stack.iter().map(|f| (f.name.clone(), f.sha256.clone())).collect();
+            super::models::zen7_adapters::fold_canonical(&named)
+        };
+        let folds = [
+            of("zen7-coder"),
+            of("zen7-coder+zen7-coder"),
+            of("zen7-coder+zen7-x"),
+            of("zen7-x+zen7-coder"),
+        ];
+        for (i, a) in folds.iter().enumerate() {
+            for b in &folds[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
     }
 
     #[test]

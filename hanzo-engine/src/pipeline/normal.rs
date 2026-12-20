@@ -431,12 +431,10 @@ impl Loader for NormalLoader {
         mut paged_attn_config: Option<PagedAttentionConfig>,
     ) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
         let _progress_guard = ProgressScopeGuard::new(silent);
-        let config = std::fs::read_to_string(paths.get_config_filename())?;
-        let config = QuantizationConfigShim::merge_sibling_hf_quant_config(
-            paths.get_config_filename(),
-            config,
-        )?;
-        QuantizationConfigShim::reject_isq_for_nvfp4(&config, in_situ_quant)?;
+        let default_adapters = crate::models::zen7_adapters::default_adapter_files(
+            self.switch_linear_adapter.as_deref(),
+            self.compressed_delta_bundle.as_deref(),
+        );
         let measured = crate::pipeline::Measured::of(
             &**paths,
             self.from_uqff.read().unwrap().as_deref().unwrap_or(&[]),
@@ -447,8 +445,12 @@ impl Loader for NormalLoader {
                 calibration_file: self.config.calibration_file.as_deref(),
                 matformer_config: self.config.matformer_config_path.as_deref(),
                 matformer_slice: self.config.matformer_slice_name.as_deref(),
+                adapters: &default_adapters,
+                switch_linear_layers: &self.switch_linear_adapter_layers,
             },
         )?;
+        let config = measured.config_text(paths.get_config_filename())?;
+        QuantizationConfigShim::reject_isq_for_nvfp4(&config, in_situ_quant)?;
 
         if !self.inner.supports_paged_attention(&config)? {
             paged_attn_config = None;
@@ -631,6 +633,10 @@ impl Loader for NormalLoader {
             layer_devices.push(device);
         }
         let dtype = mapper.get_min_dtype(dtype)?;
+        measured.applied("dtype", &format!("{dtype:?}"));
+        if in_situ_quant.is_some() {
+            measured.applied("isq_organization", &format!("{:?}", self.config.organization));
+        }
 
         // TODO: PagedAttention is not supported with CPU for now.
         // This check is not really necessary because `get_device_layers` should prevent it.
@@ -906,6 +912,7 @@ impl Loader for NormalLoader {
                 &self.model_id,
                 adapter_path,
             )?;
+            measured.require(&spec.safetensors_path)?;
             let sku = spec.sku.clone();
             model.register_switch_linear_adapter(spec)?;
             model.set_default_switch_linear_adapter(sku);
@@ -915,6 +922,7 @@ impl Loader for NormalLoader {
                 &self.model_id,
                 bundle_path,
             )?;
+            measured.require(&spec.safetensors_path)?;
             let sku = spec.sku.clone();
             model.register_compressed_delta_bundle(spec)?;
             model.set_default_compressed_delta_bundle(Some(sku));
@@ -2204,6 +2212,9 @@ impl Pipeline for NormalPipeline {
         &mut self,
         config: crate::speculative::SpeculativeConfig,
     ) -> hanzo_ml::Result<()> {
+        self.measured
+            .attach_drafter(&config)
+            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
         if self.get_metadata().cache_engine.is_none()
             && !matches!(
                 config,

@@ -46,6 +46,7 @@ mod mxfp4;
 pub mod modelopt;
 pub mod nvfp4;
 mod pending_layer;
+pub mod pinned;
 mod pertensor_fp8;
 pub mod quantize;
 pub mod resident_registry;

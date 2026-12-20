@@ -307,16 +307,6 @@ impl Loader for MultimodalLoader {
         mut paged_attn_config: Option<PagedAttentionConfig>,
     ) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
         let _progress_guard = ProgressScopeGuard::new(silent);
-        let config = std::fs::read_to_string(paths.get_config_filename())?;
-        let config = QuantizationConfigShim::merge_sibling_hf_quant_config(
-            paths.get_config_filename(),
-            config,
-        )?;
-
-        if !self.inner.supports_paged_attention(&config) {
-            paged_attn_config = None;
-        }
-        QuantizationConfigShim::reject_isq_for_nvfp4(&config, in_situ_quant)?;
         let measured = crate::pipeline::Measured::of(
             &**paths,
             self.from_uqff.read().unwrap().as_deref().unwrap_or(&[]),
@@ -327,8 +317,15 @@ impl Loader for MultimodalLoader {
                 calibration_file: self.config.calibration_file.as_deref(),
                 matformer_config: self.config.matformer_config_path.as_deref(),
                 matformer_slice: self.config.matformer_slice_name.as_deref(),
+                ..Default::default()
             },
         )?;
+        let config = measured.config_text(paths.get_config_filename())?;
+
+        if !self.inner.supports_paged_attention(&config) {
+            paged_attn_config = None;
+        }
+        QuantizationConfigShim::reject_isq_for_nvfp4(&config, in_situ_quant)?;
 
         debug!("Prompt chunk size is {ATTENTION_CHUNK_SIZE}.");
 
@@ -533,6 +530,9 @@ impl Loader for MultimodalLoader {
             layer_devices.push(device);
         }
         let dtype = mapper.get_min_dtype(dtype)?;
+        if in_situ_quant.is_some() {
+            measured.applied("isq_organization", &format!("{:?}", self.config.organization));
+        }
         // Prism/Bonsai-2 2-bit Hadamard checkpoints calibrate F16 scales/biases; keep F16
         // activations rather than truncating mantissas to BF16 under ModelDType::Auto.
         let dtype =
@@ -541,6 +541,7 @@ impl Loader for MultimodalLoader {
             } else {
                 dtype
             };
+        measured.applied("dtype", &format!("{dtype:?}"));
 
         // TODO: PagedAttention is not supported with CPU for now.
         // This check is not really necessary because `get_device_layers` should prevent it.
@@ -1449,6 +1450,9 @@ impl Pipeline for MultimodalPipeline {
         &mut self,
         config: crate::speculative::SpeculativeConfig,
     ) -> hanzo_ml::Result<()> {
+        self.measured
+            .attach_drafter(&config)
+            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
         if matches!(config, crate::speculative::SpeculativeConfig::Mtp(_))
             && self.get_metadata().cache_engine.is_none()
         {
