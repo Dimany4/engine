@@ -216,7 +216,7 @@ impl SelfSpeculative for Qwen3_5Model {
         )?;
         let mut head_cfg = self.text_config.clone();
         let mtp_cfg_path = path.join("config.json");
-        if let Ok(raw_cfg) = fs::read_to_string(&mtp_cfg_path) {
+        if let Ok(raw_cfg) = hanzo_quant::pinned::read_to_string(&mtp_cfg_path) {
             #[derive(serde::Deserialize)]
             struct MtpQuantShim {
                 #[serde(default, alias = "quantization")]

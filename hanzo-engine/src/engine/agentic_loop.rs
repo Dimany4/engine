@@ -29,6 +29,18 @@ pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 256;
 /// Set on inner probe requests so `handle_request` doesn't re-enter the loop. Distinct from `None` (unset).
 pub const AGENTIC_LOOP_REENTRY_SENTINEL: Option<usize> = Some(0);
 
+/// The record after one more round: this round's record follows the ones before it.
+fn fold_round(
+    before: Option<crate::run_record::RunRecord>,
+    round: Option<&crate::run_record::RunRecord>,
+) -> Option<crate::run_record::RunRecord> {
+    match (before, round) {
+        (Some(b), Some(r)) => Some(b.then(r)),
+        (None, Some(r)) => Some(r.clone()),
+        (b, None) => b,
+    }
+}
+
 /// Turn = number of completed user messages.
 fn count_user_messages(request: &NormalRequest) -> usize {
     get_messages(request)
@@ -901,6 +913,8 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
         let mut current = probe;
         let max_rounds = current.max_tool_rounds.unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
         let mut round = 0;
+        // The user sees one answer; each round is one engine pass. The record follows every pass.
+        let mut run: Option<crate::run_record::RunRecord> = None;
 
         loop {
             let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
@@ -926,13 +940,15 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
                 let Some(resp) = forward_passthrough(resp, &user_sender).await else {
                     return;
                 };
-                let done = match resp {
+                let mut done = match resp {
                     Response::Done(done) => done,
                     _ => {
                         let _ = user_sender.send(resp).await;
                         return;
                     }
                 };
+                run = fold_round(run, done.usage.run.as_ref());
+                done.usage.run = run.clone();
 
                 let tc_opt = match &done.choices[0].message.tool_calls {
                     Some(calls) if !calls.is_empty() => {
@@ -1011,7 +1027,11 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
                         return;
                     };
                     match resp {
-                        Response::Chunk(chunk) => {
+                        Response::Chunk(mut chunk) => {
+                            if let Some(usage) = chunk.usage.as_mut() {
+                                run = fold_round(run, usage.run.as_ref());
+                                usage.run = run.clone();
+                            }
                             // Suppress tool-call chunks. Forwarding them would surface a premature finish_reason before the tool loop continues.
                             let first_choice = &chunk.choices[0];
                             let is_final = first_choice.finish_reason.is_some();

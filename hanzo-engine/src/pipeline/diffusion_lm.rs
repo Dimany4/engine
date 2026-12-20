@@ -75,6 +75,7 @@ pub struct DiffusionLmPipeline {
     chat_template: Arc<ChatTemplate>,
     metadata: Arc<GeneralMetadata>,
     model_id: String,
+    measured: Arc<crate::pipeline::Measured>,
     config_json: String,
     template_filename: Option<PathBuf>,
     generation_config: Option<PathBuf>,
@@ -157,9 +158,12 @@ impl Loader for DiffusionLmLoader {
             );
         }
 
-        let config_json = std::fs::read_to_string(paths.get_config_filename())?;
+        let measured =
+            crate::pipeline::Measured::of(&**paths, &[], in_situ_quant, None, Default::default())?;
+        let config_json = measured.config_text(paths.get_config_filename())?;
         let config: llada::Config = serde_json::from_str(&config_json)?;
         let dtype = dtype.try_into_dtype(&[device])?;
+        measured.applied("dtype", &format!("{dtype:?}"));
 
         let vb = from_mmaped_safetensors(
             paths.get_weight_filenames().to_vec(),
@@ -178,7 +182,7 @@ impl Loader for DiffusionLmLoader {
         let tokenizer = get_tokenizer(paths.get_tokenizer_filename(), None)?;
         let gen_conf: Option<GenerationConfig> = paths
             .get_gen_conf_filename()
-            .map(|f| serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap());
+            .map(|f| serde_json::from_str(&hanzo_quant::pinned::read_to_string(f).unwrap()).unwrap());
         let chat_template = get_chat_template(paths, None, None, None, None);
         let mut eos = calculate_eos_tokens(&chat_template, gen_conf.as_ref(), &tokenizer);
         if !eos.contains(&config.eos_token_id) {
@@ -222,6 +226,7 @@ impl Loader for DiffusionLmLoader {
             tokenizer: tokenizer.into(),
             chat_template: Arc::new(chat_template),
             model_id: self.model_id.clone(),
+            measured,
             config_json,
             template_filename: paths.get_template_filename().clone(),
             generation_config: paths.get_gen_conf_filename().cloned(),
@@ -316,6 +321,7 @@ impl PreProcessingMixin for DiffusionLmPipeline {
 
 impl IsqPipelineMixin for DiffusionLmPipeline {
     fn re_isq_model(&mut self, dtype: IsqType) -> Result<()> {
+        self.measured.requantizing();
         let device = self.device();
         let multi_progress = Arc::new(new_multi_progress());
         self.model.quantize(
@@ -339,6 +345,7 @@ impl IsqPipelineMixin for DiffusionLmPipeline {
             },
             multi_progress,
         )?;
+        self.measured.requantized(dtype);
         Ok(())
     }
 }
@@ -368,6 +375,9 @@ impl MetadataMixin for DiffusionLmPipeline {
     }
     fn name(&self) -> String {
         self.model_id.clone()
+    }
+    fn measured(&self) -> Option<Arc<crate::pipeline::Measured>> {
+        Some(self.measured.clone())
     }
     fn reset_non_granular_state(&self) {}
     fn tokenizer(&self) -> Option<Arc<Tokenizer>> {

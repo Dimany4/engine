@@ -18,6 +18,7 @@ fn test_identity() -> hanzo_engine::LearningModelIdentity {
         ple_hash_fingerprint: Some("deadbeef01234567".into()),
         engine_version: "1.7.110".into(),
         git_rev: Some("issue310test".into()),
+        ..Default::default()
     }
 }
 

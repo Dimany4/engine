@@ -15,7 +15,6 @@
 //!   so in-flight requests are never evicted while sharing one immutable resident backbone + PLE.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs::File;
 use std::io::Read;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -63,12 +62,39 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn sha256_file_streaming(path: &Path) -> std::result::Result<String, AdapterLineageError> {
-    let mut file = File::open(path)?;
+pub(crate) fn sha256_file_streaming(path: &Path) -> std::result::Result<String, AdapterLineageError> {
+    Ok(sha256_reader(&mut hanzo_quant::pinned::reader(path)?)?)
+}
+
+/// The text of `path`, read through the file that was measured when `path` was.
+fn read_text(path: &Path) -> std::io::Result<String> {
+    String::from_utf8(hanzo_quant::pinned::read(path)?)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// The bytes of `path`, read once through the file that was measured. A digest that does not
+/// match the bytes read refuses the load, so what is served is what was hashed.
+fn read_measured(path: &Path, sha256: Option<&str>) -> Result<Vec<u8>> {
+    let bytes = hanzo_quant::pinned::read(path)
+        .map_err(|e| hanzo_ml::Error::Msg(format!("adapter weights {}: {e}", path.display())))?;
+    if let Some(want) = sha256 {
+        let got = hex::encode(Sha256::digest(&bytes));
+        if !want.eq_ignore_ascii_case(&got) {
+            return Err(hanzo_ml::Error::Msg(format!(
+                "adapter weights {} hash to {got}, not the measured {want}",
+                path.display()
+            )));
+        }
+    }
+    Ok(bytes)
+}
+
+/// SHA-256 of everything `reader` yields.
+pub(crate) fn sha256_reader(reader: &mut impl Read) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     loop {
-        let n = file.read(&mut buf)?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -120,10 +146,7 @@ fn hash_checkpoint(
         if name.starts_with('.') || name.contains(".bak") {
             continue;
         }
-        let include = CANONICAL_META_FILES.contains(&name)
-            || (name.ends_with(".safetensors") && name != "adapters.safetensors")
-            || name.ends_with(".gguf");
-        if include {
+        if is_canonical(name) {
             selected.insert(name.to_string(), path);
         }
     }
@@ -154,14 +177,40 @@ fn hash_checkpoint(
             .collect::<std::result::Result<Vec<_>, _>>()?
     };
 
+    let named: Vec<(String, String)> = ordered
+        .into_iter()
+        .map(|(name, _)| name)
+        .zip(hashed)
+        .collect();
+    Ok(fold_canonical(&named))
+}
+
+/// Whether a file is one of the config and tokenizer files `canonical_base_sha256` folds.
+pub(crate) fn is_canonical_meta(name: &str) -> bool {
+    CANONICAL_META_FILES.contains(&name)
+}
+
+/// Whether a checkpoint file belongs to `canonical_base_sha256`.
+pub(crate) fn is_canonical(name: &str) -> bool {
+    is_canonical_meta(name)
+        || (name.ends_with(".safetensors") && name != "adapters.safetensors")
+        || name.ends_with(".gguf")
+}
+
+/// `canonical_base_sha256`: the canonical files' names and digests, sorted by name, folded. The
+/// one fold, whether the files were found in a directory or named by a loader; the caller
+/// chooses the files.
+pub(crate) fn fold_canonical(files: &[(String, String)]) -> String {
+    let mut sorted: Vec<&(String, String)> = files.iter().collect();
+    sorted.sort();
     let mut outer = Sha256::new();
-    for ((name, _), digest) in ordered.iter().zip(hashed) {
+    for (name, digest) in sorted {
         outer.update(name.as_bytes());
         outer.update(b"\0");
         outer.update(digest.as_bytes());
         outer.update(b"\n");
     }
-    Ok(hex::encode(outer.finalize()))
+    hex::encode(outer.finalize())
 }
 
 /// Reads `parent_base_sha256` from `zen_adapter_manifest.json` and/or `adapter_config.json`,
@@ -173,7 +222,7 @@ pub fn read_adapter_parent_base_sha256(
         if !path.is_file() {
             return Ok(None);
         }
-        let raw = std::fs::read_to_string(path)?;
+        let raw = read_text(path)?;
         let val: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| AdapterLineageError::InvalidManifest {
                 path: path.to_path_buf(),
@@ -233,6 +282,9 @@ pub struct SwitchLinearAdapterSpec {
     pub num_experts: usize,
     /// Required canonical SHA-256 of the base checkpoint this adapter was trained/verified against.
     pub parent_base_sha256: Option<String>,
+    /// SHA-256 of `safetensors_path` as it was measured. When set, a load that reads other bytes
+    /// is refused.
+    pub content_sha256: Option<String>,
 }
 
 impl SwitchLinearAdapterSpec {
@@ -247,6 +299,7 @@ impl SwitchLinearAdapterSpec {
             layers: 24..=39,
             num_experts: 256,
             parent_base_sha256: None,
+            content_sha256: None,
         }
     }
 
@@ -261,6 +314,7 @@ impl SwitchLinearAdapterSpec {
             layers: 24..=39,
             num_experts: 256,
             parent_base_sha256: None,
+            content_sha256: None,
         }
     }
 
@@ -299,7 +353,7 @@ impl SwitchLinearAdapterSpec {
         let mut cfg_name: Option<String> = None;
         let cfg_path = adapter_dir.join(ADAPTER_CONFIG_FILENAME);
         if cfg_path.is_file() {
-            let raw = std::fs::read_to_string(&cfg_path)?;
+            let raw = read_text(&cfg_path)?;
             let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
                 anyhow::anyhow!("invalid adapter_config.json at {}: {e}", cfg_path.display())
             })?;
@@ -362,6 +416,7 @@ impl SwitchLinearAdapterSpec {
                 .to_string()
         });
 
+        let content_sha256 = Some(sha256_file_streaming(&safetensors_path)?);
         Ok(Self {
             name,
             sku,
@@ -371,6 +426,7 @@ impl SwitchLinearAdapterSpec {
             layers: lo..=hi,
             num_experts,
             parent_base_sha256,
+            content_sha256,
         })
     }
 }
@@ -424,7 +480,7 @@ fn parse_switch_linear_lora_a_layer(key: &str) -> Option<usize> {
 }
 
 fn read_safetensors_tensor_shapes(path: &Path) -> std::io::Result<HashMap<String, Vec<usize>>> {
-    let mut file = File::open(path)?;
+    let mut file = hanzo_quant::pinned::reader(path)?;
     let mut len_buf = [0u8; 8];
     file.read_exact(&mut len_buf)?;
     let header_len = u64::from_le_bytes(len_buf) as usize;
@@ -455,7 +511,7 @@ fn read_safetensors_tensor_shapes(path: &Path) -> std::io::Result<HashMap<String
 }
 
 fn read_safetensors_metadata_field(path: &Path, key: &str) -> std::io::Result<Option<String>> {
-    let mut file = File::open(path)?;
+    let mut file = hanzo_quant::pinned::reader(path)?;
     let mut len_buf = [0u8; 8];
     file.read_exact(&mut len_buf)?;
     let header_len = u64::from_le_bytes(len_buf) as usize;
@@ -667,7 +723,8 @@ impl LoadedSwitchLinearAdapter {
         device: &Device,
         dtype: DType,
     ) -> Result<Self> {
-        let tensors = hanzo_ml::safetensors::load(&spec.safetensors_path, device)?;
+        let bytes = read_measured(&spec.safetensors_path, spec.content_sha256.as_deref())?;
+        let tensors = hanzo_ml::safetensors::load_buffer(&bytes, device)?;
         let mut deltas = HashMap::new();
         for layer in spec.layers.clone() {
             for proj in [
@@ -772,10 +829,15 @@ impl SwitchLinearAdapterRegistry {
     /// Computes live `canonical_base_sha256` from `base_dir` (and checks `zen_release_manifest.json`
     /// if present for tampering) to construct a fail-closed registry.
     pub fn from_base_dir(base_dir: &Path) -> std::result::Result<Self, AdapterLineageError> {
-        let live_sha = compute_canonical_base_sha256(base_dir)?;
+        Self::from_base(base_dir, compute_canonical_base_sha256(base_dir)?)
+    }
+
+    /// [`Self::from_base_dir`] with the `canonical_base_sha256` the loader measured, in place of a
+    /// scan of `base_dir` that would fold every checkpoint file the directory happens to hold.
+    pub fn from_base(base_dir: &Path, live_sha: String) -> std::result::Result<Self, AdapterLineageError> {
         let manifest_path = base_dir.join(RELEASE_MANIFEST_FILENAME);
         if manifest_path.is_file() {
-            let raw = std::fs::read_to_string(&manifest_path)?;
+            let raw = read_text(&manifest_path)?;
             let val: serde_json::Value =
                 serde_json::from_str(&raw).map_err(|e| AdapterLineageError::InvalidManifest {
                     path: manifest_path.clone(),
@@ -1144,6 +1206,20 @@ pub fn resolve_compressed_delta_safetensors_file(path: &Path) -> Option<PathBuf>
     None
 }
 
+/// The weights files of the adapters a pipeline attaches when it loads, as the loader resolves them.
+pub fn default_adapter_files(switch_linear: Option<&str>, bundle: Option<&str>) -> Vec<PathBuf> {
+    switch_linear
+        .map(Path::new)
+        .and_then(resolve_switch_linear_safetensors_file)
+        .into_iter()
+        .chain(
+            bundle
+                .map(Path::new)
+                .and_then(resolve_compressed_delta_safetensors_file),
+        )
+        .collect()
+}
+
 /// Fast header-only check returning `true` when `path` is a [`hanzo_quant::CompressedDeltaBundle`]
 /// `.safetensors` file or directory (zero tensor payload reads).
 pub fn is_compressed_delta_adapter_path(path: &Path) -> bool {
@@ -1485,9 +1561,9 @@ impl CompressedDeltaPool {
             spec
         };
 
-        let loaded = Arc::new(hanzo_quant::CompressedDeltaBundle::load(
-            &spec.safetensors_path,
-            device,
+        let bytes = read_measured(&spec.safetensors_path, Some(&spec.content_sha256))?;
+        let loaded = Arc::new(hanzo_quant::CompressedDeltaBundle::from_safetensors_bytes(
+            &bytes, device,
         )?);
         let need_bytes = loaded.resident_bytes();
 

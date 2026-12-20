@@ -70,7 +70,7 @@ use std::str::FromStr;
 use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
-use std::{env, fs};
+use std::env;
 use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 use tracing::{debug, info, trace, warn};
@@ -81,6 +81,7 @@ pub struct MultimodalPipeline {
     chat_template: Arc<ChatTemplate>,
     model_id: String,
     metadata: Arc<GeneralMetadata>,
+    measured: Arc<crate::pipeline::Measured>,
     processor: Arc<dyn Processor + Send + Sync>,
     preprocessor_config: Arc<PreProcessorConfig>,
     topology: Option<Topology>,
@@ -306,11 +307,22 @@ impl Loader for MultimodalLoader {
         mut paged_attn_config: Option<PagedAttentionConfig>,
     ) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
         let _progress_guard = ProgressScopeGuard::new(silent);
-        let config = std::fs::read_to_string(paths.get_config_filename())?;
-        let config = QuantizationConfigShim::merge_sibling_hf_quant_config(
-            paths.get_config_filename(),
-            config,
+        let measured = crate::pipeline::Measured::of(
+            &**paths,
+            self.from_uqff.read().unwrap().as_deref().unwrap_or(&[]),
+            in_situ_quant,
+            self.config.topology.as_ref(),
+            crate::pipeline::measured::Settings {
+                imatrix: self.config.imatrix.as_deref(),
+                calibration_file: self.config.calibration_file.as_deref(),
+                matformer_config: self.config.matformer_config_path.as_deref(),
+                matformer_slice: self.config.matformer_slice_name.as_deref(),
+                jinja_explicit: self.jinja_explicit.as_deref(),
+                chat_template: self.chat_template.as_deref(),
+                ..Default::default()
+            },
         )?;
+        let config = measured.config_text(paths.get_config_filename())?;
 
         if !self.inner.supports_paged_attention(&config) {
             paged_attn_config = None;
@@ -393,7 +405,7 @@ impl Loader for MultimodalLoader {
                 if let Some(serialized) = &*self.from_uqff.read().unwrap() {
                     let weight_pack_factor = {
                         let ser_artifacts =
-                            unsafe { hanzo_ml::safetensors::MmapedSafetensors::multi(serialized)? };
+                            unsafe { hanzo_quant::safetensors::MmapedSafetensors::multi(serialized)? };
                         let mut total_pack_factors = 0;
                         let total_tensors = ser_artifacts.tensors().len();
                         for (_, artifact) in ser_artifacts.tensors() {
@@ -520,6 +532,9 @@ impl Loader for MultimodalLoader {
             layer_devices.push(device);
         }
         let dtype = mapper.get_min_dtype(dtype)?;
+        if in_situ_quant.is_some() {
+            measured.applied("isq_organization", &format!("{:?}", self.config.organization));
+        }
         // Prism/Bonsai-2 2-bit Hadamard checkpoints calibrate F16 scales/biases; keep F16
         // activations rather than truncating mantissas to BF16 under ModelDType::Auto.
         let dtype =
@@ -528,6 +543,7 @@ impl Loader for MultimodalLoader {
             } else {
                 dtype
             };
+        measured.applied("dtype", &format!("{dtype:?}"));
 
         // TODO: PagedAttention is not supported with CPU for now.
         // This check is not really necessary because `get_device_layers` should prevent it.
@@ -663,7 +679,7 @@ impl Loader for MultimodalLoader {
                 self.config.from_uqff.is_some(),
                 self.config.organization,
                 &*self.inner,
-                paths.as_ref(),
+                &**paths,
             )?;
 
             // Special case for where things can be more optimially loaded.
@@ -707,14 +723,14 @@ impl Loader for MultimodalLoader {
         let processor_config_json = paths
             .get_processor_config()
             .as_ref()
-            .map(|f| fs::read_to_string(f).unwrap());
+            .map(|f| hanzo_quant::pinned::read_to_string(f).unwrap());
 
         // Handle models that only ship processor_config.json with nested
         // image/audio preprocessor settings and no preprocessor_config.json.
         let preprocessor_config: PreProcessorConfig = match paths.get_preprocessor_config().as_ref()
         {
             Some(preprocessor_config) => {
-                serde_json::from_str(&fs::read_to_string(preprocessor_config).unwrap()).unwrap()
+                serde_json::from_str(&hanzo_quant::pinned::read_to_string(preprocessor_config).unwrap()).unwrap()
             }
             None => processor_config_json.as_deref().map_or_else(
                 PreProcessorConfig::default,
@@ -747,7 +763,7 @@ impl Loader for MultimodalLoader {
 
         let gen_conf: Option<GenerationConfig> = paths
             .get_gen_conf_filename()
-            .map(|f| serde_json::from_str(&fs::read_to_string(f).unwrap()).unwrap());
+            .map(|f| serde_json::from_str(&hanzo_quant::pinned::read_to_string(f).unwrap()).unwrap());
         let chat_template_explicit = paths
             .get_chat_template_explicit()
             .as_ref()
@@ -780,7 +796,7 @@ impl Loader for MultimodalLoader {
         }
 
         if let Some(calibration_file) = &self.config.calibration_file {
-            let calibration_data = std::fs::read_to_string(calibration_file)?;
+            let calibration_data = hanzo_quant::pinned::read_to_string(calibration_file)?;
             // Tokenize, don't add bos yet
             let tokens = tokenizer
                 .encode_fast(calibration_data, false)
@@ -970,6 +986,7 @@ impl Loader for MultimodalLoader {
             tokenizer: tokenizer.into(),
             chat_template: Arc::new(chat_template),
             model_id: self.model_id.clone(),
+            measured,
             metadata: Arc::new(GeneralMetadata {
                 max_seq_len,
                 llg_factory: Some(llg_factory),
@@ -1030,6 +1047,7 @@ impl PreProcessingMixin for MultimodalPipeline {
 
 impl IsqPipelineMixin for MultimodalPipeline {
     fn re_isq_model(&mut self, dtype: IsqType) -> Result<()> {
+        self.measured.requantizing();
         let device = self.device().clone();
         self.model
             .quantize(
@@ -1053,7 +1071,9 @@ impl IsqPipelineMixin for MultimodalPipeline {
                 },
                 Arc::new(new_multi_progress()),
             )
-            .map_err(anyhow::Error::msg)
+            .map_err(anyhow::Error::msg)?;
+        self.measured.requantized(dtype);
+        Ok(())
     }
 }
 
@@ -1120,6 +1140,9 @@ impl MetadataMixin for MultimodalPipeline {
     }
     fn name(&self) -> String {
         self.model_id.clone()
+    }
+    fn measured(&self) -> Option<Arc<crate::pipeline::Measured>> {
+        Some(self.measured.clone())
     }
     fn reset_non_granular_state(&self) {
         self.model.reset_model_specific_state();
@@ -1429,6 +1452,9 @@ impl Pipeline for MultimodalPipeline {
         &mut self,
         config: crate::speculative::SpeculativeConfig,
     ) -> hanzo_ml::Result<()> {
+        self.measured
+            .attach_drafter(&config)
+            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
         if matches!(config, crate::speculative::SpeculativeConfig::Mtp(_))
             && self.get_metadata().cache_engine.is_none()
         {

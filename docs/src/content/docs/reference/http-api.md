@@ -283,33 +283,69 @@ Returns 200 when the server is up. Does not verify model load status.
 
 ### `GET /v1/learning/identity`
 
-Select the loaded model with `?model=<id>`. The response includes the model ID,
-checkpoint and tokenizer digests, PLE fingerprint, engine version, revision,
-and project bindings visible to the caller. Digest values and their sources
-share a per-load cache. The first read can wait for a checkpoint scan.
+Select the loaded model with `?model=<id>`. The response is measured at load, per model,
+from the files the model's loader opened. Nothing is declared, read from the environment, or
+taken from a directory shared with another model.
+
+| Field | Value |
+| --- | --- |
+| `base_model_sha256` | The canonical checkpoint digest: every weight file the loader opened (`.safetensors`, `.gguf`, `.uqff`, `.bin`, `.pt`, `.pth`), `config.json`, `tokenizer.json`, `tokenizer_config.json`, folded by name; the fold adapter manifests pin, equal to the directory scan for a safetensors or gguf checkpoint |
+| `weights_sha256`, `weights_scheme` | The weights alone: the bytes of one file (`file`), or the digest of the `<hex>  <name>` manifest of several in path order (`sharded-manifest`) |
+| `tokenizer_sha256` | SHA-256 of the tokenizer file; null only when the loader opened none because the tokenizer is inside the weights |
+| `config_sha256` | The config files: `config.json`, the sibling `hf_quant_config.json`, `generation_config.json`, and `model.safetensors.index.json` when the checkpoint has one |
+| `chat_template_sha256` | SHA-256 of the template the loaded tokenizer renders with, a template override included; null when there is none |
+| `quantization` | The in-situ quantization the model serves with, and the layers a topology quantizes, updated by `POST /re_isq`; null when none was applied. A checkpoint quantized before loading says so in its config files |
+| `artifacts` | `{role, name, sha256}` of every file the loader opened, the adapter files of the requested SKU or stack, the loader's imatrix, calibration, matformer and LoRA settings, and the state mounted on the engine: `memory_banks`, `lsa`, and the active projects as `project_binding` and `project_delta`, one digest each over every tenant's projects |
+| `adapter_sha256` | The adapter files of the requested SKU or stack folded by name; null for a base model. `?model=` of a SKU or `a+b` stack differs from the base, and a part with no measurement is refused |
+| `binary_sha256` | SHA-256 of the running engine executable's own image, taken at startup |
+| `identity_sha256` | One digest over every measured artifact (files, settings, drafters, unmeasured labels) and the quantization; the run records of this model name it |
+| `runtime_state` | What serves beside the model and no digest covers, one `unmeasured:<label>` each (a run record's `runtime_state` names it the same way); empty when all is measured |
+
+The response also carries the model ID, PLE fingerprint, the engine build (`engine_version`,
+`git_rev`, and `git_dirty`, whether Git reported tracked changes at build time), and the
+project bindings visible to the caller. `git_rev` is `git rev-parse HEAD` of the build
+checkout, or the `HANZO_ENGINE_COMMIT` a build without git declared; `provenance.git_rev`
+says which (`checkout` or `declared`). `git_rev` and `git_dirty` are null when the build
+knew neither.
 
 ```sh
 curl -fsSG "$HANZO_ENGINE_URL/v1/learning/identity" \
-  --data-urlencode "model=$MODEL" | jq '{model_id, base_model_sha256, tokenizer_sha256, engine_version, git_rev, provenance}'
+  --data-urlencode "model=$MODEL" | jq '{model_id, base_model_sha256, weights_sha256, quantization, chat_template_sha256}'
 ```
 
-Look up each value's source in `provenance` before comparing runs.
+Every file is opened once, hashed from that open file, and read by the loader through it; one
+that changes after it was measured is refused, and weights shared between co-loaded models on a
+device are keyed by the measured digest. A file on a network or FUSE filesystem (NFS, SMB,
+9p, virtiofs) is read into memory once; a weights file there, or any file over 1 GiB, fails the
+load. A model whose loader does not measure (embedding, speech, ASR, diffusion, animation)
+answers 409 with code `unmeasured`. To reproduce a run, hash the listed files with SHA-256
+and fold them as above. Every text generation also returns `run` inside `usage` and `timings`: `input_ids_sha256` over
+the token ids the engine prefilled (after templating and any context it added),
+`output_ids_sha256` over the ids it produced, their counts, `sampling_sha256`, `rounds` for the
+passes of an agentic request, and `unhashed_input` when image, audio or video input is not
+covered. `sampling_sha256` covers the sampler's values, the seed, the grammar and every
+`logit_bias` entry. `runtime_state` is absent for a plain run and otherwise lists what shaped it
+outside the model identity and the digests: `latent_edit`, `passes` (extra recurrence passes),
+`lsa` (sparse attention), `logits_processor` (a processor with no description),
+`unseeded_sampling` (a sampled pick with no seed) and `unmeasured:<label>` (AnyMoE experts, a
+drafter, pickle weights or a GGUF-format imatrix the engine could not hash). The record also
+names what it ran under: `identity_sha256`, `mounted_sha256` (every adapter mounted), `adapter`,
+`delta`, `memory` and `drafter`; each is absent when the run used none. The identity and the
+mounted adapters are taken again when the run is recorded, and a requantization or a mount
+since admission shows as `<admitted>+<now>`. The choices of one pass fold under `hanzo/run/fold/v1`; the
+rounds of one request chain under `hanzo/run/rounds/v1`.
 
-| Source | How the value was obtained |
-| --- | --- |
-| `pipeline_checkpoint` | Canonical digest over the files selected in the pipeline checkpoint directory |
-| `pipeline_file` | SHA-256 of one pipeline file, including a sibling tokenizer when applicable |
-| `configured_checkpoint` | Canonical digest over a directory selected by configuration |
-| `configured_file` | SHA-256 of a file selected by configuration |
-| `declared` | Digest from an environment override, or revision supplied at build time |
-| `checkout` | Git revision captured from the checkout at build time |
+This endpoint describes the model at lookup time. Record generation
+settings and per-request execution counters separately; the executable is `binary_sha256`.
 
-`provenance.git_dirty` records whether Git reported tracked changes at build
-time. A missing or null source means unknown. To reproduce a run, check each
-digest against an independent manifest using the same algorithm. A declared
-digest alone cannot establish which bytes the engine loaded. This endpoint
-describes the model at lookup time. Record generation settings, per-request
-execution counters and the executable hash separately.
+`POST /v1/chat/completions` states who served the request in a top-level `served_identity`:
+`{"engine":{"checkpoint_sha256":"<64 hex>","adapter_sha256":"<64 hex>","binary_sha256":"<64 hex>"}}`.
+Each key is the field of `GET /v1/learning/identity?model=<id>` it is named for, for the model that
+answered: `base_model_sha256`, `adapter_sha256` (only when a registered adapter SKU or `+` stack
+served it) and `binary_sha256` (only when the executable could be read). A model the engine cannot
+measure (409 `unmeasured` above) has no checkpoint, and the response has no `served_identity`. A
+finished body carries the key at the top level; a stream carries it on the chunk that carries the
+usage and, with `stream_options.include_usage`, on the usage chunk after it.
 
 ### `GET /v1/system/info`
 

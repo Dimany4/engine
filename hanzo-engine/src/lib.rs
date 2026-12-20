@@ -10,6 +10,7 @@ pub use engine::{
 use hanzo_ml::Device;
 use hf_hub::Cache;
 pub use lora::Ordering;
+pub use pipeline::measured::Role as ArtifactRole;
 pub use pipeline::ModelCategory;
 pub use pipeline::Pipeline;
 pub use pipeline::{
@@ -250,6 +251,7 @@ pub mod pipeline_parallel;
 pub mod precompile_bridge;
 mod prefix_cacher;
 pub mod reasoning_parsers;
+pub mod run_record;
 pub mod remote_fetch;
 mod request;
 mod response;
@@ -682,7 +684,8 @@ pub struct UnloadedModelState {
 struct EngineInstance {
     sender: Sender<Request>,
     engine_handler: JoinHandle<()>,
-    artifact_hashes: Arc<LoadedArtifactHashes>,
+    /// What the loader opened, hashed at load. `None` for a pipeline that does not measure.
+    measured: Option<Arc<pipeline::Measured>>,
     reboot_state: RebootState,
     config: Config,
     category: ModelCategory,
@@ -732,6 +735,9 @@ pub struct Hanzo {
     /// Adapter-backed virtual model SKUs (`"zen7-coder"`, `"zen7-cyber"`) routed to one shared
     /// resident base model engine (`"zen7"`).
     adapter_models: RwLock<HashMap<String, String>>,
+    /// The files each registered adapter SKU (or compressed delta) was measured from, so its
+    /// identity differs from the base it shares.
+    adapter_files: RwLock<HashMap<String, Vec<pipeline::measured::Opened>>>,
     log: Option<String>,
     id: String,
     creation_time: u64,
@@ -1019,14 +1025,11 @@ impl Hanzo {
         let recurrence_span_layers = pipeline_guard.recurrence_span_layers();
         let masked_diffusion_supported = pipeline_guard.is_masked_diffusion();
         let lsa_min_trigger = attention::LsaConfig::global().map(|c| c.min_trigger());
-        let artifact_hashes = Arc::new(LoadedArtifactHashes::new(pipeline_guard.name()));
-        drop(pipeline_guard);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let hashes = Arc::clone(&artifact_hashes);
-            handle.spawn_blocking(move || {
-                hashes.resolve();
-            });
+        let measured = pipeline_guard.measured();
+        if let Some(m) = &measured {
+            m.unchanged().map_err(|e| e.to_string())?;
         }
+        drop(pipeline_guard);
         let slots = method.max_seqs();
 
         // cuTile kernels JIT-compile into a thread-local cache, so warmup must run on the engine thread.
@@ -1138,7 +1141,7 @@ impl Hanzo {
 
         Ok(EngineInstance {
             sender: tx,
-            artifact_hashes,
+            measured,
             engine_handler,
             reboot_state,
             config: hanzo_config,
@@ -1503,6 +1506,9 @@ impl Hanzo {
         // Create engines map with the first engine
         let mut engines = HashMap::new();
         engines.insert(id.clone(), engine_instance);
+        std::thread::spawn(|| {
+            hash_running_binary();
+        });
 
         Arc::new(Self {
             engines: RwLock::new(engines),
@@ -1511,6 +1517,7 @@ impl Hanzo {
             default_engine_id: RwLock::new(Some(id.clone())),
             model_aliases: RwLock::new(alias_map),
             adapter_models: RwLock::new(HashMap::new()),
+            adapter_files: RwLock::new(HashMap::new()),
             log,
             id,
             creation_time: SystemTime::now()
@@ -1828,7 +1835,10 @@ impl Hanzo {
         let resolved_base = self
             .resolve_alias(base_model_id)
             .map_err(|e| e.to_string())?;
-        let pipeline = {
+        let measured = measure_adapter(&spec.safetensors_path).await?;
+        let mut spec = spec;
+        spec.content_sha256 = pipeline::measured::adapter_digest(&measured, &spec.safetensors_path);
+        let (pipeline, identity) = {
             let engines = self
                 .engines
                 .read()
@@ -1841,7 +1851,7 @@ impl Hanzo {
             let inst = engines
                 .get(&resolved_base)
                 .ok_or_else(|| format!("Base model '{resolved_base}' not found"))?;
-            inst.reboot_state.pipeline.clone()
+            (inst.reboot_state.pipeline.clone(), inst.measured.clone())
         };
 
         pipeline
@@ -1852,6 +1862,13 @@ impl Hanzo {
                 format!("Failed to attach SwitchLinear adapter '{sku}' onto '{resolved_base}': {e}")
             })?;
 
+        if let Some(identity) = &identity {
+            identity.mount(&sku, &measured);
+        }
+        self.adapter_files
+            .write()
+            .map_err(|_| "Failed to acquire write lock on adapter_files")?
+            .insert(sku.clone(), measured);
         let mut adapters = self
             .adapter_models
             .write()
@@ -2011,7 +2028,11 @@ impl Hanzo {
         let resolved_base = self
             .resolve_alias(base_model_id)
             .map_err(|e| e.to_string())?;
-        let pipeline = {
+        let measured = measure_adapter(&spec.safetensors_path).await?;
+        let mut spec = spec;
+        spec.content_sha256 = pipeline::measured::adapter_digest(&measured, &spec.safetensors_path)
+            .ok_or_else(|| format!("{} was not measured", spec.safetensors_path.display()))?;
+        let (pipeline, identity) = {
             let engines = self
                 .engines
                 .read()
@@ -2024,7 +2045,7 @@ impl Hanzo {
             let inst = engines
                 .get(&resolved_base)
                 .ok_or_else(|| format!("Base model '{resolved_base}' not found"))?;
-            inst.reboot_state.pipeline.clone()
+            (inst.reboot_state.pipeline.clone(), inst.measured.clone())
         };
 
         pipeline
@@ -2037,6 +2058,22 @@ impl Hanzo {
                 )
             })?;
 
+        {
+            // A bundle composed onto a SKU that already has files adds to them.
+            let mut files = self
+                .adapter_files
+                .write()
+                .map_err(|_| "Failed to acquire write lock on adapter_files")?;
+            let entry = files.entry(sku.clone()).or_default();
+            for f in measured {
+                if !entry.iter().any(|e| e.name == f.name && e.sha256 == f.sha256) {
+                    entry.push(f);
+                }
+            }
+            if let Some(identity) = &identity {
+                identity.mount(&sku, entry);
+            }
+        }
         if sku != resolved_base {
             let mut adapters = self
                 .adapter_models
@@ -2068,7 +2105,7 @@ impl Hanzo {
                 .unwrap_or_else(|| sku.to_string())
         };
         let resolved_base = self.resolve_alias(&base_id).map_err(|e| e.to_string())?;
-        let pipeline = {
+        let (pipeline, identity) = {
             let engines = self
                 .engines
                 .read()
@@ -2076,9 +2113,15 @@ impl Hanzo {
             let Some(inst) = engines.get(&resolved_base) else {
                 return Ok(false);
             };
-            inst.reboot_state.pipeline.clone()
+            (inst.reboot_state.pipeline.clone(), inst.measured.clone())
         };
         let removed = pipeline.lock().await.unmount_compressed_delta_bundle(sku);
+        if let Some(identity) = &identity {
+            identity.unmount(sku);
+        }
+        if let Ok(mut files) = self.adapter_files.write() {
+            files.remove(sku);
+        }
         if sku != resolved_base {
             if let Ok(mut adapters) = self.adapter_models.write() {
                 adapters.remove(sku);
@@ -2212,13 +2255,20 @@ impl Hanzo {
             .map(|(identity, _)| identity)
     }
 
-    /// Resolve values and their sources from the same load, even during a model swap.
+    /// The identity of the loaded model and the checkout the engine was built from, read from the
+    /// same load even during a model swap. A model whose loader measured nothing has none, and
+    /// the call is refused: no digest is declared, configured or taken from another model.
     pub async fn learning_identity_with_provenance(
         &self,
         model_id: Option<&str>,
     ) -> Result<(LearningModelIdentity, LearningIdentityProvenance), String> {
         let resolved = self.resolve_memory_target(model_id)?;
-        let (maybe_handle, loaded_models, hashes) = {
+        let requested = model_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| resolved.clone());
+        let (maybe_handle, loaded_models, measured, template, lsa) = {
             let engines = self
                 .engines
                 .read()
@@ -2231,41 +2281,122 @@ impl Hanzo {
             (
                 inst.memory_overlay.clone(),
                 ids,
-                Arc::clone(&inst.artifact_hashes),
+                inst.measured.clone(),
+                effective_chat_template_sha256(inst.config.chat_template.as_deref()),
+                inst.config.lsa_min_trigger,
             )
         };
-        let (base, tokenizer) = tokio::task::spawn_blocking(move || hashes.resolve())
-            .await
-            .map_err(|e| format!("failed to compute verified artifact hashes: {e}"))?;
-        let (ple_supported, ple_head_width, ple_hash_fingerprint) = match maybe_handle {
-            Some(h) => (true, h.head_width, Some(h.ple_hash_fingerprint)),
+        let measured = measured.ok_or_else(|| unmeasured(&resolved))?;
+        let adapters = self.adapters_of(&requested, &resolved)?;
+        let (ple_supported, ple_head_width, ple_hash_fingerprint) = match &maybe_handle {
+            Some(h) => (true, h.head_width, Some(h.ple_hash_fingerprint.clone())),
             None => (false, 0, None),
         };
 
-        let (base_model_sha256, base_source) = base.unzip();
-        let (tokenizer_sha256, tokenizer_source) = tokenizer.unzip();
-        let (git_rev, git_source) = artifact_revision(
+        let (git_rev, git_source) = build_revision(
             GIT_REVISION,
-            option_env!("HANZO_GIT_REV").or(option_env!("HANZO_ENGINE_COMMIT")),
+            option_env!("HANZO_ENGINE_BUILD_GIT_SOURCE").unwrap_or("unknown"),
         );
-        let provenance = LearningIdentityProvenance {
-            base_model_sha256: base_source,
-            tokenizer_sha256: tokenizer_source,
-            git_rev: git_source,
-            git_dirty: bench_stats::BUILD_GIT_DIRTY.parse().ok(),
-        };
+        let provenance = LearningIdentityProvenance { git_rev: git_source };
+        let (weights_sha256, weights_scheme) = measured.weights_sha256();
+        let mut artifacts: Vec<ArtifactDigest> = measured
+            .files()
+            .iter()
+            .chain(adapters.iter())
+            .map(|f| ArtifactDigest {
+                role: f.role,
+                name: f.name.clone(),
+                sha256: f.sha256.clone(),
+            })
+            .collect();
+        // State mounted on the model that changes what it answers, folded in like a file.
+        if let Some(status) = maybe_handle.as_ref().and_then(|h| h.status(&resolved).ok()) {
+            if !status.banks.is_empty() {
+                artifacts.push(runtime_artifact(
+                    "memory_banks",
+                    &format!("rev={};content={}", status.mvcc_rev, status.content_digest_sha256),
+                ));
+            }
+        }
+        if let Some(trigger) = lsa {
+            artifacts.push(runtime_artifact("lsa", &format!("min_trigger={trigger}")));
+        }
+        let adapter_sha256 = fold_adapters(&adapters);
         let identity = LearningModelIdentity {
-            model_id: resolved,
+            model_id: if adapters.is_empty() { resolved } else { requested },
             loaded_models,
-            base_model_sha256,
-            tokenizer_sha256,
+            base_model_sha256: Some(measured.base_sha256()),
+            tokenizer_sha256: measured.tokenizer_sha256(),
             ple_supported,
             ple_head_width,
             ple_hash_fingerprint,
             engine_version: env!("CARGO_PKG_VERSION").to_string(),
             git_rev,
+            git_dirty: bench_stats::BUILD_GIT_DIRTY.parse().ok(),
+            binary_sha256: binary_sha256().await,
+            identity_sha256: Some(measured.identity_sha256()),
+            runtime_state: measured.runtime_state(),
+            weights_sha256: Some(weights_sha256),
+            weights_scheme: Some(weights_scheme.to_string()),
+            config_sha256: measured.config_sha256(),
+            chat_template_sha256: template,
+            quantization: measured.quantization(),
+            adapter_sha256,
+            artifacts,
         };
         Ok((identity, provenance))
+    }
+
+    /// Who serves `model_id`, as `learning_identity` reports it: `base_model_sha256`, the
+    /// `adapter_sha256` of a registered SKU or `+` stack, and `binary_sha256`, from the same
+    /// measured load. Refused as it is when the model or an adapter has no measured identity.
+    pub async fn served_digests(&self, model_id: Option<&str>) -> Result<ServedDigests, String> {
+        let resolved = self.resolve_memory_target(model_id)?;
+        let requested = model_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&resolved);
+        let measured = self
+            .engines
+            .read()
+            .map_err(|_| "Failed to acquire read lock on engines")?
+            .get(&resolved)
+            .ok_or_else(|| format!("Model '{resolved}' not found"))?
+            .measured
+            .clone()
+            .ok_or_else(|| unmeasured(&resolved))?;
+        let adapters = self.adapters_of(requested, &resolved)?;
+        Ok(ServedDigests {
+            checkpoint_sha256: measured.base_sha256(),
+            adapter_sha256: fold_adapters(&adapters),
+            binary_sha256: binary_sha256().await,
+        })
+    }
+
+    /// The measured files of every adapter SKU in `requested` (a SKU, or a `+` stack of them).
+    fn adapters_of(
+        &self,
+        requested: &str,
+        base: &str,
+    ) -> Result<Vec<pipeline::measured::Opened>, String> {
+        let skus: std::collections::HashSet<String> = self
+            .adapter_models
+            .read()
+            .map_err(|_| "Failed to acquire read lock on adapter_models")?
+            .keys()
+            .cloned()
+            .collect();
+        let files = self
+            .adapter_files
+            .read()
+            .map_err(|_| "Failed to acquire read lock on adapter_files")?;
+        stack_adapters(
+            requested,
+            &files,
+            |part| skus.contains(part),
+            |part| self.resolve_alias(part).is_ok_and(|r| r == base),
+        )
+        .map_err(|part| format!("Adapter '{part}' has no measured identity on '{base}'"))
     }
 
     fn resolve_alias_or_default(&self, model_id: Option<&str>) -> Result<String, Error> {
@@ -2562,7 +2693,18 @@ impl Hanzo {
                 .adapter_models
                 .write()
                 .map_err(|_| "Failed to acquire write lock on adapter_models")?;
+            let gone: Vec<String> = adapters
+                .iter()
+                .filter(|(_, target)| *target == &resolved_model_id)
+                .map(|(sku, _)| sku.clone())
+                .collect();
             adapters.retain(|_, target| target != &resolved_model_id);
+            if let Ok(mut files) = self.adapter_files.write() {
+                files.remove(&resolved_model_id);
+                for sku in gone {
+                    files.remove(&sku);
+                }
+            }
 
             Ok(())
         } else {
@@ -3128,8 +3270,11 @@ impl Hanzo {
     }
 }
 
-/// Compatibility values for the loaded model. Use the accompanying provenance when qualifying a run.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// Compatibility values for the loaded model, each measured from the files its loader opened.
+/// `base_model_sha256` is the canonical checkpoint digest adapter manifests pin (weights, config,
+/// tokenizer files); `weights_sha256` is the weights alone. `tokenizer_sha256` is `None` only when
+/// the loader opened no tokenizer file, because the tokenizer is inside the weights.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LearningModelIdentity {
     pub model_id: String,
     pub loaded_models: Vec<String>,
@@ -3138,41 +3283,171 @@ pub struct LearningModelIdentity {
     pub ple_supported: bool,
     pub ple_head_width: usize,
     pub ple_hash_fingerprint: Option<String>,
+    /// The engine build: its version, the revision it was built from, and whether tracked files
+    /// differed from that revision. `git_rev` and `git_dirty` are `None` when the build knew
+    /// neither a checkout nor a declared `HANZO_ENGINE_COMMIT`.
     pub engine_version: String,
     pub git_rev: Option<String>,
+    #[serde(default)]
+    pub git_dirty: Option<bool>,
+    /// SHA-256 of the running engine executable; `None` when it could not be read.
+    #[serde(default)]
+    pub binary_sha256: Option<String>,
+    /// One digest of everything measured about the model and its quantization: the digest a run
+    /// record names (`usage.run.identity_sha256`) so the run is bound to the model that ran.
+    #[serde(default)]
+    pub identity_sha256: Option<String>,
+    /// What serves beside the model and the digests do not cover (`unmeasured:<label>`), named as
+    /// a run record's `runtime_state` names it; empty when everything is measured.
+    #[serde(default)]
+    pub runtime_state: Vec<String>,
+    /// The weights alone: the bytes of one file, or the digest of the `"<hex>  <name>\n"` manifest
+    /// of several.
+    #[serde(default)]
+    pub weights_sha256: Option<String>,
+    /// `file` or `sharded-manifest`: how `weights_sha256` was formed.
+    #[serde(default)]
+    pub weights_scheme: Option<String>,
+    /// The config files the loader read: `config.json`, the sibling `hf_quant_config.json`,
+    /// `generation_config.json`.
+    #[serde(default)]
+    pub config_sha256: Option<String>,
+    /// The chat template the loaded tokenizer renders prompts with, an override included. `None`
+    /// when the model has none.
+    #[serde(default)]
+    pub chat_template_sha256: Option<String>,
+    /// The in-situ quantization the model serves with, `None` when none was applied. A checkpoint
+    /// quantized before loading says so in its config files.
+    #[serde(default)]
+    pub quantization: Option<String>,
+    /// The files of the adapter SKU or stack the identity was asked for, folded; `None` for a
+    /// base model. They are also in `artifacts`, so the identity of a SKU is not its base's.
+    #[serde(default)]
+    pub adapter_sha256: Option<String>,
+    /// Every file the loader opened, the adapter files of the SKU asked for, and the state
+    /// mounted on the model.
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactDigest>,
 }
 
-fn sha256_file_verified(path: &std::path::Path) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    if !path.is_file() {
-        return None;
-    }
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
-    loop {
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
+/// What a response says served it: the `base_model_sha256`, `adapter_sha256` and `binary_sha256`
+/// of the model's `LearningModelIdentity`. A digest the identity does not have is left out.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ServedDigests {
+    pub checkpoint_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ArtifactDigest {
+    pub role: ArtifactRole,
+    pub name: String,
+    pub sha256: String,
+}
+
+/// The files of every adapter SKU in `requested`, in stack order. A stack of more than one part
+/// names each file by its position and part (`0/a/adapter.safetensors`), so `a+b` and `b+a`, and
+/// `a` and `a+a`, are different stacks. A part that is neither a measured SKU nor the base itself
+/// is returned as the error: its name would otherwise stand for an identity it does not have.
+fn stack_adapters(
+    requested: &str,
+    files: &HashMap<String, Vec<pipeline::measured::Opened>>,
+    is_sku: impl Fn(&str) -> bool,
+    is_base: impl Fn(&str) -> bool,
+) -> Result<Vec<pipeline::measured::Opened>, String> {
+    let parts = models::zen7_adapters::parse_delta_stack_skus(requested);
+    let stacked = parts.len() > 1;
+    let mut out: Vec<pipeline::measured::Opened> = Vec::new();
+    for (i, part) in parts.into_iter().enumerate() {
+        match files.get(part) {
+            Some(measured) => {
+                for f in measured {
+                    let mut f = f.clone();
+                    if stacked {
+                        f.name = format!("{i}/{part}/{}", f.name);
+                    }
+                    out.push(f);
+                }
+            }
+            None if is_sku(part) || !is_base(part) => return Err(part.to_string()),
+            None => {}
         }
-        hasher.update(&buf[..n]);
     }
-    Some(hex::encode(hasher.finalize()))
+    Ok(out)
 }
 
-fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+fn unmeasured(model: &str) -> String {
+    format!("Model '{model}' has no measured identity: its loader does not hash the files it opens")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ArtifactHashSource {
-    PipelineCheckpoint,
-    PipelineFile,
-    ConfiguredCheckpoint,
-    ConfiguredFile,
-    Declared,
+/// The digest of the adapter files of a SKU or stack; `None` for a base model.
+fn fold_adapters(adapters: &[pipeline::measured::Opened]) -> Option<String> {
+    (!adapters.is_empty()).then(|| {
+        let named: Vec<(String, String)> = adapters
+            .iter()
+            .map(|f| (f.name.clone(), f.sha256.clone()))
+            .collect();
+        models::zen7_adapters::fold_canonical(&named)
+    })
+}
+
+/// A piece of mounted state, named and measured as the bytes that describe it.
+fn runtime_artifact(name: &str, state: &str) -> ArtifactDigest {
+    use sha2::{Digest, Sha256};
+    ArtifactDigest {
+        role: ArtifactRole::Config,
+        name: name.to_string(),
+        sha256: hex::encode(Sha256::digest(state.as_bytes())),
+    }
+}
+
+/// The adapter files a SKU is registered from, hashed off the async runtime.
+async fn measure_adapter(weights: &std::path::Path) -> Result<Vec<pipeline::measured::Opened>, String> {
+    let weights = weights.to_path_buf();
+    tokio::task::spawn_blocking(move || pipeline::measured::adapter_files(&weights))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+/// SHA-256 of the running executable, hashed once. It is read from the process's own image, so
+/// an executable replaced on disk since the process started is not the one measured.
+fn hash_running_binary() -> Option<String> {
+    static BINARY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BINARY
+        .get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            let exe = std::fs::File::open("/proc/self/exe");
+            #[cfg(not(target_os = "linux"))]
+            let exe = std::env::current_exe().and_then(std::fs::File::open);
+            models::zen7_adapters::sha256_reader(&mut exe.ok()?).ok()
+        })
+        .clone()
+}
+
+async fn binary_sha256() -> Option<String> {
+    tokio::task::spawn_blocking(hash_running_binary).await.ok().flatten()
+}
+
+/// SHA-256 of the chat template the loaded tokenizer renders prompts with, read from the loaded
+/// tokenizer and not from disk, so a template override is the one measured.
+fn effective_chat_template_sha256(template: Option<&ChatTemplate>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let value = template?.chat_template.as_ref()?;
+    let canonical = match &value.0 {
+        either::Either::Left(text) => text.clone(),
+        either::Either::Right(named) => serde_json::to_string(
+            &named
+                .iter()
+                .map(|m| m.iter().collect::<std::collections::BTreeMap<_, _>>())
+                .collect::<Vec<_>>(),
+        )
+        .ok()?,
+    };
+    Some(hex::encode(Sha256::digest(canonical.as_bytes())))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -3182,216 +3457,159 @@ pub enum RevisionSource {
     Declared,
 }
 
+/// Where the engine's `git_rev` came from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LearningIdentityProvenance {
-    pub base_model_sha256: Option<ArtifactHashSource>,
-    pub tokenizer_sha256: Option<ArtifactHashSource>,
     pub git_rev: Option<RevisionSource>,
-    pub git_dirty: Option<bool>,
 }
 
-fn artifact_revision(
-    sha: &str,
-    declared: Option<&str>,
-) -> (Option<String>, Option<RevisionSource>) {
-    if matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return (Some(sha.into()), Some(RevisionSource::Checkout));
-    }
-    declared
-        .map(str::trim)
-        .filter(|rev| !rev.is_empty() && *rev != "unknown")
-        .map(|rev| (rev.to_owned(), RevisionSource::Declared))
-        .unzip()
-}
-
-type SourcedHash = (String, ArtifactHashSource);
-type ArtifactPair = (Option<SourcedHash>, Option<SourcedHash>);
-
-/// Coalesce simultaneous discovery and learning requests. A reload at the
-/// same path needs a new identity, even if the process has stayed alive.
-struct LoadedArtifactHashes {
-    name: String,
-    pair: std::sync::OnceLock<ArtifactPair>,
-}
-
-impl LoadedArtifactHashes {
-    fn new(name: String) -> Self {
-        Self {
-            name,
-            pair: std::sync::OnceLock::new(),
-        }
-    }
-
-    fn resolve(&self) -> ArtifactPair {
-        self.read(|| resolve_artifact_hashes(&self.name))
-    }
-
-    fn read(&self, load: impl FnOnce() -> ArtifactPair) -> ArtifactPair {
-        self.pair.get_or_init(load).clone()
-    }
-}
-
-fn resolve_artifact_hashes(pipeline_name: &str) -> ArtifactPair {
-    resolve_hashes(pipeline_name, |name, legacy| {
-        engine_env_var(name, legacy).ok()
-    })
-}
-
-fn resolve_hashes(pipeline_name: &str, env: impl Fn(&str, &str) -> Option<String>) -> ArtifactPair {
-    use std::path::Path;
-    use ArtifactHashSource::*;
-
-    let path = |name, legacy| {
-        env(name, legacy)
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+/// The revision the build recorded and where it came from (`checkout` or `declared`). A value
+/// that is not a hex revision of 7 to 64 digits is no revision.
+fn build_revision(sha: &str, source: &str) -> (Option<String>, Option<RevisionSource>) {
+    let source = match source {
+        "checkout" => RevisionSource::Checkout,
+        "declared" => RevisionSource::Declared,
+        _ => return (None, None),
     };
-    let declared = |name, legacy| {
-        env(name, legacy)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| is_valid_sha256_hex(s))
-            .map(|s| (s, Declared))
-    };
-    let dir = path("ENGINE_MODEL_DIR", "HANZO_BASE_MODEL_DIR");
-    let candidate = Path::new(dir.as_deref().unwrap_or(pipeline_name));
-    let (checkpoint, file) = if dir.is_some() {
-        (ConfiguredCheckpoint, ConfiguredFile)
+    let hex = (7..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    if hex {
+        (Some(sha.to_owned()), Some(source))
     } else {
-        (PipelineCheckpoint, PipelineFile)
-    };
-    let base = declared("ENGINE_BASE_MODEL_SHA256", "HANZO_BASE_MODEL_SHA256").or_else(|| {
-        if candidate.is_dir() {
-            models::zen7_adapters::compute_background_base_sha256(candidate)
-                .ok()
-                .map(|sha| (sha, checkpoint))
-        } else {
-            sha256_file_verified(candidate).map(|sha| (sha, file))
-        }
-    });
-    let tokenizer = declared("ENGINE_TOKENIZER_SHA256", "HANZO_TOKENIZER_SHA256").or_else(|| {
-        if let Some(p) = path("ENGINE_TOKENIZER_PATH", "HANZO_TOKENIZER_PATH") {
-            if let Some(sha) = sha256_file_verified(Path::new(&p)) {
-                return Some((sha, ConfiguredFile));
-            }
-        }
-        let parent = if candidate.is_dir() {
-            candidate
-        } else if candidate.is_file() {
-            candidate.parent()?
-        } else {
-            return None;
-        };
-        sha256_file_verified(&parent.join("tokenizer.json")).map(|sha| (sha, file))
-    });
-    (base, tokenizer)
+        (None, None)
+    }
 }
 
 #[cfg(test)]
 mod loaded_identity_tests {
-    use super::{
-        artifact_revision, resolve_hashes, ArtifactHashSource::*, LoadedArtifactHashes,
-        RevisionSource,
-    };
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier};
+    use super::{build_revision, RevisionSource};
 
     #[test]
-    fn cold_and_live_reads_share_one_scan_but_a_reload_does_not() {
-        let barrier = Arc::new(Barrier::new(5));
-        let hashes = Arc::new(LoadedArtifactHashes::new("test".into()));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let readers: Vec<_> = (0..4)
-            .map(|_| {
-                let start = barrier.clone();
-                let identity = hashes.clone();
-                let n = calls.clone();
-                std::thread::spawn(move || {
-                    start.wait();
-                    identity.read(|| {
-                        n.fetch_add(1, Ordering::Relaxed);
-                        (Some(("first".into(), PipelineFile)), None)
-                    })
-                })
-            })
-            .collect();
-        barrier.wait();
-        for reader in readers {
-            assert_eq!(
-                reader.join().unwrap(),
-                (Some(("first".into(), PipelineFile)), None)
-            );
+    fn the_effective_template_is_hashed_from_memory() {
+        use sha2::Digest;
+        let t: super::ChatTemplate =
+            serde_json::from_str(r#"{"chat_template":"{{ messages }}"}"#).unwrap();
+        let named: super::ChatTemplate = serde_json::from_str(
+            r#"{"chat_template":[{"name":"default","template":"a"},{"name":"tool_use","template":"b"}]}"#,
+        )
+        .unwrap();
+        let none: super::ChatTemplate = serde_json::from_str("{}").unwrap();
+        let sha = |t: &super::ChatTemplate| super::effective_chat_template_sha256(Some(t));
+        assert_eq!(
+            sha(&t).unwrap(),
+            hex::encode(sha2::Sha256::digest(b"{{ messages }}"))
+        );
+        assert_ne!(sha(&named), sha(&t));
+        assert_eq!(sha(&none), None);
+        assert_eq!(super::effective_chat_template_sha256(None), None);
+    }
+
+    fn measured_adapter(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Vec<super::pipeline::measured::Opened> {
+        let weights = dir.join(name);
+        std::fs::write(&weights, bytes).unwrap();
+        super::pipeline::measured::adapter_files(&weights).unwrap()
+    }
+
+    #[test]
+    fn an_adapter_sku_or_stack_has_the_files_of_its_adapters_and_the_base_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = std::collections::HashMap::new();
+        files.insert("zen7-coder".to_string(), measured_adapter(dir.path(), "coder.safetensors", b"coder"));
+        files.insert("zen7-x".to_string(), measured_adapter(dir.path(), "x.safetensors", b"x"));
+        let is_sku = |p: &str| p.starts_with("zen7-");
+        let is_base = |p: &str| p == "zen7";
+        let of = |req: &str| super::stack_adapters(req, &files, is_sku, is_base);
+
+        assert!(of("zen7").unwrap().is_empty(), "the base is not an adapter");
+        let coder = of("zen7-coder").unwrap();
+        assert_eq!(coder.len(), 1);
+        assert_eq!(coder[0].name, "coder.safetensors");
+        let stack = of("zen7-coder+zen7-x").unwrap();
+        assert_eq!(
+            stack.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            ["0/zen7-coder/coder.safetensors", "1/zen7-x/x.safetensors"]
+        );
+        let reversed = of("zen7-x+zen7-coder").unwrap();
+        assert_eq!(reversed[0].name, "0/zen7-x/x.safetensors", "stack order is kept");
+        assert_eq!(of("zen7+zen7-coder").unwrap().len(), 1, "the base may be named in a stack");
+    }
+
+    #[test]
+    fn a_stack_is_its_order_and_its_multiplicity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = std::collections::HashMap::new();
+        files.insert("zen7-coder".to_string(), measured_adapter(dir.path(), "coder.safetensors", b"coder"));
+        files.insert("zen7-x".to_string(), measured_adapter(dir.path(), "x.safetensors", b"x"));
+        let of = |req: &str| {
+            let stack = super::stack_adapters(req, &files, |p| p.starts_with("zen7-"), |p| p == "zen7").unwrap();
+            let named: Vec<(String, String)> = stack.iter().map(|f| (f.name.clone(), f.sha256.clone())).collect();
+            super::models::zen7_adapters::fold_canonical(&named)
+        };
+        let folds = [
+            of("zen7-coder"),
+            of("zen7-coder+zen7-coder"),
+            of("zen7-coder+zen7-x"),
+            of("zen7-x+zen7-coder"),
+        ];
+        for (i, a) in folds.iter().enumerate() {
+            for b in &folds[i + 1..] {
+                assert_ne!(a, b);
+            }
         }
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-        let next = LoadedArtifactHashes::new("test".into());
-        assert_eq!(
-            next.read(|| (None, Some(("new".into(), ConfiguredFile)))),
-            (None, Some(("new".into(), ConfiguredFile)))
-        );
     }
 
     #[test]
-    fn digest_overrides_are_declarations_even_when_the_file_exists() {
+    fn the_adapter_digest_folds_the_files_of_the_stack_and_the_base_has_none() {
         let dir = tempfile::tempdir().unwrap();
-        let gguf = dir.path().join("model.gguf");
-        std::fs::write(&gguf, b"abc").unwrap();
-        std::fs::write(dir.path().join("tokenizer.json"), b"abc").unwrap();
-        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let path = gguf.to_str().unwrap();
-        let all_disk = resolve_hashes(path, |_, _| None);
-        assert_eq!(all_disk.0, Some((abc.to_owned(), PipelineFile)));
-        assert_eq!(all_disk.0, all_disk.1);
-        let mixed = resolve_hashes(path, |name, _| match name {
-            "ENGINE_BASE_MODEL_SHA256" => Some("A".repeat(64)),
-            "ENGINE_TOKENIZER_SHA256" => Some("invalid".into()),
-            "ENGINE_TOKENIZER_PATH" => Some(dir.path().join("absent").display().to_string()),
-            _ => None,
-        });
-        assert_eq!(mixed.0, Some(("a".repeat(64), Declared)));
-        assert_eq!(mixed.1, all_disk.1);
-        let empty = dir.path().join("absent").display().to_string();
-        let missing = resolve_hashes(&empty, |name, _| {
-            (name == "ENGINE_TOKENIZER_SHA256").then(|| "0".repeat(64))
-        });
-        assert_eq!(missing, (None, Some(("0".repeat(64), Declared))));
+        assert_eq!(super::fold_adapters(&[]), None);
+        let coder = measured_adapter(dir.path(), "coder.safetensors", b"coder");
+        let x = measured_adapter(dir.path(), "x.safetensors", b"x");
+        let one = super::fold_adapters(&coder).unwrap();
+        let both = super::fold_adapters(&[coder.clone(), x.clone()].concat()).unwrap();
+        assert_eq!(one.len(), 64);
+        assert_ne!(one, both, "a stack is not its first adapter");
+        assert_eq!(
+            both,
+            super::fold_adapters(&[x, coder].concat()).unwrap(),
+            "the fold sorts, as the directory scan does"
+        );
     }
 
     #[test]
-    fn checkpoint_digest_and_explicit_tokenizer_keep_distinct_origins() {
+    fn a_part_without_a_measurement_is_refused_not_resolved_to_the_base() {
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().to_str().unwrap();
-        std::fs::write(dir.path().join("sample.safetensors"), b"abc").unwrap();
-        let tok = dir.path().join("other.json");
-        std::fs::write(&tok, b"abc").unwrap();
-        let (native, absent) = resolve_hashes(p, |_, _| None);
-        let (sha, origin) = native.unwrap();
-        assert_eq!(origin, PipelineCheckpoint);
-        assert_eq!(absent, None);
-        let configured = resolve_hashes("no-engine-path", |name, _| match name {
-            "ENGINE_MODEL_DIR" => Some(p.into()),
-            "ENGINE_TOKENIZER_PATH" => Some(tok.to_str().unwrap().into()),
-            _ => None,
-        });
-        assert_eq!(configured.0, Some((sha, ConfiguredCheckpoint)));
-        assert_eq!(configured.1.unwrap().1, ConfiguredFile);
-        assert_eq!(
-            serde_json::to_string(&ConfiguredFile).unwrap(),
-            "\"configured_file\""
-        );
+        let mut files = std::collections::HashMap::new();
+        files.insert("zen7-coder".to_string(), measured_adapter(dir.path(), "coder.safetensors", b"c"));
+        let is_sku = |p: &str| p == "zen7-coder" || p == "zen7-unmeasured";
+        let is_base = |p: &str| p == "zen7";
+        let of = |req: &str| super::stack_adapters(req, &files, is_sku, is_base);
+        assert_eq!(of("zen7-coder+bogus").unwrap_err(), "bogus");
+        assert_eq!(of("zen7-unmeasured").unwrap_err(), "zen7-unmeasured");
     }
 
     #[test]
-    fn revision_prefers_the_build_checkout_and_marks_declared_fallbacks() {
-        let rev = "4".repeat(40);
+    fn the_build_revision_is_reported_with_its_source_or_not_at_all() {
+        let full = "4".repeat(40);
         assert_eq!(
-            artifact_revision(&rev, Some("declared")),
-            (Some(rev), Some(RevisionSource::Checkout))
+            build_revision(&full, "checkout"),
+            (Some(full.clone()), Some(RevisionSource::Checkout))
         );
         assert_eq!(
-            artifact_revision("unknown", Some("1234abc")),
-            (Some("1234abc".into()), Some(RevisionSource::Declared))
+            build_revision("54067edc0", "declared"),
+            (Some("54067edc0".into()), Some(RevisionSource::Declared))
         );
-        assert_eq!(artifact_revision("unknown", None), (None, None));
-        assert_eq!(artifact_revision("unknown", Some("unknown")), (None, None));
+        assert_eq!(build_revision("unknown", "unknown"), (None, None));
+        assert_eq!(build_revision("unknown", "declared"), (None, None));
+        assert_eq!(build_revision("abc", "declared"), (None, None));
+        assert_eq!(build_revision(&"a".repeat(65), "checkout"), (None, None));
+        assert_eq!(build_revision(&full, "other"), (None, None));
+    }
+
+    #[test]
+    fn whatever_this_build_baked_is_reported_or_unknown() {
+        let source = option_env!("HANZO_ENGINE_BUILD_GIT_SOURCE").unwrap_or("unknown");
+        let (rev, from) = build_revision(super::GIT_REVISION, source);
+        assert_eq!(rev.is_some(), from.is_some());
+        assert_eq!(rev.is_none(), source == "unknown" || super::GIT_REVISION == "unknown");
     }
 }
 

@@ -1398,6 +1398,7 @@ impl StreamBuilder {
         &mut self,
         finish_reason: Option<&str>,
         output_tokens: u32,
+        timings: Option<Value>,
     ) -> Vec<NamedEvent> {
         if self.finalized {
             return Vec::new();
@@ -1419,14 +1420,15 @@ impl StreamBuilder {
             (None, Some(finish)) => map_stop_reason(finish),
             (None, None) => "end_turn".to_string(),
         };
-        out.push((
-            "message_delta".to_string(),
-            json!({
-                "type": "message_delta",
-                "delta": {"stop_reason": stop_reason, "stop_sequence": stop_sequence},
-                "usage": {"output_tokens": output_tokens},
-            }),
-        ));
+        let mut delta = json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason, "stop_sequence": stop_sequence},
+            "usage": {"output_tokens": output_tokens},
+        });
+        if let Some(timings) = timings {
+            delta["timings"] = timings;
+        }
+        out.push(("message_delta".to_string(), delta));
         out.push(("message_stop".to_string(), json!({"type": "message_stop"})));
         out
     }
@@ -1478,7 +1480,8 @@ impl StreamBuilder {
                 .as_ref()
                 .map(|u| u.completion_tokens as u32)
                 .unwrap_or(0);
-            events.extend(self.finalize(choice.finish_reason.as_deref(), output));
+            let timings = chunk.usage.as_ref().map(shape::timings);
+            events.extend(self.finalize(choice.finish_reason.as_deref(), output, timings));
         }
         events
     }
@@ -1517,7 +1520,11 @@ impl StreamBuilder {
                 }
             }
         }
-        events.extend(self.finalize(finish, resp.usage.completion_tokens as u32));
+        events.extend(self.finalize(
+            finish,
+            resp.usage.completion_tokens as u32,
+            Some(shape::timings(&resp.usage)),
+        ));
         events
     }
 }

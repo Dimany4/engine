@@ -325,7 +325,7 @@ impl Fp8Table {
             .first()
             .and_then(|p| p.parent())
             .filter(|dir| weights.iter().all(|w| w.parent() == Some(*dir)))
-            .and_then(|dir| std::fs::read(dir.join("model.safetensors.index.json")).ok())
+            .and_then(|dir| hanzo_quant::pinned::read(&dir.join("model.safetensors.index.json")).ok())
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
             .and_then(|v| {
                 v.get("weight_map")?

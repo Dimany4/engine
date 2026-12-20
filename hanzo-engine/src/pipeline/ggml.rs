@@ -56,6 +56,7 @@ pub struct GGMLPipeline {
     no_kv_cache: bool,
     chat_template: Arc<ChatTemplate>,
     model_id: String,
+    measured: Arc<crate::pipeline::Measured>,
     non_granular_state: Option<NonGranularState>,
     metadata: Arc<GeneralMetadata>,
     generation_defaults: Option<crate::ModelGenerationDefaults>,
@@ -270,6 +271,17 @@ impl Loader for GGMLLoader {
         }
 
         debug!("Prompt chunk size is {ATTENTION_CHUNK_SIZE}.");
+        let measured = crate::pipeline::Measured::of(
+            &**paths,
+            &[],
+            None,
+            None,
+            crate::pipeline::measured::Settings {
+                jinja_explicit: self.jinja_explicit.as_deref(),
+                chat_template: self.chat_template.as_deref(),
+                ..Default::default()
+            },
+        )?;
 
         info!(
             "Loading model `{}` on {}.",
@@ -283,7 +295,7 @@ impl Loader for GGMLLoader {
         }
         crate::utils::cuda_mempool::set_pool_retain_all(device)?;
 
-        let mut file = std::fs::File::open(paths.get_weight_filenames().first().unwrap())?;
+        let mut file = hanzo_quant::pinned::reader(paths.get_weight_filenames().first().unwrap())?;
         let model = ggml_file::Content::read(&mut file, device)
             .map_err(|e| e.with_path(paths.get_weight_filenames().first().unwrap()))?;
 
@@ -347,7 +359,7 @@ impl Loader for GGMLLoader {
         let tokenizer = get_tokenizer(paths.get_tokenizer_filename(), None)?;
         let gen_conf: Option<GenerationConfig> = paths
             .get_gen_conf_filename()
-            .map(|f| serde_json::from_str(&fs::read_to_string(f).unwrap()).unwrap());
+            .map(|f| serde_json::from_str(&hanzo_quant::pinned::read_to_string(f).unwrap()).unwrap());
         let chat_template_explicit = paths
             .get_chat_template_explicit()
             .as_ref()
@@ -379,6 +391,7 @@ impl Loader for GGMLLoader {
             no_kv_cache: self.no_kv_cache,
             chat_template: Arc::new(chat_template),
             model_id: self.model_id.clone(),
+            measured,
             non_granular_state: self.tgt_non_granular_index.map(|tgt_non_granular_index| {
                 NonGranularState {
                     non_granular_index: Arc::new(Mutex::new(0)),
@@ -511,6 +524,9 @@ impl MetadataMixin for GGMLPipeline {
     }
     fn name(&self) -> String {
         self.model_id.clone()
+    }
+    fn measured(&self) -> Option<Arc<crate::pipeline::Measured>> {
+        Some(self.measured.clone())
     }
     fn reset_non_granular_state(&self) {
         if let Some(s) = self.non_granular_state.as_ref() {

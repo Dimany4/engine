@@ -231,6 +231,10 @@ pub struct Usage {
     /// Applied request-scoped latent edit receipt (`hanzoai/engine#311`), if active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latent_edit: Option<crate::latent_edit::LatentEditReceipt>,
+    /// Digests of the token ids this request prefilled and produced. Absent only when the
+    /// request produced no token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<crate::run_record::RunRecord>,
     /// Pinned MVCC `.hmem` overlay revision active for this request (surfaced via
     /// `x_hanzo_memory_usage` and `X-Hanzo-Memory-Overlay-Rev` in HTTP framing).
     #[serde(skip)]

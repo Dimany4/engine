@@ -456,12 +456,12 @@ pub(crate) fn get_chat_template(
         ) {
             panic!("Template filename {template_filename:?} must end with `.json` or `.jinja`.");
         }
-        Some(fs::read_to_string(template_filename).expect("Loading chat template failed."))
+        Some(hanzo_quant::pinned::read_to_string(template_filename).expect("Loading chat template failed."))
     } else if chat_template_fallback.is_some_and(|f| f.ends_with(".json")) {
         // User specified a file
         let template_filename = chat_template_fallback
             .expect("A tokenizer config or chat template file path must be specified.");
-        Some(fs::read_to_string(template_filename).expect("Loading chat template failed."))
+        Some(hanzo_quant::pinned::read_to_string(template_filename.as_ref()).expect("Loading chat template failed."))
     } else if chat_template_ovrd.is_some() {
         None
     } else {
@@ -489,7 +489,7 @@ pub(crate) fn get_chat_template(
                             .parent()
                             .map(|dir| dir.join("tokenizer_config.json"))
                             .filter(|p| p.exists())
-                            .and_then(|p| fs::read_to_string(p).ok())
+                            .and_then(|p| hanzo_quant::pinned::read_to_string(&p).ok())
                             .and_then(|s| serde_json::from_str::<ChatTemplate>(&s).ok())
                             .unwrap_or_else(|| {
                                 // Fallback: older UQFF repos may not have tokenizer_config.json.
@@ -509,7 +509,7 @@ pub(crate) fn get_chat_template(
                                     })
                                 {
                                     if let Some(tok_json) =
-                                        fs::read_to_string(&tok_path).ok().and_then(|s| {
+                                        hanzo_quant::pinned::read_to_string(&tok_path).ok().and_then(|s| {
                                             serde_json::from_str::<serde_json::Value>(&s).ok()
                                         })
                                     {
@@ -565,7 +565,7 @@ pub(crate) fn get_chat_template(
     if template.chat_template.is_none() {
         if let Some(chat_template_explicit) = chat_template_explicit {
             let ct =
-                fs::read_to_string(chat_template_explicit).expect("Loading chat template failed.");
+                hanzo_quant::pinned::read_to_string(chat_template_explicit.as_ref()).expect("Loading chat template failed.");
 
             let new_chat_template = if chat_template_explicit.ends_with(".jinja") {
                 ct
@@ -588,7 +588,7 @@ pub(crate) fn get_chat_template(
             panic!("jinja_explicit must end with .jinja!");
         }
 
-        let ct = fs::read_to_string(jinja_explicit).expect("Loading chat template failed.");
+        let ct = hanzo_quant::pinned::read_to_string(jinja_explicit.as_ref()).expect("Loading chat template failed.");
 
         template.chat_template = Some(ChatTemplateValue(Either::Left(ct)));
     }
@@ -596,7 +596,7 @@ pub(crate) fn get_chat_template(
     let processor_conf: Option<crate::vision_models::processor_config::ProcessorConfig> = paths
         .get_processor_config()
         .as_ref()
-        .map(|f| serde_json::from_str(&fs::read_to_string(f).unwrap()).unwrap());
+        .map(|f| serde_json::from_str(&hanzo_quant::pinned::read_to_string(f).unwrap()).unwrap());
     if let Some(processor_conf) = processor_conf {
         if processor_conf.chat_template.is_some() {
             template.chat_template = processor_conf
@@ -629,7 +629,7 @@ pub(crate) fn get_chat_template(
                     Some(t) => {
                         info!("Loading specified loading chat template file at `{t}`.");
                         let templ: SpecifiedTemplate =
-                            serde_json::from_str(&fs::read_to_string(t.clone()).unwrap()).unwrap();
+                            serde_json::from_str(&hanzo_quant::pinned::read_to_string(t.as_ref()).unwrap()).unwrap();
                         deser.insert(
                             "chat_template".to_string(),
                             Value::String(templ.chat_template),

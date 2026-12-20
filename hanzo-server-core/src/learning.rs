@@ -463,6 +463,39 @@ pub struct LearningIdentityResponse {
     pub ple_hash_fingerprint: Option<String>,
     pub engine_version: String,
     pub git_rev: Option<String>,
+    /// Whether tracked files differed from `git_rev` at build time; `None` when unknown.
+    #[serde(default)]
+    pub git_dirty: Option<bool>,
+    /// SHA-256 of the engine executable; `None` when it could not be read.
+    #[serde(default)]
+    pub binary_sha256: Option<String>,
+    /// One digest of everything measured about the model and its quantization; the run records
+    /// of this model name it as `usage.run.identity_sha256`.
+    #[serde(default)]
+    pub identity_sha256: Option<String>,
+    /// What serves beside the model and the digests do not cover (`unmeasured:<label>`).
+    #[serde(default)]
+    pub runtime_state: Vec<String>,
+    /// The adapter files of the SKU or stack asked for, folded; `None` for a base model.
+    #[serde(default)]
+    pub adapter_sha256: Option<String>,
+    /// The weights alone; `base_model_sha256` also covers the config and tokenizer files.
+    #[serde(default)]
+    pub weights_sha256: Option<String>,
+    /// `file` or `sharded-manifest`.
+    #[serde(default)]
+    pub weights_scheme: Option<String>,
+    #[serde(default)]
+    pub config_sha256: Option<String>,
+    /// The chat template the loaded tokenizer renders with, an override included.
+    #[serde(default)]
+    pub chat_template_sha256: Option<String>,
+    /// The in-situ quantization the model serves with, `None` when none was applied.
+    #[serde(default)]
+    pub quantization: Option<String>,
+    /// Every file the loader opened, hashed at load.
+    #[serde(default)]
+    pub artifacts: Vec<hanzo_engine::ArtifactDigest>,
     #[serde(default)]
     pub provenance: hanzo_engine::LearningIdentityProvenance,
     pub active_projects: Vec<ActiveProjectSummary>,
@@ -2493,6 +2526,46 @@ fn write_checksums_manifest(
         .map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
+/// The projects bound to the engine change what it answers whoever asks, so they are measured
+/// into the identity: `project_binding` folds every binding and encoder, `project_delta` every
+/// delta. Each is one digest over all tenants, so no tenant's id, count or delta is readable.
+fn project_artifacts(all: &[ActiveProjectSummary]) -> Vec<hanzo_engine::ArtifactDigest> {
+    use hanzo_engine::{ArtifactDigest, ArtifactRole};
+    use sha2::{Digest, Sha256};
+    let fold = |mut lines: Vec<String>, role, name: &str| {
+        (!lines.is_empty()).then(|| {
+            lines.sort();
+            ArtifactDigest {
+                role,
+                name: name.to_string(),
+                sha256: hex::encode(Sha256::digest(lines.join("\n").as_bytes())),
+            }
+        })
+    };
+    let bindings = all
+        .iter()
+        .map(|p| {
+            format!(
+                "{}\0{}\0{}\0{}\0{}\0{}",
+                p.project_id,
+                p.namespace,
+                p.bank_id,
+                p.revision,
+                p.artifact_kind,
+                p.jin_encoder_sha256.as_deref().unwrap_or("")
+            )
+        })
+        .collect();
+    let deltas = all.iter().filter_map(|p| p.delta_sha256.clone()).collect();
+    [
+        fold(bindings, ArtifactRole::Config, "project_binding"),
+        fold(deltas, ArtifactRole::Adapter, "project_delta"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 /// Model and tokenizer digests with sources, PLE fingerprint, and tenant-filtered bindings.
 pub async fn learning_identity(
     State(state): ExtractedState,
@@ -2503,7 +2576,13 @@ pub async fn learning_identity(
     let (identity, provenance) = state
         .learning_identity_with_provenance(query.model.as_deref())
         .await
-        .map_err(|msg| err_resp(StatusCode::NOT_FOUND, "not_found", msg))?;
+        .map_err(|msg| {
+            if msg.contains("no measured identity") {
+                err_resp(StatusCode::CONFLICT, "unmeasured", msg)
+            } else {
+                err_resp(StatusCode::NOT_FOUND, "not_found", msg)
+            }
+        })?;
 
     let all_active: Vec<ActiveProjectSummary> = runtime()
         .read()
@@ -2514,6 +2593,7 @@ pub async fn learning_identity(
                 .collect()
         })
         .unwrap_or_default();
+    let bound = project_artifacts(&all_active);
     let mut active_projects = filter_active_projects_for_caller(&headers, all_active).await;
     active_projects.sort_by(|a, b| a.namespace.cmp(&b.namespace));
 
@@ -2527,6 +2607,17 @@ pub async fn learning_identity(
         ple_hash_fingerprint: identity.ple_hash_fingerprint,
         engine_version: identity.engine_version,
         git_rev: identity.git_rev,
+        git_dirty: identity.git_dirty,
+        binary_sha256: identity.binary_sha256,
+        identity_sha256: identity.identity_sha256,
+        runtime_state: identity.runtime_state,
+        adapter_sha256: identity.adapter_sha256,
+        weights_sha256: identity.weights_sha256,
+        weights_scheme: identity.weights_scheme,
+        config_sha256: identity.config_sha256,
+        chat_template_sha256: identity.chat_template_sha256,
+        quantization: identity.quantization,
+        artifacts: identity.artifacts.into_iter().chain(bound).collect(),
         provenance,
         active_projects,
     }))
@@ -4662,8 +4753,53 @@ mod tests {
     use axum::http::HeaderValue;
     use std::sync::Mutex;
 
+    fn bound_project(id: &str, org: &str, delta: Option<&str>) -> ActiveProjectSummary {
+        ActiveProjectSummary {
+            project_id: id.into(),
+            org_id: Some(org.into()),
+            namespace: format!("org/{org}/project/{id}"),
+            bank_id: format!("project-{id}"),
+            revision: "rev-0001".into(),
+            model_id: "zen7".into(),
+            artifact_kind: ARTIFACT_KIND_HMEM.into(),
+            delta_sku: None,
+            delta_sha256: delta.map(str::to_owned),
+            jin_encoder_model_id: None,
+            jin_encoder_sha256: None,
+            retrieval_mode: RetrievalMode::Semantic,
+            symbol_entries: 1,
+            activated_at: now_rfc3339(),
+        }
+    }
+
     #[test]
-    fn legacy_learning_identity_has_unknown_sources() {
+    fn bound_projects_are_measured_into_the_identity_as_one_digest_each_and_name_no_tenant() {
+        use hanzo_engine::ArtifactRole;
+        assert!(project_artifacts(&[]).is_empty(), "nothing bound, nothing added");
+
+        let a = bound_project("a", "org-1", None);
+        let b = bound_project("b", "org-2", Some(&"d".repeat(64)));
+        let both = project_artifacts(&[a.clone(), b.clone()]);
+        let names: Vec<(&str, ArtifactRole)> = both.iter().map(|x| (x.name.as_str(), x.role)).collect();
+        assert_eq!(
+            names,
+            [("project_binding", ArtifactRole::Config), ("project_delta", ArtifactRole::Adapter)]
+        );
+        assert_eq!(both, project_artifacts(&[b.clone(), a.clone()]), "order does not matter");
+        assert_ne!(both, project_artifacts(&[a.clone()]), "a second project moves the identity");
+        assert_eq!(project_artifacts(&[a.clone()]).len(), 1, "no delta, no delta artifact");
+
+        let mut moved = b.clone();
+        moved.revision = "rev-0002".into();
+        assert_ne!(both, project_artifacts(&[a.clone(), moved]), "a new revision moves it");
+        let other = bound_project("b", "org-2", Some(&"e".repeat(64)));
+        assert_ne!(both, project_artifacts(&[a, other]), "a changed delta moves it");
+        let shown = serde_json::to_string(&both).unwrap();
+        assert!(!shown.contains("org-1") && !shown.contains("org-2"), "{shown}");
+    }
+
+    #[test]
+    fn legacy_learning_identity_has_no_measured_files() {
         let mut old: LearningIdentityResponse = serde_json::from_value(serde_json::json!({
             "model_id":"model", "loaded_models":["model"],
             "base_model_sha256":"1".repeat(64), "tokenizer_sha256":null,
@@ -4672,11 +4808,13 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(old.provenance, Default::default());
-        old.provenance.base_model_sha256 = Some(hanzo_engine::ArtifactHashSource::Declared);
+        assert!(old.artifacts.is_empty() && old.weights_sha256.is_none());
+        old.provenance.git_rev = Some(hanzo_engine::RevisionSource::Declared);
+        old.git_rev = Some("54067edc0".into());
+        old.git_dirty = Some(false);
         let v = serde_json::to_value(old).unwrap();
-        assert_eq!(v["provenance"]["base_model_sha256"], "declared");
-        assert!(v["provenance"]["git_rev"].is_null());
-        assert!(v["provenance"]["git_dirty"].is_null());
+        assert_eq!(v["provenance"]["git_rev"], "declared");
+        assert_eq!((v["git_rev"].as_str(), v["git_dirty"].as_bool()), (Some("54067edc0"), Some(false)));
         assert!(v["active_projects"].as_array().unwrap().is_empty());
     }
 
@@ -5492,6 +5630,7 @@ mod tests {
             ple_hash_fingerprint: Some("deadbeef01234567".into()),
             engine_version: "1.7.110".into(),
             git_rev: Some("testrev".into()),
+            ..Default::default()
         };
 
         let req = CompileProjectRequest {
@@ -6028,6 +6167,7 @@ mod tests {
             ple_hash_fingerprint: Some("deadbeef01234567".into()),
             engine_version: "1.7.110".into(),
             git_rev: Some("testrev".into()),
+            ..Default::default()
         };
 
         // 1. Serde contract: omitting hmem_path works, bank_path alias works, delta_sha256 parses.
@@ -7719,6 +7859,7 @@ mod tests {
             ple_hash_fingerprint: None,
             engine_version: "1.7.114".into(),
             git_rev: Some("test".into()),
+            ..Default::default()
         };
         let heldout = vec!["What verified rule is stored for Aurora?".to_string()];
         let controls = vec!["What is the capital of France?".to_string()];

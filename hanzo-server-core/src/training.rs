@@ -150,6 +150,11 @@ pub struct SampledSequence {
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct SampleResponse {
     pub sequences: Vec<SampledSequence>,
+    /// Digests of the prompt ids and of every sampled sequence, in the form every generation
+    /// response carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub run: Option<hanzo_engine::run_record::RunRecord>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
@@ -548,14 +553,14 @@ pub async fn training_sample(
     }
     let session = state.get(&id)?;
     let guard = session.ready_client().await?;
-    let sequences = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<SampledSequence>> {
+    let (sequences, run) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let client = guard.as_ref().expect("ready_client guarantees Some");
         let ids = match (&req.prompt, &req.tokens) {
             (Some(prompt), None) => client.encode_prompt(prompt)?,
             (None, Some(tokens)) => tokens.clone(),
             _ => unreachable!("validated above"),
         };
-        (0..req.num_samples)
+        let sequences = (0..req.num_samples)
             .map(|i| {
                 let params = SamplingParams {
                     seed: req.sampling_params.seed.wrapping_add(i as u64),
@@ -565,12 +570,24 @@ pub async fn training_sample(
                 let text = client.decode(&tokens)?;
                 Ok(SampledSequence { tokens, text })
             })
-            .collect()
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let runs: Vec<_> = sequences
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let all: Vec<u32> = ids.iter().chain(&s.tokens).copied().collect();
+                hanzo_engine::run_record::ChoiceRun::of(i, &all, ids.len()).sampled(
+                    &serde_json::to_string(&req.sampling_params).unwrap_or_default(),
+                    Some(req.sampling_params.temperature),
+                )
+            })
+            .collect();
+        Ok((sequences, hanzo_engine::run_record::RunRecord::of_choices(&runs)))
     })
     .await
     .map_err(internal)?
     .map_err(bad_request)?;
-    Ok(Json(SampleResponse { sequences }))
+    Ok(Json(SampleResponse { sequences, run }))
 }
 
 pub(crate) fn valid_file_name(name: &str) -> bool {

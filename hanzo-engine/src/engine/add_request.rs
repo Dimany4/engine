@@ -882,6 +882,7 @@ impl Engine {
                 delta_salt_tag,
                 exec_backend,
                 attached_drafter,
+                measured,
             ) = {
                 let pipeline = get_mut_arcmutex!(self.pipeline);
                 let snap = pipeline.memory_overlay_snapshot().ok().flatten();
@@ -896,11 +897,24 @@ impl Engine {
                 let delta_tag = pipeline.compressed_delta_cache_tag(sku.as_deref());
                 let backend = crate::recurrence::device_backend_name(&pipeline.device());
                 let drafter = pipeline.drafter();
-                (snap, sku, has_sw, delta_tag, backend, drafter)
+                let measured = pipeline.measured();
+                (snap, sku, has_sw, delta_tag, backend, drafter, measured)
             };
             let memory_salt_tag = pinned_memory_snapshot
                 .as_ref()
                 .and_then(|snap| snap.cache_salt_tag(seq.memory_scope()));
+            seq.set_run_binding(
+                crate::run_record::RunBinding {
+                    identity_sha256: measured.as_ref().map(|m| m.identity_sha256()),
+                    mounted_sha256: measured.as_ref().and_then(|m| m.mounted_sha256()),
+                    adapter: active_adapter_sku.clone(),
+                    delta: delta_salt_tag.clone(),
+                    memory: memory_salt_tag.clone(),
+                    drafter: attached_drafter.as_ref().map(|d| d.name().to_string()),
+                    unmeasured: measured.as_ref().map(|m| m.unmeasured()).unwrap_or_default(),
+                },
+                measured,
+            );
             seq.set_memory_snapshot(pinned_memory_snapshot);
             seq.set_passes(passes);
             seq.set_auto_passes(auto_passes);
@@ -1015,6 +1029,7 @@ impl Engine {
             }
 
             // Per-request generation controls.
+            seq.set_constraint(&request.constraint);
             if let Some(seed) = request.sampling_params.seed {
                 // Each choice draws its own stream, so n > 1 does not repeat one answer.
                 seq.set_seed(seed.wrapping_add(response_index as u64));

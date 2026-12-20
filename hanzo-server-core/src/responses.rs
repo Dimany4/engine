@@ -1755,6 +1755,7 @@ pub async fn create_response(
         structured: false,
         structured_schema: None,
         memory_metering: None,
+        served: None,
     };
 
     // Handle background processing

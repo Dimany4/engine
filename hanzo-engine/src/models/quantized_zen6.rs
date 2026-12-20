@@ -554,6 +554,8 @@ pub struct ModelWeights {
     compressed_deltas: Option<Arc<crate::models::zen7_adapters::CompressedDeltaPool>>,
     /// Base checkpoint directory used for fail-closed `parent_base_sha256` verification.
     base_dir: Option<std::path::PathBuf>,
+    /// The `canonical_base_sha256` of the files the loader opened, when the loader measured them.
+    base_sha256: Option<String>,
     /// Default SwitchLinear adapter SKU activated when a request specifies no explicit adapter SKU
     /// (used for standalone `--lora` / `LoraGGUF` single-model serving).
     default_adapter_sku: Option<String>,
@@ -1002,6 +1004,7 @@ impl ModelWeights {
                 .first()
                 .and_then(|p| p.parent())
                 .map(std::path::Path::to_path_buf),
+            base_sha256: None,
             default_adapter_sku: None,
             default_delta_sku: None,
             personalization_gen: std::sync::atomic::AtomicU64::new(0),
@@ -1199,6 +1202,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             switch_adapters: None,
             compressed_deltas: None,
             base_dir: None,
+            base_sha256: None,
             default_adapter_sku: None,
             default_delta_sku: None,
             personalization_gen: std::sync::atomic::AtomicU64::new(0),
@@ -1367,6 +1371,12 @@ impl ModelWeights {
         self.indexer_budget
     }
 
+    /// The `canonical_base_sha256` of the checkpoint as measured at load; lineage checks use it
+    /// in place of a scan of the base directory.
+    pub fn set_base_sha256(&mut self, sha: String) {
+        self.base_sha256 = Some(sha);
+    }
+
     pub fn set_base_dir(&mut self, dir: std::path::PathBuf) {
         self.base_dir = Some(dir);
     }
@@ -1401,7 +1411,10 @@ impl ModelWeights {
                         spec.sku
                     )
                 })?;
-                SwitchLinearAdapterRegistry::from_base_dir(dir)?
+                match &self.base_sha256 {
+                    Some(sha) => SwitchLinearAdapterRegistry::from_base(dir, sha.clone())?,
+                    None => SwitchLinearAdapterRegistry::from_base_dir(dir)?,
+                }
             } else {
                 tracing::warn!(
                     sku = %spec.sku,
@@ -1470,7 +1483,10 @@ impl ModelWeights {
                         spec.sku
                     )
                 })?;
-                let base_sha = compute_canonical_base_sha256(dir)?;
+                let base_sha = match &self.base_sha256 {
+                    Some(sha) => sha.clone(),
+                    None => compute_canonical_base_sha256(dir)?,
+                };
                 CompressedDeltaPool::new(Some(base_sha), false, max_bytes)
             } else {
                 tracing::warn!(

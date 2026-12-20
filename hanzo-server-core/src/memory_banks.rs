@@ -1255,6 +1255,7 @@ pub(crate) mod tests {
                 banks: vec!["bank-alpha".to_string(), "bank-beta".to_string()],
                 overlay_rev: 7,
             }),
+            served: None,
         };
         let usage = hanzo_engine::Usage {
             prompt_tokens: 128,

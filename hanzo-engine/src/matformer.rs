@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
@@ -53,7 +52,7 @@ struct CsvRecord {
 
 impl MatformerConfig {
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let file = File::open(&path).with_context(|| {
+        let file = hanzo_quant::pinned::reader(path.as_ref()).with_context(|| {
             format!("Failed to open matformer config file: {:?}", path.as_ref())
         })?;
         let reader = BufReader::new(file);

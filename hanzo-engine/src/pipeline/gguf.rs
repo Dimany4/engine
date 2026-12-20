@@ -82,7 +82,7 @@ use std::any::Any;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::{env, fs};
+use std::env;
 use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -291,6 +291,7 @@ pub struct GGUFPipeline {
     no_kv_cache: bool,
     chat_template: Arc<ChatTemplate>,
     model_id: String,
+    measured: Arc<crate::pipeline::Measured>,
     non_granular_state: Option<NonGranularState>,
     metadata: Arc<GeneralMetadata>,
     generation_defaults: Option<crate::ModelGenerationDefaults>,
@@ -906,11 +907,27 @@ impl Loader for GGUFLoader {
         }
 
         debug!("Prompt chunk size is {ATTENTION_CHUNK_SIZE}.");
+        let default_adapters = crate::models::zen7_adapters::default_adapter_files(
+            self.switch_linear_adapter.as_deref(),
+            self.compressed_delta_bundle.as_deref(),
+        );
+        let measured = crate::pipeline::Measured::of(
+            &**paths,
+            &[],
+            None,
+            None,
+            crate::pipeline::measured::Settings {
+                adapters: &default_adapters,
+                jinja_explicit: self.jinja_explicit.as_deref(),
+                chat_template: self.chat_template.as_deref(),
+                ..Default::default()
+            },
+        )?;
 
         let mut files = Vec::new();
         let weight_filenames: Vec<std::path::PathBuf> = paths.get_weight_filenames().to_vec();
         for filename in &weight_filenames {
-            files.push(std::fs::File::open(filename)?);
+            files.push(hanzo_quant::pinned::open(filename)?);
         }
         let mmaps: Vec<std::sync::Arc<memmap2::Mmap>> = files
             .iter()
@@ -927,23 +944,17 @@ impl Loader for GGUFLoader {
             model.extend_context(factor)?;
         }
 
-        // Disk-streaming expert cache (low-memory mode): keep the dense weights resident but stream
-        // stacked MoE expert banks from NVMe, so a model far larger than RAM runs on one box. Gated
-        // by the STREAM_EXPERTS env knob (default off -> resident behaviour unchanged).
-        let stream_experts = env::var("STREAM_EXPERTS")
-            .map(|v| v != "0" && !v.is_empty())
-            .unwrap_or(false);
-        // Always record shard paths so `Content::tensor_shared` can deduplicate shared PLE /
-        // expert tensors across multi-model slots by `(dev, ino)` even when streaming is off.
-        model.set_stream_paths(weight_filenames.clone());
-        if stream_experts {
-            hanzo_ml::quantized::expert_stream::set_enabled(true);
-            if let Some(dir) = weight_filenames.first().and_then(|p| p.parent()) {
-                hanzo_ml::quantized::expert_stream::set_usage_sidecar(
-                    dir.join(".hanzo_experts_usage"),
-                );
-            }
+        // Stacked MoE expert banks streamed from disk are read after the weights are measured,
+        // by path, so what is served would not be what was hashed. A measured model refuses it.
+        if env::var("STREAM_EXPERTS").is_ok_and(|v| v != "0" && !v.is_empty()) {
+            anyhow::bail!(
+                "STREAM_EXPERTS reads expert banks from disk after the model is measured; \
+                 unset it to serve a model with a measured identity"
+            );
         }
+        // Always record shard paths so `Content::tensor_shared` can deduplicate shared PLE /
+        // expert tensors across multi-model slots by `(dev, ino)`.
+        model.set_stream_paths(weight_filenames.clone());
 
         if !silent {
             model.print_metadata()?;
@@ -1085,6 +1096,7 @@ impl Loader for GGUFLoader {
 
         let model_config_metadata: ContentConfig = (&model).into();
         let internal_dtype = mapper.get_min_dtype(dtype)?;
+        measured.applied("dtype", &format!("{internal_dtype:?}"));
 
         let model_config = {
             // Base config (quantization only):
@@ -1159,6 +1171,7 @@ impl Loader for GGUFLoader {
                     let mut m = QZen6::try_from(model_config)?;
                     if let Some(dir) = weight_filenames.first().and_then(|p| p.parent()) {
                         m.set_base_dir(dir.to_path_buf());
+                        m.set_base_sha256(measured.base_sha256());
                         m.attach_loop_from_dir(dir)?;
                     }
                     if let Some(ref adapter_path) = self.switch_linear_adapter {
@@ -1167,6 +1180,7 @@ impl Loader for GGUFLoader {
                                 &model_name_for_admission,
                                 adapter_path,
                             )?;
+                        measured.require(&spec.safetensors_path)?;
                         let sku = spec.sku.clone();
                         m.register_switch_linear_adapter(spec)?;
                         m.set_default_switch_linear_adapter(sku);
@@ -1176,6 +1190,7 @@ impl Loader for GGUFLoader {
                             &model_name_for_admission,
                             bundle_path,
                         )?;
+                        measured.require(&spec.safetensors_path)?;
                         let sku = spec.sku.clone();
                         m.register_compressed_delta_bundle(spec)?;
                         m.set_default_compressed_delta_bundle(Some(sku));
@@ -1204,11 +1219,6 @@ impl Loader for GGUFLoader {
             },
             _ => unreachable!(),
         };
-
-        // Banks are open: size their LRU caches from RAM and pin the learned-hot experts.
-        if stream_experts {
-            hanzo_ml::quantized::expert_stream::finalize();
-        }
 
         let (cache_config, cache_engine) = if let Some(paged_attn_config) = paged_attn_config {
             let (model_config, cache_layer_devices): (&dyn ModelConfigLike, Vec<Option<Device>>) =
@@ -1245,7 +1255,7 @@ impl Loader for GGUFLoader {
 
         let gen_conf: Option<GenerationConfig> = paths
             .get_gen_conf_filename()
-            .map(|f| serde_json::from_str(&fs::read_to_string(f).unwrap()).unwrap());
+            .map(|f| serde_json::from_str(&hanzo_quant::pinned::read_to_string(f).unwrap()).unwrap());
         let chat_template_explicit = paths
             .get_chat_template_explicit()
             .as_ref()
@@ -1344,6 +1354,7 @@ impl Loader for GGUFLoader {
             tokenizer: tokenizer.into(),
             no_kv_cache: self.no_kv_cache,
             chat_template: Arc::new(chat_template),
+            measured,
             model_id: self
                 .model_id
                 .clone()
@@ -1527,6 +1538,9 @@ impl MetadataMixin for GGUFPipeline {
     }
     fn name(&self) -> String {
         self.model_id.clone()
+    }
+    fn measured(&self) -> Option<Arc<crate::pipeline::Measured>> {
+        Some(self.measured.clone())
     }
     fn reset_non_granular_state(&self) {
         if let Some(s) = self.non_granular_state.as_ref() {
@@ -3546,6 +3560,9 @@ impl Pipeline for GGUFPipeline {
         &mut self,
         config: crate::speculative::SpeculativeConfig,
     ) -> Result<(), hanzo_ml::Error> {
+        self.measured
+            .attach_drafter(&config)
+            .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
         match self.model {
             Model::Qwen35(ref model) => model.set_store_spec(false),
             Model::Zen6(ref model) => model.detach_mtp(),

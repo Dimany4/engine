@@ -465,9 +465,19 @@ impl QuantizationConfigShim {
             return Ok(config);
         };
         let hf_quant_path = parent.join("hf_quant_config.json");
-        if !hf_quant_path.is_file() {
+        let hf_quant = hf_quant_path
+            .is_file()
+            .then(|| std::fs::read_to_string(&hf_quant_path))
+            .transpose()?;
+        Self::merge_hf_quant_config(config, hf_quant.as_deref())
+    }
+
+    /// [`Self::merge_sibling_hf_quant_config`] over text already read: `hf_quant` is the
+    /// `hf_quant_config.json` beside `config`, when there is one.
+    pub fn merge_hf_quant_config(config: String, hf_quant: Option<&str>) -> Result<String> {
+        let Some(raw_hf) = hf_quant else {
             return Ok(config);
-        }
+        };
         let mut root: serde_json::Value = serde_json::from_str(&config)?;
         let Some(obj) = root.as_object_mut() else {
             return Ok(config);
@@ -477,8 +487,7 @@ impl QuantizationConfigShim {
         {
             return Ok(config);
         }
-        let raw_hf = std::fs::read_to_string(&hf_quant_path)?;
-        let hf_val: serde_json::Value = serde_json::from_str(&raw_hf)?;
+        let hf_val: serde_json::Value = serde_json::from_str(raw_hf)?;
         let producer_is_modelopt = hf_val
             .get("producer")
             .and_then(|p| p.get("name"))

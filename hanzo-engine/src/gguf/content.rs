@@ -322,26 +322,26 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
             let tensor_info = self.contents[i].tensor_infos.get(name).unwrap();
             if let (Some(mmap), Some((path, sidecar))) = (&mmap, self.shards.get_mut(i)) {
                 if !device.is_cpu() {
-                    if sidecar.is_none() {
-                        *sidecar = Some(hanzo_ml::quantized::Sidecar::open(path)?);
-                    }
-                    let sc = sidecar.as_mut().expect("opened above");
-                    let digest = match sc.get(name) {
-                        Some(d) => d,
-                        None => {
-                            let d = tensor_info.digest(mmap, offset)?;
-                            sc.put(name, d);
-                            d
+                    // A measured file is keyed by its measured SHA-256 and refused once it has
+                    // changed; a digest an earlier run left in a sidecar is never trusted for it.
+                    let file_id = hanzo_quant::pinned::resident(path).map_err(hanzo_ml::Error::wrap)?;
+                    let digest = if hanzo_quant::pinned::pin(path).is_some() {
+                        None
+                    } else {
+                        if sidecar.is_none() {
+                            *sidecar = Some(hanzo_ml::quantized::Sidecar::open(path)?);
                         }
+                        let sc = sidecar.as_mut().expect("opened above");
+                        Some(match sc.get(name) {
+                            Some(d) => d,
+                            None => {
+                                let d = tensor_info.digest(mmap, offset)?;
+                                sc.put(name, d);
+                                d
+                            }
+                        })
                     };
-                    let file_id = hanzo_ml::resident::path_id(path);
-                    return tensor_info.read_mmap_shared(
-                        mmap,
-                        offset,
-                        device,
-                        file_id,
-                        Some(digest),
-                    );
+                    return tensor_info.read_mmap_shared(mmap, offset, device, file_id, digest);
                 }
             }
             return match mmap {
@@ -354,7 +354,7 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
 
     /// Load a tensor by name, sharing backing storage across co-loaded models through
     /// `hanzo_ml::resident::quantized()`:
-    /// - On CPU, uses only the O(1) verified `FileId` `(dev, ino, size, mtime)` fast path (never
+    /// - On CPU, uses only the O(1) `FileId` fast path, the measured SHA-256 of the file (never
     ///   hashes bytes or opens `.blake3.json` sidecars), ideal for large shared PLE n-gram tables.
     /// - On non-CPU devices, delegates directly to [`Self::tensor`], which uses `FileId` +
     ///   blake3 content-hash fallback via the same single registry.
@@ -375,7 +375,9 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
             }
             let offset = self.contents[i].tensor_data_offset;
             if let (Some(mmap), Some((path, _))) = (self.mmaps.get(i), self.shards.get(i)) {
-                if let Some(file_id) = hanzo_ml::resident::path_id(path) {
+                if let Some(file_id) =
+                    hanzo_quant::pinned::resident(path).map_err(hanzo_ml::Error::wrap)?
+                {
                     let tensor_info = self.contents[i].tensor_infos.get(name).unwrap();
                     let shared =
                         tensor_info.read_mmap_shared(mmap, offset, device, Some(file_id), None)?;

@@ -775,11 +775,94 @@ A learned policy implements `RoutePolicy` outside this repo; its fitted heads mo
 
 ## Observability: `/health`, `/metrics`, `/cache`, the request ledger
 
-`GET /v1/learning/identity` reports per-load hash sources in `provenance`. A
-`declared` hash came from a configured digest. Only a file or checkpoint source
-records a local read. Compare like digest algorithms. `git_rev` uses the engine
-build checkout with `provenance.git_dirty` when available. Earlier responses
-without provenance leave the source unknown.
+`GET /v1/learning/identity` reports a digest measured at load, per model, from the files
+its loader opened (`pipeline/measured.rs`, `ModelPaths`): `base_model_sha256` (the canonical
+checkpoint digest adapter manifests pin), `weights_sha256` with `weights_scheme` (`file` or
+`sharded-manifest`), `tokenizer_sha256`, `config_sha256` (config, the sibling
+`hf_quant_config.json`, `generation_config.json`), `chat_template_sha256` (the template the
+loaded tokenizer renders with, an override included), `quantization` (the in-situ type, the
+layers a topology quantizes, updated by `/re_isq`) and `artifacts` (every file opened, with
+its role). Nothing is declared, read from the environment or taken from a shared directory.
+`base_model_sha256` folds `config.json`, the tokenizer files and every weight file the loader
+opened, whatever its extension (`.bin`, `.pt`, `.pth`, `.uqff`, `.gguf`, `.safetensors`); for a
+safetensors or gguf checkpoint it is the directory scan (`compute_canonical_base_sha256`) adapter
+manifests pin. The quantization recipe (`hf_quant_config.json`) is in `config_sha256` and
+`artifacts`. A UQFF load reports `quantization` `UQFF`. A file replaced after it was
+hashed fails the load. Each file is opened once and hashed from that open file
+(`hanzo_quant::pinned`): the loader's opens of the same path, the safetensors mmap and the GGUF
+reader included, get that file and are refused if its change time, length or inode moved since
+it was stamped; `Measured::unchanged` checks the same once the load is done, and that no file
+the loader may read, and that was absent, has appeared. Every read of a measured file goes
+through `pinned::read` or `pinned::reader`: the tokenizer, the chat template and its
+`tokenizer_config.json`, the generation config, the calibration file, the matformer config, the
+UQFF shards and `model.safetensors.index.json` (measured as a `config` artifact: it names the
+shard that owns a tensor two shards hold). `config.json` is pinned before the loop sidecar is
+named from it. The configs the loader parses (`config.json`, `hf_quant_config.json`) are parsed
+from the bytes that were hashed (`Measured::config_text`). The chat template a pipeline is
+given (`jinja_explicit`, a `.json` template file, or a literal) and the `tokenizer_config.json`
+and `tokenizer.json` beside a `.jinja` template are measured. Adapter weights and the loop
+sidecar are read through the same file, so a pool reload after eviction reads the measured
+bytes and refuses any other. A weight shared between co-loaded models on a device is keyed by
+the file's measured SHA-256 and length, and a shard that has changed since is never read.
+A file on a network or FUSE filesystem (NFS, SMB, 9p, virtiofs, sshfs), where a second read can
+return other bytes with the same attributes, is read once into memory and every reader gets
+that buffer; one over 1 GiB, or a weights file that a loader maps, fails the load: copy it to
+a local disk. What a library reads by path and cannot be given an open file for (pickle weights,
+a GGUF-format imatrix) is named `unmeasured/<label>`, and a run lists `unmeasured:<label>`. The
+sampler-side files the loader applies (imatrix, calibration file, matformer config and slice,
+LoRA and X-LoRA configs), the adapters and bundles attached at load (`--adapters`), the
+SwitchLinear layer override, the Zen loop sidecar beside the weights (`zen7_loop.json`,
+`zen7_loop_weights.safetensors`, the file either config names), the load dtype and the ISQ
+scope are `config` or `adapter` artifacts. A speculative drafter is measured when it attaches
+(`draft/...`, `mtp/...` artifacts); AnyMoE experts cannot be hashed and are named `unmeasured/anymoe`,
+and a run that used them lists `unmeasured:anymoe` in `runtime_state`. `quantization` also names
+the recipe a checkpoint was quantized with before loading (`checkpoint quant_method=...`). The
+GGUF adapter lineage check uses the digest of the loaded files, not a directory scan.
+`STREAM_EXPERTS` reads expert banks by path after the weights are measured, so a GGUF load
+refuses it. `identity_sha256` is one digest over every artifact and the quantization; `runtime_state` lists what serves beside the model unmeasured (`unmeasured:<label>`).
+A registered adapter SKU (`zen7-coder`, a `+` stack, a compressed-delta bundle) is measured
+when it is registered: `?model=<sku>` adds its weights and the `zen_adapter_manifest.json` and
+`adapter_config.json` beside them as `adapter` artifacts and reports `adapter_sha256`; a stack
+part with no measurement is refused. Mounted state is measured too: memory banks (`memory_banks`,
+revision and content digest), `lsa`, and the active projects as `project_binding` (bindings and
+encoders) and `project_delta`, one digest each over every tenant, so no tenant is readable. A `+` stack names each file by position and part (`0/zen7-coder/...`), so order and repeats change `adapter_sha256`. `binary_sha256` is the SHA-256 of the running executable's own image (`/proc/self/exe` on Linux), taken at startup.
+A pipeline whose loader does not measure (embedding, speech, ASR, diffusion, animation)
+answers 409 `unmeasured`. The engine build is `engine_version`, `git_rev` and `git_dirty`
+(tracked files differed at build time); `build.rs` takes the revision from `git rev-parse HEAD`
+and, with no git (image, source archive), from `HANZO_ENGINE_COMMIT`, which a no-git build
+must set; `provenance.git_rev` says which (`checkout` or `declared`). Neither known: both null.
+
+Every text generation reports its own measurement in `usage.run` and `timings.run`
+(`hanzo-engine/src/run_record.rs`): `input_ids_sha256` over the token ids the engine prefilled,
+after templating and after any context the engine added, and `output_ids_sha256` over the ids it
+produced, with their counts and `sampling_sha256` for the sampler. `rounds` counts the engine
+passes of an agentic request, and `unhashed_input` marks image, audio or video input the digests
+do not cover. The ids are hashed as the sequence grows, so a stream costs one pass over its
+tokens; an id replaced anywhere in what was hashed hashes the sequence again. The choices of
+one pass fold under `hanzo/run/fold/v1`; the rounds of one request chain left to right under
+`hanzo/run/rounds/v1`. `sampling_sha256` covers the sampler's values, the seed, the grammar's
+digest and each `logit_bias` entry. A record names what it ran under: `identity_sha256` (the
+model's measured identity and quantization), `mounted_sha256` (every adapter mounted), `adapter`
+(the SKU), `delta` (the bundle cache tag), `memory` (snapshot and scope) and `drafter`; rounds
+that differ in one join their values with `+`. The identity and the mounted adapters are taken
+again when the run is recorded: a requantization or a mount since admission is joined to what
+the run was admitted under (`old+new`). `runtime_state` names what shaped the run that no
+digest states (`latent_edit`, `passes`, `lsa`, `logits_processor` for a processor with no
+description, `unseeded_sampling` for a sampled pick with no seed, `unmeasured:<label>`); a
+record that lists any is not reproducible from the model identity and the ids alone. Chat, completions, responses and messages (streamed or not) carry it;
+`POST /v1/train/clients/{id}/sample` returns it as `run`. A response without `run` produced no
+token. The engine signs nothing and holds no key: the node that owns the identity derives the
+A-Chain `PromptHash` from the request's plan (gen `spec/fixtures/preimage.json`).
+
+`POST /v1/chat/completions` states who served it in `served_identity`:
+`{"engine":{"checkpoint_sha256","adapter_sha256","binary_sha256"}}`, each key the field of
+`GET /v1/learning/identity?model=<id>` it is named for (`base_model_sha256`, `adapter_sha256`,
+`binary_sha256`), read by `Hanzo::served_digests` from the same measured load, not computed again.
+`adapter_sha256` is there only when a registered adapter SKU or `+` stack served it, `binary_sha256`
+only when the executable could be read; with no checkpoint (409 `unmeasured` above) there is no
+`served_identity`. A finished body carries it as a top-level key; a stream carries it on the chunk
+that carries the usage and, with `include_usage`, on the usage chunk after it. `/v1/completions` and
+`/v1/responses` do not carry it. `usage.run` is unchanged.
 
 The bodies are built in `hanzo-server-core/src/observe.rs` from plain values, the handlers in
 `handlers.rs`.

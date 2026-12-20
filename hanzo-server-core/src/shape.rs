@@ -1,5 +1,6 @@
-//! What the client reads back: usage details, the `timings` object, the served model id,
-//! `stream_options.include_usage` framing, and one tool call when parallel calls are off.
+//! What the client reads back: usage details, the `timings` object, the served model id, who
+//! served it, `stream_options.include_usage` framing, and one tool call when parallel calls are
+//! off.
 
 use std::collections::{HashMap, HashSet};
 
@@ -30,9 +31,26 @@ pub struct Framing {
     pub structured_schema: Option<Value>,
     /// Optional per-request `.hmem` memory bank metering context (`x_hanzo_memory_usage`).
     pub memory_metering: Option<MemoryMeteringContext>,
+    /// `served_identity`: who served the request, stamped on the response that ends it; `None`
+    /// leaves the key out.
+    pub served: Option<Value>,
 }
 
 impl Framing {
+    /// A finished chat body as the client reads it: usage details, `timings`,
+    /// `x_hanzo_memory_usage` when `.hmem` banks are metered, `served_identity`.
+    pub fn body<T: Serialize>(&self, response: &T, u: &Usage) -> Value {
+        let mut out = body_with_framing(response, u, self);
+        self.stamp(&mut out);
+        out
+    }
+
+    fn stamp(&self, out: &mut Value) {
+        if let Some(served) = &self.served {
+            out["served_identity"] = served.clone();
+        }
+    }
+
     /// A finished chat response: the served model id, and one tool call when parallel calls
     /// are off.
     pub fn finish(&self, response: &mut ChatCompletionResponse) {
@@ -170,6 +188,12 @@ impl Structured {
     }
 }
 
+/// `served_identity` for a response the engine served: its checkpoint, the adapter when a
+/// registered SKU or `+` stack served it, and the executable.
+pub fn served_identity(digests: &hanzo_engine::ServedDigests) -> Value {
+    json!({ "engine": digests })
+}
+
 /// Chat and completions usage: the engine's counters, plus
 /// `completion_tokens_details.reasoning_tokens` always and `prompt_tokens_details.cached_tokens`
 /// when the prompt cache covered some of the prompt.
@@ -217,6 +241,9 @@ pub fn timings(u: &Usage) -> Value {
     }
     if let Some(ref exec) = u.execution {
         out["execution"] = json!(exec);
+    }
+    if let Some(ref run) = u.run {
+        out["run"] = json!(run);
     }
     if let Some(ref le) = u.latent_edit {
         out["latent_edit"] = json!(le);
@@ -280,9 +307,10 @@ fn body_with_metering<T: Serialize>(
 }
 
 /// Frames one streamed chunk. The chunk that carries the usage gets
-/// `timings` (and `x_hanzo_memory_usage` when `.hmem` banks are metered). Without `include_usage`
-/// no chunk carries `usage`; with it every chunk carries `"usage": null`, and the usage goes in a
-/// chunk of its own with no choices, returned second, to be sent just before `[DONE]`.
+/// `timings` and `served_identity` (and `x_hanzo_memory_usage` when `.hmem` banks are metered).
+/// Without `include_usage` no chunk carries `usage`; with it every chunk carries
+/// `"usage": null`, and the usage goes in a chunk of its own with no choices, returned second,
+/// to be sent just before `[DONE]`; it carries `served_identity` too.
 pub fn chunk<T: Serialize>(
     chunk: &T,
     u: Option<&Usage>,
@@ -299,6 +327,7 @@ pub fn chunk<T: Serialize>(
     let mem_usage = u.and_then(|u| memory_usage(&req_id, u, framing.memory_metering.as_ref()));
     if let Some(u) = u {
         out["timings"] = timings(u);
+        framing.stamp(&mut out);
     }
     if !framing.include_usage {
         if let Some(mu) = mem_usage {
@@ -321,6 +350,7 @@ pub fn chunk<T: Serialize>(
         if let Some(mu) = mem_usage {
             tail_val["x_hanzo_memory_usage"] = json!(mu);
         }
+        framing.stamp(&mut tail_val);
         tail_val
     });
     (out, tail)
@@ -392,6 +422,21 @@ mod tests {
             reasoning_tokens: 7,
             ..Usage::default()
         }
+    }
+
+    #[test]
+    fn timings_and_usage_carry_the_run_record_when_there_is_one() {
+        use hanzo_engine::run_record::{ChoiceRun, RunRecord};
+        let mut u = usage_of(3, 0, 2);
+        assert!(timings(&u).get("run").is_none());
+        assert!(usage(&u).get("run").is_none());
+
+        u.run = RunRecord::of_choices(&[ChoiceRun::of(0, &[1, 2, 3, 4, 5], 3)]);
+        let want = json!(u.run);
+        assert_eq!(timings(&u)["run"], want);
+        assert_eq!(usage(&u)["run"], want);
+        assert_eq!(timings(&u)["run"]["prompt_tokens"], 3);
+        assert_eq!(timings(&u)["run"]["rounds"], 1);
     }
 
     #[test]
@@ -545,6 +590,7 @@ mod tests {
             structured: false,
             structured_schema: None,
             memory_metering: None,
+            served: None,
         };
         let plain = chat_chunk(None, None, None);
         let (frame, tail) = chunk(&plain, None, &framing);
@@ -568,6 +614,93 @@ mod tests {
         assert_eq!(tail["model"], "served");
         assert_eq!(tail["object"], "chat.completion.chunk");
         assert_eq!(tail["id"], "1");
+    }
+
+    fn digests(adapter: bool, binary: bool) -> hanzo_engine::ServedDigests {
+        hanzo_engine::ServedDigests {
+            checkpoint_sha256: "ab".repeat(32),
+            adapter_sha256: adapter.then(|| "cd".repeat(32)),
+            binary_sha256: binary.then(|| "ef".repeat(32)),
+        }
+    }
+
+    #[test]
+    fn the_engine_states_the_digests_the_identity_has_and_no_others() {
+        let (ab, cd, ef) = ("ab".repeat(32), "cd".repeat(32), "ef".repeat(32));
+        for (adapter, binary, want) in [
+            (
+                false,
+                false,
+                format!(r#"{{"engine":{{"checkpoint_sha256":"{ab}"}}}}"#),
+            ),
+            (
+                false,
+                true,
+                format!(r#"{{"engine":{{"checkpoint_sha256":"{ab}","binary_sha256":"{ef}"}}}}"#),
+            ),
+            (
+                true,
+                true,
+                format!(
+                    r#"{{"engine":{{"checkpoint_sha256":"{ab}","adapter_sha256":"{cd}","binary_sha256":"{ef}"}}}}"#
+                ),
+            ),
+        ] {
+            assert_eq!(served_identity(&digests(adapter, binary)).to_string(), want);
+        }
+    }
+
+    #[test]
+    fn the_response_that_ends_the_request_states_who_served_it() {
+        let served = served_identity(&digests(false, true));
+        let framing = Framing {
+            served: Some(served.clone()),
+            ..Framing::default()
+        };
+        let finished = usage_of(10, 0, 3);
+        assert_eq!(
+            framing.body(&json!({"id": "1"}), &finished)["served_identity"],
+            served
+        );
+
+        // A stream states it on the chunk that carries the usage, and on no other.
+        let plain = chat_chunk(None, None, None);
+        let (frame, tail) = chunk(&plain, None, &framing);
+        assert!(frame.get("served_identity").is_none());
+        assert!(tail.is_none());
+        let last = chat_chunk(None, Some("stop"), Some(finished.clone()));
+        let (frame, tail) = chunk(&last, last.usage.as_ref(), &framing);
+        assert_eq!(frame["served_identity"], served);
+        assert!(tail.is_none());
+
+        // With `include_usage` the usage chunk after it states it too.
+        let framing = Framing {
+            include_usage: true,
+            ..framing
+        };
+        let (frame, tail) = chunk(&last, last.usage.as_ref(), &framing);
+        assert_eq!(frame["served_identity"], served);
+        assert_eq!(tail.expect("a usage chunk")["served_identity"], served);
+    }
+
+    #[test]
+    fn a_response_nobody_measured_has_no_served_identity_key() {
+        let framing = Framing {
+            include_usage: true,
+            ..Framing::default()
+        };
+        let finished = usage_of(10, 0, 3);
+        assert!(framing
+            .body(&json!({"id": "1"}), &finished)
+            .get("served_identity")
+            .is_none());
+        let last = chat_chunk(None, Some("stop"), Some(finished));
+        let (frame, tail) = chunk(&last, last.usage.as_ref(), &framing);
+        assert!(frame.get("served_identity").is_none());
+        assert!(tail
+            .expect("a usage chunk")
+            .get("served_identity")
+            .is_none());
     }
 
     #[test]

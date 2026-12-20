@@ -647,6 +647,15 @@ pub struct Sequence {
 
     /// The request's own RNG when it carried a seed; `None` draws from the engine's shared RNG.
     rng: Option<Arc<std::sync::Mutex<Isaac64Rng>>>,
+    /// The seed that RNG started from.
+    seed: Option<u64>,
+    /// SHA-256 of the request's grammar constraint, when it had one.
+    constraint_sha256: Option<String>,
+    /// What the request was admitted under, named in its run record.
+    run_binding: crate::run_record::RunBinding,
+    /// The model's measurements, taken again when the run is recorded: a requantization or an
+    /// adapter mounted since admission is in the record beside what the run was admitted under.
+    measured: Option<Arc<crate::pipeline::Measured>>,
     /// Decode one token per forward, without the speculative proposer.
     serial: bool,
     thinking: Thinking,
@@ -774,6 +783,10 @@ impl Sequence {
             reasoning_parser: None,
             reasoning_mode: None,
             rng: None,
+            seed: None,
+            constraint_sha256: None,
+            run_binding: crate::run_record::RunBinding::default(),
+            measured: None,
             serial: false,
             thinking: Thinking::default(),
             held: Vec::new(),
@@ -1449,9 +1462,54 @@ impl Sequence {
     /// Seeds this sequence's own RNG: every sampling decision of the sequence, plain or
     /// speculative, then draws from it, so a seeded sampled request replays token for token.
     pub fn set_seed(&mut self, seed: u64) {
+        self.seed = Some(seed);
         self.rng = Some(Arc::new(std::sync::Mutex::new(Isaac64Rng::seed_from_u64(
             seed,
         ))));
+    }
+
+    /// Names the grammar that binds this sequence's tokens, by the digest of its description.
+    pub fn set_constraint(&mut self, constraint: &crate::Constraint) {
+        self.constraint_sha256 = match constraint {
+            crate::Constraint::None => None,
+            other => serde_json::to_vec(other)
+                .ok()
+                .map(|bytes| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes))),
+        };
+    }
+
+    /// Names what the request was admitted under in its run record.
+    pub fn set_run_binding(
+        &mut self,
+        binding: crate::run_record::RunBinding,
+        measured: Option<Arc<crate::pipeline::Measured>>,
+    ) {
+        self.run_binding = binding;
+        self.measured = measured;
+    }
+
+    /// The binding the run is recorded under: the one it was admitted under, with the model's
+    /// identity taken again.
+    fn recorded_binding(&self) -> crate::run_record::RunBinding {
+        match &self.measured {
+            Some(m) => self.run_binding.clone().retaken(
+                m.identity_sha256(),
+                m.mounted_sha256(),
+                m.unmeasured(),
+            ),
+            None => self.run_binding.clone(),
+        }
+    }
+
+    /// Everything outside the model that decides which token this sequence picks: the sampler's
+    /// settings, the seed and the grammar.
+    fn sampling_description(&self) -> String {
+        format!(
+            "{};seed={:?};grammar={:?}",
+            self.sampler.describe(),
+            self.seed,
+            self.constraint_sha256
+        )
     }
 
     /// The RNG this sequence samples with: its own when seeded, else `shared`.
@@ -1681,6 +1739,20 @@ impl Sequence {
 
         get_mut_group!(self).total_time = now - self.timestamp;
 
+        get_mut_group!(self).record_run(
+            self.response_index,
+            &self.tokens,
+            self.prompt_len,
+            self.multimodal.has_images()
+                || self.multimodal.has_audios()
+                || self.multimodal.has_videos(),
+            |run| {
+                run.sampled(&self.sampling_description(), self.sampler.temperature())
+                    .with_seed(self.seed)
+                    .with_opaque_processors(self.sampler.has_opaque_processor())
+                    .bound(self.recorded_binding())
+            },
+        );
         get_mut_group!(self).total_prompt_toks = self.prompt_len;
         get_mut_group!(self).total_cached_toks = self.prefix_cache_len;
         get_mut_group!(self).total_toks = self.len();
@@ -2083,6 +2155,8 @@ pub struct SequenceGroup {
     pub loop_telemetry: Option<crate::recurrence::LoopTelemetry>,
     pub execution_trace: RequestExecutionTrace,
     pub latent_edit_recorder: Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>,
+    /// One entry per choice, replaced each time its sequence reports, so the last report wins.
+    runs: Vec<crate::run_record::ChoiceRun>,
     pub memory_overlay_rev: Option<u32>,
     pub memory_active_banks: Vec<String>,
     choices: Vec<Choice>,
@@ -2113,6 +2187,7 @@ impl SequenceGroup {
         best_of: Option<usize>,
     ) -> Self {
         Self {
+            runs: Vec::new(),
             choices: Vec::new(),
             image_choices: Vec::new(),
             speech_pcms: Vec::new(),
@@ -2264,9 +2339,57 @@ impl SequenceGroup {
                 }
             }),
             latent_edit: self.latent_edit_recorder.as_ref().map(|r| r.snapshot(true)),
+            run: crate::run_record::RunRecord::of_choices(&self.runs)
+                .map(|r| r.flagged(self.runtime_state())),
             memory_overlay_rev: self.memory_overlay_rev,
             memory_active_banks: self.memory_active_banks.clone(),
         }
+    }
+
+    /// Brings choice `index`'s run up to `tokens`. `fresh` names the sampler of a choice's first
+    /// report; later reports only hash the ids added since.
+    fn record_run(
+        &mut self,
+        index: usize,
+        tokens: &[u32],
+        prompt_len: usize,
+        unhashed_input: bool,
+        fresh: impl FnOnce(crate::run_record::ChoiceRun) -> crate::run_record::ChoiceRun,
+    ) {
+        let at = match self.runs.iter().position(|r| r.index() == index) {
+            Some(at) => at,
+            None => {
+                self.runs.push(fresh(crate::run_record::ChoiceRun::new(index)));
+                self.runs.len() - 1
+            }
+        };
+        self.runs[at].absorb(tokens, prompt_len);
+        self.runs[at].note_unhashed_input(unhashed_input);
+    }
+
+    /// State this group ran with that its run digests do not state.
+    fn runtime_state(&self) -> Vec<&'static str> {
+        let trace = &self.execution_trace;
+        let more_than_one = |n: usize| n > 1;
+        let passes = match &self.loop_telemetry {
+            Some(lt) => lt.auto || more_than_one(lt.passes_requested) || more_than_one(lt.passes_executed),
+            None => {
+                more_than_one(trace.passes_requested)
+                    || more_than_one(trace.passes_selected)
+                    || more_than_one(trace.passes_executed)
+            }
+        };
+        let mut state = Vec::new();
+        if self.latent_edit_recorder.is_some() {
+            state.push("latent_edit");
+        }
+        if trace.lsa_active {
+            state.push("lsa");
+        }
+        if passes {
+            state.push("passes");
+        }
+        state
     }
 
     pub async fn maybe_send_chat_done_response(
@@ -2736,6 +2859,99 @@ mod tests {
     }
 
     #[test]
+    fn what_decides_the_pick_outside_the_model_is_part_of_the_sampling_description() {
+        use crate::Constraint;
+        let plain = test_sequence(vec![1], Some(1.0)).sampling_description();
+        let mut seeded = test_sequence(vec![1], Some(1.0));
+        seeded.set_seed(7);
+        assert_ne!(seeded.sampling_description(), plain);
+        let mut other = test_sequence(vec![1], Some(1.0));
+        other.set_seed(8);
+        assert_ne!(other.sampling_description(), seeded.sampling_description());
+
+        let grammar = |c: Constraint| {
+            let mut seq = test_sequence(vec![1], Some(1.0));
+            seq.set_constraint(&c);
+            seq.sampling_description()
+        };
+        assert_eq!(grammar(Constraint::None), plain, "no grammar adds nothing");
+        let digits = grammar(Constraint::Regex("[0-9]+".into()));
+        assert_ne!(digits, plain);
+        assert_ne!(digits, grammar(Constraint::Regex("[a-z]+".into())));
+        assert_ne!(digits, grammar(Constraint::Lark("[0-9]+".into())));
+        assert_eq!(digits, grammar(Constraint::Regex("[0-9]+".into())));
+    }
+
+    #[test]
+    fn a_sequences_run_names_what_it_was_admitted_under_and_whether_its_pick_can_be_replayed() {
+        let run_of = |seed: Option<u64>| {
+            let mut seq = test_sequence(vec![1, 2, 3], Some(1.0));
+            seq.set_run_binding(
+                crate::run_record::RunBinding {
+                    identity_sha256: Some("i".repeat(64)),
+                    adapter: Some("zen7-coder".into()),
+                    ..Default::default()
+                },
+                None,
+            );
+            if let Some(seed) = seed {
+                seq.set_seed(seed);
+            }
+            seq.update_time_info();
+            let run = seq.get_mut_group().get_usage().run.unwrap();
+            run
+        };
+        let unseeded = run_of(None);
+        assert_eq!(unseeded.binding.adapter.as_deref(), Some("zen7-coder"));
+        assert_eq!(unseeded.binding.identity_sha256, Some("i".repeat(64)));
+        assert_eq!(unseeded.runtime_state, ["unseeded_sampling"]);
+        assert!(run_of(Some(7)).runtime_state.is_empty());
+    }
+
+    #[test]
+    fn a_requantization_between_admission_and_the_record_is_in_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let paths = crate::pipeline::LocalModelPaths::new(
+            file("tokenizer.json", b"t"),
+            file("config.json", b"c"),
+            file("tokenizer_config.json", b"tc"),
+            vec![file("model.safetensors", b"w")],
+            crate::pipeline::AdapterPaths::None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let measured = crate::pipeline::Measured::of(&paths, &[], None, None, Default::default()).unwrap();
+        let admitted = measured.identity_sha256();
+        let run_of = |measured: &std::sync::Arc<crate::pipeline::Measured>| {
+            let mut seq = test_sequence(vec![1, 2, 3], None);
+            seq.set_run_binding(
+                crate::run_record::RunBinding {
+                    identity_sha256: Some(admitted.clone()),
+                    ..Default::default()
+                },
+                Some(measured.clone()),
+            );
+            seq.update_time_info();
+            let run = seq.get_mut_group().get_usage().run.unwrap();
+            run
+        };
+        assert_eq!(run_of(&measured).binding.identity_sha256, Some(admitted.clone()));
+        measured.requantized(hanzo_quant::IsqType::Q4K);
+        assert_eq!(
+            run_of(&measured).binding.identity_sha256,
+            Some(format!("{admitted}+{}", measured.identity_sha256())),
+            "the run was admitted under one model and recorded under another"
+        );
+    }
+
+    #[test]
     fn a_serial_sequence_does_not_speculate() {
         let mut seq = test_sequence(vec![1], None);
         assert!(seq.speculates());
@@ -3053,6 +3269,53 @@ mod tests {
             object: "text_completion".to_string(),
             usage: group.get_usage(),
         }
+    }
+
+    #[test]
+    fn a_group_reports_the_run_of_every_choice_and_the_last_report_of_each_wins() {
+        use crate::run_record::{ChoiceRun, RunRecord};
+        let mut group = SequenceGroup::new(2, false, true, None);
+        assert!(group.get_usage().run.is_none(), "no choice, no record");
+
+        let report = |group: &mut SequenceGroup, index: usize, tokens: &[u32]| {
+            group.record_run(index, tokens, 2, false, |run| run);
+        };
+        report(&mut group, 1, &[1, 2, 9, 9]);
+        let one = group.get_usage().run.expect("one choice reported");
+        assert_eq!((one.prompt_tokens, one.output_tokens, one.rounds), (2, 2, 1));
+
+        // The same choice reports again with a longer output: it extends, it does not add.
+        report(&mut group, 1, &[1, 2, 9, 9, 9]);
+        let longer = group.get_usage().run.unwrap();
+        assert_eq!(longer.output_tokens, 3);
+        assert_eq!(
+            longer,
+            RunRecord::of_choices(&[ChoiceRun::of(1, &[1, 2, 9, 9, 9], 2)]).unwrap()
+        );
+
+        report(&mut group, 0, &[1, 2, 8]);
+        let both = group.get_usage().run.unwrap();
+        assert_eq!((both.prompt_tokens, both.output_tokens), (4, 4));
+        assert_ne!(both.output_ids_sha256, longer.output_ids_sha256);
+    }
+
+    #[test]
+    fn a_group_names_the_state_that_shaped_its_run() {
+        let mut group = SequenceGroup::new(1, false, true, None);
+        group.record_run(0, &[1, 2, 3], 2, false, |run| run);
+        assert!(group.get_usage().run.unwrap().runtime_state.is_empty());
+        group.execution_trace.lsa_active = true;
+        group.execution_trace.passes_requested = 4;
+        let run = group.get_usage().run.unwrap();
+        assert_eq!(run.runtime_state, ["lsa", "passes"]);
+    }
+
+    #[test]
+    fn the_media_flag_of_a_run_only_rises() {
+        let mut group = SequenceGroup::new(1, false, true, None);
+        group.record_run(0, &[1, 2, 3], 2, true, |run| run);
+        group.record_run(0, &[1, 2, 3, 4], 2, false, |run| run);
+        assert!(group.get_usage().run.unwrap().unhashed_input);
     }
 
     #[tokio::test]

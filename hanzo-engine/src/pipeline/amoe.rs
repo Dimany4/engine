@@ -160,6 +160,18 @@ impl AnyMoePipeline {
         silent: bool,
     ) -> anyhow::Result<Self> {
         let this = Self { target, config };
+        // The experts are other models and the gate is trained or configured here: none is a
+        // file this load hashed, so the identity says they are unmeasured.
+        if let Some(measured) = get_mut_arcmutex!(this.target).measured() {
+            measured.attach_unmeasured(
+                "anymoe",
+                &serde_json::json!({
+                    "config": this.config, "prefix": prefix, "mlp": mlp,
+                    "model_ids": model_ids, "layers": layers,
+                })
+                .to_string(),
+            );
+        }
         info!("Loaded pretraining dataset of {} samples.", inputs.len());
         match this.amoe_pre_train(
             inputs,
@@ -234,6 +246,9 @@ impl MetadataMixin for AnyMoePipeline {
     }
     fn name(&self) -> String {
         get_mut_arcmutex!(self.target).name()
+    }
+    fn measured(&self) -> Option<Arc<crate::pipeline::Measured>> {
+        get_mut_arcmutex!(self.target).measured()
     }
     fn reset_non_granular_state(&self) {
         get_mut_arcmutex!(self.target).reset_non_granular_state()
