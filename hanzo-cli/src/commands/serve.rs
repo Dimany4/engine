@@ -59,6 +59,8 @@ pub(crate) async fn start_server(
     initialize_logging();
 
     let defaults = server.defaults.clone().validated()?;
+    hanzo_engine::set_default_inference_policy(defaults.inference_policy())
+        .map_err(anyhow::Error::msg)?;
 
     agent_options.apply_to(&mut runtime);
     apply_agent_mode(&mut runtime);

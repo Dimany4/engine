@@ -85,6 +85,21 @@ pub struct Defaults {
     /// Unset is the policy `max(1024, 15% of max_tokens)`; 0 keeps no room.
     #[arg(long = "thinking-answer-room")]
     pub answer_room: Option<usize>,
+    /// Default recurrent loop pass count (`1..=9`) for `InferencePolicy`.
+    #[arg(long)]
+    pub loop_passes: Option<u8>,
+    /// Default early-halt RMS delta threshold (`[0.0, 1.0]`) for `InferencePolicy`.
+    #[arg(long)]
+    pub early_halt_rms: Option<f32>,
+    /// Default QSA/LSA sparse-attention top-k token budget (power of 2, `256..=65536`) for `InferencePolicy`.
+    #[arg(long)]
+    pub qsa_top_k: Option<usize>,
+    /// Default MoE router logit temperature (`[0.5, 2.0]`) for `InferencePolicy`.
+    #[arg(long)]
+    pub router_temp: Option<f32>,
+    /// Default continuous reasoning-effort gate (`[0.0, 1.0]`) for `InferencePolicy`.
+    #[arg(long)]
+    pub effort_gate: Option<f32>,
 }
 
 impl Default for Defaults {
@@ -104,6 +119,11 @@ impl Default for Defaults {
             enable_thinking: None,
             max_thinking_tokens: None,
             answer_room: None,
+            loop_passes: None,
+            early_halt_rms: None,
+            qsa_top_k: None,
+            router_temp: None,
+            effort_gate: None,
         }
     }
 }
@@ -180,7 +200,21 @@ impl Defaults {
             }
         }
         self.served_names = normalized;
+        self.inference_policy()
+            .validate()
+            .map_err(anyhow::Error::msg)?;
         Ok(self)
+    }
+
+    /// Build the server-default [`hanzo_engine::InferencePolicy`] from CLI/TOML defaults.
+    pub fn inference_policy(&self) -> hanzo_engine::InferencePolicy {
+        hanzo_engine::InferencePolicy {
+            loop_passes: self.loop_passes,
+            early_halt_rms: self.early_halt_rms,
+            qsa_top_k: self.qsa_top_k,
+            router_temp: self.router_temp,
+            effort_gate: self.effort_gate,
+        }
     }
 
     /// Primary served model id (first entry of `--served-model-name`), if configured.
@@ -390,5 +424,36 @@ mod tests {
             from_list.validated().unwrap().served_names,
             vec!["zen7", "zen7-coder"]
         );
+    }
+
+    #[test]
+    fn inference_policy_cli_flags_and_validation() {
+        let d = parse(&[
+            "--loop-passes",
+            "3",
+            "--early-halt-rms",
+            "0.05",
+            "--qsa-top-k",
+            "2048",
+            "--router-temp",
+            "0.85",
+            "--effort-gate",
+            "0.6",
+        ])
+        .unwrap();
+        let p = d.inference_policy();
+        assert_eq!(p.loop_passes, Some(3));
+        assert_eq!(p.early_halt_rms, Some(0.05));
+        assert_eq!(p.qsa_top_k, Some(2048));
+        assert_eq!(p.router_temp, Some(0.85));
+        assert_eq!(p.effort_gate, Some(0.6));
+
+        // Out-of-range CLI flags are refused at startup.
+        assert!(parse(&["--loop-passes", "0"]).is_err());
+        assert!(parse(&["--loop-passes", "10"]).is_err());
+        assert!(parse(&["--early-halt-rms", "1.5"]).is_err());
+        assert!(parse(&["--qsa-top-k", "300"]).is_err());
+        assert!(parse(&["--router-temp", "0.2"]).is_err());
+        assert!(parse(&["--effort-gate", "1.2"]).is_err());
     }
 }

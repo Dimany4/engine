@@ -1087,14 +1087,24 @@ pub async fn parse_request(
         config.drafter.as_ref().map(|drafter| drafter.name()),
     )?;
     let logits_bias = controls::logit_bias(oairequest.logit_bias.as_ref(), config.vocab_size)?;
+    let effective_policy = oairequest
+        .inference_policy
+        .unwrap_or_default()
+        .merge_with_default(&defaults.inference_policy())
+        .validate()
+        .map_err(anyhow::Error::msg)?;
     let max_len =
         controls::resolve_budget(max_tokens, defaults.max_tokens, defaults.max_tokens_cap)?;
-    let thinking_budget = controls::thinking_budget(
+    let mut thinking_budget = controls::thinking_budget(
         template.thinking,
         reasoning.max_thinking_tokens,
         max_len,
         defaults,
     );
+    if effective_policy.effort_gate.is_some() && reasoning.max_thinking_tokens.is_none() {
+        let gated_budget = effective_policy.effective_reasoning_budget(max_len);
+        thinking_budget = Some(thinking_budget.map_or(gated_budget, |b| b.min(gated_budget)));
+    }
 
     let dry_params = get_dry_sampling_params(
         oairequest.dry_multiplier,
@@ -1170,11 +1180,19 @@ pub async fn parse_request(
             truncate_sequence: oairequest.truncate_sequence.unwrap_or(false),
             cache_salt: None,
             memory_namespaces: None,
-            passes: oairequest.passes.or_else(|| {
-                (oairequest.loop_mode == Some(hanzo_engine::recurrence::LoopMode::Adaptive))
-                    .then_some(hanzo_engine::recurrence::Passes::Adaptive)
-            }),
+            passes: oairequest
+                .passes
+                .or_else(|| {
+                    (oairequest.loop_mode == Some(hanzo_engine::recurrence::LoopMode::Adaptive))
+                        .then_some(hanzo_engine::recurrence::Passes::Adaptive)
+                })
+                .or_else(|| {
+                    effective_policy
+                        .loop_passes
+                        .map(|p| hanzo_engine::recurrence::Passes::Count(usize::from(p)))
+                }),
             latent_edit: None,
+            inference_policy: (!effective_policy.is_default()).then_some(effective_policy),
         })),
         is_streaming,
     ))
@@ -1312,14 +1330,34 @@ pub async fn chatcompletions(
 
     let model_id = dispatch.effective_model_id.clone();
 
+    let validated_policy = match oairequest
+        .inference_policy
+        .unwrap_or_default()
+        .merge_with_default(&defaults.inference_policy())
+        .validate()
+    {
+        Ok(p) => p,
+        Err(msg) => {
+            return ChatCompletionResponder::ValidationError(Box::new(JsonError::new(msg)))
+                .into_response();
+        }
+    };
+
     // Fail-closed capability admission for explicit execution modes (`speculative`,
     // `masked_diffusion`, `sparse_attention`), loop pass requests (`passes`), and selective
     // `adaptive_recurrence` before dispatching any inference work.
     let model_cfg = state.config(model_id.as_deref()).ok();
-    let effective_passes = oairequest.passes.or_else(|| {
-        (oairequest.loop_mode == Some(hanzo_engine::recurrence::LoopMode::Adaptive))
-            .then_some(hanzo_engine::recurrence::Passes::Adaptive)
-    });
+    let effective_passes = oairequest
+        .passes
+        .or_else(|| {
+            (oairequest.loop_mode == Some(hanzo_engine::recurrence::LoopMode::Adaptive))
+                .then_some(hanzo_engine::recurrence::Passes::Adaptive)
+        })
+        .or_else(|| {
+            validated_policy
+                .loop_passes
+                .map(|p| hanzo_engine::recurrence::Passes::Count(usize::from(p)))
+        });
     if let Some(ref cfg) = model_cfg {
         if let Err(msg) = crate::adaptive_inference::validate_execution_capabilities(
             model_id.as_deref().unwrap_or("default"),

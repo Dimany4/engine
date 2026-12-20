@@ -1339,6 +1339,7 @@ impl Runner {
                 memory_namespaces: None,
                 passes: None,
                 latent_edit: None,
+                inference_policy: None,
             }));
 
             let is_streaming = request.stream;
@@ -1432,6 +1433,7 @@ impl Runner {
                         memory_namespaces: None,
                         passes: None,
                         latent_edit: None,
+                        inference_policy: None,
                     }));
 
                     sender
@@ -1564,6 +1566,7 @@ impl Runner {
                 memory_namespaces: None,
                 passes: None,
                 latent_edit: None,
+                inference_policy: None,
             }));
 
             let debug_repr = format!("{request:?}");
@@ -1636,6 +1639,7 @@ impl Runner {
             memory_namespaces: None,
             passes: None,
             latent_edit: None,
+            inference_policy: None,
         }));
 
         let runner = self.runner.clone();
@@ -1700,6 +1704,7 @@ impl Runner {
             memory_namespaces: None,
             passes: None,
             latent_edit: None,
+            inference_policy: None,
         }));
 
         let runner = self.runner.clone();
@@ -2259,6 +2264,7 @@ impl Runner {
                 memory_namespaces: None,
                 passes: None,
                 latent_edit: None,
+                inference_policy: None,
             }));
 
             let is_streaming = request.stream;
@@ -2379,6 +2385,7 @@ impl Runner {
                 memory_namespaces: None,
                 passes: None,
                 latent_edit: None,
+                inference_policy: None,
             }));
 
             let debug_repr = format!("{request:?}");

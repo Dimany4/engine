@@ -1107,6 +1107,7 @@ impl AnthropicMessagesRequest {
             execution_mode: None,
             latent_edit: None,
             adaptive_recovery: None,
+            inference_policy: None,
         })
     }
 }

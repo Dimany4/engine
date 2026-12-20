@@ -408,6 +408,11 @@ fn server_defaults(d: &Defaults) -> Map<String, Value> {
         enable_thinking,
         max_thinking_tokens,
         answer_room,
+        loop_passes,
+        early_halt_rms,
+        qsa_top_k,
+        router_temp,
+        effort_gate,
     } = d;
     [
         ("--temperature", temperature.map(|v| json!(v))),
@@ -426,6 +431,11 @@ fn server_defaults(d: &Defaults) -> Map<String, Value> {
             max_thinking_tokens.map(|v| json!(v)),
         ),
         ("--thinking-answer-room", answer_room.map(|v| json!(v))),
+        ("--loop-passes", loop_passes.map(|v| json!(v))),
+        ("--early-halt-rms", early_halt_rms.map(|v| json!(v))),
+        ("--qsa-top-k", qsa_top_k.map(|v| json!(v))),
+        ("--router-temp", router_temp.map(|v| json!(v))),
+        ("--effort-gate", effort_gate.map(|v| json!(v))),
     ]
     .into_iter()
     .filter_map(|(flag, value)| Some((flag.to_string(), value?)))

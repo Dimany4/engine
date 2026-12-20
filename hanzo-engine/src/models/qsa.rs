@@ -270,6 +270,19 @@ impl Config {
         self.dim
     }
 
+    /// Return a config with the same indexer geometry (`heads`, `dim`, `ratio`) and a dynamic
+    /// token budget `override_top_k`, rounded down to whole compressed groups (`>= 1` group).
+    pub(crate) fn with_top_k_override(&self, override_top_k: usize) -> Self {
+        let blocks = (override_top_k / self.ratio).max(1);
+        Self { blocks, ..*self }
+    }
+
+    /// Whether two QSA configs share the exact same indexer projection geometry (`heads`, `dim`,
+    /// `ratio`), allowing dynamic per-step `blocks` / `top_k` overrides.
+    pub(crate) fn compatible_with(&self, other: &Self) -> bool {
+        self.heads == other.heads && self.dim == other.dim && self.ratio == other.ratio
+    }
+
     /// Groups a query at `p` sees: those complete by `p`, `(p + 1) / ratio`.
     fn visible(&self, p: usize) -> usize {
         (p + 1) / self.ratio
@@ -2773,10 +2786,10 @@ pub(crate) fn forward_with_deltas(
     deltas: &[crate::models::zen7_adapters::RowDeltaStack],
 ) -> Result<Tensor> {
     let (b_sz, seq, _) = u.dims3()?;
-    let cfg = indexer.cfg;
-    if cfg != batch.cfg || batch.spans.len() != b_sz {
+    if !indexer.cfg.compatible_with(&batch.cfg) || batch.spans.len() != b_sz {
         hanzo_ml::bail!("QSA: a forward of {b_sz} rows read with another batch");
     }
+    let cfg = batch.cfg;
     let (q, k, v, gate) = attn.project_with_deltas(u, cos_sin, layer_idx, deltas)?;
     let (main_paged, index_paged, meta) = match store.paged {
         Some((main, index, meta)) => (Some(main), Some(index), Some(meta)),

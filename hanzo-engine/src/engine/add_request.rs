@@ -240,10 +240,31 @@ impl Engine {
                 return;
             }
         }
-        let (passes, auto_passes, seq_loop_mode) = match resolve_passes_with_mode(
+        let effective_policy = match request
+            .inference_policy
+            .unwrap_or_default()
+            .merge_with_default(&crate::policy::default_inference_policy())
+            .validate()
+        {
+            Ok(p) => p,
+            Err(msg) => {
+                request
+                    .response
+                    .send(Response::ValidationError(msg.into()))
+                    .await
+                    .unwrap_or_else(|_| warn!("Receiver disconnected"));
+                return;
+            }
+        };
+        let requested_passes = request.passes.or_else(|| {
+            effective_policy
+                .loop_passes
+                .map(|p| crate::recurrence::Passes::Count(usize::from(p)))
+        });
+        let (passes, mut auto_passes, seq_loop_mode) = match resolve_passes_with_mode(
             limits,
             trained_passes,
-            request.passes,
+            requested_passes,
             req_reasoning_effort,
             crate::recurrence::loop_mode(),
         ) {
@@ -257,6 +278,9 @@ impl Engine {
                 return;
             }
         };
+        if effective_policy.early_halt_rms.is_some() && passes > 1 {
+            auto_passes = true;
+        }
         if auto_passes {
             crate::recurrence::LAP_METRICS.record_auto_request();
         }
@@ -878,6 +902,9 @@ impl Engine {
             seq.set_passes(passes);
             seq.set_auto_passes(auto_passes);
             seq.set_loop_mode(seq_loop_mode);
+            seq.set_inference_policy(
+                (!effective_policy.is_default()).then_some(effective_policy),
+            );
             seq.set_execution_admission(exec_backend, passes, auto_passes);
             seq.set_adapter_sku(active_adapter_sku.clone());
             let latent_salt_tag = if let Some(ref plan) = request.latent_edit {
@@ -916,6 +943,7 @@ impl Engine {
             };
             let salt = crate::memory::combine_cache_salt(salt, delta_salt_tag);
             let salt = crate::memory::combine_cache_salt(salt, latent_salt_tag);
+            let salt = crate::memory::combine_cache_salt(salt, effective_policy.cache_salt_tag());
             seq.set_cache_salt(salt);
             if let Some(params) = animation_params {
                 seq.set_animation_params(params);

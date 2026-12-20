@@ -318,6 +318,8 @@ pub fn moe_router_topk(
     selection_bias: Option<&Tensor>,
     expert_scale: Option<&Tensor>,
 ) -> Result<TopKOutput> {
+    let scaled_logits = crate::policy::maybe_scale_active_router_logits(logits)?;
+    let logits = scaled_logits.as_ref().unwrap_or(logits);
     // While a poi proof transcript is being emitted (inside `poi_forward::prove`), routing takes the
     // single canonical CPU path so a prover and a re-executing verifier on different hardware select
     // the IDENTICAL experts (a different expert is a different sub-network). Off during normal

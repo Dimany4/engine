@@ -51,6 +51,12 @@ pub mod poi;
 pub mod poi_forward;
 pub mod poi_graph;
 pub mod poi_transcript;
+pub mod policy;
+pub use policy::{
+    clear_default_inference_policy, default_inference_policy, enter_step_policy, logprob_margin,
+    logprob_margin_batch, logprob_margin_batch_into, rms_delta_f32, set_default_inference_policy,
+    summarize_logprob_margins, InferencePolicy, LogprobMarginSummary, StepPolicyGuard,
+};
 pub mod recurrence;
 pub mod resident_registry;
 pub(crate) mod rocm;
@@ -1452,6 +1458,7 @@ impl Hanzo {
                     memory_namespaces: None,
                     passes: None,
                     latent_edit: None,
+                    inference_policy: None,
                 }));
                 debug!("Beginning dummy run.");
                 let start = Instant::now();

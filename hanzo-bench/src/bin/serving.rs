@@ -292,6 +292,7 @@ fn make_request(
         memory_namespaces: None,
         passes: None,
         latent_edit: None,
+        inference_policy: None,
     }))
 }
 

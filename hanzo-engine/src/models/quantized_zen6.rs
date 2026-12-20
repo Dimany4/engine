@@ -3225,7 +3225,19 @@ impl ModelWeights {
         let tokens = (anchor.dim(0)? * anchor.dim(1)?) as u64;
         let top = rows.iter().copied().max().unwrap_or(1);
         let step_mode = recurrence::step_loop_mode();
-        let adaptive_gate = if recurrence::step_auto_halt() {
+        let policy_early_halt = if recurrence::step_observe() {
+            crate::policy::active_early_halt_rms()
+        } else {
+            None
+        };
+        let adaptive_gate = if let Some(epsilon) = policy_early_halt {
+            Some(recurrence::AdaptiveGateConfig {
+                epsilon,
+                allow_pass0_exit: step_mode == recurrence::LoopMode::Adaptive,
+                logit_margin_threshold: None,
+                logit_entropy_threshold: None,
+            })
+        } else if recurrence::step_auto_halt() {
             Some(match step_mode {
                 recurrence::LoopMode::Adaptive => recurrence::AdaptiveGateConfig::from_env(),
                 recurrence::LoopMode::Fixed => {
@@ -3489,8 +3501,13 @@ impl ModelWeights {
         let batch = self
             .qsa
             .map(|cfg| {
+                let policy_top_k = crate::policy::active_qsa_top_k();
+                let cfg = match policy_top_k {
+                    Some(k) => cfg.with_top_k_override(k),
+                    None => cfg,
+                };
                 let meta = metadata.as_ref().map(|(_, meta)| *meta);
-                if graph_decode {
+                if graph_decode && policy_top_k.is_none() {
                     if let Some((qsa_meta, block_size)) =
                         meta.and_then(|m| m.qsa_decode_graph.as_ref().zip(m.block_size))
                     {

@@ -100,6 +100,7 @@ pub fn parse_request(
         memory_namespaces: None,
         passes: None,
         latent_edit: None,
+        inference_policy: None,
     }));
 
     Ok((request, oairequest.response_format))

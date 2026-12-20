@@ -450,6 +450,23 @@ impl LsaConfig {
         self
     }
 
+    /// Return a copy of this config with a dynamic [`crate::policy::InferencePolicy`] `qsa_top_k`
+    /// override applied, clamped to `kv_len` (when `kv_len > 0`) and keeping `top_p` scaled
+    /// consistently with `bucket_size`.
+    pub fn with_policy_top_k(&self, override_top_k: usize, kv_len: usize) -> Self {
+        let mut cfg = self.clone();
+        let clamped_k = if kv_len == 0 {
+            override_top_k
+        } else {
+            override_top_k.min(kv_len)
+        }
+        .clamp(1, 65_536);
+        cfg.top_k = clamped_k;
+        let bucket_sz = cfg.bucket_size.max(1);
+        cfg.top_p = clamped_k.div_ceil(bucket_sz).clamp(1, 65_536);
+        cfg
+    }
+
     pub fn with_early_budget(mut self, position: usize, top_p: usize, top_k: usize) -> Self {
         self.early_budget = Some(EarlyBudget {
             position,

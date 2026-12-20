@@ -584,6 +584,8 @@ pub struct Sequence {
     auto_passes: bool,
     /// Active loop mode (`Fixed` or `Adaptive`) for this sequence.
     loop_mode: crate::recurrence::LoopMode,
+    /// Optional validated inference policy pinned to this sequence.
+    inference_policy: Option<crate::policy::InferencePolicy>,
     /// Active SwitchLinear MoE LoRA adapter SKU for this request (e.g. `"zen7-coder"`), if any.
     adapter_sku: Option<String>,
     /// Request-scoped latent edit plan pinned to this sequence (`hanzoai/engine#311`).
@@ -734,6 +736,7 @@ impl Sequence {
             passes: 1,
             auto_passes: false,
             loop_mode: crate::recurrence::LoopMode::Fixed,
+            inference_policy: None,
             adapter_sku: None,
             latent_edit: None,
             latent_edit_recorder: None,
@@ -1028,6 +1031,14 @@ impl Sequence {
 
     pub fn loop_mode(&self) -> crate::recurrence::LoopMode {
         self.loop_mode
+    }
+
+    pub fn set_inference_policy(&mut self, policy: Option<crate::policy::InferencePolicy>) {
+        self.inference_policy = policy;
+    }
+
+    pub fn inference_policy(&self) -> Option<crate::policy::InferencePolicy> {
+        self.inference_policy
     }
 
     /// Whether this auto/adaptive sequence halted early and narrowed its active pass depth below

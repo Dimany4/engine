@@ -136,6 +136,7 @@ async fn greedy(
         memory_namespaces: None,
         passes: None,
         latent_edit: None,
+        inference_policy: None,
     }));
 
     let start = Instant::now();
