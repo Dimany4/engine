@@ -271,7 +271,17 @@ impl Loader for GGMLLoader {
         }
 
         debug!("Prompt chunk size is {ATTENTION_CHUNK_SIZE}.");
-        let measured = crate::pipeline::Measured::of(&**paths, &[], None, None, Default::default())?;
+        let measured = crate::pipeline::Measured::of(
+            &**paths,
+            &[],
+            None,
+            None,
+            crate::pipeline::measured::Settings {
+                jinja_explicit: self.jinja_explicit.as_deref(),
+                chat_template: self.chat_template.as_deref(),
+                ..Default::default()
+            },
+        )?;
 
         info!(
             "Loading model `{}` on {}.",
@@ -285,7 +295,7 @@ impl Loader for GGMLLoader {
         }
         crate::utils::cuda_mempool::set_pool_retain_all(device)?;
 
-        let mut file = std::fs::File::open(paths.get_weight_filenames().first().unwrap())?;
+        let mut file = hanzo_quant::pinned::reader(paths.get_weight_filenames().first().unwrap())?;
         let model = ggml_file::Content::read(&mut file, device)
             .map_err(|e| e.with_path(paths.get_weight_filenames().first().unwrap()))?;
 
@@ -349,7 +359,7 @@ impl Loader for GGMLLoader {
         let tokenizer = get_tokenizer(paths.get_tokenizer_filename(), None)?;
         let gen_conf: Option<GenerationConfig> = paths
             .get_gen_conf_filename()
-            .map(|f| serde_json::from_str(&fs::read_to_string(f).unwrap()).unwrap());
+            .map(|f| serde_json::from_str(&hanzo_quant::pinned::read_to_string(f).unwrap()).unwrap());
         let chat_template_explicit = paths
             .get_chat_template_explicit()
             .as_ref()

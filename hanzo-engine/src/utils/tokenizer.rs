@@ -53,7 +53,7 @@ struct TekkenTokenizer {
 }
 
 fn load_tekken_tokenizer<P: AsRef<Path>>(path: P) -> Result<Tokenizer> {
-    let raw = std::fs::read(path)?;
+    let raw = hanzo_quant::pinned::read(path.as_ref())?;
     let tekken: TekkenTokenizer = serde_json::from_slice(&raw)?;
 
     let num_special = tekken.config.default_num_special_tokens;
@@ -187,7 +187,7 @@ pub(crate) fn get_tokenizer<P: AsRef<Path> + Clone>(
     }
 
     let mut tokenizer = {
-        let raw = std::fs::read(p.clone()).map_err(anyhow::Error::msg)?;
+        let raw = hanzo_quant::pinned::read(p.as_ref()).map_err(anyhow::Error::msg)?;
         let mut tokenizer: Value = serde_json::from_slice(&raw).unwrap();
         let added_tokens: Vec<AddedToken> =
             serde_json::from_value(tokenizer["added_tokens"].clone()).unwrap();

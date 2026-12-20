@@ -78,7 +78,7 @@ use std::str::FromStr;
 use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
-use std::{env, fs};
+use std::env;
 use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 use tracing::{debug, info, trace, warn};
@@ -447,6 +447,8 @@ impl Loader for NormalLoader {
                 matformer_slice: self.config.matformer_slice_name.as_deref(),
                 adapters: &default_adapters,
                 switch_linear_layers: &self.switch_linear_adapter_layers,
+                jinja_explicit: self.jinja_explicit.as_deref(),
+                chat_template: self.chat_template.as_deref(),
             },
         )?;
         let config = measured.config_text(paths.get_config_filename())?;
@@ -506,7 +508,7 @@ impl Loader for NormalLoader {
                 if let Some(serialized) = &*self.from_uqff.read().unwrap() {
                     let weight_pack_factor = {
                         let ser_artifacts =
-                            unsafe { hanzo_ml::safetensors::MmapedSafetensors::multi(serialized)? };
+                            unsafe { hanzo_quant::safetensors::MmapedSafetensors::multi(serialized)? };
                         let mut total_pack_factors = 0;
                         let total_tensors = ser_artifacts.tensors().len();
                         for (_, artifact) in ser_artifacts.tensors() {
@@ -930,7 +932,7 @@ impl Loader for NormalLoader {
 
         let tokenizer = get_tokenizer(paths.get_tokenizer_filename(), None)?;
         let gen_conf: Option<GenerationConfig> = paths.get_gen_conf_filename().and_then(|f| {
-            match serde_json::from_str::<GenerationConfig>(&fs::read_to_string(f).unwrap()) {
+            match serde_json::from_str::<GenerationConfig>(&hanzo_quant::pinned::read_to_string(f).unwrap()) {
                 Ok(conf) => Some(conf),
                 Err(e) => {
                     warn!("Failed to parse generation_config.json: {}", e);
@@ -952,7 +954,7 @@ impl Loader for NormalLoader {
         );
 
         if let Some(calibration_file) = &self.config.calibration_file {
-            let calibration_data = std::fs::read_to_string(calibration_file)?;
+            let calibration_data = hanzo_quant::pinned::read_to_string(calibration_file)?;
             // Tokenize, don't add bos yet
             let tokens = tokenizer
                 .encode_fast(calibration_data, false)

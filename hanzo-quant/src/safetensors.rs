@@ -320,8 +320,11 @@ fn spawn_mmap_prefetch(_shards: &[SharedSafeTensorsShard]) {}
 pub struct MmapedSafetensors {
     safetensors: Vec<SharedSafeTensorsShard>,
     routing: Option<HashMap<String, usize>>,
-    /// Verified `(dev, ino, size, mtime_ns)` of each mapped file; `None` where no inode exists.
+    /// The key each mapped file's weights are shared under on a device: its measured SHA-256 when
+    /// it was measured, else its inode, length, modification and change times.
     identity: Vec<Option<hanzo_ml::resident::FileId>>,
+    /// The pin each mapped file came from, when it was measured; held while the mapping is.
+    pins: Vec<Option<Arc<crate::pinned::Pinned>>>,
 }
 
 impl MmapedSafetensors {
@@ -332,8 +335,9 @@ impl MmapedSafetensors {
     /// The unsafe is inherited from [`memmap2::MmapOptions`].
     pub unsafe fn new<P: AsRef<Path>>(p: P) -> Result<Self> {
         let p = p.as_ref();
-        let file = crate::pinned::open(p).map_err(|e| Error::from(e).with_path(p))?;
-        let id = hanzo_ml::resident::file_id(&file);
+        let (file, pin) =
+            crate::pinned::open_pinned(p).map_err(|e| Error::from(e).with_path(p))?;
+        let id = crate::pinned::resident_of(pin.as_deref(), &file);
         let file = memmap2::MmapOptions::new()
             .map(&file)
             .map_err(|e| Error::from(e).with_path(p))?;
@@ -353,6 +357,7 @@ impl MmapedSafetensors {
             safetensors: shards,
             routing: None,
             identity: vec![id],
+            pins: vec![pin],
         })
     }
 
@@ -365,7 +370,7 @@ impl MmapedSafetensors {
             return None;
         }
         let idx_path = dir.join("model.safetensors.index.json");
-        let bytes = std::fs::read(&idx_path).ok()?;
+        let bytes = crate::pinned::read(&idx_path).ok()?;
         let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         let wm = val.get("weight_map")?.as_object()?;
         Some(
@@ -390,6 +395,7 @@ impl MmapedSafetensors {
         let mut routing: HashMap<String, usize> = HashMap::new();
         let mut safetensors = Vec::with_capacity(paths.len());
         let mut identity = Vec::with_capacity(paths.len());
+        let mut pins = Vec::with_capacity(paths.len());
         let weight_map = Self::read_sibling_weight_map(paths);
         let file_names: Vec<Option<String>> = paths
             .iter()
@@ -401,8 +407,10 @@ impl MmapedSafetensors {
             .collect();
         for (index, p) in paths.iter().enumerate() {
             let p = p.as_ref();
-            let file = crate::pinned::open(p).map_err(|e| Error::from(e).with_path(p))?;
-            identity.push(hanzo_ml::resident::file_id(&file));
+            let (file, pin) =
+                crate::pinned::open_pinned(p).map_err(|e| Error::from(e).with_path(p))?;
+            identity.push(crate::pinned::resident_of(pin.as_deref(), &file));
+            pins.push(pin);
             let file = memmap2::MmapOptions::new()
                 .map(&file)
                 .map_err(|e| Error::from(e).with_path(p))?;
@@ -452,31 +460,38 @@ impl MmapedSafetensors {
             safetensors,
             routing: Some(routing),
             identity,
+            pins,
         })
     }
 
     /// Load `name` onto `dev`. Non-CPU weights already resident for another co-loaded model (same
-    /// verified `FileId` + tensor name, or identical blake3 payload bytes when
-    /// `HANZO_RESIDENT_CONTENT_DEDUP=1` or no `FileId` exists) are shared weakly and
+    /// file key + tensor name, the key being the measured SHA-256 of the file, or identical
+    /// blake3 payload bytes when `HANZO_RESIDENT_CONTENT_DEDUP=1` or no key exists) are shared weakly and
     /// single-flight through `hanzo_ml::resident::dense()`. CPU loads bypass the registry so
     /// transient host staging tensors are never retained.
     pub fn load(&self, name: &str, dev: &Device, dtype: Option<DType>) -> Result<Tensor> {
         use hanzo_ml::resident::{content, dense, Identity, Meta};
         let view = self.get(name)?;
+        let shard = match &self.routing {
+            None => 0,
+            Some(r) => r.get(name).copied().unwrap_or(0),
+        };
+        let pin = self.pins[shard].as_deref();
+        // A shard that changed since it was measured is never read, keyed or shared under the
+        // digest that was measured.
+        if let Some(pin) = pin {
+            pin.unmodified().map_err(Error::from)?;
+        }
         let Some(dtype) = dtype else {
             return view.load(dev, None);
         };
-        let file = match &self.routing {
-            None => self.identity[0],
-            Some(r) => r.get(name).and_then(|i| self.identity[*i]),
-        };
-        let fast = file.map(|file| Identity::Named {
+        let fast = self.identity[shard].map(|file| Identity::Named {
             file,
             name: name.to_string(),
         });
         let meta = Meta::new(dtype, view.shape(), dev);
         let use_content_hash = fast.is_none() || content_dedup_enabled();
-        dense().share_gpu(
+        let tensor = dense().share_gpu(
             dev,
             fast,
             meta,
@@ -488,7 +503,11 @@ impl MmapedSafetensors {
                 }
             },
             || view.load(dev, Some(dtype)),
-        )
+        )?;
+        if let Some(pin) = pin {
+            pin.unmodified().map_err(Error::from)?;
+        }
+        Ok(tensor)
     }
 
     pub fn tensors(&self) -> Vec<(String, st::TensorView<'_>)> {
@@ -1047,6 +1066,41 @@ mod resident_tests {
         assert!(!ta.shares_storage(&tb));
         assert_eq!(dense().len(), before);
         assert_eq!(ta.to_vec2::<f32>()?, tb.to_vec2::<f32>()?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_shard_rewritten_in_place_after_it_was_measured_is_refused_and_a_second_load_is_keyed_by_its_new_bytes(
+    ) -> Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = TestDir::new("measured");
+        let a = dir.path().join("a.safetensors");
+        let dev = Device::Cpu;
+        write_tensor(&a, &Tensor::new(&[1f32, 2., 3., 4.], &dev)?.reshape((2, 2))?)?;
+        let pin = crate::pinned::Pinned::open(&a)?;
+        pin.set_digest([7; 32]);
+        let first = unsafe { MmapedSafetensors::new(&a)? };
+        assert_eq!(first.identity[0], Some(pin.resident()), "keyed by what was measured");
+        first.load("w", &dev, Some(DType::F32))?;
+
+        // The last byte, in place, with the modification time put back.
+        let mtime = std::fs::metadata(&a)?.modified()?;
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let mut f = std::fs::OpenOptions::new().write(true).open(&a)?;
+        f.seek(SeekFrom::End(-1))?;
+        f.write_all(&[0x7F])?;
+        f.set_modified(mtime)?;
+        drop(f);
+        assert!(
+            first.load("w", &dev, Some(DType::F32)).is_err(),
+            "a shard that is not what was measured is never read"
+        );
+
+        let again = crate::pinned::Pinned::open(&a)?;
+        again.set_digest([8; 32]);
+        let second = unsafe { MmapedSafetensors::new(&a)? };
+        assert_ne!(second.identity[0], first.identity[0], "the second load is another key");
+        second.load("w", &dev, Some(DType::F32))?;
         Ok(())
     }
 
