@@ -1657,6 +1657,15 @@ impl Sequence {
 
         get_mut_group!(self).total_time = now - self.timestamp;
 
+        get_mut_group!(self).record_run(
+            crate::run_record::ChoiceRun::of(self.response_index, &self.tokens, self.prompt_len)
+                .with_unhashed_input(
+                    self.multimodal.has_images()
+                        || self.multimodal.has_audios()
+                        || self.multimodal.has_videos(),
+                )
+                .sampled(&self.sampler.describe(), self.sampler.temperature()),
+        );
         get_mut_group!(self).total_prompt_toks = self.prompt_len;
         get_mut_group!(self).total_cached_toks = self.prefix_cache_len;
         get_mut_group!(self).total_toks = self.len();
@@ -2059,6 +2068,8 @@ pub struct SequenceGroup {
     pub loop_telemetry: Option<crate::recurrence::LoopTelemetry>,
     pub execution_trace: RequestExecutionTrace,
     pub latent_edit_recorder: Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>,
+    /// One entry per choice, replaced each time its sequence reports, so the last report wins.
+    runs: Vec<crate::run_record::ChoiceRun>,
     choices: Vec<Choice>,
     image_choices: Vec<ImageChoice>,
     speech_pcms: Vec<(Arc<Vec<f32>>, usize, usize)>, // (pcm, rate, channels)
@@ -2087,6 +2098,7 @@ impl SequenceGroup {
         best_of: Option<usize>,
     ) -> Self {
         Self {
+            runs: Vec::new(),
             choices: Vec::new(),
             image_choices: Vec::new(),
             speech_pcms: Vec::new(),
@@ -2236,6 +2248,14 @@ impl SequenceGroup {
                 }
             }),
             latent_edit: self.latent_edit_recorder.as_ref().map(|r| r.snapshot(true)),
+            run: crate::run_record::RunRecord::of_choices(&self.runs),
+        }
+    }
+
+    fn record_run(&mut self, run: crate::run_record::ChoiceRun) {
+        match self.runs.iter_mut().find(|r| r.index() == run.index()) {
+            Some(slot) => *slot = run,
+            None => self.runs.push(run),
         }
     }
 
@@ -3023,6 +3043,27 @@ mod tests {
             object: "text_completion".to_string(),
             usage: group.get_usage(),
         }
+    }
+
+    #[test]
+    fn a_group_reports_the_run_of_every_choice_and_the_last_report_of_each_wins() {
+        use crate::run_record::ChoiceRun;
+        let mut group = SequenceGroup::new(2, false, true, None);
+        assert!(group.get_usage().run.is_none(), "no choice, no record");
+
+        group.record_run(ChoiceRun::of(1, &[1, 2, 9, 9], 2));
+        let one = group.get_usage().run.expect("one choice reported");
+        assert_eq!((one.prompt_tokens, one.output_tokens, one.rounds), (2, 2, 1));
+
+        // The same choice reports again with a longer output: it replaces, it does not add.
+        group.record_run(ChoiceRun::of(1, &[1, 2, 9, 9, 9], 2));
+        let longer = group.get_usage().run.unwrap();
+        assert_eq!(longer.output_tokens, 3);
+
+        group.record_run(ChoiceRun::of(0, &[1, 2, 8], 2));
+        let both = group.get_usage().run.unwrap();
+        assert_eq!((both.prompt_tokens, both.output_tokens), (4, 4));
+        assert_ne!(both.output_ids_sha256, longer.output_ids_sha256);
     }
 
     #[tokio::test]

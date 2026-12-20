@@ -209,6 +209,9 @@ pub fn timings(u: &Usage) -> Value {
     if let Some(ref exec) = u.execution {
         out["execution"] = json!(exec);
     }
+    if let Some(ref run) = u.run {
+        out["run"] = json!(run);
+    }
     if let Some(ref le) = u.latent_edit {
         out["latent_edit"] = json!(le);
     }
@@ -327,6 +330,21 @@ mod tests {
             reasoning_tokens: 7,
             ..Usage::default()
         }
+    }
+
+    #[test]
+    fn timings_and_usage_carry_the_run_record_when_there_is_one() {
+        use hanzo_engine::run_record::{ChoiceRun, RunRecord};
+        let mut u = usage_of(3, 0, 2);
+        assert!(timings(&u).get("run").is_none());
+        assert!(usage(&u).get("run").is_none());
+
+        u.run = RunRecord::of_choices(&[ChoiceRun::of(0, &[1, 2, 3, 4, 5], 3)]);
+        let want = json!(u.run);
+        assert_eq!(timings(&u)["run"], want);
+        assert_eq!(usage(&u)["run"], want);
+        assert_eq!(timings(&u)["run"]["prompt_tokens"], 3);
+        assert_eq!(timings(&u)["run"]["rounds"], 1);
     }
 
     #[test]

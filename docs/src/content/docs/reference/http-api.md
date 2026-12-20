@@ -311,7 +311,13 @@ curl -fsSG "$HANZO_ENGINE_URL/v1/learning/identity" \
 
 A model whose loader does not measure (embedding, speech, ASR, diffusion, animation)
 answers 409 with code `unmeasured`. To reproduce a run, hash the listed files with SHA-256
-and fold them as above. This endpoint describes the model at lookup time. Record generation
+and fold them as above. Every text generation also returns `run` inside `usage` and `timings`: `input_ids_sha256` over
+the token ids the engine prefilled (after templating and any context it added),
+`output_ids_sha256` over the ids it produced, their counts, `sampling_sha256`, `rounds` for the
+passes of an agentic request, and `unhashed_input` when image, audio or video input is not
+covered.
+
+This endpoint describes the model at lookup time. Record generation
 settings, per-request execution counters and the executable hash separately.
 
 ### `GET /v1/system/info`

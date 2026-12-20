@@ -405,6 +405,26 @@ fn argmax_f32(values: &[f32]) -> u32 {
 }
 
 impl Sampler {
+    /// Every value that shapes which token this sampler picks, as one stable string.
+    pub(crate) fn describe(&self) -> String {
+        let dry = self.dry_params.as_ref().map(|d| {
+            let mut breakers: Vec<u32> = d.sequence_breakers.iter().copied().collect();
+            breakers.sort_unstable();
+            format!("{:?}/{:?}/{}/{breakers:?}", d.multiplier, d.base, d.allowed_length)
+        });
+        format!(
+            "temperature={:?};top_k={};top_p={:?};min_p={:?};frequency_penalty={:?};presence_penalty={:?};repetition_penalty={:?};dry={dry:?};processors={}",
+            self.temperature,
+            self.top_k,
+            self.top_p,
+            self.min_p,
+            self.frequency_penalty,
+            self.presence_penalty,
+            self.repetition_penalty,
+            self.logits_processors.len(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         temperature: Option<f64>,
