@@ -64,7 +64,9 @@ pub fn gather_kv_cache(
             PackedKvFormat::Q4 { .. } => 0,
             PackedKvFormat::Q3 { .. } => 1,
             PackedKvFormat::Int8 { .. } => {
-                hanzo_ml::bail!("Int8 U32 KV cache gather is not supported on CUDA; use Q4, Q3, or F8E4M3")
+                hanzo_ml::bail!(
+                    "Int8 U32 KV cache gather is not supported on CUDA; use Q4, Q3, or F8E4M3"
+                )
             }
         };
         let num_kv_heads = k_dims5.1;
@@ -83,13 +85,23 @@ pub fn gather_kv_cache(
                 Tensor::zeros((0, num_kv_heads, head_size), out_dtype, key_cache.device())?,
             ));
         }
-        let k_out = Tensor::zeros((num_tokens, num_kv_heads, head_size), out_dtype, key_cache.device())?;
-        let v_out = Tensor::zeros((num_tokens, num_kv_heads, head_size), out_dtype, key_cache.device())?;
+        let k_out = Tensor::zeros(
+            (num_tokens, num_kv_heads, head_size),
+            out_dtype,
+            key_cache.device(),
+        )?;
+        let v_out = Tensor::zeros(
+            (num_tokens, num_kv_heads, head_size),
+            out_dtype,
+            key_cache.device(),
+        )?;
         let out_dtype_code: u32 = match out_dtype {
             DType::F16 => 0,
             DType::BF16 => 1,
             DType::F32 => 2,
-            other => hanzo_ml::bail!("gather_kv_cache only supports f16, bf16, f32 output (got {other:?})"),
+            other => hanzo_ml::bail!(
+                "gather_kv_cache only supports f16, bf16, f32 output (got {other:?})"
+            ),
         };
         {
             let (kc_s, kc_l) = key_cache.storage_and_layout();

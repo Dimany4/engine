@@ -20,7 +20,7 @@ pub mod metal_kernels;
 mod afq;
 mod bitsandbytes;
 pub mod blockwise_fp8;
-pub mod projection;
+pub mod compressed_delta;
 pub mod cublaslt;
 #[cfg(all(feature = "cuda", feature = "cutile"))]
 pub mod cutile;
@@ -34,20 +34,20 @@ mod fp8;
 pub mod gemv;
 mod gguf;
 pub mod gguf_export;
-pub mod compressed_delta;
 mod gptq;
 mod hqq;
 mod imatrix;
 mod lora;
 pub mod lowbit_residual;
+pub mod modelopt;
 #[cfg(all(feature = "cuda", feature = "cutile"))]
 pub mod moe;
 mod mxfp4;
-pub mod modelopt;
 pub mod nvfp4;
 mod pending_layer;
-pub mod pinned;
 mod pertensor_fp8;
+pub mod pinned;
+pub mod projection;
 pub mod quantize;
 pub mod resident_registry;
 pub mod rocm_dispatch;
@@ -79,6 +79,10 @@ pub use bitsandbytes::{BnbLinear, BnbQuantParams, BnbQuantType};
 pub use blockwise_fp8::{
     blockwise_fp8_act, blockwise_fp8_moe, fp8_blockwise_dequantize, fp8_blockwise_quantize,
     BlockwiseFP8Linear,
+};
+pub use compressed_delta::{
+    is_compressed_delta_safetensors, CompressedDeltaBundle, CompressedDeltaModule,
+    CompressedDeltaTarget, FactorEncoding,
 };
 pub use dispatch::{
     BlockFp8CutlassTile, CompiledKernelSet, CutlassSm12x, DispatchOverrides, GemmShape, GpuCaps,
@@ -117,10 +121,6 @@ pub use imatrix::{CollectedImatrixData, ImatrixLayerStats};
 pub use lora::{
     clear_applied_loras, get_applied_loras, linear_no_bias_static_lora, push_applied_lora,
     LoraAdapter, LoraConfig, StaticLoraConfig, MULTI_LORA_DELIMITER,
-};
-pub use compressed_delta::{
-    is_compressed_delta_safetensors, CompressedDeltaBundle, CompressedDeltaModule,
-    CompressedDeltaTarget, FactorEncoding,
 };
 pub use lowbit_residual::{
     HadamardRotation, LowBitCompressionReport, LowBitResidualLinear, LowRankResidual,

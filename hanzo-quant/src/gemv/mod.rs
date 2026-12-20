@@ -19,8 +19,8 @@ pub use hyper::cuda_hc_fused_decode_unquant;
 
 #[cfg(feature = "cuda")]
 use hanzo_ml::{
-    cuda::cudarc::driver::DevicePtrMut,
-    CudaDevice, CudaStorage, DType, Result, Shape, Storage, Tensor,
+    cuda::cudarc::driver::DevicePtrMut, CudaDevice, CudaStorage, DType, Result, Shape, Storage,
+    Tensor,
 };
 
 #[cfg(feature = "cuda")]

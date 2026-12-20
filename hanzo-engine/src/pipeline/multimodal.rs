@@ -64,13 +64,13 @@ use rand_isaac::Isaac64Rng;
 use regex_automata::meta::Regex;
 use std::any::Any;
 use std::borrow::Cow;
+use std::env;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 #[cfg(feature = "cuda")]
 use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
-use std::env;
 use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 use tracing::{debug, info, trace, warn};
@@ -404,8 +404,9 @@ impl Loader for MultimodalLoader {
             let (layer_sizes_in_bytes, non_mapped_size_in_bytes, total_model_size_in_bytes) =
                 if let Some(serialized) = &*self.from_uqff.read().unwrap() {
                     let weight_pack_factor = {
-                        let ser_artifacts =
-                            unsafe { hanzo_quant::safetensors::MmapedSafetensors::multi(serialized)? };
+                        let ser_artifacts = unsafe {
+                            hanzo_quant::safetensors::MmapedSafetensors::multi(serialized)?
+                        };
                         let mut total_pack_factors = 0;
                         let total_tensors = ser_artifacts.tensors().len();
                         for (_, artifact) in ser_artifacts.tensors() {
@@ -533,7 +534,10 @@ impl Loader for MultimodalLoader {
         }
         let dtype = mapper.get_min_dtype(dtype)?;
         if in_situ_quant.is_some() {
-            measured.applied("isq_organization", &format!("{:?}", self.config.organization));
+            measured.applied(
+                "isq_organization",
+                &format!("{:?}", self.config.organization),
+            );
         }
         // Prism/Bonsai-2 2-bit Hadamard checkpoints calibrate F16 scales/biases; keep F16
         // activations rather than truncating mantissas to BF16 under ModelDType::Auto.
@@ -761,9 +765,9 @@ impl Loader for MultimodalLoader {
             Some(processor.get_special_tokens()),
         )?;
 
-        let gen_conf: Option<GenerationConfig> = paths
-            .get_gen_conf_filename()
-            .map(|f| serde_json::from_str(&hanzo_quant::pinned::read_to_string(f).unwrap()).unwrap());
+        let gen_conf: Option<GenerationConfig> = paths.get_gen_conf_filename().map(|f| {
+            serde_json::from_str(&hanzo_quant::pinned::read_to_string(f).unwrap()).unwrap()
+        });
         let chat_template_explicit = paths
             .get_chat_template_explicit()
             .as_ref()

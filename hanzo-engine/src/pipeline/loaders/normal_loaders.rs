@@ -208,7 +208,9 @@ pub trait NormalModel: IsqModel + AnyMoeBaseModelMixin + SpeculativeTargetMixin 
         &self,
         _adapter_skus: &[Option<String>],
     ) -> hanzo_ml::Result<crate::models::zen7_adapters::Zen7PersonalizationPin> {
-        Ok(crate::models::zen7_adapters::Zen7PersonalizationPin::none(0))
+        Ok(crate::models::zen7_adapters::Zen7PersonalizationPin::none(
+            0,
+        ))
     }
     /// Whether CUDA decode graph capture/replay is restricted to batch size 1.
     #[cfg(feature = "cuda")]

@@ -294,9 +294,7 @@ fn after_prompt_step(seq: &crate::sequence::Sequence) {
     match seq.sequence_stepping_type() {
         SeqStepType::OneShot => seq.set_state(SequenceState::Done(StopReason::GeneratedImage)),
         SeqStepType::PromptAndDecode => {
-            if seq.is_running()
-                || matches!(seq.getstate(), SequenceState::RunningPrefillPrompt)
-            {
+            if seq.is_running() || matches!(seq.getstate(), SequenceState::RunningPrefillPrompt) {
                 seq.set_state(SequenceState::RunningCompletion)
             }
         }
@@ -970,8 +968,11 @@ impl Engine {
                                             // still holds its pre-preemption recurrent state in its
                                             // pool slot; reset it cleanly before position-0 prefill.
                                             if let Some(slot_idx) = seq.recurrent_state_idx() {
-                                                if hybrid_cache.recurrent_offset(slot_idx) != Some(0) {
-                                                    if let Err(e) = hybrid_cache.reset_seq(slot_idx) {
+                                                if hybrid_cache.recurrent_offset(slot_idx)
+                                                    != Some(0)
+                                                {
+                                                    if let Err(e) = hybrid_cache.reset_seq(slot_idx)
+                                                    {
                                                         tracing::warn!(
                                                             "Failed resetting recurrent state for re-prefilled sequence {}: {e}",
                                                             seq.id()
@@ -1004,7 +1005,8 @@ impl Engine {
                                                 );
                                                 fallback_to_full_prompt = true;
                                             } else {
-                                                let num_prefix_blocks = cached_prefix_len / block_size;
+                                                let num_prefix_blocks =
+                                                    cached_prefix_len / block_size;
                                                 let block_hashes = compute_block_hashes(
                                                     seq.get_toks(),
                                                     block_size,
@@ -1148,9 +1150,13 @@ impl Engine {
                                                     );
                                                 }
                                                 fallback_requeue_ids.push(seq_id);
-                                            } else if let Some(slot_idx) = seq.recurrent_state_idx() {
-                                                if hybrid_cache.recurrent_offset(slot_idx) != Some(0) {
-                                                    if let Err(e) = hybrid_cache.reset_seq(slot_idx) {
+                                            } else if let Some(slot_idx) = seq.recurrent_state_idx()
+                                            {
+                                                if hybrid_cache.recurrent_offset(slot_idx)
+                                                    != Some(0)
+                                                {
+                                                    if let Err(e) = hybrid_cache.reset_seq(slot_idx)
+                                                    {
                                                         tracing::warn!(
                                                             "Failed resetting recurrent state for fallback sequence {}: {e}",
                                                             seq_id

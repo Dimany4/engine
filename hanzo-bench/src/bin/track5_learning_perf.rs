@@ -163,10 +163,10 @@ fn write_synthetic_delta_bundle(
         let v_vals: Vec<f32> = (0..rank * shared_inter)
             .map(|i| ((i % 11) as f32 - 5.0) * 0.002)
             .collect();
-        let u = Tensor::from_vec(u_vals, (hidden_size, rank), &Device::Cpu)?
-            .to_dtype(DType::BF16)?;
-        let v = Tensor::from_vec(v_vals, (rank, shared_inter), &Device::Cpu)?
-            .to_dtype(DType::BF16)?;
+        let u =
+            Tensor::from_vec(u_vals, (hidden_size, rank), &Device::Cpu)?.to_dtype(DType::BF16)?;
+        let v =
+            Tensor::from_vec(v_vals, (rank, shared_inter), &Device::Cpu)?.to_dtype(DType::BF16)?;
         tensors.insert(format!("{m}.u.data"), u);
         tensors.insert(format!("{m}.v.data"), v);
     }
@@ -180,7 +180,15 @@ async fn run_concurrent_projects(
     n_prompt: usize,
     n_gen: usize,
     salt_prefix: &str,
-) -> Result<(f64, f64, f64, f64, f64, Vec<(String, String)>, Zen7PerfSnapshot)> {
+) -> Result<(
+    f64,
+    f64,
+    f64,
+    f64,
+    f64,
+    Vec<(String, String)>,
+    Zen7PerfSnapshot,
+)> {
     let before = zen7_telemetry::snapshot();
     let t0 = Instant::now();
     let mut set = JoinSet::new();
@@ -273,7 +281,14 @@ async fn run_concurrent_projects(
             let ttft_ms = first.map_or(0.0, |f| (f - submit).as_secs_f64() * 1e3);
             let mut h = Sha256::new();
             h.update(text.as_bytes());
-            Ok::<_, anyhow::Error>((idx, label, format!("{:x}", h.finalize()), toks, ttft_ms, itl))
+            Ok::<_, anyhow::Error>((
+                idx,
+                label,
+                format!("{:x}", h.finalize()),
+                toks,
+                ttft_ms,
+                itl,
+            ))
         });
     }
 
@@ -367,10 +382,7 @@ async fn main() -> Result<()> {
         .build()
         .await;
 
-    let tmp_path = std::env::temp_dir().join(format!(
-        "hanzo-track5-{}",
-        std::process::id()
-    ));
+    let tmp_path = std::env::temp_dir().join(format!("hanzo-track5-{}", std::process::id()));
     std::fs::create_dir_all(&tmp_path)?;
     let coder_path = match &args.coder_bundle {
         Some(p) => p.clone(),
@@ -427,37 +439,35 @@ async fn main() -> Result<()> {
         0.15,
     )?;
 
-    let run_single = |sku: Option<String>,
-                      namespaces: Option<Vec<String>>,
-                      n_prompt: usize,
-                      label: &str| {
-        let hanzo = Arc::clone(&hanzo);
-        let model_id = model_id.clone();
-        let n_gen = args.n_gen;
-        let reps = args.repetitions;
-        let max_ctx = args.paged_ctxt_len;
-        let label = label.to_string();
-        async move {
-            let report = run_coupled(
-                &hanzo,
-                &CoupledSpec {
-                    model_id,
-                    shapes: vec![CoupledShape {
-                        label,
-                        n_prompt,
-                        n_gen,
-                    }],
-                    repetitions: reps,
-                    adapter_sku: sku,
-                    memory_namespaces: namespaces,
-                    max_context_admission: max_ctx,
-                    json: None,
-                },
-            )
-            .await?;
-            Ok::<_, anyhow::Error>(report.results.into_iter().next().unwrap())
-        }
-    };
+    let run_single =
+        |sku: Option<String>, namespaces: Option<Vec<String>>, n_prompt: usize, label: &str| {
+            let hanzo = Arc::clone(&hanzo);
+            let model_id = model_id.clone();
+            let n_gen = args.n_gen;
+            let reps = args.repetitions;
+            let max_ctx = args.paged_ctxt_len;
+            let label = label.to_string();
+            async move {
+                let report = run_coupled(
+                    &hanzo,
+                    &CoupledSpec {
+                        model_id,
+                        shapes: vec![CoupledShape {
+                            label,
+                            n_prompt,
+                            n_gen,
+                        }],
+                        repetitions: reps,
+                        adapter_sku: sku,
+                        memory_namespaces: namespaces,
+                        max_context_admission: max_ctx,
+                        json: None,
+                    },
+                )
+                .await?;
+                Ok::<_, anyhow::Error>(report.results.into_iter().next().unwrap())
+            }
+        };
 
     // 1. Frozen Base Zen 7
     let base_res = run_single(None, None, args.n_prompt, "base").await?;
@@ -899,9 +909,7 @@ async fn main() -> Result<()> {
         TargetCheck {
             metric: "Graph replay on eligible steady-state decode".into(),
             target: ">= 99%".into(),
-            measured: format!(
-                "project={proj_a_graph_pct:.2}%, stack={stack_graph_pct:.2}%"
-            ),
+            measured: format!("project={proj_a_graph_pct:.2}%, stack={stack_graph_pct:.2}%"),
             passed: min_graph_replay >= 99.0,
         },
     ];

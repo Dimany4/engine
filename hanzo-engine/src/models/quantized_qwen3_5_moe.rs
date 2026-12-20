@@ -3293,8 +3293,7 @@ impl QGatedDeltaNet {
                 in_proj_z.unquant_weight_bias(),
             ) {
                 (Some((qkv_w, None)), Some((z_w, None)))
-                    if qkv_w.dtype() == z_w.dtype()
-                        && qkv_w.device().same_device(z_w.device()) =>
+                    if qkv_w.dtype() == z_w.dtype() && qkv_w.device().same_device(z_w.device()) =>
                 {
                     let merged = Tensor::cat(&[&qkv_w, &z_w], 0)?.contiguous()?;
                     QkvGateProj::Merged(Arc::new(hanzo_quant::UnquantLinear::new(
@@ -5271,7 +5270,12 @@ impl ModelWeights {
                                     layer_idx,
                                     |conv_pool, rec_pool, slot_ids| {
                                         gdn.forward_indexed_decode_with_deltas(
-                                            &normed, conv_pool, rec_pool, slot_ids, layer_idx, &[],
+                                            &normed,
+                                            conv_pool,
+                                            rec_pool,
+                                            slot_ids,
+                                            layer_idx,
+                                            &[],
                                         )
                                     },
                                 )?

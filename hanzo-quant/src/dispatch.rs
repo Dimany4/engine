@@ -461,10 +461,7 @@ pub struct DispatchOverrides {
 
 impl DispatchOverrides {
     fn parse_flag(name: &str) -> bool {
-        matches!(
-            std::env::var(name).as_deref(),
-            Ok("1" | "true" | "TRUE")
-        )
+        matches!(std::env::var(name).as_deref(), Ok("1" | "true" | "TRUE"))
     }
 
     /// Process-wide overrides read once from environment variables.
@@ -589,7 +586,9 @@ impl KernelPlan {
             Self::CutlassNvfp4Moe {
                 arch: CutlassSm12x::Sm121a,
             } => "fused_moe_nvfp4_cutlass_sm121a",
-            Self::Nvfp4MoeGroupedWmma | Self::Nvfp4MoeVecmat => "cuda_stacked_nvfp4_moe_wmma_vecmat",
+            Self::Nvfp4MoeGroupedWmma | Self::Nvfp4MoeVecmat => {
+                "cuda_stacked_nvfp4_moe_wmma_vecmat"
+            }
             Self::CutlassBlockFp8 {
                 arch: CutlassSm12x::Sm120a,
                 ..
@@ -762,8 +761,8 @@ mod cuda_runtime {
     use hanzo_ml::{CudaDevice, Device, Result};
 
     use super::{
-        CompiledKernelSet, DispatchOverrides, GpuCaps, QuantOp, SmArch,
-        BLOCK_FP8_CUTLASS_MIN_ROWS, ENV_DISABLE_CUTLASS_FP8, ENV_DISABLE_CUTLASS_NVFP4,
+        CompiledKernelSet, DispatchOverrides, GpuCaps, QuantOp, SmArch, BLOCK_FP8_CUTLASS_MIN_ROWS,
+        ENV_DISABLE_CUTLASS_FP8, ENV_DISABLE_CUTLASS_NVFP4,
     };
 
     const FAST_SLOTS: usize = 64;
@@ -858,7 +857,8 @@ mod cuda_runtime {
                         "NVFP4 Blackwell CUTLASS active: runtime sm_{major}{minor} matches compiled {} (block-scaled FP4 tensor cores)",
                         arch.as_str()
                     );
-                } else if let Some(compiled) = caps.compiled_kernels.compiled_nvfp4_cutlass_label() {
+                } else if let Some(compiled) = caps.compiled_kernels.compiled_nvfp4_cutlass_label()
+                {
                     if matches!(caps.arch, SmArch::Sm120 | SmArch::Sm121) {
                         tracing::warn!(
                             "NVFP4 SM mismatch: runtime sm_{major}{minor} does not match compiled {compiled} (family-specific cubins require exact SM match). Rebuild with `CUDA_COMPUTE_CAP={major}{minor}` for native CUTLASS FP4 tensor cores; falling back to CUDA WMMA/vecmat."
@@ -1043,39 +1043,69 @@ mod tests {
 
             // BlockFp8Dense: M=1 -> w8a8_warp; M>=2 -> CUTLASS with exact tile thresholds.
             assert_eq!(
-                select_plan(caps, QuantOp::BlockFp8Dense, GemmShape::new(1, 2560, 5120), ov),
+                select_plan(
+                    caps,
+                    QuantOp::BlockFp8Dense,
+                    GemmShape::new(1, 2560, 5120),
+                    ov
+                ),
                 KernelPlan::BlockFp8SimtWarp
             );
             assert_eq!(
-                select_plan(caps, QuantOp::BlockFp8Dense, GemmShape::new(2, 2560, 5120), ov),
+                select_plan(
+                    caps,
+                    QuantOp::BlockFp8Dense,
+                    GemmShape::new(2, 2560, 5120),
+                    ov
+                ),
                 KernelPlan::CutlassBlockFp8 {
                     arch: expected_cutlass,
                     tile: BlockFp8CutlassTile::SwapAb,
                 }
             );
             assert_eq!(
-                select_plan(caps, QuantOp::BlockFp8Dense, GemmShape::new(64, 2560, 5120), ov),
+                select_plan(
+                    caps,
+                    QuantOp::BlockFp8Dense,
+                    GemmShape::new(64, 2560, 5120),
+                    ov
+                ),
                 KernelPlan::CutlassBlockFp8 {
                     arch: expected_cutlass,
                     tile: BlockFp8CutlassTile::SwapAb,
                 }
             );
             assert_eq!(
-                select_plan(caps, QuantOp::BlockFp8Dense, GemmShape::new(65, 2560, 5120), ov),
+                select_plan(
+                    caps,
+                    QuantOp::BlockFp8Dense,
+                    GemmShape::new(65, 2560, 5120),
+                    ov
+                ),
                 KernelPlan::CutlassBlockFp8 {
                     arch: expected_cutlass,
                     tile: BlockFp8CutlassTile::Pingpong,
                 }
             );
             assert_eq!(
-                select_plan(caps, QuantOp::BlockFp8Dense, GemmShape::new(256, 2560, 5120), ov),
+                select_plan(
+                    caps,
+                    QuantOp::BlockFp8Dense,
+                    GemmShape::new(256, 2560, 5120),
+                    ov
+                ),
                 KernelPlan::CutlassBlockFp8 {
                     arch: expected_cutlass,
                     tile: BlockFp8CutlassTile::Pingpong,
                 }
             );
             assert_eq!(
-                select_plan(caps, QuantOp::BlockFp8Dense, GemmShape::new(4096, 2560, 5120), ov),
+                select_plan(
+                    caps,
+                    QuantOp::BlockFp8Dense,
+                    GemmShape::new(4096, 2560, 5120),
+                    ov
+                ),
                 KernelPlan::CutlassBlockFp8 {
                     arch: expected_cutlass,
                     tile: BlockFp8CutlassTile::Cooperative,
@@ -1191,7 +1221,12 @@ mod tests {
             assert_eq!(caps.has_sm100a, arch == SmArch::Sm100);
             assert_eq!(caps.cublaslt_workspace_bytes(), 33_554_432);
             assert_eq!(
-                select_plan(caps, QuantOp::Nvfp4Dense, GemmShape::new(64, 2560, 5120), ov),
+                select_plan(
+                    caps,
+                    QuantOp::Nvfp4Dense,
+                    GemmShape::new(64, 2560, 5120),
+                    ov
+                ),
                 KernelPlan::Nvfp4Wmma
             );
             assert_eq!(
@@ -1203,11 +1238,21 @@ mod tests {
                 KernelPlan::Nvfp4MoeGroupedWmma
             );
             assert_eq!(
-                select_plan(caps, QuantOp::BlockFp8Dense, GemmShape::new(8, 2560, 5120), ov),
+                select_plan(
+                    caps,
+                    QuantOp::BlockFp8Dense,
+                    GemmShape::new(8, 2560, 5120),
+                    ov
+                ),
                 KernelPlan::BlockFp8SimtWarp
             );
             assert_eq!(
-                select_plan(caps, QuantOp::BlockFp8Dense, GemmShape::new(64, 2560, 5120), ov),
+                select_plan(
+                    caps,
+                    QuantOp::BlockFp8Dense,
+                    GemmShape::new(64, 2560, 5120),
+                    ov
+                ),
                 KernelPlan::BlockFp8SimtTiled
             );
             assert_eq!(
@@ -1215,7 +1260,12 @@ mod tests {
                 KernelPlan::CublasLtFp8
             );
             assert_eq!(
-                select_plan(caps, QuantOp::Mxfp4Dense, GemmShape::new(64, 2560, 5120), ov),
+                select_plan(
+                    caps,
+                    QuantOp::Mxfp4Dense,
+                    GemmShape::new(64, 2560, 5120),
+                    ov
+                ),
                 KernelPlan::Mxfp4Wmma
             );
             assert_eq!(
@@ -1230,22 +1280,42 @@ mod tests {
         let thor_igpu = GpuCaps::for_arch(SmArch::Sm110, sm120_bin);
         let rtx_pro_6000 = GpuCaps::for_arch(SmArch::Sm120, sm120_bin);
         assert_eq!(
-            select_plan(thor_igpu, QuantOp::Nvfp4Dense, GemmShape::new(64, 2560, 5120), ov),
+            select_plan(
+                thor_igpu,
+                QuantOp::Nvfp4Dense,
+                GemmShape::new(64, 2560, 5120),
+                ov
+            ),
             KernelPlan::Nvfp4Wmma
         );
         assert_eq!(
-            select_plan(thor_igpu, QuantOp::BlockFp8Dense, GemmShape::new(64, 2560, 5120), ov),
+            select_plan(
+                thor_igpu,
+                QuantOp::BlockFp8Dense,
+                GemmShape::new(64, 2560, 5120),
+                ov
+            ),
             KernelPlan::BlockFp8SimtTiled
         );
         assert_eq!(
-            select_plan(rtx_pro_6000, QuantOp::Nvfp4Dense, GemmShape::new(64, 2560, 5120), ov),
+            select_plan(
+                rtx_pro_6000,
+                QuantOp::Nvfp4Dense,
+                GemmShape::new(64, 2560, 5120),
+                ov
+            ),
             KernelPlan::CutlassNvfp4 {
                 arch: CutlassSm12x::Sm120a,
                 tile: Nvfp4CutlassTile::Prefill,
             }
         );
         assert_eq!(
-            select_plan(rtx_pro_6000, QuantOp::BlockFp8Dense, GemmShape::new(64, 2560, 5120), ov),
+            select_plan(
+                rtx_pro_6000,
+                QuantOp::BlockFp8Dense,
+                GemmShape::new(64, 2560, 5120),
+                ov
+            ),
             KernelPlan::CutlassBlockFp8 {
                 arch: CutlassSm12x::Sm120a,
                 tile: BlockFp8CutlassTile::SwapAb,
@@ -1259,7 +1329,11 @@ mod tests {
             assert_eq!(caps.has_sm90a, arch == SmArch::Sm90);
             assert_eq!(
                 caps.cublaslt_workspace_bytes(),
-                if arch == SmArch::Sm90 { 33_554_432 } else { 4_194_304 }
+                if arch == SmArch::Sm90 {
+                    33_554_432
+                } else {
+                    4_194_304
+                }
             );
             assert_eq!(
                 select_plan(caps, QuantOp::ScalarFp8, GemmShape::new(8, 2560, 5120), ov),
@@ -1270,7 +1344,12 @@ mod tests {
                 KernelPlan::Marlin
             );
             assert_eq!(
-                select_plan(caps, QuantOp::Nvfp4Dense, GemmShape::new(64, 2560, 5120), ov),
+                select_plan(
+                    caps,
+                    QuantOp::Nvfp4Dense,
+                    GemmShape::new(64, 2560, 5120),
+                    ov
+                ),
                 KernelPlan::Nvfp4Wmma
             );
         }

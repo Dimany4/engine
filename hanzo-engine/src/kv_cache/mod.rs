@@ -31,6 +31,19 @@ pub use hybrid_contract::{
     CacheProvenance, HybridPrefixCheckpoint, HybridReplayStep, HybridRequestBinding,
     HybridStateCheckpoint, HybridStateContract,
 };
+pub use latent_mvcc::{
+    compute_effective_rank, ExternalVerificationReceipt, GdnRecurrentSummary, JinLatentHealth,
+    LatentCommitEntry, LatentMvccError, LatentWorkspaceMvcc, LatentWorkspaceRegistry,
+    LatentWorkspaceState, ManifestGuard, ManifestGuardViolation, PromotionTier,
+    QsaCacheSnapshotMeta, QuantFormatTag, TenantWorkspaceId, WriteTargetSpec,
+    PROTECTED_DENSE_WRITE_PREFIXES,
+};
+pub use nullspace_consolidator::{
+    is_routed_expert_tensor_name, ConsolidationConfig, ConsolidationOutcome, ConsolidatorStats,
+    NullSpaceError, NullSpaceProjector, NullSpaceProjectorConfig, NullSpaceProjectorDiagnostics,
+    ProjectionSide, RoutedExpertTarget, RoutedExpertWeights, SparseExpertNullSpaceConsolidator,
+    StagedConsolidation, TttConsolidationExtractionMode,
+};
 pub use phase_policy::{
     active_hybrid_residency_policy, active_kv_phase_policy, evaluate_multiturn_hybrid_prefix_reuse,
     evaluate_phase_aware_kv_precision, hybrid_prefix_cache_enabled,
@@ -55,19 +68,6 @@ pub use sparse_tier::{
     DEFAULT_NVME_COLD_BUDGET_BYTES, DEFAULT_SPARSE_KV_HOT_PAGES_PER_SESSION,
     DEFAULT_SPARSE_KV_MIN_OFFLOAD_CONTEXT, DEFAULT_SPARSE_KV_PAGE_SIZE, ENV_ENGINE_IDLE_FLEX_MS,
     ENV_ENGINE_SPARSE_KV_HOT_PAGES, ENV_ENGINE_SPARSE_KV_NVME_DIR, ENV_ENGINE_SPARSE_KV_TIER,
-};
-pub use latent_mvcc::{
-    compute_effective_rank, ExternalVerificationReceipt, GdnRecurrentSummary, JinLatentHealth,
-    LatentCommitEntry, LatentMvccError, LatentWorkspaceMvcc, LatentWorkspaceRegistry,
-    LatentWorkspaceState, ManifestGuard, ManifestGuardViolation, PromotionTier,
-    QsaCacheSnapshotMeta, QuantFormatTag, TenantWorkspaceId, WriteTargetSpec,
-    PROTECTED_DENSE_WRITE_PREFIXES,
-};
-pub use nullspace_consolidator::{
-    is_routed_expert_tensor_name, ConsolidationConfig, ConsolidationOutcome, ConsolidatorStats,
-    NullSpaceError, NullSpaceProjector, NullSpaceProjectorConfig, NullSpaceProjectorDiagnostics,
-    ProjectionSide, RoutedExpertTarget, RoutedExpertWeights, SparseExpertNullSpaceConsolidator,
-    StagedConsolidation, TttConsolidationExtractionMode,
 };
 pub use ttt_absorber::{
     fuse_qsa_and_ttt, fuse_qsa_and_ttt_detailed, kai_fusion_weight, kai_fusion_weight_with_config,

@@ -360,7 +360,10 @@ fn dtype_tag(dt: DType) -> u8 {
 /// When all experts already have `uw[e] == gw[e]` (or input is `[E]`), returns `None` for
 /// `up_scale_ratio` so `act_kernel` takes the zero-overhead null-pointer fast path.
 /// Otherwise returns `Some(up_ratios)` where `up_ratios[e] = uw[e] / gw[e]`.
-#[cfg_attr(not(all(feature = "cuda", has_nvfp4_cutlass_kernels)), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "cuda", has_nvfp4_cutlass_kernels)),
+    allow(dead_code)
+)]
 pub(crate) fn resolve_w13_global_scales(
     raw: &[f32],
     experts: usize,
@@ -398,9 +401,7 @@ pub(crate) fn resolve_w13_global_scales(
             any_mismatch = true;
             let r = uw / gw;
             if !r.is_finite() {
-                hanzo_ml::bail!(
-                    "expert {e}: gate/up weight_scale_2 ratio overflow ({uw} / {gw})"
-                );
+                hanzo_ml::bail!("expert {e}: gate/up weight_scale_2 ratio overflow ({uw} / {gw})");
             }
             r
         };
@@ -2066,8 +2067,7 @@ mod tests {
         assert!(ratios.is_none());
 
         // Interleaved [E, 2] where all experts match -> fast-path None up_ratio.
-        let (gates, ratios) =
-            resolve_w13_global_scales(&[0.25, 0.25, 0.5, 0.5, 0.125, 0.125], 3)?;
+        let (gates, ratios) = resolve_w13_global_scales(&[0.25, 0.25, 0.5, 0.5, 0.125, 0.125], 3)?;
         assert_eq!(gates, vec![0.25, 0.5, 0.125]);
         assert!(ratios.is_none());
 
@@ -2161,10 +2161,8 @@ mod tests {
                 );
             }
         }
-        let dir = std::env::temp_dir().join(format!(
-            "hanzo-nvfp4-fused-up-ratio-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("hanzo-nvfp4-fused-up-ratio-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         let f = dir.join("modelopt_mismatch.safetensors");
@@ -2204,9 +2202,8 @@ mod tests {
 
             let g = gate_bank.gather_forward_raw(&x.unsqueeze(1)?, &ids)?;
             let u = up_bank.gather_forward_raw(&x.unsqueeze(1)?, &ids)?;
-            let act = (hanzo_nn::ops::silu(&g.to_dtype(DType::F32)?)?
-                * u.to_dtype(DType::F32)?)?
-            .to_dtype(DType::BF16)?;
+            let act = (hanzo_nn::ops::silu(&g.to_dtype(DType::F32)?)? * u.to_dtype(DType::F32)?)?
+                .to_dtype(DType::BF16)?;
             let y2 = down_bank.gather_forward_raw(&act, &ids)?;
             let want = y2
                 .to_dtype(DType::F32)?
@@ -2250,13 +2247,11 @@ mod tests {
         stream
             .begin_capture(sys::CUstreamCaptureMode_enum::CU_STREAM_CAPTURE_MODE_RELAXED)
             .unwrap();
-        fused
-            .inner
-            .exec(
-                &bound,
-                crate::experts::nvfp4::Stage::Route,
-                crate::experts::nvfp4::Stage::Combine,
-            )?;
+        fused.inner.exec(
+            &bound,
+            crate::experts::nvfp4::Stage::Route,
+            crate::experts::nvfp4::Stage::Combine,
+        )?;
         let graph = stream
             .end_capture(
                 sys::CUgraphInstantiate_flags_enum::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
@@ -2276,7 +2271,10 @@ mod tests {
             .to_device(&Device::Cpu)?
             .flatten_all()?
             .to_vec1::<f32>()?;
-        assert_eq!(replay, eager, "CUDA graph replay must match eager bit-for-bit");
+        assert_eq!(
+            replay, eager,
+            "CUDA graph replay must match eager bit-for-bit"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

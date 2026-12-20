@@ -569,7 +569,12 @@ fn pad_coord(bytes: &[u8], len: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn verify_signature(jwk: &Jwk, alg: &str, signing_input: &[u8], sig: &[u8]) -> Result<(), AuthError> {
+fn verify_signature(
+    jwk: &Jwk,
+    alg: &str,
+    signing_input: &[u8],
+    sig: &[u8],
+) -> Result<(), AuthError> {
     match alg {
         "RS256" | "RS384" | "RS512" => {
             let n_raw = URL_SAFE_NO_PAD
@@ -656,7 +661,8 @@ fn active_verifier() -> Result<Arc<IamVerifier>, AuthError> {
             }
         }
     }
-    let res = DEFAULT_VERIFIER.get_or_init(|| IamVerifier::from_config(IamConfig::from_env()).map(Arc::new));
+    let res = DEFAULT_VERIFIER
+        .get_or_init(|| IamVerifier::from_config(IamConfig::from_env()).map(Arc::new));
     res.as_ref()
         .cloned()
         .map_err(|_| AuthError::Unauthorized("iam verifier unavailable"))
@@ -774,14 +780,9 @@ pub(crate) mod test_support {
 
     pub fn generate_ec_key(kid: &str) -> (EcdsaKeyPair, String) {
         let rng = SystemRandom::new();
-        let pkcs8 =
-            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let kp = EcdsaKeyPair::from_pkcs8(
-            &ECDSA_P256_SHA256_FIXED_SIGNING,
-            pkcs8.as_ref(),
-            &rng,
-        )
-        .unwrap();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
         let pub_bytes = kp.public_key().as_ref();
         assert_eq!(pub_bytes[0], 0x04);
         assert_eq!(pub_bytes.len(), 65);
@@ -877,9 +878,15 @@ mod tests {
             "k1",
             &json!({"iss": "https://hanzo.id", "sub": "admin/z", "owner": "admin", "orgs": [{"org": "admin", "role": "owner"}], "exp": 1_790_860_000}),
         );
-        assert_eq!(verifier.verify(&format!("Bearer {tok1}"), now).await, Ok(()));
+        assert_eq!(
+            verifier.verify(&format!("Bearer {tok1}"), now).await,
+            Ok(())
+        );
         // Cached sync check passes once JWKS is warm.
-        assert_eq!(verifier.verify_cached(&format!("Bearer {tok1}"), now), Ok(()));
+        assert_eq!(
+            verifier.verify_cached(&format!("Bearer {tok1}"), now),
+            Ok(())
+        );
 
         *current.lock().unwrap() = jwks2;
         let tok2 = sign_es256(
@@ -887,7 +894,10 @@ mod tests {
             "k2",
             &json!({"iss": "https://hanzo.id", "sub": "admin/hanzo-cloud", "type": "application", "owner": "hanzo", "exp": 1_790_860_000}),
         );
-        assert_eq!(verifier.verify(&format!("Bearer {tok2}"), now).await, Ok(()));
+        assert_eq!(
+            verifier.verify(&format!("Bearer {tok2}"), now).await,
+            Ok(())
+        );
 
         let tok3 = sign_es256(
             &kp2,
@@ -915,7 +925,10 @@ mod tests {
         .unwrap();
         let now = UNIX_EPOCH + Duration::from_secs(1_790_856_000);
 
-        assert_eq!(verifier.verify(&format!("Bearer {super_jwt}"), now).await, Ok(()));
+        assert_eq!(
+            verifier.verify(&format!("Bearer {super_jwt}"), now).await,
+            Ok(())
+        );
         assert!(matches!(
             verifier.verify(&format!("Bearer {user_jwt}"), now).await,
             Err(AuthError::Forbidden(_))

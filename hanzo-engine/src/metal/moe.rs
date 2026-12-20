@@ -282,9 +282,9 @@ fn load_pipeline(device: &MetalRawDevice, name: &str) -> Result<ComputePipeline>
                 "Failed to create indexed MoE Metal pipeline '{name}': {e}"
             ))
         })?;
-    let mut map = lock.write().map_err(|e| {
-        hanzo_ml::Error::Msg(format!("Indexed MoE Metal pipeline write lock: {e}"))
-    })?;
+    let mut map = lock
+        .write()
+        .map_err(|e| hanzo_ml::Error::Msg(format!("Indexed MoE Metal pipeline write lock: {e}")))?;
     map.insert(name.to_string(), pipeline.clone());
     Ok(pipeline)
 }
@@ -906,25 +906,21 @@ impl MetalIndexedMoeDispatch {
             .reshape((num_tokens, self.config.top_k))?
             .contiguous()?;
 
-        let gate_out =
-            self.dispatch_q4_group64(dev, &x_mm, gate, &topk_ids, num_tokens, inter, hidden_dim, false)?;
-        let up_out =
-            self.dispatch_q4_group64(dev, &x_mm, up, &topk_ids, num_tokens, inter, hidden_dim, false)?;
+        let gate_out = self.dispatch_q4_group64(
+            dev, &x_mm, gate, &topk_ids, num_tokens, inter, hidden_dim, false,
+        )?;
+        let up_out = self.dispatch_q4_group64(
+            dev, &x_mm, up, &topk_ids, num_tokens, inter, hidden_dim, false,
+        )?;
         let hidden = self.dispatch_swiglu_act(dev, &gate_out, &up_out, num_tokens, inter)?;
         let down_out = self.dispatch_q4_group64(
-            dev,
-            &hidden,
-            down,
-            &topk_ids,
-            num_tokens,
-            hidden_dim,
-            inter,
-            true,
+            dev, &hidden, down, &topk_ids, num_tokens, hidden_dim, inter, true,
         )?;
-        let combined = match self.dispatch_swiglu_combine(&down_out, &down_out, topk_weights, false)? {
-            Some(t) => t,
-            None => return Ok(None),
-        };
+        let combined =
+            match self.dispatch_swiglu_combine(&down_out, &down_out, topk_weights, false)? {
+                Some(t) => t,
+                None => return Ok(None),
+            };
         if combined.dtype() == orig_dtype {
             Ok(Some(combined))
         } else {
@@ -989,8 +985,8 @@ pub fn pack_afq_q4_group64(
         let row_b = &mut biases[row * num_groups..(row + 1) * num_groups];
 
         for g in 0..num_groups {
-            let grp = &row_w[g * METAL_INDEXED_MOE_Q4_GROUP_SIZE
-                ..(g + 1) * METAL_INDEXED_MOE_Q4_GROUP_SIZE];
+            let grp = &row_w
+                [g * METAL_INDEXED_MOE_Q4_GROUP_SIZE..(g + 1) * METAL_INDEXED_MOE_Q4_GROUP_SIZE];
             let (min_v, max_v) = grp
                 .iter()
                 .fold((f32::MAX, f32::MIN), |(mn, mx), &v| (mn.min(v), mx.max(v)));
@@ -1061,8 +1057,10 @@ pub fn dequantize_afq_q4_group64(
                     let q = (packed >> (nib * 4)) & 0xFu32;
                     #[allow(clippy::cast_precision_loss)]
                     let val = bi + (q as f32) * sc;
-                    out[row * in_dim + g * METAL_INDEXED_MOE_Q4_GROUP_SIZE + word_in_group * 8 + nib] =
-                        val;
+                    out[row * in_dim
+                        + g * METAL_INDEXED_MOE_Q4_GROUP_SIZE
+                        + word_in_group * 8
+                        + nib] = val;
                 }
             }
         }
@@ -1124,7 +1122,8 @@ pub fn cpu_indexed_moe_gemv_reference(
             } else {
                 &x[tok * in_dim..(tok + 1) * in_dim]
             };
-            let expert_w = &weights[expert_id * out_dim * in_dim..(expert_id + 1) * out_dim * in_dim];
+            let expert_w =
+                &weights[expert_id * out_dim * in_dim..(expert_id + 1) * out_dim * in_dim];
             for (n, out_val) in out_slice.iter_mut().enumerate() {
                 let w_row = &expert_w[n * in_dim..(n + 1) * in_dim];
                 let mut acc = 0.0f32;
@@ -1371,7 +1370,9 @@ pub fn cpu_indexed_moe_q4_g64_reference(
     config.validate_q4()?;
     if num_tokens == 0 {
         if !x.is_empty() || !topk_ids.is_empty() || !topk_weights.is_empty() {
-            hanzo_ml::bail!("cpu_indexed_moe_q4_g64_reference: non-empty slices for num_tokens == 0");
+            hanzo_ml::bail!(
+                "cpu_indexed_moe_q4_g64_reference: non-empty slices for num_tokens == 0"
+            );
         }
         return Ok(Vec::new());
     }
@@ -1662,9 +1663,18 @@ mod tests {
         let num_tokens = 5;
 
         let x = rng.vec_f32(num_tokens * cfg.hidden_dim, 0.6);
-        let gate_w = rng.vec_f32(cfg.num_experts * cfg.intermediate_dim * cfg.hidden_dim, 0.25);
-        let up_w = rng.vec_f32(cfg.num_experts * cfg.intermediate_dim * cfg.hidden_dim, 0.25);
-        let down_w = rng.vec_f32(cfg.num_experts * cfg.hidden_dim * cfg.intermediate_dim, 0.25);
+        let gate_w = rng.vec_f32(
+            cfg.num_experts * cfg.intermediate_dim * cfg.hidden_dim,
+            0.25,
+        );
+        let up_w = rng.vec_f32(
+            cfg.num_experts * cfg.intermediate_dim * cfg.hidden_dim,
+            0.25,
+        );
+        let down_w = rng.vec_f32(
+            cfg.num_experts * cfg.hidden_dim * cfg.intermediate_dim,
+            0.25,
+        );
         let topk_ids = vec![
             0, 5, 11, 31, // tok 0
             3, 7, 15, 29, // tok 1
@@ -1775,15 +1785,27 @@ mod tests {
         let up_fp = rng.vec_f32(cfg.num_experts * cfg.intermediate_dim * cfg.hidden_dim, 0.2);
         let down_fp = rng.vec_f32(cfg.num_experts * cfg.hidden_dim * cfg.intermediate_dim, 0.2);
 
-        let (gq, gs, gb) =
-            pack_afq_q4_group64(&gate_fp, cfg.num_experts, cfg.intermediate_dim, cfg.hidden_dim)
-                .unwrap();
-        let (uq, us, ub) =
-            pack_afq_q4_group64(&up_fp, cfg.num_experts, cfg.intermediate_dim, cfg.hidden_dim)
-                .unwrap();
-        let (dq, ds, db) =
-            pack_afq_q4_group64(&down_fp, cfg.num_experts, cfg.hidden_dim, cfg.intermediate_dim)
-                .unwrap();
+        let (gq, gs, gb) = pack_afq_q4_group64(
+            &gate_fp,
+            cfg.num_experts,
+            cfg.intermediate_dim,
+            cfg.hidden_dim,
+        )
+        .unwrap();
+        let (uq, us, ub) = pack_afq_q4_group64(
+            &up_fp,
+            cfg.num_experts,
+            cfg.intermediate_dim,
+            cfg.hidden_dim,
+        )
+        .unwrap();
+        let (dq, ds, db) = pack_afq_q4_group64(
+            &down_fp,
+            cfg.num_experts,
+            cfg.hidden_dim,
+            cfg.intermediate_dim,
+        )
+        .unwrap();
 
         let topk_ids = vec![
             0, 31, 64, 95, 128, 160, 223, 255, // tok 0
@@ -1807,15 +1829,33 @@ mod tests {
         .unwrap();
 
         // Compare against dense MoE executed over explicitly dequantized AFQ Q4 weights.
-        let gate_deq =
-            dequantize_afq_q4_group64(&gq, &gs, &gb, cfg.num_experts, cfg.intermediate_dim, cfg.hidden_dim)
-                .unwrap();
-        let up_deq =
-            dequantize_afq_q4_group64(&uq, &us, &ub, cfg.num_experts, cfg.intermediate_dim, cfg.hidden_dim)
-                .unwrap();
-        let down_deq =
-            dequantize_afq_q4_group64(&dq, &ds, &db, cfg.num_experts, cfg.hidden_dim, cfg.intermediate_dim)
-                .unwrap();
+        let gate_deq = dequantize_afq_q4_group64(
+            &gq,
+            &gs,
+            &gb,
+            cfg.num_experts,
+            cfg.intermediate_dim,
+            cfg.hidden_dim,
+        )
+        .unwrap();
+        let up_deq = dequantize_afq_q4_group64(
+            &uq,
+            &us,
+            &ub,
+            cfg.num_experts,
+            cfg.intermediate_dim,
+            cfg.hidden_dim,
+        )
+        .unwrap();
+        let down_deq = dequantize_afq_q4_group64(
+            &dq,
+            &ds,
+            &db,
+            cfg.num_experts,
+            cfg.hidden_dim,
+            cfg.intermediate_dim,
+        )
+        .unwrap();
 
         let dense_deq_out = cpu_indexed_moe_reference(
             &cfg,
@@ -1964,15 +2004,23 @@ mod tests {
             .unwrap();
             assert!(max_abs_diff(&dense_oob, &dense_valid) < 1e-6);
 
-            let (gq, gs, gb) =
-                pack_afq_q4_group64(&gate_w, cfg.num_experts, cfg.intermediate_dim, cfg.hidden_dim)
-                    .unwrap();
+            let (gq, gs, gb) = pack_afq_q4_group64(
+                &gate_w,
+                cfg.num_experts,
+                cfg.intermediate_dim,
+                cfg.hidden_dim,
+            )
+            .unwrap();
             let (uq, us, ub) =
                 pack_afq_q4_group64(&up_w, cfg.num_experts, cfg.intermediate_dim, cfg.hidden_dim)
                     .unwrap();
-            let (dq, ds, db) =
-                pack_afq_q4_group64(&down_w, cfg.num_experts, cfg.hidden_dim, cfg.intermediate_dim)
-                    .unwrap();
+            let (dq, ds, db) = pack_afq_q4_group64(
+                &down_w,
+                cfg.num_experts,
+                cfg.hidden_dim,
+                cfg.intermediate_dim,
+            )
+            .unwrap();
             let q4_oob = cpu_indexed_moe_q4_g64_reference(
                 &cfg,
                 &x,
@@ -2020,17 +2068,9 @@ mod tests {
             1,
         )
         .unwrap();
-        let single = cpu_indexed_moe_reference(
-            &cfg_one,
-            &x,
-            &gate_w,
-            &up_w,
-            &down_w,
-            &[5u32],
-            &[1.0],
-            1,
-        )
-        .unwrap();
+        let single =
+            cpu_indexed_moe_reference(&cfg_one, &x, &gate_w, &up_w, &down_w, &[5u32], &[1.0], 1)
+                .unwrap();
         assert!(max_abs_diff(&dup, &single) < 1e-6);
     }
 
@@ -2041,9 +2081,11 @@ mod tests {
         let (wq, sc, bi) = pack_afq_q4_group64(&w, 4, 64, 64).unwrap();
 
         // num_tokens == 0 returns empty Vec cleanly.
-        assert!(cpu_indexed_moe_reference(&cfg, &[], &w, &w, &w, &[], &[], 0)
-            .unwrap()
-            .is_empty());
+        assert!(
+            cpu_indexed_moe_reference(&cfg, &[], &w, &w, &w, &[], &[], 0)
+                .unwrap()
+                .is_empty()
+        );
         assert!(cpu_indexed_moe_q4_g64_reference(
             &cfg,
             &[],
@@ -2058,7 +2100,9 @@ mod tests {
         .is_empty());
 
         // Mismatched slice lengths return Err cleanly.
-        assert!(cpu_indexed_moe_reference(&cfg, &[1.0], &w, &w, &w, &[0, 1], &[0.5, 0.5], 1).is_err());
+        assert!(
+            cpu_indexed_moe_reference(&cfg, &[1.0], &w, &w, &w, &[0, 1], &[0.5, 0.5], 1).is_err()
+        );
         assert!(cpu_indexed_moe_reference(
             &cfg,
             &vec![0.0f32; 64],

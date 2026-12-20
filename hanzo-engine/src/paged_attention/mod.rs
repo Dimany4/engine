@@ -707,10 +707,9 @@ mod tests {
         assert!(bf16_bpt as f64 / q3_bpt as f64 >= 5.50);
 
         // Verify CacheEngine allocates the exact byte counts predicted by bytes_per_token.
-        for (cache_type, expected_bpt) in [
-            (PagedCacheType::Q4, q4_bpt),
-            (PagedCacheType::Q3, q3_bpt),
-        ] {
+        for (cache_type, expected_bpt) in
+            [(PagedCacheType::Q4, q4_bpt), (PagedCacheType::Q3, q3_bpt)]
+        {
             let cfg = CacheConfig {
                 block_size: 32,
                 num_gpu_blocks: 4,

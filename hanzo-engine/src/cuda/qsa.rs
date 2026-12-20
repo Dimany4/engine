@@ -608,13 +608,17 @@ pub fn qsa_gather_batched_index_values_cuda(
         DType::BF16 => 1i32,
         DType::F32 => 2i32,
         DType::F8E4M3 => 3i32,
-        other => hanzo_ml::bail!("qsa_gather_batched_index_values: unsupported cache dtype {other:?}"),
+        other => {
+            hanzo_ml::bail!("qsa_gather_batched_index_values: unsupported cache dtype {other:?}")
+        }
     };
     let out_dtype_code = match out_dtype {
         DType::F16 => 0i32,
         DType::BF16 => 1i32,
         DType::F32 => 2i32,
-        other => hanzo_ml::bail!("qsa_gather_batched_index_values: unsupported out dtype {other:?}"),
+        other => {
+            hanzo_ml::bail!("qsa_gather_batched_index_values: unsupported out dtype {other:?}")
+        }
     };
     let bt = block_tables.contiguous()?;
     let pt = prior_tokens.contiguous()?;
@@ -808,10 +812,14 @@ pub fn qsa_batched_paged_index_score_cuda(
         DType::BF16 => 1i32,
         DType::F32 => 2i32,
         DType::F8E4M3 => 3i32,
-        other => hanzo_ml::bail!("qsa_batched_paged_index_score: unsupported k_cache dtype {other:?}"),
+        other => {
+            hanzo_ml::bail!("qsa_batched_paged_index_score: unsupported k_cache dtype {other:?}")
+        }
     };
     if !is_hnd && (x_vec == 0 || !idx_dim.is_multiple_of(x_vec)) {
-        hanzo_ml::bail!("qsa_batched_paged_index_score: invalid x_vec={x_vec} for idx_dim={idx_dim}");
+        hanzo_ml::bail!(
+            "qsa_batched_paged_index_score: invalid x_vec={x_vec} for idx_dim={idx_dim}"
+        );
     }
 
     let iq = iq.contiguous()?;
@@ -1453,7 +1461,10 @@ mod tests {
                         std_bf16[(blk * dim + d) * block_size + off]
                     };
                     let got = got_std[(b * num_prior + p) * dim + d];
-                    assert!((got - want).abs() < 1e-4, "std b={b} p={p} d={d}: got={got} want={want}");
+                    assert!(
+                        (got - want).abs() < 1e-4,
+                        "std b={b} p={p} d={d}: got={got} want={want}"
+                    );
                 }
             }
         }
@@ -1495,7 +1506,10 @@ mod tests {
                         hnd_bf16[(blk * block_size + off) * dim + d]
                     };
                     let got = got_hnd[(b * num_prior + p) * dim + d];
-                    assert!((got - want).abs() < 1e-4, "hnd b={b} p={p} d={d}: got={got} want={want}");
+                    assert!(
+                        (got - want).abs() < 1e-4,
+                        "hnd b={b} p={p} d={d}: got={got} want={want}"
+                    );
                 }
             }
         }
@@ -1526,7 +1540,8 @@ mod tests {
         let mut bt_host = vec![0u32; batch * table_stride];
         for b in 0..batch {
             for lb in 0..table_stride {
-                bt_host[b * table_stride + lb] = ((batch - 1 - b) * table_stride + (table_stride - 1 - lb)) as u32;
+                bt_host[b * table_stride + lb] =
+                    ((batch - 1 - b) * table_stride + (table_stride - 1 - lb)) as u32;
             }
         }
         let bt_t = Tensor::from_vec(bt_host.clone(), (batch * table_stride,), &dev)?;
@@ -1888,8 +1903,10 @@ mod tests {
         let ks_t = Tensor::from_vec(k_scales_host.clone(), (kv_heads,), &dev)?;
         let vs_t = Tensor::from_vec(v_scales_host.clone(), (kv_heads,), &dev)?;
         let kv_chunks_fp8 = head_dim / x_fp8;
-        let mut k_fp8_vals = vec![float8::F8E4M3::ZERO; num_blocks * kv_heads * head_dim * block_size];
-        let mut v_fp8_vals = vec![float8::F8E4M3::ZERO; num_blocks * kv_heads * head_dim * block_size];
+        let mut k_fp8_vals =
+            vec![float8::F8E4M3::ZERO; num_blocks * kv_heads * head_dim * block_size];
+        let mut v_fp8_vals =
+            vec![float8::F8E4M3::ZERO; num_blocks * kv_heads * head_dim * block_size];
         let mut k_fp8_deq = vec![0.0f32; num_blocks * kv_heads * block_size * head_dim];
         let mut v_fp8_deq = vec![0.0f32; num_blocks * kv_heads * block_size * head_dim];
         for pb in 0..num_blocks {
@@ -1903,8 +1920,9 @@ mod tests {
                         v_fp8_deq[src] = vq.to_f32() * v_scales_host[kh];
                         let c = d / x_fp8;
                         let r = d % x_fp8;
-                        let k_dst =
-                            (((pb * kv_heads + kh) * kv_chunks_fp8 + c) * block_size + bo) * x_fp8 + r;
+                        let k_dst = (((pb * kv_heads + kh) * kv_chunks_fp8 + c) * block_size + bo)
+                            * x_fp8
+                            + r;
                         let v_dst = ((pb * kv_heads + kh) * head_dim + d) * block_size + bo;
                         k_fp8_vals[k_dst] = kq;
                         v_fp8_vals[v_dst] = vq;
@@ -2106,13 +2124,27 @@ mod tests {
         for dtype in [DType::BF16, DType::F16] {
             let q = Tensor::from_vec(q_f32.clone(), (heads, sparse_n, head_dim), &dev)?
                 .to_dtype(dtype)?;
-            let k_eager = Tensor::from_vec(k_f32.clone(), (1, kv_heads, kv_stride, head_dim), &dev)?
-                .to_dtype(dtype)?;
-            let v_eager = Tensor::from_vec(v_f32.clone(), (1, kv_heads, kv_stride, head_dim), &dev)?
-                .to_dtype(dtype)?;
-            let q_round = q.to_dtype(DType::F32)?.to_device(&hanzo_ml::Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
-            let k_round = k_eager.to_dtype(DType::F32)?.to_device(&hanzo_ml::Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
-            let v_round = v_eager.to_dtype(DType::F32)?.to_device(&hanzo_ml::Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+            let k_eager =
+                Tensor::from_vec(k_f32.clone(), (1, kv_heads, kv_stride, head_dim), &dev)?
+                    .to_dtype(dtype)?;
+            let v_eager =
+                Tensor::from_vec(v_f32.clone(), (1, kv_heads, kv_stride, head_dim), &dev)?
+                    .to_dtype(dtype)?;
+            let q_round = q
+                .to_dtype(DType::F32)?
+                .to_device(&hanzo_ml::Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let k_round = k_eager
+                .to_dtype(DType::F32)?
+                .to_device(&hanzo_ml::Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let v_round = v_eager
+                .to_dtype(DType::F32)?
+                .to_device(&hanzo_ml::Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
             let want = eval_ref(&q_round, &k_round, &v_round);
 
             // 1. Eager layout
@@ -2125,8 +2157,15 @@ mod tests {
                 pos_start,
             )?
             .expect("TC8 eager QSA dispatch");
-            let y_e_v = y_e.to_dtype(DType::F32)?.to_device(&hanzo_ml::Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
-            let max_e = y_e_v.iter().zip(&want).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            let y_e_v = y_e
+                .to_dtype(DType::F32)?
+                .to_device(&hanzo_ml::Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let max_e = y_e_v
+                .iter()
+                .zip(&want)
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
             assert!(max_e < 1e-2, "TC8 eager {dtype:?} max_diff={max_e:.4e}");
 
             // 2. Paged HND layout
@@ -2144,10 +2183,12 @@ mod tests {
                     }
                 }
             }
-            let k_hnd_t = Tensor::from_vec(k_hnd, (num_blocks, kv_heads, block_size, head_dim), &dev)?
-                .to_dtype(dtype)?;
-            let v_hnd_t = Tensor::from_vec(v_hnd, (num_blocks, kv_heads, block_size, head_dim), &dev)?
-                .to_dtype(dtype)?;
+            let k_hnd_t =
+                Tensor::from_vec(k_hnd, (num_blocks, kv_heads, block_size, head_dim), &dev)?
+                    .to_dtype(dtype)?;
+            let v_hnd_t =
+                Tensor::from_vec(v_hnd, (num_blocks, kv_heads, block_size, head_dim), &dev)?
+                    .to_dtype(dtype)?;
             let y_h = try_qsa_sparse_prefill_paged_cuda(
                 &q,
                 &k_hnd_t,
@@ -2162,8 +2203,15 @@ mod tests {
                 pos_start,
             )?
             .expect("TC8 HND QSA dispatch");
-            let y_h_v = y_h.to_dtype(DType::F32)?.to_device(&hanzo_ml::Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
-            let max_h = y_h_v.iter().zip(&want).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            let y_h_v = y_h
+                .to_dtype(DType::F32)?
+                .to_device(&hanzo_ml::Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let max_h = y_h_v
+                .iter()
+                .zip(&want)
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
             assert!(max_h < 1e-2, "TC8 HND {dtype:?} max_diff={max_h:.4e}");
 
             // 3. Paged Standard layout (x_vec=8)
@@ -2180,7 +2228,8 @@ mod tests {
                         for d in 0..head_dim {
                             let c = d / x_vec;
                             let r = d % x_vec;
-                            let kd = (((pb * kv_heads + kh) * chunks + c) * block_size + bo) * x_vec + r;
+                            let kd =
+                                (((pb * kv_heads + kh) * chunks + c) * block_size + bo) * x_vec + r;
                             k_std[kd] = k_round[src + d];
                             let vd = ((pb * kv_heads + kh) * head_dim + d) * block_size + bo;
                             v_std[vd] = v_round[src + d];
@@ -2188,10 +2237,15 @@ mod tests {
                     }
                 }
             }
-            let k_std_t = Tensor::from_vec(k_std, (num_blocks, kv_heads, chunks, block_size, x_vec), &dev)?
-                .to_dtype(dtype)?;
-            let v_std_t = Tensor::from_vec(v_std, (num_blocks, kv_heads, head_dim, block_size), &dev)?
-                .to_dtype(dtype)?;
+            let k_std_t = Tensor::from_vec(
+                k_std,
+                (num_blocks, kv_heads, chunks, block_size, x_vec),
+                &dev,
+            )?
+            .to_dtype(dtype)?;
+            let v_std_t =
+                Tensor::from_vec(v_std, (num_blocks, kv_heads, head_dim, block_size), &dev)?
+                    .to_dtype(dtype)?;
             let y_s = try_qsa_sparse_prefill_paged_cuda(
                 &q,
                 &k_std_t,
@@ -2206,8 +2260,15 @@ mod tests {
                 pos_start,
             )?
             .expect("TC8 Standard QSA dispatch");
-            let y_s_v = y_s.to_dtype(DType::F32)?.to_device(&hanzo_ml::Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
-            let max_s = y_s_v.iter().zip(&want).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            let y_s_v = y_s
+                .to_dtype(DType::F32)?
+                .to_device(&hanzo_ml::Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let max_s = y_s_v
+                .iter()
+                .zip(&want)
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
             assert!(max_s < 1e-2, "TC8 Standard {dtype:?} max_diff={max_s:.4e}");
         }
         Ok(())

@@ -422,7 +422,10 @@ impl Sampler {
         let dry = self.dry_params.as_ref().map(|d| {
             let mut breakers: Vec<u32> = d.sequence_breakers.iter().copied().collect();
             breakers.sort_unstable();
-            format!("{:?}/{:?}/{}/{breakers:?}", d.multiplier, d.base, d.allowed_length)
+            format!(
+                "{:?}/{:?}/{}/{breakers:?}",
+                d.multiplier, d.base, d.allowed_length
+            )
         });
         let processors: Vec<String> = self
             .logits_processors
@@ -443,7 +446,9 @@ impl Sampler {
 
     /// Whether a logits processor shapes the pick that no description states.
     pub(crate) fn has_opaque_processor(&self) -> bool {
-        self.logits_processors.iter().any(|p| p.describe().is_none())
+        self.logits_processors
+            .iter()
+            .any(|p| p.describe().is_none())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -729,7 +734,9 @@ impl Sampler {
                 let row_idxs = &packed[base + k..base + k + k_seq];
                 let denom = f32::from_bits(packed[base + 2 * k]);
                 let gmax = f32::from_bits(packed[base + 2 * k + 1]);
-                let temp = samplers[row].temperature.expect("topk requires temperature");
+                let temp = samplers[row]
+                    .temperature
+                    .expect("topk requires temperature");
                 results.push(samplers[row].sample_from_topk_candidates(
                     &row_vals,
                     row_idxs,
@@ -1811,7 +1818,8 @@ impl Sampler {
                 multiple_sequences,
             )
         {
-            let penalized = self.apply_device_sparse_penalties_if_needed(logits.clone(), context)?;
+            let penalized =
+                self.apply_device_sparse_penalties_if_needed(logits.clone(), context)?;
             let packed = {
                 let mut cache = self.top1_cache.lock().unwrap();
                 crate::ops::cuda_top1_logits_f32_cached(&penalized, &mut cache)?
@@ -1951,18 +1959,28 @@ mod tests {
         use std::sync::Arc;
 
         let with = |processors: Vec<Arc<dyn CustomLogitsProcessor>>| {
-            Sampler::new(None, 0, None, None, None, None, None, -1, 1.0, 0.0, processors).unwrap()
+            Sampler::new(
+                None, 0, None, None, None, None, None, -1, 1.0, 0.0, processors,
+            )
+            .unwrap()
         };
         let bias = |m: HashMap<u32, f32>| with(vec![Arc::new(LogitBias(m))]);
         let ban = bias(HashMap::from([(15, -100.0)]));
         assert_ne!(ban.describe(), with(vec![]).describe());
-        assert_ne!(ban.describe(), bias(HashMap::from([(15, -99.0)])).describe());
-        assert_ne!(ban.describe(), bias(HashMap::from([(16, -100.0)])).describe());
+        assert_ne!(
+            ban.describe(),
+            bias(HashMap::from([(15, -99.0)])).describe()
+        );
+        assert_ne!(
+            ban.describe(),
+            bias(HashMap::from([(16, -100.0)])).describe()
+        );
         let two = |a, b| bias(HashMap::from([(1, a), (2, b)])).describe();
         assert_eq!(two(1.0, 2.0), two(1.0, 2.0), "map order does not matter");
         assert!(!ban.has_opaque_processor());
 
-        let closure: Arc<dyn CustomLogitsProcessor> = Arc::new(|l: &hanzo_ml::Tensor, _: &[u32]| Ok(l.clone()));
+        let closure: Arc<dyn CustomLogitsProcessor> =
+            Arc::new(|l: &hanzo_ml::Tensor, _: &[u32]| Ok(l.clone()));
         let opaque = with(vec![closure]);
         assert!(opaque.has_opaque_processor());
         assert!(opaque.describe().contains("opaque"));
@@ -2330,17 +2348,40 @@ mod tests {
         assert!(greedy.can_batch_sample_on_device(false));
         assert!(!greedy.can_batch_sample_on_device(true));
 
-        let topk =
-            Sampler::new(Some(0.8), 0, None, None, None, None, None, 40, 0.9, 0.05, vec![])
-                .unwrap();
+        let topk = Sampler::new(
+            Some(0.8),
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            40,
+            0.9,
+            0.05,
+            vec![],
+        )
+        .unwrap();
         assert!(!topk.can_batch_sample_greedy_on_device(false));
         assert!(topk.can_batch_sample_topk_on_device(false));
         assert!(topk.can_batch_sample_on_device(false));
         assert!(!topk.can_batch_sample_on_device(true));
 
         // Penalties, custom logits processors, pure top-p (top_k <= 0), and top_k > 128 fall back to CPU.
-        let with_rep =
-            Sampler::new(None, 0, None, None, None, Some(1.1), None, -1, 1.0, 0.0, vec![]).unwrap();
+        let with_rep = Sampler::new(
+            None,
+            0,
+            None,
+            None,
+            None,
+            Some(1.1),
+            None,
+            -1,
+            1.0,
+            0.0,
+            vec![],
+        )
+        .unwrap();
         assert!(!with_rep.can_batch_sample_on_device(false));
 
         let with_bias = Sampler::new(
@@ -2359,13 +2400,36 @@ mod tests {
         .unwrap();
         assert!(!with_bias.can_batch_sample_on_device(false));
 
-        let pure_temp =
-            Sampler::new(Some(0.8), 0, None, None, None, None, None, 0, 0.9, 0.0, vec![]).unwrap();
+        let pure_temp = Sampler::new(
+            Some(0.8),
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            0.9,
+            0.0,
+            vec![],
+        )
+        .unwrap();
         assert!(!pure_temp.can_batch_sample_on_device(false));
 
-        let huge_topk =
-            Sampler::new(Some(0.8), 0, None, None, None, None, None, 256, 1.0, 0.0, vec![])
-                .unwrap();
+        let huge_topk = Sampler::new(
+            Some(0.8),
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            256,
+            1.0,
+            0.0,
+            vec![],
+        )
+        .unwrap();
         assert!(!huge_topk.can_batch_sample_on_device(false));
     }
 
@@ -2436,7 +2500,9 @@ mod tests {
 
                 let dev_rng = Arc::new(Mutex::new(Isaac64Rng::seed_from_u64(seed)));
                 let dev_res = sampler
-                    .sample_from_topk_candidates(&top_vals, &top_idxs, denom, global_max, temp, dev_rng)
+                    .sample_from_topk_candidates(
+                        &top_vals, &top_idxs, denom, global_max, temp, dev_rng,
+                    )
                     .unwrap();
 
                 assert_eq!(
@@ -2470,7 +2536,8 @@ mod tests {
                 for row in 0..batch {
                     let mut v: Vec<f32> = (0..vocab)
                         .map(|j| {
-                            let bits = ((row * 97_531 + j * 1_664_525 + 1_013_904_223) & 0x3FF) as f32;
+                            let bits =
+                                ((row * 97_531 + j * 1_664_525 + 1_013_904_223) & 0x3FF) as f32;
                             bits * 0.01 - 8.0
                         })
                         .collect();

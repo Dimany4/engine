@@ -447,7 +447,8 @@ struct StreamWorkspaces {
     prefill: Option<Tensor>,
 }
 
-fn workspace_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(usize, usize), StreamWorkspaces>> {
+fn workspace_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(usize, usize), StreamWorkspaces>> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<(usize, usize), StreamWorkspaces>>> = OnceLock::new();
@@ -511,7 +512,11 @@ fn try_with_persistent_graph_workspace(
     let Some(entry) = cache.get_mut(&key) else {
         return Ok(false);
     };
-    if entry.decode.as_ref().is_some_and(|t| t.elem_count() >= need) {
+    if entry
+        .decode
+        .as_ref()
+        .is_some_and(|t| t.elem_count() >= need)
+    {
         entry.decode_pinned = true;
         GRAPH_WS_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let ws = entry.decode.as_ref().expect("decode workspace checked");
@@ -541,7 +546,10 @@ fn with_reusable_workspace<R>(
             }
             entry.decode_pinned = false;
         }
-        let ws = entry.decode.as_ref().expect("decode workspace just inserted");
+        let ws = entry
+            .decode
+            .as_ref()
+            .expect("decode workspace just inserted");
         return f(ws);
     }
     if entry.prefill.as_ref().is_none_or(|t| t.elem_count() < need) {

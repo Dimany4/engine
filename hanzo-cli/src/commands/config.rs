@@ -419,7 +419,6 @@ async fn build_model_configs(
     Ok((configs, cpu))
 }
 
-
 fn is_managed_by_hanzod() -> bool {
     std::env::var("HANZO_MANAGED_BY_HANZOD")
         .ok()
@@ -507,7 +506,9 @@ mod tests {
         );
         assert_eq!(runtime.dflash.as_deref(), Some("/data/models/zen7-dflash2"));
         assert_eq!(runtime.dflash_block_size, 16);
-        let lsa = runtime.lsa_config().expect("lsa = true must produce LsaConfig");
+        let lsa = runtime
+            .lsa_config()
+            .expect("lsa = true must produce LsaConfig");
         assert_eq!(lsa.min_seq_len, 16384);
         assert_eq!(lsa.top_k, 4096);
         assert_eq!(lsa.top_p, 1024);
@@ -554,14 +555,8 @@ mod tests {
             "from-config must never inherit HANZO_KAI_* env vars when [kai] is absent from TOML"
         );
 
-        let resolved_standalone = resolve_config_kai(
-            empty_kai,
-            false,
-            false,
-            false,
-            36900,
-            Some("zen7".into()),
-        );
+        let resolved_standalone =
+            resolve_config_kai(empty_kai, false, false, false, 36900, Some("zen7".into()));
         assert!(
             !resolved_standalone.is_enabled(),
             "from-config without explicit [kai] must remain disabled"
@@ -570,14 +565,8 @@ mod tests {
         // Explicit `[kai]` models in TOML remain enabled and receive server defaults.
         let mut explicit_kai = hanzo_server_core::decisions::KaiConfig::default();
         explicit_kai.models = vec!["kai-2".to_string()];
-        let resolved_explicit = resolve_config_kai(
-            explicit_kai,
-            true,
-            true,
-            false,
-            36900,
-            Some("zen7".into()),
-        );
+        let resolved_explicit =
+            resolve_config_kai(explicit_kai, true, true, false, 36900, Some("zen7".into()));
         assert!(resolved_explicit.is_enabled());
         assert_eq!(resolved_explicit.models, vec!["kai-2".to_string()]);
         assert_eq!(
@@ -588,8 +577,10 @@ mod tests {
 
     #[test]
     fn no_dflash_and_no_lsa_flags_parse_from_toml() {
-        let runtime = runtime_of("no_dflash = true
-no_lsa = true");
+        let runtime = runtime_of(
+            "no_dflash = true
+no_lsa = true",
+        );
         assert!(runtime.no_dflash);
         assert!(runtime.no_lsa);
         assert!(runtime.lsa_config().is_none());

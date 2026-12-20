@@ -87,8 +87,7 @@ impl VulkanQuantCaps {
 
     /// True when the device has an active 16x16x16 FP16 cooperative-matrix path on a 32/64-lane subgroup.
     pub const fn has_coopmat_f16_16x16x16(&self) -> bool {
-        matches!(self.subgroup_size, 32 | 64)
-            && matches!(self.coopmat_f16_tile, Some((16, 16, 16)))
+        matches!(self.subgroup_size, 32 | 64) && matches!(self.coopmat_f16_tile, Some((16, 16, 16)))
     }
 
     /// Resolve the quantized prefill GEMM kernel path used for Q4_K / Q6_K matrices.

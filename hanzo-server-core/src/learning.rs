@@ -2962,33 +2962,37 @@ pub(crate) async fn run_compile_job_with_engine(
                     );
                 }
                 let delta_out = out_dir.join(DELTA_SAFETENSORS_FILE);
-                let woodbury_state = if let Some(ref raw_wb) = req.woodbury_state {
-                    let wb_path = PathBuf::from(raw_wb.trim());
-                    for comp in wb_path.components() {
-                        if matches!(comp, std::path::Component::ParentDir) {
-                            return Err(
+                let woodbury_state =
+                    if let Some(ref raw_wb) = req.woodbury_state {
+                        let wb_path = PathBuf::from(raw_wb.trim());
+                        for comp in wb_path.components() {
+                            if matches!(comp, std::path::Component::ParentDir) {
+                                return Err(
                                 "woodbury_state must not contain '..' path traversal components"
                                     .to_string(),
                             );
+                            }
                         }
-                    }
-                    let wb_parent = wb_path.parent().unwrap_or(&out_dir);
-                    std::fs::create_dir_all(wb_parent).map_err(|e| {
-                        format!("creating woodbury_state dir '{}': {e}", wb_parent.display())
-                    })?;
-                    let canon_parent = std::fs::canonicalize(wb_parent).map_err(|e| {
-                        format!("canonicalizing woodbury_state dir '{}': {e}", wb_parent.display())
-                    })?;
-                    enforce_bank_dir_containment(&canon_parent, wb_parent)
-                        .map_err(|(_, body)| body.to_string())?;
-                    Some(canon_parent.join(
-                        wb_path
-                            .file_name()
-                            .unwrap_or_else(|| std::ffi::OsStr::new("woodbury_state.safetensors")),
-                    ))
-                } else {
-                    None
-                };
+                        let wb_parent = wb_path.parent().unwrap_or(&out_dir);
+                        std::fs::create_dir_all(wb_parent).map_err(|e| {
+                            format!("creating woodbury_state dir '{}': {e}", wb_parent.display())
+                        })?;
+                        let canon_parent = std::fs::canonicalize(wb_parent).map_err(|e| {
+                            format!(
+                                "canonicalizing woodbury_state dir '{}': {e}",
+                                wb_parent.display()
+                            )
+                        })?;
+                        enforce_bank_dir_containment(&canon_parent, wb_parent)
+                            .map_err(|(_, body)| body.to_string())?;
+                        Some(canon_parent.join(
+                            wb_path.file_name().unwrap_or_else(|| {
+                                std::ffi::OsStr::new("woodbury_state.safetensors")
+                            }),
+                        ))
+                    } else {
+                        None
+                    };
                 let anchor_prompts: Vec<String> = req
                     .controls
                     .iter()
@@ -3023,10 +3027,8 @@ pub(crate) async fn run_compile_job_with_engine(
                 let d_bytes = std::fs::metadata(&delta_out)
                     .map(|m| m.len())
                     .map_err(|e| format!("stat {}: {e}", delta_out.display()))?;
-                let tensors = inspect_safetensors_tensors(
-                    &delta_out,
-                    identity.base_model_sha256.as_deref(),
-                )?;
+                let tensors =
+                    inspect_safetensors_tensors(&delta_out, identity.base_model_sha256.as_deref())?;
                 if tensors.is_empty() {
                     return Err(
                         "in-process tier2_fitted delta.safetensors contains zero tensors"
@@ -3298,10 +3300,8 @@ pub(crate) async fn run_compile_job_with_engine(
                             true,
                         ) {
                             Ok((manifest_p, manifest_sha, receipt_p, receipt_sha)) => {
-                                checksums.insert(
-                                    EVAL_DATASET_MANIFEST_FILE.to_string(),
-                                    manifest_sha,
-                                );
+                                checksums
+                                    .insert(EVAL_DATASET_MANIFEST_FILE.to_string(), manifest_sha);
                                 checksums.insert(EVAL_RECEIPT_FILE.to_string(), receipt_sha);
                                 eval_manifest_path = Some(manifest_p.display().to_string());
                                 eval_receipt_path = Some(receipt_p.display().to_string());
@@ -3843,7 +3843,12 @@ struct ValidatedActivationArtifacts {
     verified_tok_sha: String,
     server_receipt_verified: bool,
     loaded_hmem: Option<(PathBuf, MemoryBank, String)>,
-    validated_delta: Option<(PathBuf, String, String, hanzo_engine::zen7::CompressedDeltaSpec)>,
+    validated_delta: Option<(
+        PathBuf,
+        String,
+        String,
+        hanzo_engine::zen7::CompressedDeltaSpec,
+    )>,
     jin_encoder: Option<Arc<JinProjectedEncoder>>,
     retrieval_mode: RetrievalMode,
 }
@@ -4775,27 +4780,57 @@ mod tests {
     #[test]
     fn bound_projects_are_measured_into_the_identity_as_one_digest_each_and_name_no_tenant() {
         use hanzo_engine::ArtifactRole;
-        assert!(project_artifacts(&[]).is_empty(), "nothing bound, nothing added");
+        assert!(
+            project_artifacts(&[]).is_empty(),
+            "nothing bound, nothing added"
+        );
 
         let a = bound_project("a", "org-1", None);
         let b = bound_project("b", "org-2", Some(&"d".repeat(64)));
         let both = project_artifacts(&[a.clone(), b.clone()]);
-        let names: Vec<(&str, ArtifactRole)> = both.iter().map(|x| (x.name.as_str(), x.role)).collect();
+        let names: Vec<(&str, ArtifactRole)> =
+            both.iter().map(|x| (x.name.as_str(), x.role)).collect();
         assert_eq!(
             names,
-            [("project_binding", ArtifactRole::Config), ("project_delta", ArtifactRole::Adapter)]
+            [
+                ("project_binding", ArtifactRole::Config),
+                ("project_delta", ArtifactRole::Adapter)
+            ]
         );
-        assert_eq!(both, project_artifacts(&[b.clone(), a.clone()]), "order does not matter");
-        assert_ne!(both, project_artifacts(&[a.clone()]), "a second project moves the identity");
-        assert_eq!(project_artifacts(&[a.clone()]).len(), 1, "no delta, no delta artifact");
+        assert_eq!(
+            both,
+            project_artifacts(&[b.clone(), a.clone()]),
+            "order does not matter"
+        );
+        assert_ne!(
+            both,
+            project_artifacts(&[a.clone()]),
+            "a second project moves the identity"
+        );
+        assert_eq!(
+            project_artifacts(&[a.clone()]).len(),
+            1,
+            "no delta, no delta artifact"
+        );
 
         let mut moved = b.clone();
         moved.revision = "rev-0002".into();
-        assert_ne!(both, project_artifacts(&[a.clone(), moved]), "a new revision moves it");
+        assert_ne!(
+            both,
+            project_artifacts(&[a.clone(), moved]),
+            "a new revision moves it"
+        );
         let other = bound_project("b", "org-2", Some(&"e".repeat(64)));
-        assert_ne!(both, project_artifacts(&[a, other]), "a changed delta moves it");
+        assert_ne!(
+            both,
+            project_artifacts(&[a, other]),
+            "a changed delta moves it"
+        );
         let shown = serde_json::to_string(&both).unwrap();
-        assert!(!shown.contains("org-1") && !shown.contains("org-2"), "{shown}");
+        assert!(
+            !shown.contains("org-1") && !shown.contains("org-2"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -4814,7 +4849,10 @@ mod tests {
         old.git_dirty = Some(false);
         let v = serde_json::to_value(old).unwrap();
         assert_eq!(v["provenance"]["git_rev"], "declared");
-        assert_eq!((v["git_rev"].as_str(), v["git_dirty"].as_bool()), (Some("54067edc0"), Some(false)));
+        assert_eq!(
+            (v["git_rev"].as_str(), v["git_dirty"].as_bool()),
+            (Some("54067edc0"), Some(false))
+        );
         assert!(v["active_projects"].as_array().unwrap().is_empty());
     }
 
@@ -6097,8 +6135,18 @@ mod tests {
         write_test_safetensors(
             &delta_path,
             &[
-                ("model.layers.0.self_attn.o_proj.u.data", "F32", &[2, 2], &f32_zeros),
-                ("model.layers.0.self_attn.o_proj.v.data", "F32", &[2, 2], &f32_zeros),
+                (
+                    "model.layers.0.self_attn.o_proj.u.data",
+                    "F32",
+                    &[2, 2],
+                    &f32_zeros,
+                ),
+                (
+                    "model.layers.0.self_attn.o_proj.v.data",
+                    "F32",
+                    &[2, 2],
+                    &f32_zeros,
+                ),
             ],
             &[("parent_base_sha256", &good_base)],
         );
@@ -6155,7 +6203,11 @@ mod tests {
             false,
         );
         let eval_receipt_path = dir.path().join(EVAL_RECEIPT_FILE);
-        std::fs::write(&eval_receipt_path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+        std::fs::write(
+            &eval_receipt_path,
+            serde_json::to_vec_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
 
         let identity = hanzo_engine::LearningModelIdentity {
             model_id: "zen7".into(),
@@ -6182,7 +6234,10 @@ mod tests {
         }))
         .expect("dense-only request without hmem_path must deserialize");
         assert!(req_dense.hmem_path.is_none());
-        assert_eq!(req_dense.delta_sha256.as_deref(), Some(actual_delta_sha.as_str()));
+        assert_eq!(
+            req_dense.delta_sha256.as_deref(),
+            Some(actual_delta_sha.as_str())
+        );
 
         let req_alias: ActivateProjectRequest = serde_json::from_value(json!({
             "project_id": "proj-dense",
@@ -6201,9 +6256,16 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            validate_activation_artifacts(&req_empty, "proj-dense", Some("org-dense"), &prod_ns, None, &identity)
-                .err()
-                .map(|(s, _)| s),
+            validate_activation_artifacts(
+                &req_empty,
+                "proj-dense",
+                Some("org-dense"),
+                &prod_ns,
+                None,
+                &identity
+            )
+            .err()
+            .map(|(s, _)| s),
             Some(StatusCode::BAD_REQUEST)
         );
 
@@ -6211,9 +6273,16 @@ mod tests {
         let mut req_bad_sha = req_dense.clone();
         req_bad_sha.delta_sha256 = Some("f".repeat(64));
         assert_eq!(
-            validate_activation_artifacts(&req_bad_sha, "proj-dense", Some("org-dense"), &prod_ns, None, &identity)
-                .err()
-                .map(|(s, _)| s),
+            validate_activation_artifacts(
+                &req_bad_sha,
+                "proj-dense",
+                Some("org-dense"),
+                &prod_ns,
+                None,
+                &identity
+            )
+            .err()
+            .map(|(s, _)| s),
             Some(StatusCode::CONFLICT),
             "mismatched delta_sha256 must return 409 Conflict"
         );
@@ -6222,9 +6291,16 @@ mod tests {
         let mut unverifiable_id = identity.clone();
         unverifiable_id.base_model_sha256 = None;
         assert_eq!(
-            validate_activation_artifacts(&req_dense, "proj-dense", Some("org-dense"), &prod_ns, None, &unverifiable_id)
-                .err()
-                .map(|(s, _)| s),
+            validate_activation_artifacts(
+                &req_dense,
+                "proj-dense",
+                Some("org-dense"),
+                &prod_ns,
+                None,
+                &unverifiable_id
+            )
+            .err()
+            .map(|(s, _)| s),
             Some(StatusCode::CONFLICT)
         );
 
@@ -6234,8 +6310,18 @@ mod tests {
             &ph_path,
             &[
                 ("engram.project_memory", "F32", &[2, 2], &f32_zeros),
-                ("model.layers.0.self_attn.o_proj.u.data", "F32", &[2, 2], &f32_zeros),
-                ("model.layers.0.self_attn.o_proj.v.data", "F32", &[2, 2], &f32_zeros),
+                (
+                    "model.layers.0.self_attn.o_proj.u.data",
+                    "F32",
+                    &[2, 2],
+                    &f32_zeros,
+                ),
+                (
+                    "model.layers.0.self_attn.o_proj.v.data",
+                    "F32",
+                    &[2, 2],
+                    &f32_zeros,
+                ),
             ],
             &[("parent_base_sha256", &good_base)],
         );
@@ -6243,9 +6329,16 @@ mod tests {
         req_ph.delta_path = Some(ph_path.display().to_string());
         req_ph.delta_sha256 = None;
         assert_eq!(
-            validate_activation_artifacts(&req_ph, "proj-dense", Some("org-dense"), &prod_ns, None, &identity)
-                .err()
-                .map(|(s, _)| s),
+            validate_activation_artifacts(
+                &req_ph,
+                "proj-dense",
+                Some("org-dense"),
+                &prod_ns,
+                None,
+                &identity
+            )
+            .err()
+            .map(|(s, _)| s),
             Some(StatusCode::BAD_REQUEST),
             "placeholder tensors must be rejected"
         );
@@ -6281,7 +6374,10 @@ mod tests {
             &identity,
         )
         .expect("dense-only EvalProbe must pass without eval_receipt.json");
-        assert_eq!(validated_probe.artifact_kind, ARTIFACT_KIND_COMPRESSED_DELTA);
+        assert_eq!(
+            validated_probe.artifact_kind,
+            ARTIFACT_KIND_COMPRESSED_DELTA
+        );
         assert!(!validated_probe.server_receipt_verified);
         let (_, _, probe_sku, _) = validated_probe.validated_delta.expect("probe delta");
         assert!(probe_sku.contains("probe-dense-1"));
@@ -6528,19 +6624,40 @@ mod tests {
         // 2. Authorized Project A caller succeeds BOTH via base model AND via its own exact SKU!
         let disp_via_base = resolve_and_authorize_inference_dispatch(&h_proj_a, Some("zen7"))
             .expect("Project A caller on base model routes to active delta SKU");
-        assert_eq!(disp_via_base.effective_model_id.as_deref(), Some(sku_a.as_str()));
-        assert_eq!(disp_via_base.active_delta_sku.as_deref(), Some(sku_a.as_str()));
-        assert_eq!(disp_via_base.active_delta_sha256.as_deref(), Some(sha_a.as_str()));
+        assert_eq!(
+            disp_via_base.effective_model_id.as_deref(),
+            Some(sku_a.as_str())
+        );
+        assert_eq!(
+            disp_via_base.active_delta_sku.as_deref(),
+            Some(sku_a.as_str())
+        );
+        assert_eq!(
+            disp_via_base.active_delta_sha256.as_deref(),
+            Some(sha_a.as_str())
+        );
 
         let disp_via_default = resolve_and_authorize_inference_dispatch(&h_proj_a, Some("default"))
             .expect("Project A caller on 'default' routes to active delta SKU");
-        assert_eq!(disp_via_default.effective_model_id.as_deref(), Some(sku_a.as_str()));
+        assert_eq!(
+            disp_via_default.effective_model_id.as_deref(),
+            Some(sku_a.as_str())
+        );
 
         let disp_direct_self = resolve_and_authorize_inference_dispatch(&h_proj_a, Some(&sku_a))
             .expect("Project A authorized caller requesting its own exact SKU succeeds");
-        assert_eq!(disp_direct_self.effective_model_id.as_deref(), Some(sku_a.as_str()));
-        assert_eq!(disp_direct_self.active_delta_sku.as_deref(), Some(sku_a.as_str()));
-        assert_eq!(disp_direct_self.active_delta_sha256.as_deref(), Some(sha_a.as_str()));
+        assert_eq!(
+            disp_direct_self.effective_model_id.as_deref(),
+            Some(sku_a.as_str())
+        );
+        assert_eq!(
+            disp_direct_self.active_delta_sku.as_deref(),
+            Some(sku_a.as_str())
+        );
+        assert_eq!(
+            disp_direct_self.active_delta_sha256.as_deref(),
+            Some(sha_a.as_str())
+        );
 
         // 3. Authorized admin + eval_probe caller succeeds for its exact probe SKU!
         let mut h_probe_admin = admin_headers(test_auth, Some(gw_auth), Some("a"), Some("proj-a"));
@@ -6548,8 +6665,14 @@ mod tests {
         h_probe_admin.insert(crate::tenant::EVAL_PROBE_HEADER, probe_id.parse().unwrap());
         let disp_probe = resolve_and_authorize_inference_dispatch(&h_probe_admin, Some(&sku_probe))
             .expect("authorized admin probe caller requesting its own probe SKU succeeds");
-        assert_eq!(disp_probe.effective_model_id.as_deref(), Some(sku_probe.as_str()));
-        assert_eq!(disp_probe.active_delta_sha256.as_deref(), Some(sha_probe.as_str()));
+        assert_eq!(
+            disp_probe.effective_model_id.as_deref(),
+            Some(sku_probe.as_str())
+        );
+        assert_eq!(
+            disp_probe.active_delta_sha256.as_deref(),
+            Some(sha_probe.as_str())
+        );
 
         // 4. Attribution headers: emitted when active, absent when inactive!
         let mut active_hdrs = HeaderMap::new();
@@ -6577,8 +6700,9 @@ mod tests {
         assert!(inactive_hdrs.get(DELTA_SHA256_HEADER).is_none());
         assert!(inactive_hdrs.get(DELTA_SKU_HEADER).is_none());
 
-        let disp_proj_b_no_delta = resolve_and_authorize_inference_dispatch(&h_proj_b, Some("zen7"))
-            .expect("Project B with .hmem-only succeeds without delta headers");
+        let disp_proj_b_no_delta =
+            resolve_and_authorize_inference_dispatch(&h_proj_b, Some("zen7"))
+                .expect("Project B with .hmem-only succeeds without delta headers");
         assert!(disp_proj_b_no_delta.active_delta_sku.is_none());
         let mut proj_b_hdrs = HeaderMap::new();
         attach_delta_attribution_headers(&mut proj_b_hdrs, &disp_proj_b_no_delta);
@@ -6715,8 +6839,7 @@ mod tests {
             "create_customer",
             "delete_customer",
         ] {
-            let exact_hits =
-                binding.query_symbols_with_mode(exact, 3, RetrievalMode::Semantic);
+            let exact_hits = binding.query_symbols_with_mode(exact, 3, RetrievalMode::Semantic);
             assert!(
                 !exact_hits.is_empty(),
                 "exact query '{exact}' must return hit"
@@ -6805,11 +6928,8 @@ mod tests {
         );
 
         // Action polarity: Read vs Create vs Update vs Delete on identical customer/email domain.
-        let read_hits = binding.query_symbols_with_mode(
-            "find a customer by email",
-            4,
-            RetrievalMode::Semantic,
-        );
+        let read_hits =
+            binding.query_symbols_with_mode("find a customer by email", 4, RetrievalMode::Semantic);
         assert_eq!(read_hits[0].key, "symbol:find_customer_by_email");
         assert!(
             read_hits.iter().all(|h| h.key != "symbol:delete_customer"
@@ -7436,7 +7556,10 @@ mod tests {
         );
     }
 
-    fn identity_jin_bundle(scope: &JinScope, model_id: &str) -> crate::semantic_memory::JinProjectionBundle {
+    fn identity_jin_bundle(
+        scope: &JinScope,
+        model_id: &str,
+    ) -> crate::semantic_memory::JinProjectionBundle {
         let base_dim = crate::semantic_memory::DEFAULT_EMBEDDING_DIM;
         let base = JepaHashProjector::new(base_dim);
         let d = base.content_dim();
@@ -7524,7 +7647,10 @@ mod tests {
         );
 
         let hits = loaded_binding.query_symbols("fetch shopper profile via inbox", 2);
-        assert!(!hits.is_empty(), "semantic retrieval with pinned Jin 2 bundle must hit");
+        assert!(
+            !hits.is_empty(),
+            "semantic retrieval with pinned Jin 2 bundle must hit"
+        );
         assert_eq!(hits[0].key, "symbol:find_customer_by_email");
     }
 
@@ -7646,7 +7772,10 @@ mod tests {
         assert!(env_json.len() <= MAX_ZEN_EVIDENCE_BYTES);
 
         let parsed: serde_json::Value = serde_json::from_str(&env_json).unwrap();
-        assert_eq!(parsed["schema"], crate::semantic_memory::JIN_ZEN_EVIDENCE_SCHEMA);
+        assert_eq!(
+            parsed["schema"],
+            crate::semantic_memory::JIN_ZEN_EVIDENCE_SCHEMA
+        );
         assert_eq!(parsed["evidence_kind"], "unverified_prediction");
         assert_eq!(parsed["execution_verified"], false);
         assert_eq!(parsed["bundle_sha256"], sha);
@@ -7729,7 +7858,10 @@ mod tests {
         // Lexical mode has zero overlap on paraphrase so alphabetical distractor ranks #1
         // (with lexical_score == 0.0); semantic mode ranks `find_customer_by_email` #1!
         let lexical_binding = base.clone().with_retrieval_mode(RetrievalMode::Lexical);
-        assert_eq!(lexical_binding.effective_retrieval_mode(), RetrievalMode::Lexical);
+        assert_eq!(
+            lexical_binding.effective_retrieval_mode(),
+            RetrievalMode::Lexical
+        );
         let lex_hits = lexical_binding.query_symbols_scored(paraphrase_query, 1, None);
         assert_eq!(lex_hits.len(), 1);
         assert_eq!(lex_hits[0].hit.key, "a_cache_ttl_policy");
@@ -7778,7 +7910,12 @@ mod tests {
             parsed_lex["candidates"][0]["candidate_id"],
             "symbol:find_customer_by_email"
         );
-        assert!(parsed_lex["candidates"][0]["lexical_score"].as_f64().unwrap() > 0.0);
+        assert!(
+            parsed_lex["candidates"][0]["lexical_score"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
     }
 
     #[test]
@@ -7808,7 +7945,10 @@ mod tests {
         // never silently return Ok(None) and fall back to unedited base weights!
         let mut hdrs = HeaderMap::new();
         hdrs.insert(crate::tenant::PROJECT_HEADER, "proj-test".parse().unwrap());
-        hdrs.insert(crate::tenant::EVAL_PROBE_HEADER, "probe-xyz".parse().unwrap());
+        hdrs.insert(
+            crate::tenant::EVAL_PROBE_HEADER,
+            "probe-xyz".parse().unwrap(),
+        );
         let err = resolve_request_project_binding(&hdrs, Some("zen7"))
             .err()
             .expect("unauthorized eval-probe header must return 403, never Ok(None)");
@@ -7839,8 +7979,10 @@ mod tests {
         bank.provenance.corpus_sha256 = Some(corpus_sha.clone());
         bank.provenance.base_model_sha256 = Some(base_sha.clone());
         bank.provenance.tokenizer_sha256 = Some(tok_sha.clone());
-        bank.symbol_index
-            .insert("fact:f1".into(), "Project Aurora secret code is X99-COBALT".into());
+        bank.symbol_index.insert(
+            "fact:f1".into(),
+            "Project Aurora secret code is X99-COBALT".into(),
+        );
         let hmem_path = out_dir.join(PROJECT_HMEM_FILE);
         bank.save_hmem(&hmem_path).unwrap();
         let hmem_sha = sha256_file_hex(&hmem_path).unwrap();

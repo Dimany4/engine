@@ -23,9 +23,7 @@ use std::time::Instant;
 use hanzo_ml::{DType, Device, Result, Tensor, Var, D};
 use hanzo_nn::optim::{adamw, Update};
 
-use crate::memory::solver::{
-    solve_alpha_edit_dual_low_rank, truncated_svd, Mat, WoodburyRlsState,
-};
+use crate::memory::solver::{solve_alpha_edit_dual_low_rank, truncated_svd, Mat, WoodburyRlsState};
 use crate::models::quantized_zen6::ModelWeights;
 use crate::models::zen7_lora::{
     export_lora_to_compressed_delta_bundle, Adapter, CompressedDeltaExportOptions,
@@ -248,8 +246,8 @@ fn render_training_prompt_answer_variants(
     let answer_trimmed = answer.trim();
     let has_chatml = tokenizer.token_to_id("<|im_start|>").is_some()
         && tokenizer.token_to_id("<|im_end|>").is_some();
-    let has_think_toks = tokenizer.token_to_id("<think>").is_some()
-        && tokenizer.token_to_id("</think>").is_some();
+    let has_think_toks =
+        tokenizer.token_to_id("<think>").is_some() && tokenizer.token_to_id("</think>").is_some();
     let eos = chat_template
         .and_then(|ct| ct.eos_tok())
         .or_else(|| has_chatml.then(|| "<|im_end|>".to_string()))
@@ -548,7 +546,9 @@ pub fn evaluate_tier2_delta_in_process(
         train_min_margin = f32::NEG_INFINITY;
     }
 
-    let last_logits_vec = |ids: &[u32], dl: Option<std::sync::Arc<hanzo_quant::CompressedDeltaBundle>>| -> Result<Vec<f32>> {
+    let last_logits_vec = |ids: &[u32],
+                           dl: Option<std::sync::Arc<hanzo_quant::CompressedDeltaBundle>>|
+     -> Result<Vec<f32>> {
         let ids_t = Tensor::new(ids, &dev)?.unsqueeze(0)?;
         let cap = model.capture_layers_alphaedit(&ids_t, last_idx, last_idx, dl)?;
         let s = cap.last_tail.base_logits.dim(1)?;
@@ -577,7 +577,10 @@ pub fn evaluate_tier2_delta_in_process(
     let mut heldout_count = 0usize;
     let mut heldout_shift_sum = 0.0f64;
     for prompt in &spec.heldout_prompts {
-        if let Some(rendered) = render_prompt_variants(tokenizer, chat_template, prompt).into_iter().next() {
+        if let Some(rendered) = render_prompt_variants(tokenizer, chat_template, prompt)
+            .into_iter()
+            .next()
+        {
             let ids = encode(&rendered)?;
             if ids.is_empty() {
                 continue;
@@ -603,7 +606,10 @@ pub fn evaluate_tier2_delta_in_process(
     let mut ctrl_retained = 0usize;
     let mut ctrl_max_drift = 0.0f64;
     for prompt in &spec.control_prompts {
-        if let Some(rendered) = render_prompt_variants(tokenizer, chat_template, prompt).into_iter().next() {
+        if let Some(rendered) = render_prompt_variants(tokenizer, chat_template, prompt)
+            .into_iter()
+            .next()
+        {
             let ids = encode(&rendered)?;
             if ids.is_empty() {
                 continue;
@@ -771,7 +777,10 @@ pub fn solve_tier2_alphaedit_compressed_delta(
         let ids_t = Tensor::new(ex.ids.as_slice(), &dev)?.unsqueeze(0)?;
         let tail = model.capture_last_layer_alphaedit_tail(&ids_t)?;
         layer_idx_opt = Some(tail.layer_idx);
-        let act_cpu = tail.act_unrot.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+        let act_cpu = tail
+            .act_unrot
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
         let (_seq, sff) = act_cpu.dims2()?;
         d_in_opt = Some(sff);
         let act_flat = act_cpu.flatten_all()?.to_vec1::<f32>()?;
@@ -788,7 +797,9 @@ pub fn solve_tier2_alphaedit_compressed_delta(
 
     let m_edits = targets.len();
     if m_edits == 0 {
-        hanzo_ml::bail!("solve_tier2_alphaedit_compressed_delta: examples contain zero learned tokens");
+        hanzo_ml::bail!(
+            "solve_tier2_alphaedit_compressed_delta: examples contain zero learned tokens"
+        );
     }
     let layer_idx = layer_idx_opt.unwrap();
     let d_in = d_in_opt.unwrap();
@@ -802,8 +813,8 @@ pub fn solve_tier2_alphaedit_compressed_delta(
 
     // 2. Frozen forward capture over anchor prompts to build preservation subspace K_0.
     let mut anchor_keys: Vec<Vec<f32>> = Vec::new();
-    let max_anchor_cols = ((d_in as f64) * cfg.max_anchor_subspace_fraction.clamp(0.0, 0.9))
-        .floor() as usize;
+    let max_anchor_cols =
+        ((d_in as f64) * cfg.max_anchor_subspace_fraction.clamp(0.0, 0.9)).floor() as usize;
     if max_anchor_cols > 0 {
         for seq in anchor_sequences {
             if seq.is_empty() {
@@ -811,7 +822,10 @@ pub fn solve_tier2_alphaedit_compressed_delta(
             }
             let ids_t = Tensor::new(seq.as_slice(), &dev)?.unsqueeze(0)?;
             let tail = model.capture_last_layer_alphaedit_tail(&ids_t)?;
-            let act_cpu = tail.act_unrot.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+            let act_cpu = tail
+                .act_unrot
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?;
             let (s_len, sff) = act_cpu.dims2()?;
             if sff != d_in {
                 continue;
@@ -983,25 +997,26 @@ pub fn solve_tier2_alphaedit_compressed_delta(
     //    then verify the ACTUAL quantized bundle on `K_1` (retrying once with +2.0 margin if
     //    INT8 per-row quantization clipped a borderline token!).
     let module_key = format!("layers.{layer_idx}.mlp.shared_expert.down_proj");
-    let export_bundle = |sol: &crate::memory::solver::DualAlphaEditLowRank| -> Result<CompressedDeltaExportReport> {
-        let a_t = mat_to_f32_tensor(&sol.a, &Device::Cpu)?;
-        let b_t = mat_to_f32_tensor(&sol.b, &Device::Cpu)?;
-        let factors = Factors::from_tensors(&a_t, &b_t)?;
-        let mut modules = BTreeMap::new();
-        modules.insert(module_key.clone(), factors);
-        let adapter = Adapter {
-            spec: LoraSpec {
-                rank: sol.rank,
-                alpha: sol.rank as f64, // scale = alpha / rank = 1.0 exactly
-                layers: layer_idx..=layer_idx,
-                attention: false,
-                shared: true,
-                routed: false,
-            },
-            modules,
+    let export_bundle =
+        |sol: &crate::memory::solver::DualAlphaEditLowRank| -> Result<CompressedDeltaExportReport> {
+            let a_t = mat_to_f32_tensor(&sol.a, &Device::Cpu)?;
+            let b_t = mat_to_f32_tensor(&sol.b, &Device::Cpu)?;
+            let factors = Factors::from_tensors(&a_t, &b_t)?;
+            let mut modules = BTreeMap::new();
+            modules.insert(module_key.clone(), factors);
+            let adapter = Adapter {
+                spec: LoraSpec {
+                    rank: sol.rank,
+                    alpha: sol.rank as f64, // scale = alpha / rank = 1.0 exactly
+                    layers: layer_idx..=layer_idx,
+                    attention: false,
+                    shared: true,
+                    routed: false,
+                },
+                modules,
+            };
+            export_lora_to_compressed_delta_bundle(&adapter, out_path, export_opts)
         };
-        export_lora_to_compressed_delta_bundle(&adapter, out_path, export_opts)
-    };
     let mut export = export_bundle(&solved)?;
     let (mut q_min_margin, mut q_hits, mut q_res_after) = verify_exported_bundle_on_tail(
         model,
@@ -1126,13 +1141,15 @@ fn verify_exported_bundle_on_tail(
     gate_all: &Tensor,
     targets: &[u32],
     w_out_t: &Tensor,
-    k_edit: &Mat,            // [d_in × m_edits]
-    ref_applied_f32: &Mat,   // [d_out × m_edits]
+    k_edit: &Mat,          // [d_in × m_edits]
+    ref_applied_f32: &Mat, // [d_out × m_edits]
 ) -> Result<(f32, usize, f64)> {
     let tail_dev = base_moe_all.device();
     let bundle = hanzo_quant::CompressedDeltaBundle::load(bundle_path, tail_dev)?;
-    let Some(module) = bundle.get_target(layer_idx, hanzo_quant::CompressedDeltaTarget::SharedExpertDown)
-    else {
+    let Some(module) = bundle.get_target(
+        layer_idx,
+        hanzo_quant::CompressedDeltaTarget::SharedExpertDown,
+    ) else {
         hanzo_ml::bail!(
             "exported CompressedDeltaBundle {} missing layer {layer_idx} SharedExpertDown module",
             bundle_path.display()
@@ -1555,7 +1572,9 @@ pub fn solve_multilayer_alphaedit_compressed_delta(
     }
     let t0 = Instant::now();
     if examples.is_empty() {
-        hanzo_ml::bail!("solve_multilayer_alphaedit_compressed_delta requires at least one example");
+        hanzo_ml::bail!(
+            "solve_multilayer_alphaedit_compressed_delta requires at least one example"
+        );
     }
 
     let last_idx = total_layers - 1;
@@ -1579,15 +1598,17 @@ pub fn solve_multilayer_alphaedit_compressed_delta(
             tail_dtype_opt = Some(cap.last_tail.base_moe_out.dtype());
         }
         for (idx, l_io) in cap.layers.iter().enumerate() {
-            let act_cpu = l_io.act_unrot.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+            let act_cpu = l_io
+                .act_unrot
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?;
             let (s_len, sff) = act_cpu.dims2()?;
             let d_in = *d_in_opt.get_or_insert(sff);
             if sff != d_in {
                 continue;
             }
-            let max_anchor_cols = ((d_in as f64)
-                * cfg.max_anchor_subspace_fraction.clamp(0.0, 0.9))
-            .floor() as usize;
+            let max_anchor_cols =
+                ((d_in as f64) * cfg.max_anchor_subspace_fraction.clamp(0.0, 0.9)).floor() as usize;
             if max_anchor_cols == 0 || anchor_keys_by_layer[idx].len() >= max_anchor_cols {
                 continue;
             }
@@ -1629,7 +1650,10 @@ pub fn solve_multilayer_alphaedit_compressed_delta(
     }
 
     // Pre-dequantize `lm_head` once and reuse across all `K` sequential layers.
-    let w_out_t = model.dequantize_output_weight(tail_dtype)?.t()?.contiguous()?;
+    let w_out_t = model
+        .dequantize_output_weight(tail_dtype)?
+        .t()?
+        .contiguous()?;
 
     // 2. Sequential layer-by-layer MEMIT + Quantization-Aware Dual AlphaEdit.
     let mut accumulated_modules: BTreeMap<String, Factors> = BTreeMap::new();
@@ -1670,14 +1694,13 @@ pub fn solve_multilayer_alphaedit_compressed_delta(
                 continue;
             }
             let ids_t = Tensor::new(ex.ids.as_slice(), &dev)?.unsqueeze(0)?;
-            let cap = model.capture_layers_alphaedit(
-                &ids_t,
-                layer_l,
-                layer_l,
-                partial_bundle.clone(),
-            )?;
+            let cap =
+                model.capture_layers_alphaedit(&ids_t, layer_l, layer_l, partial_bundle.clone())?;
             let l_io = &cap.layers[0];
-            let act_cpu = l_io.act_unrot.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+            let act_cpu = l_io
+                .act_unrot
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?;
             let (_seq, sff) = act_cpu.dims2()?;
             let act_flat = act_cpu.flatten_all()?.to_vec1::<f32>()?;
             let gl_flat = l_io
@@ -1836,7 +1859,8 @@ pub fn solve_multilayer_alphaedit_compressed_delta(
         hanzo_ml::Error::msg("solve_multilayer_alphaedit_compressed_delta exported zero layers")
     })?;
     // Verify actual full-model applied token accuracy under the exported multi-layer bundle.
-    let final_bundle = std::sync::Arc::new(hanzo_quant::CompressedDeltaBundle::load(out_path, &dev)?);
+    let final_bundle =
+        std::sync::Arc::new(hanzo_quant::CompressedDeltaBundle::load(out_path, &dev)?);
     let mut final_hits = 0usize;
     let mut final_total = 0usize;
     let mut final_applied_margin = f32::INFINITY;
@@ -2161,7 +2185,11 @@ impl PersistentWoodburyAlphaEdit {
             let tv = st.tensor(name).map_err(hanzo_ml::Error::msg)?;
             let b = tv.data();
             if b.len() != rows * cols * 8 {
-                hanzo_ml::bail!("woodbury tensor '{name}' byte len {} != {}", b.len(), rows * cols * 8);
+                hanzo_ml::bail!(
+                    "woodbury tensor '{name}' byte len {} != {}",
+                    b.len(),
+                    rows * cols * 8
+                );
             }
             let data: Vec<f64> = b
                 .chunks_exact(8)
@@ -2229,7 +2257,10 @@ pub fn solve_tier2_woodbury_incremental(
         let ids_t = Tensor::new(ex.ids.as_slice(), &dev)?.unsqueeze(0)?;
         let tail = model.capture_last_layer_alphaedit_tail(&ids_t)?;
         layer_idx_opt = Some(tail.layer_idx);
-        let act_cpu = tail.act_unrot.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+        let act_cpu = tail
+            .act_unrot
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
         let (_seq, sff) = act_cpu.dims2()?;
         d_in_opt = Some(sff);
         let act_flat = act_cpu.flatten_all()?.to_vec1::<f32>()?;
@@ -2354,8 +2385,8 @@ pub fn solve_tier2_woodbury_incremental(
         (loaded, n_prot)
     } else {
         let mut anchor_keys: Vec<Vec<f32>> = Vec::new();
-        let max_anchor_cols = ((d_in as f64) * cfg.max_anchor_subspace_fraction.clamp(0.0, 0.9))
-            .floor() as usize;
+        let max_anchor_cols =
+            ((d_in as f64) * cfg.max_anchor_subspace_fraction.clamp(0.0, 0.9)).floor() as usize;
         if max_anchor_cols > 0 {
             for seq in anchor_sequences {
                 if seq.is_empty() {
@@ -2363,7 +2394,10 @@ pub fn solve_tier2_woodbury_incremental(
                 }
                 let ids_t = Tensor::new(seq.as_slice(), &dev)?.unsqueeze(0)?;
                 let tail = model.capture_last_layer_alphaedit_tail(&ids_t)?;
-                let act_cpu = tail.act_unrot.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+                let act_cpu = tail
+                    .act_unrot
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?;
                 let (s_len, sff) = act_cpu.dims2()?;
                 if sff != d_in {
                     continue;
@@ -2400,7 +2434,8 @@ pub fn solve_tier2_woodbury_incremental(
 
     let upd_stats = state.update_kv(&k_edit, &v_edit)?;
     state.save(state_path)?;
-    let (eff_rank, export) = state.export_compressed_delta_bundle(cfg.max_rank, out_path, export_opts)?;
+    let (eff_rank, export) =
+        state.export_compressed_delta_bundle(cfg.max_rank, out_path, export_opts)?;
 
     let w_out_verify = model
         .dequantize_output_weight(base_moe_all.dtype())?
@@ -2501,9 +2536,15 @@ mod tests {
             )
         };
         let diff = |a: &Tensor, b: &Tensor| a.sub(b)?.abs()?.max_all()?.to_scalar::<f32>();
-        let base = [score(&model, &prompts[0], None)?, score(&model, &prompts[1], None)?];
+        let base = [
+            score(&model, &prompts[0], None)?,
+            score(&model, &prompts[1], None)?,
+        ];
         let control = score(&model, &anchor, None)?;
-        let targets = [(argmax_last(&base[0])? + 20) % 100, (argmax_last(&base[1])? + 37) % 100];
+        let targets = [
+            (argmax_last(&base[0])? + 20) % 100,
+            (argmax_last(&base[1])? + 37) % 100,
+        ];
         let mut examples = Vec::new();
         let mut first = Vec::new();
         for (i, sku) in ["project-r1", "project-r2"].into_iter().enumerate() {
@@ -2528,7 +2569,8 @@ mod tests {
             )?;
             let spec = CompressedDeltaSpec::from_path(sku, &path)
                 .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
-            model.register_compressed_delta_bundle(spec)
+            model
+                .register_compressed_delta_bundle(spec)
                 .map_err(|e| hanzo_ml::Error::msg(e.to_string()))?;
             for j in 0..2 {
                 let logits = score(&model, &prompts[j], Some(sku))?;
@@ -2542,11 +2584,19 @@ mod tests {
             }
             let drift = diff(&control, &score(&model, &anchor, Some(sku))?)?;
             assert!(drift < 0.05);
-            eprintln!("{sku} recall={}/{} anchor_max_diff={drift} rank_error={}", i+1, i+1, report.edit_relative_error);
+            eprintln!(
+                "{sku} recall={}/{} anchor_max_diff={drift} rank_error={}",
+                i + 1,
+                i + 1,
+                report.edit_relative_error
+            );
         }
         assert!(model.unmount_compressed_delta_bundle("project-r2"));
         for j in 0..2 {
-            assert_eq!(diff(&first[j], &score(&model, &prompts[j], Some("project-r1"))?)?, 0.0);
+            assert_eq!(
+                diff(&first[j], &score(&model, &prompts[j], Some("project-r1"))?)?,
+                0.0
+            );
         }
         assert!(model.unmount_compressed_delta_bundle("project-r1"));
         assert_eq!(model.compressed_delta_resident_bytes(), 0);
@@ -2648,7 +2698,10 @@ mod tests {
             .abs()?
             .max_all()?
             .to_scalar::<f32>()?;
-        assert_eq!(base_diff, 0.0, "base SKU must stay bit-exact 0.0 while mounted");
+        assert_eq!(
+            base_diff, 0.0,
+            "base SKU must stay bit-exact 0.0 while mounted"
+        );
 
         let adapted_anchor_logits = eval_seq(&model, &anchor_ids, Some("tier2-sku"))?;
         let anchor_diff = adapted_anchor_logits
@@ -2674,8 +2727,8 @@ mod tests {
     }
 
     #[test]
-    fn persistent_woodbury_incremental_matches_batch_alphaedit_and_preserves_nullspace() -> Result<()>
-    {
+    fn persistent_woodbury_incremental_matches_batch_alphaedit_and_preserves_nullspace(
+    ) -> Result<()> {
         use crate::memory::solver::solve_alpha_edit_dual_low_rank;
         let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
         let state_path = dir.path().join("woodbury_state.safetensors");
@@ -2685,7 +2738,9 @@ mod tests {
             let mut x = seed;
             for r in 0..rows {
                 for c in 0..cols {
-                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    x = x
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
                     let u = ((x >> 33) as f64) / ((1u64 << 31) as f64) - 1.0;
                     m[(r, c)] = u;
                 }
@@ -2717,7 +2772,8 @@ mod tests {
                 v_all[(r, n1 + c)] = v2[(r, c)];
             }
         }
-        let batch = solve_alpha_edit_dual_low_rank(&k_all, &v_all, Some(&k_anc), n1 + n2, 1e-3, 1e-3)?;
+        let batch =
+            solve_alpha_edit_dual_low_rank(&k_all, &v_all, Some(&k_anc), n1 + n2, 1e-3, 1e-3)?;
         let dw_batch = batch.b.matmul(&batch.a)?;
 
         // Incremental Woodbury: update batch 1 -> save -> reload -> update batch 2
@@ -2749,7 +2805,10 @@ mod tests {
         let (mut model, _cfg, dir) = tiny_model(&dev, DType::F32)?;
         model.set_base_dir(dir.path().to_path_buf());
         let n_layers = model.num_layers();
-        assert!(n_layers >= 2, "tiny_model must have >= 2 layers for multi-layer test");
+        assert!(
+            n_layers >= 2,
+            "tiny_model must have >= 2 layers for multi-layer test"
+        );
 
         let prompt_ids = vec![1u32, 7, 13, 21];
         let anchor_ids = vec![2u32, 9, 14, 25];
@@ -2825,7 +2884,10 @@ mod tests {
             .abs()?
             .max_all()?
             .to_scalar::<f32>()?;
-        assert_eq!(base_diff, 0.0, "base SKU must stay bit-exact 0.0 while mounted");
+        assert_eq!(
+            base_diff, 0.0,
+            "base SKU must stay bit-exact 0.0 while mounted"
+        );
 
         // Exact rollback check
         assert!(model.unmount_compressed_delta_bundle("zen7-multilayer"));

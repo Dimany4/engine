@@ -127,7 +127,9 @@ impl PagedAttention {
                 PackedKvFormat::Q4 { .. } => 0,
                 PackedKvFormat::Q3 { .. } => 1,
                 PackedKvFormat::Int8 { .. } => {
-                    hanzo_ml::bail!("Int8 U32 KV cache is not supported on CUDA; use Q4, Q3, or F8E4M3")
+                    hanzo_ml::bail!(
+                        "Int8 U32 KV cache is not supported on CUDA; use Q4, Q3, or F8E4M3"
+                    )
                 }
             };
             if head_size != fmt.head_size() {
@@ -204,7 +206,12 @@ impl PagedAttention {
                     Some(ws_guard),
                 )
             } else {
-                (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), None)
+                (
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    None,
+                )
             };
 
             unsafe {

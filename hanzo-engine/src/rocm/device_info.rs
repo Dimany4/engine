@@ -380,12 +380,7 @@ impl RocmDeviceInfo {
 
     /// Canonical short GCN architecture target without `:sramecc+:xnack-` suffixes (e.g. `"gfx942"`).
     pub fn short_gcn_arch(&self) -> &str {
-        let base = self
-            .gcn_arch_name
-            .split(':')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let base = self.gcn_arch_name.split(':').next().unwrap_or("").trim();
         if base.is_empty() {
             self.arch.canonical_gfx_target()
         } else {
@@ -495,8 +490,16 @@ impl RocmDeviceInfo {
     #[allow(clippy::cast_precision_loss)]
     pub fn format_banner(&self) -> String {
         let mem_gb = self.vram_bytes as f64 / GIB as f64;
-        let fp8_status = if self.fp8_mfma_ready { "ready" } else { "false" };
-        let mxfp4_status = if self.mxfp4_mfma_ready { "ready" } else { "false" };
+        let fp8_status = if self.fp8_mfma_ready {
+            "ready"
+        } else {
+            "false"
+        };
+        let mxfp4_status = if self.mxfp4_mfma_ready {
+            "ready"
+        } else {
+            "false"
+        };
         format!(
             "ROCm device selected: rocm:{} \"{}\" (arch={} [{}], wave{}, {:.1} GB {}, fp8_mfma={}, mxfp4_mfma={})",
             self.ordinal,
@@ -537,8 +540,10 @@ pub fn scan_linux_kfd_gpu_nodes() -> Vec<KfdNodeInfo> {
         };
         let mut bank_texts = Vec::new();
         if let Ok(banks) = std::fs::read_dir(dir.join("mem_banks")) {
-            let mut bank_paths: Vec<std::path::PathBuf> =
-                banks.flatten().map(|b| b.path().join("properties")).collect();
+            let mut bank_paths: Vec<std::path::PathBuf> = banks
+                .flatten()
+                .map(|b| b.path().join("properties"))
+                .collect();
             bank_paths.sort();
             for p in bank_paths {
                 if let Ok(text) = std::fs::read_to_string(p) {
@@ -678,9 +683,7 @@ pub fn query_rocm_device_info(ordinal: usize) -> Option<RocmDeviceInfo> {
             .iter()
             .find(|e| e.gpu_index == ordinal)
             .or_else(|| smi_entries.get(ordinal));
-        let raw_name = smi
-            .and_then(|s| s.product_name.as_deref())
-            .unwrap_or("");
+        let raw_name = smi.and_then(|s| s.product_name.as_deref()).unwrap_or("");
         let vram_bytes = kfd
             .vram_bytes
             .max(smi.and_then(|s| s.vram_total_bytes).unwrap_or(0));
@@ -864,7 +867,10 @@ local_mem_size 206158430208
         assert!(mi355x.fp8_mfma_ready);
         assert!(mi355x.mxfp4_mfma_ready);
         assert!(mi355x.bf16_mfma_ready);
-        assert_eq!(mi355x.recommended_profile_name(), "amd-instinct-mi355x-rocm");
+        assert_eq!(
+            mi355x.recommended_profile_name(),
+            "amd-instinct-mi355x-rocm"
+        );
         assert_eq!(mi355x.recommended_max_seqs(), 128);
         assert_eq!(mi355x.recommended_max_context_len(), 262_144);
         assert_eq!(mi355x.recommended_kv_cache_dtype(), "F8E4M3");
@@ -887,7 +893,10 @@ local_mem_size 206158430208
             None,
         );
         assert!(!mi325x.is_unified_memory());
-        assert_eq!(mi325x.recommended_profile_name(), "amd-instinct-mi325x-rocm");
+        assert_eq!(
+            mi325x.recommended_profile_name(),
+            "amd-instinct-mi325x-rocm"
+        );
         assert_eq!(mi325x.recommended_max_seqs(), 96);
         assert_eq!(mi325x.recommended_max_context_len(), 262_144);
         assert_eq!(mi325x.recommended_kv_cache_dtype(), "F8E4M3");
@@ -905,7 +914,10 @@ local_mem_size 206158430208
             None,
         );
         assert!(mi300a.is_unified_memory());
-        assert_eq!(mi300a.recommended_profile_name(), "amd-instinct-mi300a-rocm");
+        assert_eq!(
+            mi300a.recommended_profile_name(),
+            "amd-instinct-mi300a-rocm"
+        );
         assert_eq!(mi300a.recommended_max_seqs(), 32);
         assert_eq!(mi300a.recommended_kv_cache_dtype(), "Auto");
         assert!(mi300a.format_banner().contains("128.0 GB unified"));
@@ -983,9 +995,15 @@ GPU[1]\t\t: Card Series: \t\tRadeon 8060S Graphics
         let parsed = parse_rocm_smi_output(sample);
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].gpu_index, 0);
-        assert_eq!(parsed[0].product_name.as_deref(), Some("AMD Instinct MI300X"));
+        assert_eq!(
+            parsed[0].product_name.as_deref(),
+            Some("AMD Instinct MI300X")
+        );
         assert_eq!(parsed[0].vram_total_bytes, Some(206_158_430_208));
         assert_eq!(parsed[0].vram_used_bytes, Some(1_073_741_824));
-        assert_eq!(parsed[1].product_name.as_deref(), Some("Radeon 8060S Graphics"));
+        assert_eq!(
+            parsed[1].product_name.as_deref(),
+            Some("Radeon 8060S Graphics")
+        );
     }
 }

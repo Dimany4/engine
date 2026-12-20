@@ -5,9 +5,19 @@ use hf_hub::{api::sync::ApiBuilder, Cache};
 use serde::{Deserialize, Serialize};
 use sysinfo::{Disks, System};
 
-#[cfg(any(feature = "cuda", feature = "metal", feature = "rocm", feature = "vulkan"))]
+#[cfg(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "rocm",
+    feature = "vulkan"
+))]
 use crate::MemoryUsage;
-#[cfg(any(feature = "cuda", feature = "metal", feature = "rocm", feature = "vulkan"))]
+#[cfg(any(
+    feature = "cuda",
+    feature = "metal",
+    feature = "rocm",
+    feature = "vulkan"
+))]
 use hanzo_ml::Device;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,9 +260,7 @@ fn collect_devices(sys: &System) -> Vec<DeviceInfo> {
                 .as_ref()
                 .map(|i| i.is_unified_memory())
                 .unwrap_or_else(|| crate::utils::normal::is_integrated_gpu(&dev));
-            let coopmat_ok = info
-                .as_ref()
-                .map(|i| i.coopmat.active_f16_tile.is_some());
+            let coopmat_ok = info.as_ref().map(|i| i.coopmat.active_f16_tile.is_some());
             devices.push(DeviceInfo {
                 kind: "vulkan".to_string(),
                 ordinal: Some(ord),

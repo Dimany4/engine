@@ -335,8 +335,7 @@ impl MmapedSafetensors {
     /// The unsafe is inherited from [`memmap2::MmapOptions`].
     pub unsafe fn new<P: AsRef<Path>>(p: P) -> Result<Self> {
         let p = p.as_ref();
-        let (file, pin) =
-            crate::pinned::open_pinned(p).map_err(|e| Error::from(e).with_path(p))?;
+        let (file, pin) = crate::pinned::open_pinned(p).map_err(|e| Error::from(e).with_path(p))?;
         let id = crate::pinned::resident_of(pin.as_deref(), &file);
         let file = memmap2::MmapOptions::new()
             .map(&file)
@@ -1076,11 +1075,18 @@ mod resident_tests {
         let dir = TestDir::new("measured");
         let a = dir.path().join("a.safetensors");
         let dev = Device::Cpu;
-        write_tensor(&a, &Tensor::new(&[1f32, 2., 3., 4.], &dev)?.reshape((2, 2))?)?;
+        write_tensor(
+            &a,
+            &Tensor::new(&[1f32, 2., 3., 4.], &dev)?.reshape((2, 2))?,
+        )?;
         let pin = crate::pinned::Pinned::open(&a)?;
         pin.set_digest([7; 32]);
         let first = unsafe { MmapedSafetensors::new(&a)? };
-        assert_eq!(first.identity[0], Some(pin.resident()), "keyed by what was measured");
+        assert_eq!(
+            first.identity[0],
+            Some(pin.resident()),
+            "keyed by what was measured"
+        );
         first.load("w", &dev, Some(DType::F32))?;
 
         // The last byte, in place, with the modification time put back.
@@ -1099,7 +1105,10 @@ mod resident_tests {
         let again = crate::pinned::Pinned::open(&a)?;
         again.set_digest([8; 32]);
         let second = unsafe { MmapedSafetensors::new(&a)? };
-        assert_ne!(second.identity[0], first.identity[0], "the second load is another key");
+        assert_ne!(
+            second.identity[0], first.identity[0],
+            "the second load is another key"
+        );
         second.load("w", &dev, Some(DType::F32))?;
         Ok(())
     }

@@ -133,7 +133,11 @@ pub fn mxfp4_matmul(
     match input.dtype() {
         hanzo_ml::DType::F16 => launch!(f16, launch_mxfp4_matmul_wmma_f16, launch_mxfp4_matmul_f16),
         hanzo_ml::DType::BF16 => {
-            launch!(bf16, launch_mxfp4_matmul_wmma_bf16, launch_mxfp4_matmul_bf16)
+            launch!(
+                bf16,
+                launch_mxfp4_matmul_wmma_bf16,
+                launch_mxfp4_matmul_bf16
+            )
         }
         _ => hanzo_ml::bail!("Unsupported dtype for MXFP4 matmul: {:?}", input.dtype()),
     }

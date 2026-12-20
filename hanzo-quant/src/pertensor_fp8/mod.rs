@@ -11,7 +11,9 @@ mod ops;
 #[cfg(feature = "cuda")]
 use crate::{
     cublaslt::{maybe_init_cublas_lt_wrapper, CublasLtWrapper, CUBLASLT_CONTROLLER},
-    dispatch::{gpu_caps_for_device, select_plan, DispatchOverrides, GemmShape, KernelPlan, QuantOp},
+    dispatch::{
+        gpu_caps_for_device, select_plan, DispatchOverrides, GemmShape, KernelPlan, QuantOp,
+    },
     fp8::QuantizationResult,
 };
 use crate::{

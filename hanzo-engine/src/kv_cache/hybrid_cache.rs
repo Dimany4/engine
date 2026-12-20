@@ -801,10 +801,7 @@ pub fn compute_safe_recurrent_pool_cap(
     let reserve = (available_vram_bytes / 4).min(MAX_RESERVE_BYTES);
     let usable = available_vram_bytes.saturating_sub(reserve);
     let extra_slots = usable / per_slot_bytes;
-    let max_from_vram = extra_slots
-        .saturating_add(current_slots)
-        .saturating_mul(2)
-        / 3;
+    let max_from_vram = extra_slots.saturating_add(current_slots).saturating_mul(2) / 3;
     max_from_vram.max(current_slots.max(1)).min(seq_cap)
 }
 
@@ -1143,7 +1140,10 @@ impl HybridCache {
         if keep_from_layer >= end {
             return Ok(());
         }
-        let single_seq = self.state_indices_host.as_ref().is_some_and(|s| s.len() == 1);
+        let single_seq = self
+            .state_indices_host
+            .as_ref()
+            .is_some_and(|s| s.len() == 1);
         for cache in &mut self.caches[keep_from_layer..end] {
             match cache {
                 HybridLayerCache::Recurrent(pool) => {
@@ -1448,7 +1448,9 @@ impl HybridCache {
         snapshots: &[RecurrentStateSnapshot],
     ) -> Result<usize> {
         let Some(slot_idx) = self.allocate_seq() else {
-            hanzo_ml::bail!("HybridCache::restore_slot_from_host: failed to allocate GPU pool slot");
+            hanzo_ml::bail!(
+                "HybridCache::restore_slot_from_host: failed to allocate GPU pool slot"
+            );
         };
         if let Err(e) = self.restore_recurrent_state(slot_idx, snapshots) {
             self.free_seq(slot_idx);
@@ -2234,8 +2236,7 @@ mod tests {
 
         // Safe cap computation under tight VRAM (e.g. 1.5 GiB free, 62 MiB/slot Zen 7).
         let zen7_slot = 62 * 1024 * 1024;
-        let cap_tight =
-            compute_safe_recurrent_pool_cap(1536 * 1024 * 1024, zen7_slot, 4, 32, None);
+        let cap_tight = compute_safe_recurrent_pool_cap(1536 * 1024 * 1024, zen7_slot, 4, 32, None);
         assert!(
             (4..=16).contains(&cap_tight),
             "tight VRAM cap should stay bounded without doubling to 32, got {cap_tight}"
@@ -2270,8 +2271,8 @@ mod tests {
     }
 
     #[test]
-    fn higher_pass_reset_and_prefix_snapshot_validation_rejects_partial_pass_snapshots()
-    -> Result<()> {
+    fn higher_pass_reset_and_prefix_snapshot_validation_rejects_partial_pass_snapshots(
+    ) -> Result<()> {
         let dev = Device::Cpu;
         let gdn_cfg = config(&STATE, DType::F32, DType::F32);
         let side_cfg = config(&[0], DType::F32, DType::F32);
@@ -2324,7 +2325,11 @@ mod tests {
             if let HybridLayerCache::Recurrent(pool) = &mut cache.caches[idx] {
                 pool.ensure_materialized()?;
                 pool.set_seqlen_offset(slot, 32);
-                let ones = Tensor::ones(pool.recurrent_state.narrow(0, slot, 1)?.shape(), DType::F32, &dev)?;
+                let ones = Tensor::ones(
+                    pool.recurrent_state.narrow(0, slot, 1)?.shape(),
+                    DType::F32,
+                    &dev,
+                )?;
                 pool.recurrent_state.slice_set(&ones, 0, slot)?;
             }
         }
@@ -2334,11 +2339,41 @@ mod tests {
         // Narrow to pass 0 (abandon layer 3..7): pass 0 + side pool stay at 32; pass 1/2 reset to 0.
         cache.reset_seq_higher_passes(slot, 3)?;
         assert_eq!(cache.recurrent_offset(slot), Some(32));
-        assert_eq!(cache.caches[0].as_recurrent_pool().unwrap().get_seqlen_offset(slot), 32);
-        assert_eq!(cache.caches[2].as_recurrent_pool().unwrap().get_seqlen_offset(slot), 32);
-        assert_eq!(cache.caches[3].as_recurrent_pool().unwrap().get_seqlen_offset(slot), 0);
-        assert_eq!(cache.caches[5].as_recurrent_pool().unwrap().get_seqlen_offset(slot), 0);
-        assert_eq!(cache.caches[7].as_recurrent_pool().unwrap().get_seqlen_offset(slot), 32);
+        assert_eq!(
+            cache.caches[0]
+                .as_recurrent_pool()
+                .unwrap()
+                .get_seqlen_offset(slot),
+            32
+        );
+        assert_eq!(
+            cache.caches[2]
+                .as_recurrent_pool()
+                .unwrap()
+                .get_seqlen_offset(slot),
+            32
+        );
+        assert_eq!(
+            cache.caches[3]
+                .as_recurrent_pool()
+                .unwrap()
+                .get_seqlen_offset(slot),
+            0
+        );
+        assert_eq!(
+            cache.caches[5]
+                .as_recurrent_pool()
+                .unwrap()
+                .get_seqlen_offset(slot),
+            0
+        );
+        assert_eq!(
+            cache.caches[7]
+                .as_recurrent_pool()
+                .unwrap()
+                .get_seqlen_offset(slot),
+            32
+        );
 
         // Truncating attention to 10 must never inflate untouched pass-1/2 attention caches (len 0).
         cache.truncate_attention_to(10)?;

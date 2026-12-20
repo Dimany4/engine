@@ -69,9 +69,7 @@ pub fn gdn_step_vulkan(
             hanzo_ml::bail!("gdn_step_vulkan: expected Vulkan storage for all tensors");
         };
 
-        qr.gdn_step(
-            ql, kr, kl, vr, vl, gr, gl, br, bl, sr, sl, bh, k_dim, v_dim,
-        )?
+        qr.gdn_step(ql, kr, kl, vr, vl, gr, gl, br, bl, sr, sl, bh, k_dim, v_dim)?
     };
 
     Ok(Tensor::from((
@@ -96,10 +94,7 @@ pub fn gdn_conv1d_step_vulkan(
     use hanzo_ml::{DType, Shape, Storage};
 
     let (conv_dim, k_size) = conv_state.dims2()?;
-    if conv_state.dtype() != DType::F32
-        || x.dtype() != DType::F32
-        || weight.dtype() != DType::F32
-    {
+    if conv_state.dtype() != DType::F32 || x.dtype() != DType::F32 || weight.dtype() != DType::F32 {
         hanzo_ml::bail!("gdn_conv1d_step_vulkan: conv_state, x, and weight must be F32");
     }
 
@@ -111,8 +106,7 @@ pub fn gdn_conv1d_step_vulkan(
         let (xs, xl) = x.storage_and_layout();
         let (ws, wl) = weight.storage_and_layout();
 
-        let (Storage::Vulkan(sr), Storage::Vulkan(xr), Storage::Vulkan(wr)) =
-            (&*ss, &*xs, &*ws)
+        let (Storage::Vulkan(sr), Storage::Vulkan(xr), Storage::Vulkan(wr)) = (&*ss, &*xs, &*ws)
         else {
             hanzo_ml::bail!("gdn_conv1d_step_vulkan: expected Vulkan storage for all tensors");
         };

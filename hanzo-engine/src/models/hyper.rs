@@ -106,11 +106,10 @@ pub(crate) fn flush_pending(x: Tensor, pending: Option<PendingWrite>) -> Result<
     if let Some(out) = hanzo_ml::zen6::try_hyper_combine_gated(&x, &p.y, &p.gate)? {
         return Ok(out);
     }
-    let y = p
-        .y
-        .to_dtype(DType::F32)?
-        .unsqueeze(2)?
-        .broadcast_mul(&p.gate.to_dtype(DType::F32)?.unsqueeze(3)?)?;
+    let y =
+        p.y.to_dtype(DType::F32)?
+            .unsqueeze(2)?
+            .broadcast_mul(&p.gate.to_dtype(DType::F32)?.unsqueeze(3)?)?;
     x.to_dtype(DType::F32)?
         .broadcast_add(&y)?
         .to_dtype(x.dtype())
@@ -134,20 +133,21 @@ impl Mixer {
         dev: &Device,
     ) -> Result<Self> {
         let training = hanzo_quant::projection::training();
-        let wrap = |suffix: &str, q: hanzo_ml::quantized::QTensor| -> Result<Arc<dyn QuantMethod>> {
-            let (out_dim, in_dim) = q.shape().dims2()?;
-            let qmm = gguf_qmm(q)?;
-            if training {
-                Ok(hanzo_quant::projection::wrap(
-                    &format!("{prefix}.{suffix}"),
-                    in_dim,
-                    out_dim,
-                    qmm,
-                ))
-            } else {
-                Ok(qmm)
-            }
-        };
+        let wrap =
+            |suffix: &str, q: hanzo_ml::quantized::QTensor| -> Result<Arc<dyn QuantMethod>> {
+                let (out_dim, in_dim) = q.shape().dims2()?;
+                let qmm = gguf_qmm(q)?;
+                if training {
+                    Ok(hanzo_quant::projection::wrap(
+                        &format!("{prefix}.{suffix}"),
+                        in_dim,
+                        out_dim,
+                        qmm,
+                    ))
+                } else {
+                    Ok(qmm)
+                }
+            };
         let down_q = ct.tensor(&format!("{prefix}_down.weight"), dev)?;
         let (rank, _) = down_q.shape().dims2()?;
         Ok(Self {
@@ -238,9 +238,10 @@ impl Mixer {
                 .is_none_or(|p| !p.y.track_op() && !p.gate.track_op())
             && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
         {
-            if let (Some((down_w, None)), Some((up_w, None))) =
-                (self.down.unquant_weight_bias(), self.up.unquant_weight_bias())
-            {
+            if let (Some((down_w, None)), Some((up_w, None))) = (
+                self.down.unquant_weight_bias(),
+                self.up.unquant_weight_bias(),
+            ) {
                 let pend_ref = pending.as_ref().map(|p| (&p.y, &p.gate));
                 if let Some((u, _, updated_x)) = hanzo_quant::cuda_hc_fused_decode_unquant(
                     &x,
@@ -316,17 +317,18 @@ impl Branch {
         if vb.contains_tensor("block_inject_weight.weight") {
             let mut mixer = Mixer::new_with_quant(vb, n, eps, quant, folded)?;
             let hn = mixer.norm.width();
-            let inject =
-                hanzo_quant::linear_no_bias(hn, n, quant, vb.pp("block_inject_weight"))?;
+            let inject = hanzo_quant::linear_no_bias(hn, n, quant, vb.pp("block_inject_weight"))?;
             // Fuse unquantized `input_mix_weight_down` [rank, n*h] + `block_inject_weight` [n, n*h]
             // into one [rank + n, n*h] matrix so inference takes the fused
             // `try_hyper_split_silu_inj` + `try_hyper_combine_gated` CUDA/Metal path (eliminating
             // 80 tiny [4, 8192] GEMMs + 240+ unfused ops per decode step).
             if !hanzo_quant::projection::training() {
-                if let (Some((down_w, None)), Some((inj_w, None))) =
-                    (mixer.down.unquant_weight_bias(), inject.unquant_weight_bias())
-                {
-                    if down_w.dtype() == inj_w.dtype() && down_w.device().same_device(inj_w.device())
+                if let (Some((down_w, None)), Some((inj_w, None))) = (
+                    mixer.down.unquant_weight_bias(),
+                    inject.unquant_weight_bias(),
+                ) {
+                    if down_w.dtype() == inj_w.dtype()
+                        && down_w.device().same_device(inj_w.device())
                     {
                         let merged = Tensor::cat(&[&down_w, &inj_w], 0)?.contiguous()?;
                         mixer.down = Arc::new(hanzo_quant::UnquantLinear::new(
@@ -422,20 +424,21 @@ impl Branch {
         dev: &Device,
     ) -> Result<Self> {
         let training = hanzo_quant::projection::training();
-        let wrap = |suffix: &str, q: hanzo_ml::quantized::QTensor| -> Result<Arc<dyn QuantMethod>> {
-            let (out_dim, in_dim) = q.shape().dims2()?;
-            let qmm = gguf_qmm(q)?;
-            if training {
-                Ok(hanzo_quant::projection::wrap(
-                    &format!("{prefix}.{suffix}"),
-                    in_dim,
-                    out_dim,
-                    qmm,
-                ))
-            } else {
-                Ok(qmm)
-            }
-        };
+        let wrap =
+            |suffix: &str, q: hanzo_ml::quantized::QTensor| -> Result<Arc<dyn QuantMethod>> {
+                let (out_dim, in_dim) = q.shape().dims2()?;
+                let qmm = gguf_qmm(q)?;
+                if training {
+                    Ok(hanzo_quant::projection::wrap(
+                        &format!("{prefix}.{suffix}"),
+                        in_dim,
+                        out_dim,
+                        qmm,
+                    ))
+                } else {
+                    Ok(qmm)
+                }
+            };
         let merged = format!("{prefix}_down_inject.weight");
         if ct.has_tensor(&merged) {
             let up_q = ct.tensor(&format!("{prefix}_up.weight"), dev)?;
@@ -468,8 +471,7 @@ impl Branch {
             && self.inject.is_none()
             && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
         {
-            if let (Some(down), Some(up)) =
-                (self.mixer.down.afq_inner(), self.mixer.up.afq_inner())
+            if let (Some(down), Some(up)) = (self.mixer.down.afq_inner(), self.mixer.up.afq_inner())
             {
                 if let Some((u, _, _)) = hanzo_quant::metal_hc_fused_decode_afq(
                     x,
@@ -529,8 +531,7 @@ impl Branch {
             && self.inject.is_none()
             && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
         {
-            if let (Some(down), Some(up)) =
-                (self.mixer.down.afq_inner(), self.mixer.up.afq_inner())
+            if let (Some(down), Some(up)) = (self.mixer.down.afq_inner(), self.mixer.up.afq_inner())
             {
                 let pend_ref = pending.as_ref().map(|p| (&p.y, &p.gate));
                 if let Some((u, Some(inj_gate), updated_x)) =
@@ -546,13 +547,7 @@ impl Branch {
                 {
                     let x_cur = updated_x.unwrap_or(x);
                     let y = f(&u)?;
-                    return Ok((
-                        x_cur,
-                        Some(PendingWrite {
-                            y,
-                            gate: inj_gate,
-                        }),
-                    ));
+                    return Ok((x_cur, Some(PendingWrite { y, gate: inj_gate })));
                 }
             }
         }
@@ -583,13 +578,7 @@ impl Branch {
                 {
                     let x_cur = updated_x.unwrap_or(x);
                     let y = f(&u)?;
-                    return Ok((
-                        x_cur,
-                        Some(PendingWrite {
-                            y,
-                            gate: inj_gate,
-                        }),
-                    ));
+                    return Ok((x_cur, Some(PendingWrite { y, gate: inj_gate })));
                 }
             }
         }
@@ -609,8 +598,7 @@ impl Branch {
             && self.inject.is_none()
             && matches!(x.dtype(), DType::F32 | DType::F16 | DType::BF16)
         {
-            if let (Some(down), Some(up)) =
-                (self.mixer.down.afq_inner(), self.mixer.up.afq_inner())
+            if let (Some(down), Some(up)) = (self.mixer.down.afq_inner(), self.mixer.up.afq_inner())
             {
                 if let Some((u, Some(inj_gate), _)) = hanzo_quant::metal_hc_fused_decode_afq(
                     x,
@@ -622,13 +610,7 @@ impl Branch {
                     None,
                 )? {
                     let y = f(&u)?;
-                    return flush_pending(
-                        x.clone(),
-                        Some(PendingWrite {
-                            y,
-                            gate: inj_gate,
-                        }),
-                    );
+                    return flush_pending(x.clone(), Some(PendingWrite { y, gate: inj_gate }));
                 }
             }
         }
@@ -652,13 +634,7 @@ impl Branch {
                     None,
                 )? {
                     let y = f(&u)?;
-                    return flush_pending(
-                        x.clone(),
-                        Some(PendingWrite {
-                            y,
-                            gate: inj_gate,
-                        }),
-                    );
+                    return flush_pending(x.clone(), Some(PendingWrite { y, gate: inj_gate }));
                 }
             }
         }
@@ -1269,7 +1245,9 @@ mod tests {
         let eps = 1e-6f32;
         let mut rng = StdRng::seed_from_u64(0x4843_c0da);
 
-        let make_branch = |rng: &mut StdRng, dtype: DType| -> Result<(Branch, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
+        let make_branch = |rng: &mut StdRng,
+                           dtype: DType|
+         -> Result<(Branch, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
             let norm_f = uniform(rng, n * h, 0.6, 1.2);
             let down_f = uniform(rng, rank * n * h, -0.15, 0.15);
             let inj_f = uniform(rng, n * n * h, -0.2, 0.2);
@@ -1310,7 +1288,9 @@ mod tests {
             ))
         };
 
-        let make_head = |rng: &mut StdRng, dtype: DType| -> Result<(Mixer, Vec<f64>, Vec<f64>, Vec<f64>)> {
+        let make_head = |rng: &mut StdRng,
+                         dtype: DType|
+         -> Result<(Mixer, Vec<f64>, Vec<f64>, Vec<f64>)> {
             let norm_f = uniform(rng, n * h, 0.6, 1.2);
             let down_f = uniform(rng, rank * n * h, -0.15, 0.15);
             let up_f = uniform(rng, n * h * rank, -0.8, 0.8);
@@ -1356,9 +1336,15 @@ mod tests {
 
                 // Chained deferred execution: Branch 0 -> Branch 1 -> Head mixer
                 let (x0, p0) = b0.apply_deferred(x.clone(), None, |u| u.affine(0.4, 0.0))?;
-                assert!(p0.is_some(), "CUDA fused apply_deferred must return PendingWrite");
+                assert!(
+                    p0.is_some(),
+                    "CUDA fused apply_deferred must return PendingWrite"
+                );
                 let (x1, p1) = b1.apply_deferred(x0, p0, |u| u.affine(-0.3, 0.0))?;
-                assert!(p1.is_some(), "CUDA fused apply_deferred must return PendingWrite");
+                assert!(
+                    p1.is_some(),
+                    "CUDA fused apply_deferred must return PendingWrite"
+                );
                 let (u_head, x_final) = head.mix_from_x_deferred(x1, p1)?;
 
                 let got_u = f64s(&u_head.to_device(&Device::Cpu)?)?;

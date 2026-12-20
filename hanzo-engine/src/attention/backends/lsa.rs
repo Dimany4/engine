@@ -156,8 +156,7 @@ fn global_lsa_slot() -> &'static RwLock<Option<Arc<LsaConfig>>> {
                     cfg.top_p = p;
                 }
             }
-            if let Ok(ws) =
-                crate::engine_env_var("ENGINE_LSA_WINDOW_SIZE", "HANZO_LSA_WINDOW_SIZE")
+            if let Ok(ws) = crate::engine_env_var("ENGINE_LSA_WINDOW_SIZE", "HANZO_LSA_WINDOW_SIZE")
             {
                 if let Ok(w) = ws.trim().parse::<usize>() {
                     cfg = cfg.with_window_size(w);
@@ -4174,7 +4173,9 @@ mod tests {
         }
         let mut state: u64 = 0x5EED_24A7_CAFE_BABEu64;
         let mut next_f = || -> f32 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u = ((state >> 33) as f32) / (u32::MAX as f32);
             (u - 0.5) * 0.25
         };
@@ -4218,7 +4219,11 @@ mod tests {
             }
         }
 
-        let dtype = if device.is_metal() { DType::BF16 } else { DType::F32 };
+        let dtype = if device.is_metal() {
+            DType::BF16
+        } else {
+            DType::F32
+        };
         let k_all = Tensor::from_vec(k_data, (b, h_kv, kv_len, d_h), &device)?.to_dtype(dtype)?;
         let v_all = Tensor::from_vec(v_data, (b, h_kv, kv_len, d_h), &device)?.to_dtype(dtype)?;
         let q_all = Tensor::from_vec(q_data, (b, h_q, prefill_q_tail + 1, d_h), &device)?
@@ -4247,11 +4252,10 @@ mod tests {
             MatMul.matmul(&probs, &v32)?.reshape((1, hq, tq, dh))
         };
 
-        let ref_prefill =
-            dense_attend(&q_prefill_tail, &k_all, &v_all, kv_len - prefill_q_tail)?
-                .to_device(&Device::Cpu)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
+        let ref_prefill = dense_attend(&q_prefill_tail, &k_all, &v_all, kv_len - prefill_q_tail)?
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
         let ref_decode = dense_attend(&q_decode, &k_all, &v_all, kv_len - 1)?
             .to_device(&Device::Cpu)?
             .flatten_all()?

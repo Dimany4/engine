@@ -75,7 +75,9 @@ impl hanzo_ml::CustomOp1 for PagedAttention {
                 PackedKvFormat::Q4 { .. } => false,
                 PackedKvFormat::Q3 { .. } => true,
                 PackedKvFormat::Int8 { .. } => {
-                    hanzo_ml::bail!("Int8 U32 KV cache is not supported on Metal; use Q4, Q3, or F8E4M3")
+                    hanzo_ml::bail!(
+                        "Int8 U32 KV cache is not supported on Metal; use Q4, Q3, or F8E4M3"
+                    )
                 }
             };
             if head_size != fmt.head_size() {
@@ -127,7 +129,9 @@ impl hanzo_ml::CustomOp1 for PagedAttention {
             };
 
             let partition_size = 256usize;
-            let effective_max_ctx = (max_num_blocks_per_seq * block_size).min(self.max_context_len).max(1);
+            let effective_max_ctx = (max_num_blocks_per_seq * block_size)
+                .min(self.max_context_len)
+                .max(1);
             let max_num_partitions = if num_seqs * num_heads > 512 {
                 1
             } else {
@@ -618,7 +622,9 @@ pub fn reshape_and_cache(
             PackedKvFormat::Q4 { .. } => false,
             PackedKvFormat::Q3 { .. } => true,
             PackedKvFormat::Int8 { .. } => {
-                hanzo_ml::bail!("Int8 U32 KV cache is not supported on Metal; use Q4, Q3, or F8E4M3")
+                hanzo_ml::bail!(
+                    "Int8 U32 KV cache is not supported on Metal; use Q4, Q3, or F8E4M3"
+                )
             }
         };
         if head_size != fmt.head_size() || num_heads != k_dims5.1 {

@@ -1638,10 +1638,7 @@ mod tests {
                 loc,
                 Tensor::from_vec(flat_indices, 2048, &dev)?,
             )]));
-            m.paged_kv_indptr = Some(HashMap::from([(
-                loc,
-                Tensor::from_vec(indptr, 5, &dev)?,
-            )]));
+            m.paged_kv_indptr = Some(HashMap::from([(loc, Tensor::from_vec(indptr, 5, &dev)?)]));
             m.block_tables_cpu = Some(Arc::new(bt_cpu));
             m.block_table_signature = Some(vec![sig]);
             Ok(m)
@@ -1669,9 +1666,7 @@ mod tests {
         let sw_view = qsa_meta.step_words.get(&loc).expect("batched step_words");
         assert_eq!(
             sw_view.to_vec1::<u32>()?,
-            vec![
-                32, 0, 0, 512, 0, 0, 2048, 0, 0, 4096, 0, 0, 128, 2048, 8192, 16384
-            ]
+            vec![32, 0, 0, 512, 0, 0, 2048, 0, 0, 4096, 0, 0, 128, 2048, 8192, 16384]
         );
         // Verify seq 3's 1024th block was NOT truncated!
         let bt_vals = bt_view.to_vec1::<u32>()?;
@@ -1691,9 +1686,7 @@ mod tests {
         dev.synchronize()?;
         assert_eq!(
             sw_view.to_vec1::<u32>()?,
-            vec![
-                32, 0, 0, 512, 0, 0, 2048, 0, 0, 4095, 0, 0, 129, 2049, 8193, 16383
-            ]
+            vec![32, 0, 0, 512, 0, 0, 2048, 0, 0, 4095, 0, 0, 129, 2049, 8193, 16383]
         );
         Ok(())
     }

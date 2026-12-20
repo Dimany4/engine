@@ -503,7 +503,9 @@ impl RocmDecodeGraphMetadataBuffers {
         }
         if let Some(qsa) = &self.qsa {
             match (qsa.mode, seqlen_offsets) {
-                (qsa::DecodeGraphMode::DenseBatched, offsets) if offsets.len() == qsa.batch_size => {
+                (qsa::DecodeGraphMode::DenseBatched, offsets)
+                    if offsets.len() == qsa.batch_size =>
+                {
                     if let (Some(pt), Some(gp), Some(cm)) = (
                         qsa.batch_prior_tokens.as_ref(),
                         qsa.batch_group_start_pos.as_ref(),

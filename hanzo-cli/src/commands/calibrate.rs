@@ -21,9 +21,18 @@ pub struct CalibrateArgs {
 pub fn run_calibrate(a: CalibrateArgs) -> Result<()> {
     let tok = tokenizers::Tokenizer::from_file(&a.tokenizer).map_err(anyhow::Error::msg)?;
     let text = std::fs::read_to_string(&a.corpus).context("corpus")?;
-    let ids = tok.encode(text, false).map_err(anyhow::Error::msg)?.get_ids().to_vec();
+    let ids = tok
+        .encode(text, false)
+        .map_err(anyhow::Error::msg)?
+        .get_ids()
+        .to_vec();
     if ids.len() < a.samples * a.length {
-        bail!("corpus has {} tokens, {} x {} wanted", ids.len(), a.samples, a.length);
+        bail!(
+            "corpus has {} tokens, {} x {} wanted",
+            ids.len(),
+            a.samples,
+            a.length
+        );
     }
     let device = Device::Cpu;
     let model = hanzo_engine::load_zen6_gguf_for_compile(&a.gguf, &device, DType::F32)?;

@@ -451,7 +451,11 @@ pub fn apply_rope_in_place(
         let inv_freq = 1.0 / theta_f.powf(exponent);
         let angle = pos_f * inv_freq;
         let (sin_v, cos_v) = angle.sin_cos();
-        let sin_f = if inverse { -(sin_v as f32) } else { sin_v as f32 };
+        let sin_f = if inverse {
+            -(sin_v as f32)
+        } else {
+            sin_v as f32
+        };
         let cos_f = cos_v as f32;
         let x0 = vec[i];
         let x1 = vec[i + half];
@@ -667,11 +671,7 @@ impl std::fmt::Debug for UnlimitedQsaCache {
 
 impl UnlimitedQsaCache {
     /// Allocate a new constant-`O(1)`-memory [`UnlimitedQsaCache`] for one attention layer.
-    pub fn new(
-        config: UnlimitedQsaConfig,
-        num_kv_heads: usize,
-        head_dim: usize,
-    ) -> Result<Self> {
+    pub fn new(config: UnlimitedQsaConfig, num_kv_heads: usize, head_dim: usize) -> Result<Self> {
         Self::new_for_layer(config, 0, num_kv_heads, head_dim)
     }
 
@@ -887,7 +887,10 @@ impl UnlimitedQsaCache {
         }
         let stride = self.num_kv_heads * self.head_dim;
         let off = idx * stride;
-        Some((&self.sink_k[off..off + stride], &self.sink_v[off..off + stride]))
+        Some((
+            &self.sink_k[off..off + stride],
+            &self.sink_v[off..off + stride],
+        ))
     }
 
     /// Append a single token's flat `[num_kv_heads * head_dim]` `(k, v)` slices in `O(1)` amortized
@@ -1118,9 +1121,11 @@ impl UnlimitedQsaCache {
         let k = self.config.top_k_landmarks.min(num_lm);
         let mut order: Vec<usize> = (0..num_lm).collect();
         order.sort_by(|&a, &b| {
-            scores[b]
-                .total_cmp(&scores[a])
-                .then_with(|| self.landmarks[a].start_pos.cmp(&self.landmarks[b].start_pos))
+            scores[b].total_cmp(&scores[a]).then_with(|| {
+                self.landmarks[a]
+                    .start_pos
+                    .cmp(&self.landmarks[b].start_pos)
+            })
         });
         order.truncate(k);
         // Keep chronological order for causal masking & relative RoPE re-indexing.
@@ -2076,8 +2081,14 @@ mod tests {
         assert_eq!(est_1m.linear_kv_bytes, 20 * 1024 * 1024 * 1024);
 
         // Unlimited QSA-SW is strictly constant across 100K, 1M, and 10M tokens!
-        assert_eq!(est_100k.unlimited_qsa_kv_bytes, est_1m.unlimited_qsa_kv_bytes);
-        assert_eq!(est_1m.unlimited_qsa_kv_bytes, est_10m.unlimited_qsa_kv_bytes);
+        assert_eq!(
+            est_100k.unlimited_qsa_kv_bytes,
+            est_1m.unlimited_qsa_kv_bytes
+        );
+        assert_eq!(
+            est_1m.unlimited_qsa_kv_bytes,
+            est_10m.unlimited_qsa_kv_bytes
+        );
         assert_eq!(
             est_1m.total_hybrid_constant_bytes(),
             est_10m.total_hybrid_constant_bytes()
@@ -2253,7 +2264,8 @@ mod tests {
         };
         let k_rep = crate::attention::repeat_kv(k, sdpa_params.n_kv_groups)?;
         let v_rep = crate::attention::repeat_kv(v, sdpa_params.n_kv_groups)?;
-        let ref_out = crate::attention::naive_sdpa(&q, &k_rep, &v_rep, Some(&mask_t), &sdpa_params)?;
+        let ref_out =
+            crate::attention::naive_sdpa(&q, &k_rep, &v_rep, Some(&mask_t), &sdpa_params)?;
 
         let diff = uq_out
             .sub(&ref_out)?
@@ -2317,7 +2329,10 @@ mod tests {
             .flatten_all()?
             .max(0)?
             .to_scalar::<f32>()?;
-        assert!(prefix_diff < 1e-6, "future leaked into prefix: {prefix_diff}");
+        assert!(
+            prefix_diff < 1e-6,
+            "future leaked into prefix: {prefix_diff}"
+        );
 
         // Positions 10..16 must differ since their values were perturbed.
         let suffix_diff = out_a
@@ -2412,7 +2427,9 @@ mod tests {
         let _cleanup = ClearUnlimitedQsaOnDrop;
         UnlimitedQsaConfig::clear();
         assert!(UnlimitedQsaConfig::global().is_none());
-        assert!(crate::attention::LsaConfig::default().unlimited_qsa.is_none());
+        assert!(crate::attention::LsaConfig::default()
+            .unlimited_qsa
+            .is_none());
         assert!(!crate::attention::LsaConfig::default().allows_sliding_window_composition());
 
         let cfg = UnlimitedQsaConfig::zen7_window(4_096);
@@ -2564,11 +2581,7 @@ mod tests {
         assert_eq!(res.output.dims(), &[1, h_q, 1, head_dim]);
 
         // Head 0 must strongly recover the needle's value vector!
-        let head0_out: Vec<f32> = res
-            .output
-            .narrow(1, 0, 1)?
-            .flatten_all()?
-            .to_vec1()?;
+        let head0_out: Vec<f32> = res.output.narrow(1, 0, 1)?.flatten_all()?.to_vec1()?;
         let head0_cos = cosine_sim(&head0_out, &needle_v[0..head_dim]);
         assert!(
             head0_cos > 0.95,
@@ -2602,17 +2615,9 @@ mod tests {
         assert!(cache.window_len() <= 32);
         assert_eq!(cache.landmark_len(), 16);
         assert_eq!(cache.allocated_slots(), cfg.max_stored_slots());
-        let absorbed_tokens: usize = recorded
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|b| b.token_count)
-            .sum();
+        let absorbed_tokens: usize = recorded.lock().unwrap().iter().map(|b| b.token_count).sum();
         assert_eq!(absorbed_tokens, cache.total_evicted_tokens());
-        assert_eq!(
-            cache.sink_len() + absorbed_tokens + cache.window_len(),
-            500
-        );
+        assert_eq!(cache.sink_len() + absorbed_tokens + cache.window_len(), 500);
         Ok(())
     }
 

@@ -523,7 +523,10 @@ fn set_git_revision() {
                 .is_some_and(|rest| rest.starts_with([' ', '.', '=']))
         })
     };
-    println!("cargo:rerun-if-changed={}", manifest_dir.join("src").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        manifest_dir.join("src").display()
+    );
     if let Ok(members) = std::fs::read_dir(&workspace_root) {
         for member in members.flatten() {
             let src = member.path().join("src");
@@ -534,7 +537,10 @@ fn set_git_revision() {
         }
     }
     for line in tracked_changes.iter().flat_map(|changes| changes.lines()) {
-        let path = line.trim_start().split_once(' ').map_or("", |(_, path)| path.trim());
+        let path = line
+            .trim_start()
+            .split_once(' ')
+            .map_or("", |(_, path)| path.trim());
         let path = workspace_root.join(path.rsplit(" -> ").next().unwrap_or(path));
         if path.is_file() {
             println!("cargo:rerun-if-changed={}", path.display());

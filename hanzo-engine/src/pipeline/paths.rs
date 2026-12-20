@@ -456,12 +456,18 @@ pub(crate) fn get_chat_template(
         ) {
             panic!("Template filename {template_filename:?} must end with `.json` or `.jinja`.");
         }
-        Some(hanzo_quant::pinned::read_to_string(template_filename).expect("Loading chat template failed."))
+        Some(
+            hanzo_quant::pinned::read_to_string(template_filename)
+                .expect("Loading chat template failed."),
+        )
     } else if chat_template_fallback.is_some_and(|f| f.ends_with(".json")) {
         // User specified a file
         let template_filename = chat_template_fallback
             .expect("A tokenizer config or chat template file path must be specified.");
-        Some(hanzo_quant::pinned::read_to_string(template_filename.as_ref()).expect("Loading chat template failed."))
+        Some(
+            hanzo_quant::pinned::read_to_string(template_filename.as_ref())
+                .expect("Loading chat template failed."),
+        )
     } else if chat_template_ovrd.is_some() {
         None
     } else {
@@ -509,9 +515,11 @@ pub(crate) fn get_chat_template(
                                     })
                                 {
                                     if let Some(tok_json) =
-                                        hanzo_quant::pinned::read_to_string(&tok_path).ok().and_then(|s| {
-                                            serde_json::from_str::<serde_json::Value>(&s).ok()
-                                        })
+                                        hanzo_quant::pinned::read_to_string(&tok_path)
+                                            .ok()
+                                            .and_then(|s| {
+                                                serde_json::from_str::<serde_json::Value>(&s).ok()
+                                            })
                                     {
                                         let added = tok_json
                                             .get("added_tokens")
@@ -564,8 +572,8 @@ pub(crate) fn get_chat_template(
     // Overwrite to use any present `chat_template.json`, only if there is not one present already.
     if template.chat_template.is_none() {
         if let Some(chat_template_explicit) = chat_template_explicit {
-            let ct =
-                hanzo_quant::pinned::read_to_string(chat_template_explicit.as_ref()).expect("Loading chat template failed.");
+            let ct = hanzo_quant::pinned::read_to_string(chat_template_explicit.as_ref())
+                .expect("Loading chat template failed.");
 
             let new_chat_template = if chat_template_explicit.ends_with(".jinja") {
                 ct
@@ -588,7 +596,8 @@ pub(crate) fn get_chat_template(
             panic!("jinja_explicit must end with .jinja!");
         }
 
-        let ct = hanzo_quant::pinned::read_to_string(jinja_explicit.as_ref()).expect("Loading chat template failed.");
+        let ct = hanzo_quant::pinned::read_to_string(jinja_explicit.as_ref())
+            .expect("Loading chat template failed.");
 
         template.chat_template = Some(ChatTemplateValue(Either::Left(ct)));
     }
@@ -628,8 +637,10 @@ pub(crate) fn get_chat_template(
                 match chat_template_fallback.cloned() {
                     Some(t) => {
                         info!("Loading specified loading chat template file at `{t}`.");
-                        let templ: SpecifiedTemplate =
-                            serde_json::from_str(&hanzo_quant::pinned::read_to_string(t.as_ref()).unwrap()).unwrap();
+                        let templ: SpecifiedTemplate = serde_json::from_str(
+                            &hanzo_quant::pinned::read_to_string(t.as_ref()).unwrap(),
+                        )
+                        .unwrap();
                         deser.insert(
                             "chat_template".to_string(),
                             Value::String(templ.chat_template),

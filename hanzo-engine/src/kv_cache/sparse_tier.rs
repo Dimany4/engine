@@ -548,15 +548,15 @@ impl NvmeColdStore {
         }
         let mut k_shape = Vec::with_capacity(k_rank);
         for i in 0..k_rank {
-            k_shape.push(u32::from_le_bytes(
-                header[8 + i * 4..12 + i * 4].try_into().unwrap(),
-            ) as usize);
+            k_shape.push(
+                u32::from_le_bytes(header[8 + i * 4..12 + i * 4].try_into().unwrap()) as usize,
+            );
         }
         let mut v_shape = Vec::with_capacity(v_rank);
         for i in 0..v_rank {
-            v_shape.push(u32::from_le_bytes(
-                header[24 + i * 4..28 + i * 4].try_into().unwrap(),
-            ) as usize);
+            v_shape.push(
+                u32::from_le_bytes(header[24 + i * 4..28 + i * 4].try_into().unwrap()) as usize,
+            );
         }
         let k_len = u32::from_le_bytes(header[40..44].try_into().unwrap()) as usize;
         let v_len = u32::from_le_bytes(header[44..48].try_into().unwrap()) as usize;
@@ -665,8 +665,7 @@ impl NvmeColdStore {
         let count = u32::from_le_bytes(need(&mut cur, 4)?.try_into().unwrap()) as usize;
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
-            let seqlen_offset =
-                u64::from_le_bytes(need(&mut cur, 8)?.try_into().unwrap()) as usize;
+            let seqlen_offset = u64::from_le_bytes(need(&mut cur, 8)?.try_into().unwrap()) as usize;
             let present = need(&mut cur, 1)?[0];
             if present == 0 {
                 let c_dt = tag_to_dtype(need(&mut cur, 1)?[0])?;
@@ -1414,7 +1413,10 @@ impl TieredSparseKvManager {
                 .get(&pid)
                 .ok_or_else(|| hanzo_ml::Error::Msg(format!("missing page {}", pid.0)))?;
             if !p.landmark_on_gpu {
-                hanzo_ml::bail!("page {} landmark not GPU-resident for active session", pid.0);
+                hanzo_ml::bail!(
+                    "page {} landmark not GPU-resident for active session",
+                    pid.0
+                );
             }
             lm_refs.push(p.landmark.unsqueeze(0)?);
         }
@@ -1755,8 +1757,7 @@ impl TieredSparseKvManager {
                         if let Some(nvme) = self.nvme.as_mut() {
                             nvme.remove(&key);
                         }
-                        self.stats.nvme_cold_bytes =
-                            self.stats.nvme_cold_bytes.saturating_sub(bod);
+                        self.stats.nvme_cold_bytes = self.stats.nvme_cold_bytes.saturating_sub(bod);
                     }
                 }
             }
@@ -2016,7 +2017,9 @@ impl TieredSparseKvManager {
                     let loaded = self
                         .nvme
                         .as_ref()
-                        .ok_or_else(|| hanzo_ml::Error::Msg("NVMe store missing on restore".into()))?
+                        .ok_or_else(|| {
+                            hanzo_ml::Error::Msg("NVMe store missing on restore".into())
+                        })?
                         .read_recurrent_snapshots(&key, &Device::Cpu)?;
                     if let Some(nvme) = self.nvme.as_mut() {
                         nvme.remove(&key);
@@ -2057,11 +2060,7 @@ impl TieredSparseKvManager {
 
     /// Release a completed or cancelled session, decrementing `ref_count` on every page and
     /// freeing private pages (`ref_count == 0 && !pinned_prefix`) from GPU/Host/NVMe.
-    pub fn release_session(
-        &mut self,
-        session_id: usize,
-        hybrid_cache: Option<&mut HybridCache>,
-    ) {
+    pub fn release_session(&mut self, session_id: usize, hybrid_cache: Option<&mut HybridCache>) {
         let Some(sess) = self.sessions.remove(&session_id) else {
             return;
         };
@@ -2113,8 +2112,10 @@ impl TieredSparseKvManager {
             }
         }
         if page.landmark_on_gpu {
-            self.stats.gpu_landmark_bytes =
-                self.stats.gpu_landmark_bytes.saturating_sub(page.landmark_bytes);
+            self.stats.gpu_landmark_bytes = self
+                .stats
+                .gpu_landmark_bytes
+                .saturating_sub(page.landmark_bytes);
         } else {
             self.stats.host_warm_landmark_bytes = self
                 .stats
@@ -2210,7 +2211,11 @@ impl TieredSparseKvManager {
 
         let total_hot = sess.layer_pages[layer_idx]
             .iter()
-            .filter(|pid| self.pages.get(pid).is_some_and(|p| p.tier() == PageTier::GpuHot))
+            .filter(|pid| {
+                self.pages
+                    .get(pid)
+                    .is_some_and(|p| p.tier() == PageTier::GpuHot)
+            })
             .count();
 
         if total_hot <= self.config.hot_pages_per_session {
@@ -2439,8 +2444,8 @@ pub fn estimate_zen7_multitenant_vram(
     };
 
     let dedup_kv_bytes = dedup_total_pages * page_kv;
-    let host_or_nvme_cold_bytes = dedup_kv_bytes.saturating_sub(tiered_gpu_hot_kv_bytes)
-        + flexed_idle_users * gdn_bytes;
+    let host_or_nvme_cold_bytes =
+        dedup_kv_bytes.saturating_sub(tiered_gpu_hot_kv_bytes) + flexed_idle_users * gdn_bytes;
 
     MultiUserVramReport {
         total_users,
@@ -2465,7 +2470,12 @@ mod tests {
     use crate::attention::{LsaConfig, LsaGpuSessionCache, SdpaParams};
     use crate::kv_cache::{HybridCacheConfig, HybridLayerType, RecurrentLayerConfig};
 
-    fn seeded_tensor(shape: &[usize], seed: usize, dtype: DType, device: &Device) -> Result<Tensor> {
+    fn seeded_tensor(
+        shape: &[usize],
+        seed: usize,
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Tensor> {
         let n: usize = shape.iter().product();
         let data: Vec<f32> = (0..n)
             .map(|i| {
@@ -2547,7 +2557,12 @@ mod tests {
         let mut v_pages = Vec::with_capacity(num_pages);
         for p in 0..num_pages {
             let k = seeded_tensor(&[kv_heads, page_size, head_dim], 100 + p * 7, dtype, device)?;
-            let v = seeded_tensor(&[kv_heads, page_size, head_dim], 500 + p * 11, dtype, device)?;
+            let v = seeded_tensor(
+                &[kv_heads, page_size, head_dim],
+                500 + p * 11,
+                dtype,
+                device,
+            )?;
             mgr.append_page(1, 0, k.clone(), v.clone(), None)?;
             k_pages.push(k);
             v_pages.push(v);
@@ -2583,8 +2598,7 @@ mod tests {
 
         let (ref_out, ref_winners) =
             all_device_qsa_reference(&q, &k_pages, &v_pages, top_k, Some((&k_tail, &v_tail)))?;
-        let (tiered_out, sel) =
-            mgr.attend_tiered_qsa(1, 0, &q, top_k, Some((&k_tail, &v_tail)))?;
+        let (tiered_out, sel) = mgr.attend_tiered_qsa(1, 0, &q, top_k, Some((&k_tail, &v_tail)))?;
 
         assert_eq!(
             sel.winning_pages, ref_winners,
@@ -2619,10 +2633,10 @@ mod tests {
     fn nvme_cold_tier_bit_exact_fp8_round_trip() -> Result<()> {
         let tmp = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
         let mut store = NvmeColdStore::new(tmp.path().to_path_buf(), 64 * 1024 * 1024)?;
-        let k = seeded_tensor(&[2, 64, 256], 42, DType::F32, &Device::Cpu)?
-            .to_dtype(DType::F8E4M3)?;
-        let v = seeded_tensor(&[2, 64, 256], 84, DType::F32, &Device::Cpu)?
-            .to_dtype(DType::F8E4M3)?;
+        let k =
+            seeded_tensor(&[2, 64, 256], 42, DType::F32, &Device::Cpu)?.to_dtype(DType::F8E4M3)?;
+        let v =
+            seeded_tensor(&[2, 64, 256], 84, DType::F32, &Device::Cpu)?.to_dtype(DType::F8E4M3)?;
         let written = store.write_kv_pair("fp8_page_0", &k, &v)?;
         assert_eq!(written, NVME_HEADER_BYTES + 2 * 2 * 64 * 256);
 
@@ -2679,11 +2693,14 @@ mod tests {
                 pool.set_seqlen_offset(slot, 4096);
             }
         }
-        let sample_conv =
-            Tensor::full(1.25f32, (1, 8192, 4), device)?.to_dtype(DType::BF16)?;
+        let sample_conv = Tensor::full(1.25f32, (1, 8192, 4), device)?.to_dtype(DType::BF16)?;
         let sample_rec = Tensor::full(-0.75f32, (1, 32, 128, 128), device)?;
         for &idx in &[rec_indices[0], *rec_indices.last().unwrap()] {
-            let pool = hybrid_cache.get_mut(idx).unwrap().as_recurrent_pool_mut().unwrap();
+            let pool = hybrid_cache
+                .get_mut(idx)
+                .unwrap()
+                .as_recurrent_pool_mut()
+                .unwrap();
             pool.scatter_conv_state(&[slot as u32], &sample_conv)?;
             pool.scatter_recurrent_state(&[slot as u32], &sample_rec)?;
         }
@@ -2815,7 +2832,11 @@ mod tests {
             ..SparseKvTierConfig::default()
         };
         let mut mgr = TieredSparseKvManager::new(cfg, 1)?;
-        mgr.register_session(7, CacheProvenance::new(None, "zen7-35b", None), device.clone());
+        mgr.register_session(
+            7,
+            CacheProvenance::new(None, "zen7-35b", None),
+            device.clone(),
+        );
         mgr.bind_gdn_slot(7, slot, 4 * 16 * 16 * 4 + 64 * 4 * 2);
 
         let k0 = seeded_tensor(&[2, 64, 32], 11, DType::BF16, &device)?;
@@ -2836,7 +2857,10 @@ mod tests {
         assert_eq!(pool.get_seqlen_offset(new_slot), 512);
         let idx = Tensor::from_vec(vec![new_slot as u32], (1,), &device)?;
         assert_eq!(max_abs_diff(&pool.gather_conv_state(&idx)?, &c_in)?, 0.0);
-        assert_eq!(max_abs_diff(&pool.gather_recurrent_state(&idx)?, &r_in)?, 0.0);
+        assert_eq!(
+            max_abs_diff(&pool.gather_recurrent_state(&idx)?, &r_in)?,
+            0.0
+        );
 
         // Attending after NVMe restore produces bit-exact output.
         let q = seeded_tensor(&[4, 1, 32], 99, DType::BF16, &device)?;
@@ -2903,7 +2927,10 @@ mod tests {
             let arc = attach.recurrent_snapshot.expect("shared GDN snapshot");
             let ptr = Arc::as_ptr(&arc);
             if let Some(prev) = first_arc_ptr {
-                assert_eq!(ptr, prev, "all concurrent users must zero-copy share GDN Arc");
+                assert_eq!(
+                    ptr, prev,
+                    "all concurrent users must zero-copy share GDN Arc"
+                );
             } else {
                 first_arc_ptr = Some(ptr);
             }
@@ -2928,8 +2955,18 @@ mod tests {
         // User 0 also appends unique pages.
         for l in 0..num_kv_layers {
             for p in 0..unique_pages {
-                let k = seeded_tensor(&[2, page_size, 32], 40_000 + l * 10 + p, DType::BF16, &device)?;
-                let v = seeded_tensor(&[2, page_size, 32], 80_000 + l * 10 + p, DType::BF16, &device)?;
+                let k = seeded_tensor(
+                    &[2, page_size, 32],
+                    40_000 + l * 10 + p,
+                    DType::BF16,
+                    &device,
+                )?;
+                let v = seeded_tensor(
+                    &[2, page_size, 32],
+                    80_000 + l * 10 + p,
+                    DType::BF16,
+                    &device,
+                )?;
                 mgr.append_page(0, l, k, v, None)?;
             }
         }
@@ -2977,7 +3014,10 @@ mod tests {
 
         // Releasing user 0 keeps shared prefix alive for users 1..num_users.
         mgr.release_session(0, None);
-        assert_eq!(mgr.page_ref_count(shared_pid0), Some((num_users - 1) as u32));
+        assert_eq!(
+            mgr.page_ref_count(shared_pid0),
+            Some((num_users - 1) as u32)
+        );
         Ok(())
     }
 

@@ -1017,12 +1017,28 @@ fn nvfp4_forward_persistent_graph_workspace_zero_capture_allocs() -> Result<()> 
             .map(|_| F8E4M3::from_f32(0.25 + 0.5 * rng.unit()))
             .collect()
     };
-    let w13 = Tensor::from_vec(rand_u8(&mut rng, e * 2 * inter * (h / 2)), (e, 2 * inter, h / 2), &dev)?;
-    let w13_sf = Tensor::from_vec(rand_sf(&mut rng, e * 2 * inter * (h / 16)), (e, 2 * inter, h / 16), &dev)?;
+    let w13 = Tensor::from_vec(
+        rand_u8(&mut rng, e * 2 * inter * (h / 2)),
+        (e, 2 * inter, h / 2),
+        &dev,
+    )?;
+    let w13_sf = Tensor::from_vec(
+        rand_sf(&mut rng, e * 2 * inter * (h / 16)),
+        (e, 2 * inter, h / 16),
+        &dev,
+    )?;
     let w13_g = Tensor::from_vec(vec![0.05f32; e], e, &dev)?;
     let w13_in = Tensor::from_vec(vec![0.5f32; e], e, &dev)?;
-    let w2 = Tensor::from_vec(rand_u8(&mut rng, e * h * (inter / 2)), (e, h, inter / 2), &dev)?;
-    let w2_sf = Tensor::from_vec(rand_sf(&mut rng, e * h * (inter / 16)), (e, h, inter / 16), &dev)?;
+    let w2 = Tensor::from_vec(
+        rand_u8(&mut rng, e * h * (inter / 2)),
+        (e, h, inter / 2),
+        &dev,
+    )?;
+    let w2_sf = Tensor::from_vec(
+        rand_sf(&mut rng, e * h * (inter / 16)),
+        (e, h, inter / 16),
+        &dev,
+    )?;
     let w2_g = Tensor::from_vec(vec![0.05f32; e], e, &dev)?;
     let w2_in = Tensor::from_vec(vec![0.5f32; e], e, &dev)?;
 
@@ -1031,12 +1047,17 @@ fn nvfp4_forward_persistent_graph_workspace_zero_capture_allocs() -> Result<()> 
     )?;
 
     let x = Tensor::from_vec(
-        (0..m * h).map(|_| bf16::from_f32(rng.normal() * 0.25)).collect::<Vec<_>>(),
+        (0..m * h)
+            .map(|_| bf16::from_f32(rng.normal() * 0.25))
+            .collect::<Vec<_>>(),
         (m, h),
         &dev,
     )?;
     let ids = Tensor::from_vec(
-        distinct(&mut rng, m, k, e).iter().map(|&v| v as i32).collect::<Vec<_>>(),
+        distinct(&mut rng, m, k, e)
+            .iter()
+            .map(|&v| v as i32)
+            .collect::<Vec<_>>(),
         (m, k),
         &dev,
     )?;
@@ -1097,7 +1118,9 @@ fn nvfp4_forward_persistent_graph_workspace_zero_capture_allocs() -> Result<()> 
     )?;
     let _ = ex.forward(&big_x, &big_ids, &big_w, None)?;
 
-    let x2: Vec<bf16> = (0..m * h).map(|_| bf16::from_f32(rng2.normal() * 0.25)).collect();
+    let x2: Vec<bf16> = (0..m * h)
+        .map(|_| bf16::from_f32(rng2.normal() * 0.25))
+        .collect();
     let ids2: Vec<i32> = distinct(&mut rng2, m, k, e)
         .iter()
         .map(|&v| v as i32)

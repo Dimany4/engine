@@ -1002,7 +1002,13 @@ mod tests {
     fn effort_is_named_the_way_the_template_names_it() {
         let cases = [
             (None, "xhigh", "Reasoning: medium", "high", "high"),
-            (Some(ReasoningEffort::Low), "low", "Reasoning: low", "low", "low"),
+            (
+                Some(ReasoningEffort::Low),
+                "low",
+                "Reasoning: low",
+                "low",
+                "low",
+            ),
             (
                 Some(ReasoningEffort::Medium),
                 "medium",

@@ -686,7 +686,7 @@ pub fn solve_alpha_edit_dual_low_rank(
     // 3. Exact Eckart-Young balanced low-rank SVD of ΔW = Y K_p^T without materializing [d_out × d_in].
     let k_eff = n_edits.min(d_in);
     let (u_k, s_k, v_k) = truncated_svd(&k_proj, k_eff)?; // K_p = U_k diag(s_k) V_k^T
-    // M = Y V_k diag(s_k)  [d_out × k_eff]
+                                                          // M = Y V_k diag(s_k)  [d_out × k_eff]
     let mut m = y.matmul(&v_k)?;
     for i in 0..d_out {
         for j in 0..k_eff {
@@ -861,7 +861,6 @@ impl WoodburyRlsState {
                 p_next[(j, i)] = sym;
             }
         }
-
     }
 }
 
@@ -1417,7 +1416,10 @@ mod tests {
         let pair = Mat::from_vec(3, 2, vec![f64::INFINITY, 0., 1., 0., 2., 0.])?;
         let dense = a.matmul(&pair)?;
         assert_eq!(a.matmul(&b)?.data, vec![dense[(0, 0)], dense[(1, 0)]]);
-        assert_eq!(Mat::zeros(2, 0).matmul(&Mat::zeros(0, 1))?, Mat::zeros(2, 1));
+        assert_eq!(
+            Mat::zeros(2, 0).matmul(&Mat::zeros(0, 1))?,
+            Mat::zeros(2, 1)
+        );
         Ok(())
     }
 
@@ -1434,7 +1436,8 @@ mod tests {
             let v = rand_mat(&mut rng, m, 2, 0.5);
             dense.update_batch(&base, &k, &v)?;
             for j in 0..2 {
-                let col = |x: &Mat| Mat::from_vec(x.rows, 1, (0..x.rows).map(|i| x[(i, j)]).collect());
+                let col =
+                    |x: &Mat| Mat::from_vec(x.rows, 1, (0..x.rows).map(|i| x[(i, j)]).collect());
                 fast.update_residuals(&col(&k)?, &col(&v)?)?;
             }
             assert_eq!(fast.n_updates, dense.n_updates);
@@ -1442,7 +1445,9 @@ mod tests {
             assert!(fast.p_inv.sub(&dense.p_inv)?.max_abs() < 1e-9);
         }
         let saved = fast.clone();
-        assert!(fast.update_residuals(&Mat::zeros(n, 1), &Mat::zeros(m + 1, 1)).is_err());
+        assert!(fast
+            .update_residuals(&Mat::zeros(n, 1), &Mat::zeros(m + 1, 1))
+            .is_err());
         assert_eq!(fast.p_inv, saved.p_inv);
         assert_eq!(fast.dw, saved.dw);
         assert_eq!(fast.n_updates, saved.n_updates);

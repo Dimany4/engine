@@ -87,25 +87,16 @@ pub const LEARNING_MEMORY_ROUTE: RouteInfo = RouteInfo::new(
 );
 pub const LEARNING_SKILLS_ROUTE: RouteInfo =
     RouteInfo::new("/v1/learning/skills", "GET, POST", RouteKind::Hanzo);
-pub const LEARNING_SKILLS_INVALIDATE_ROUTE: RouteInfo = RouteInfo::new(
-    "/v1/learning/skills/invalidate",
-    "POST",
-    RouteKind::Hanzo,
-);
+pub const LEARNING_SKILLS_INVALIDATE_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/skills/invalidate", "POST", RouteKind::Hanzo);
 pub const LEARNING_SWEEP_ROUTE: RouteInfo =
     RouteInfo::new("/v1/learning/sweep", "POST", RouteKind::Hanzo);
 pub const LEARNING_CHECKPOINTS_ROUTE: RouteInfo =
     RouteInfo::new("/v1/learning/checkpoints", "GET", RouteKind::Hanzo);
-pub const LEARNING_CHECKPOINTS_EXPORT_ROUTE: RouteInfo = RouteInfo::new(
-    "/v1/learning/checkpoints/export",
-    "POST",
-    RouteKind::Hanzo,
-);
-pub const LEARNING_CHECKPOINTS_IMPORT_ROUTE: RouteInfo = RouteInfo::new(
-    "/v1/learning/checkpoints/import",
-    "POST",
-    RouteKind::Hanzo,
-);
+pub const LEARNING_CHECKPOINTS_EXPORT_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/checkpoints/export", "POST", RouteKind::Hanzo);
+pub const LEARNING_CHECKPOINTS_IMPORT_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/checkpoints/import", "POST", RouteKind::Hanzo);
 pub const LEARNING_CHECKPOINTS_ROLLBACK_ROUTE: RouteInfo = RouteInfo::new(
     "/v1/learning/checkpoints/rollback",
     "POST",

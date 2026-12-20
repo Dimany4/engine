@@ -34,12 +34,13 @@ impl AttentionBackendKind {
         // FlashInfer's `reshape_and_cache_flashinfer` only supports f16/bf16/f32;
         // quantized KV caches (`F8E4M3` and packed `U32` Int8/Q4/Q3) must always route
         // through Standard paged attention.
-        if matches!(key_cache.dtype(), hanzo_ml::DType::F8E4M3 | hanzo_ml::DType::U32)
-            || matches!(
-                value_cache.dtype(),
-                hanzo_ml::DType::F8E4M3 | hanzo_ml::DType::U32
-            )
-        {
+        if matches!(
+            key_cache.dtype(),
+            hanzo_ml::DType::F8E4M3 | hanzo_ml::DType::U32
+        ) || matches!(
+            value_cache.dtype(),
+            hanzo_ml::DType::F8E4M3 | hanzo_ml::DType::U32
+        ) {
             return Self::Standard;
         }
         #[cfg(all(feature = "cuda", target_family = "unix"))]

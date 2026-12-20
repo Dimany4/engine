@@ -67,9 +67,7 @@ pub fn detect_hw_profile_for_vulkan_info(
 }
 
 /// Map a probed [`crate::RocmDeviceInfo`] to its compiler [`HwProfile`] and plan-cache tag.
-pub fn detect_hw_profile_for_rocm_info(
-    info: &crate::RocmDeviceInfo,
-) -> (HwProfile, &'static str) {
+pub fn detect_hw_profile_for_rocm_info(info: &crate::RocmDeviceInfo) -> (HwProfile, &'static str) {
     let profile = if info.is_instinct() {
         HwProfile::AmdInstinct
     } else {
@@ -780,15 +778,53 @@ mod tests {
     fn detect_hw_profile_for_rocm_distinguishes_instinct_and_rdna_generations() {
         const GIB: u64 = 1024 * 1024 * 1024;
         let cases = [
-            ("AMD Instinct MI355X", "gfx950", 288 * GIB, HwProfile::AmdInstinct, "rocm-cdna4-w64"),
-            ("AMD Instinct MI300X", "gfx942:sramecc+:xnack-", 192 * GIB, HwProfile::AmdInstinct, "rocm-cdna3-w64"),
-            ("AMD Instinct MI250X", "gfx90a", 64 * GIB, HwProfile::AmdInstinct, "rocm-cdna2-w64"),
-            ("AMD Radeon RX 9070 XT", "gfx1201", 16 * GIB, HwProfile::AmdRadeon8060S, "rocm-rdna4-w32"),
-            ("AMD Radeon 8060S Graphics", "gfx1151", 128 * GIB, HwProfile::AmdRadeon8060S, "rocm-rdna35-w32"),
-            ("AMD Radeon RX 7900 XTX", "gfx1100", 24 * GIB, HwProfile::AmdRadeon8060S, "rocm-rdna3-w32"),
+            (
+                "AMD Instinct MI355X",
+                "gfx950",
+                288 * GIB,
+                HwProfile::AmdInstinct,
+                "rocm-cdna4-w64",
+            ),
+            (
+                "AMD Instinct MI300X",
+                "gfx942:sramecc+:xnack-",
+                192 * GIB,
+                HwProfile::AmdInstinct,
+                "rocm-cdna3-w64",
+            ),
+            (
+                "AMD Instinct MI250X",
+                "gfx90a",
+                64 * GIB,
+                HwProfile::AmdInstinct,
+                "rocm-cdna2-w64",
+            ),
+            (
+                "AMD Radeon RX 9070 XT",
+                "gfx1201",
+                16 * GIB,
+                HwProfile::AmdRadeon8060S,
+                "rocm-rdna4-w32",
+            ),
+            (
+                "AMD Radeon 8060S Graphics",
+                "gfx1151",
+                128 * GIB,
+                HwProfile::AmdRadeon8060S,
+                "rocm-rdna35-w32",
+            ),
+            (
+                "AMD Radeon RX 7900 XTX",
+                "gfx1100",
+                24 * GIB,
+                HwProfile::AmdRadeon8060S,
+                "rocm-rdna3-w32",
+            ),
         ];
         for (name, arch, vram, expected_hw, expected_tag) in cases {
-            let info = crate::classify_rocm_device(0, name, arch, vram, None, None, None, None, None, None);
+            let info = crate::classify_rocm_device(
+                0, name, arch, vram, None, None, None, None, None, None,
+            );
             let (hw, tag) = detect_hw_profile_for_rocm_info(&info);
             assert_eq!(hw, expected_hw, "hw profile mismatch for {name}");
             assert_eq!(tag, expected_tag, "driver tag mismatch for {name}");

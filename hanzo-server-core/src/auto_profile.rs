@@ -252,7 +252,9 @@ fn env_is_explicitly_disabled(primary: &str, legacy: &str) -> bool {
         .ok()
         .or_else(|| std::env::var(legacy).ok());
     matches!(
-        val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        val.as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
         Some("0" | "false" | "no" | "off")
     )
 }
@@ -974,7 +976,12 @@ mod tests {
             );
             // High-concurrency / >=128K context -> Q4
             assert_eq!(
-                profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(131_072), 1),
+                profile.resolve_kv_cache_type_with_env(
+                    PagedCacheType::Auto,
+                    None,
+                    Some(131_072),
+                    1
+                ),
                 PagedCacheType::Q4
             );
             assert_eq!(
@@ -992,7 +999,12 @@ mod tests {
                 PagedCacheType::Q3
             );
             assert_eq!(
-                profile.resolve_kv_cache_type_with_env(PagedCacheType::Auto, None, Some(524_288), 2),
+                profile.resolve_kv_cache_type_with_env(
+                    PagedCacheType::Auto,
+                    None,
+                    Some(524_288),
+                    2
+                ),
                 PagedCacheType::Q3
             );
             // Explicit CLI override always wins over env and auto heuristics
@@ -1030,8 +1042,8 @@ mod tests {
     #[test]
     fn vulkan_auto_profile_distinguishes_intel_battlemage_core_ultra_and_amd() {
         use hanzo_engine::{
-            classify_intel_arch, VulkanCoopMatCaps, VulkanDeviceType, VulkanVendor,
-            VENDOR_ID_AMD, VENDOR_ID_INTEL,
+            classify_intel_arch, VulkanCoopMatCaps, VulkanDeviceType, VulkanVendor, VENDOR_ID_AMD,
+            VENDOR_ID_INTEL,
         };
         const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -1231,7 +1243,10 @@ mod tests {
         assert_eq!(mi325x.profile_name, "amd-instinct-mi325x-rocm");
         assert_eq!(mi325x.kv_cache_dtype, "F8E4M3");
         assert_eq!(mi325x.recommended_max_seqs, 96);
-        assert_eq!(mi325x.rocm.as_ref().unwrap().recommended_max_context_len, 262_144);
+        assert_eq!(
+            mi325x.rocm.as_ref().unwrap().recommended_max_context_len,
+            262_144
+        );
         assert!(!mi325x.rocm.as_ref().unwrap().unified_memory);
 
         let mi300x = AutoHardwareProfile::for_rocm_device(&classify_rocm_device(
@@ -1249,7 +1264,10 @@ mod tests {
         assert_eq!(mi300x.profile_name, "amd-instinct-mi300x-rocm");
         assert_eq!(mi300x.kv_cache_dtype, "F8E4M3");
         assert_eq!(mi300x.recommended_max_seqs, 64);
-        assert_eq!(mi300x.rocm.as_ref().unwrap().recommended_max_context_len, 262_144);
+        assert_eq!(
+            mi300x.rocm.as_ref().unwrap().recommended_max_context_len,
+            262_144
+        );
         assert!(!mi300x.rocm.as_ref().unwrap().unified_memory);
 
         let mi300a = AutoHardwareProfile::for_rocm_device(&classify_rocm_device(

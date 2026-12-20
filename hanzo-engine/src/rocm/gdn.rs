@@ -838,7 +838,10 @@ mod tests {
             .collect();
         let src = Tensor::from_vec(src_data.clone(), (batch, row_elems), &dev)?;
         scatter_rows_indexed_rocm(&mut dst_pool, &slot_ids, &src)?;
-        let got_pool = dst_pool.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+        let got_pool = dst_pool
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
         for (b, &s) in slots.iter().enumerate() {
             pool_init[s as usize * row_elems..(s as usize + 1) * row_elems]
                 .copy_from_slice(&src_data[b * row_elems..(b + 1) * row_elems]);
@@ -866,8 +869,14 @@ mod tests {
         let x_t = Tensor::from_vec(x_host.clone(), (batch, 1, conv_dim), &dev)?;
         let w_t = Tensor::from_vec(w_host.clone(), (conv_dim, ks), &dev)?;
         let conv_out = causal_conv1d_update_indexed_rocm(&x_t, &w_t, &conv_pool, &slot_ids, ks)?;
-        let conv_out_got = conv_out.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
-        let conv_pool_got = conv_pool.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+        let conv_out_got = conv_out
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let conv_pool_got = conv_pool
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
 
         let mut conv_out_ref = vec![0.0f32; batch * conv_dim];
         for (b, &s) in slots.iter().enumerate() {
@@ -932,8 +941,7 @@ mod tests {
         let neg_a_t = Tensor::from_vec(neg_exp_a_host.clone(), (hv,), &dev)?;
         let dt_t = Tensor::from_vec(dt_bias_host.clone(), (hv,), &dev)?;
         let nw_t = Tensor::from_vec(norm_w_host.clone(), (128,), &dev)?;
-        let mut st_pool_t =
-            Tensor::from_vec(st_pool_host.clone(), (pool_cap, hv, 128, 128), &dev)?;
+        let mut st_pool_t = Tensor::from_vec(st_pool_host.clone(), (pool_cap, hv, 128, 128), &dev)?;
 
         let eps = 1e-6f32;
         let out_t = gdn_decode_mixer_128_indexed_rocm(
@@ -952,8 +960,14 @@ mod tests {
             false,
             DType::F32,
         )?;
-        let out_got = out_t.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
-        let st_got = st_pool_t.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+        let out_got = out_t
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let st_got = st_pool_t
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
 
         let mut out_ref = vec![0.0f32; batch * val_dim];
         for (b, &slot) in slots.iter().enumerate() {

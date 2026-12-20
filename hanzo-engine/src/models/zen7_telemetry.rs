@@ -421,9 +421,7 @@ pub fn reset() {
     COUNTERS.decode_graph_replays.store(0, r);
     COUNTERS.decode_graph_evictions.store(0, r);
     COUNTERS.decode_graph_personalized_replays.store(0, r);
-    COUNTERS
-        .decode_fallback_disabled_or_unsupported
-        .store(0, r);
+    COUNTERS.decode_fallback_disabled_or_unsupported.store(0, r);
     COUNTERS.decode_fallback_draft_hiddens.store(0, r);
     COUNTERS.decode_fallback_offset_zero.store(0, r);
     COUNTERS.decode_fallback_batch_gt_1.store(0, r);

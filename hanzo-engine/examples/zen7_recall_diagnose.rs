@@ -799,7 +799,11 @@ fn main() -> Result<()> {
             .map(|p| p + cue_toks.len() - 1)
             .unwrap_or(teacher_ids.len() - 1);
         let xt_vec = model
-            .capture_ple_layer_input(&Tensor::from_slice(&teacher_ids, (1, teacher_ids.len()), &dev)?)?
+            .capture_ple_layer_input(&Tensor::from_slice(
+                &teacher_ids,
+                (1, teacher_ids.len()),
+                &dev,
+            )?)?
             .flatten_all()?
             .to_vec1::<f32>()?;
         let mut h0_teacher = vec![0.0f64; hidden];
@@ -829,7 +833,8 @@ fn main() -> Result<()> {
                 }
                 let inv = 1.0 / (sq / (hidden as f64) + 1e-6).sqrt();
                 for j in 0..hidden {
-                    mean_qn[j] += (hs[base + j] * inv * nq_f64[base + j]) / (h0_slices.len() as f64);
+                    mean_qn[j] +=
+                        (hs[base + j] * inv * nq_f64[base + j]) / (h0_slices.len() as f64);
                 }
             }
             let mut dir = vec![0.0f64; hidden];
@@ -867,7 +872,9 @@ fn main() -> Result<()> {
             let min_g = h0_slices
                 .iter()
                 .map(|hs| {
-                    ple_gate_per_stream(hs, &e_cand, &w_key_f64, &nq_f64, &nk_f64, streams, hidden, embed_dim)
+                    ple_gate_per_stream(
+                        hs, &e_cand, &w_key_f64, &nq_f64, &nk_f64, streams, hidden, embed_dim,
+                    )
                 })
                 .fold(f64::INFINITY, f64::min);
             if min_g > best_min_g {
@@ -883,10 +890,24 @@ fn main() -> Result<()> {
             e_edited[tri_dim_start + c_sub] += f64::from(d);
         }
         let gate_train0_before = ple_gate_per_stream(
-            &h0_slices[0], &e_base, &w_key_f64, &nq_f64, &nk_f64, streams, hidden, embed_dim,
+            &h0_slices[0],
+            &e_base,
+            &w_key_f64,
+            &nq_f64,
+            &nk_f64,
+            streams,
+            hidden,
+            embed_dim,
         );
         let gate_train0_after = ple_gate_per_stream(
-            &h0_slices[0], &e_edited, &w_key_f64, &nq_f64, &nk_f64, streams, hidden, embed_dim,
+            &h0_slices[0],
+            &e_edited,
+            &w_key_f64,
+            &nq_f64,
+            &nk_f64,
+            streams,
+            hidden,
+            embed_dim,
         );
         let gate_en0_after = ple_gate_per_stream(
             &h0_en0, &e_edited, &w_key_f64, &nq_f64, &nk_f64, streams, hidden, embed_dim,
@@ -1118,8 +1139,16 @@ fn main() -> Result<()> {
                 let mut g_est = vec![0.0f64; hidden];
                 for _ in 0..4 {
                     let z: Vec<f64> = (0..hidden).map(|_| next_sign()).collect();
-                    let vp: Vec<f64> = cur_v.iter().zip(&z).map(|(&c, &zi)| c + 0.30 * zi).collect();
-                    let vm: Vec<f64> = cur_v.iter().zip(&z).map(|(&c, &zi)| c - 0.30 * zi).collect();
+                    let vp: Vec<f64> = cur_v
+                        .iter()
+                        .zip(&z)
+                        .map(|(&c, &zi)| c + 0.30 * zi)
+                        .collect();
+                    let vm: Vec<f64> = cur_v
+                        .iter()
+                        .zip(&z)
+                        .map(|(&c, &zi)| c - 0.30 * zi)
+                        .collect();
                     let (fp, mp) = eval_v_total(&vp, false)?;
                     let (fm, mm) = eval_v_total(&vm, false)?;
                     if mp > best_min_m || (mp == best_min_m && fp > best_obj) {
@@ -1154,10 +1183,25 @@ fn main() -> Result<()> {
         }
         // Mount single-fact isolated bank and measure EXACT Stage 1 isolated recall!
         let (_, s1c_train_min_m) = eval_v_total(&best_v, true)?;
-        let s1_iso_train_hits = usize::from(greedy_first_match(&model, &tok, &train_ids[0], &f.answer, &scope_all, &dev)?)
-            + usize::from(greedy_first_match(&model, &tok, &train_ids[1], &f.answer, &scope_all, &dev)?);
-        let s1_iso_en0_hit = greedy_first_match(&model, &tok, &en0_ids, &f.answer, &scope_all, &dev)?;
-        let s1_iso_en1_hit = greedy_first_match(&model, &tok, &en1_ids, &f.answer, &scope_all, &dev)?;
+        let s1_iso_train_hits = usize::from(greedy_first_match(
+            &model,
+            &tok,
+            &train_ids[0],
+            &f.answer,
+            &scope_all,
+            &dev,
+        )?) + usize::from(greedy_first_match(
+            &model,
+            &tok,
+            &train_ids[1],
+            &f.answer,
+            &scope_all,
+            &dev,
+        )?);
+        let s1_iso_en0_hit =
+            greedy_first_match(&model, &tok, &en0_ids, &f.answer, &scope_all, &dev)?;
+        let s1_iso_en1_hit =
+            greedy_first_match(&model, &tok, &en1_ids, &f.answer, &scope_all, &dev)?;
         let s1_iso_ml_hit = greedy_first_match(&model, &tok, &ml_ids, &f.answer, &scope_all, &dev)?;
         let (s1_iso_en0_min_m, _) = eval_seq_margin(&model, &en0_ids, &tgt_ids, &scope_all, &dev)?;
         let (s1_iso_en1_min_m, _) = eval_seq_margin(&model, &en1_ids, &tgt_ids, &scope_all, &dev)?;
@@ -1299,10 +1343,37 @@ fn main() -> Result<()> {
     overlay.mount(joint_bank)?;
     let mut s2_joint_res = Vec::with_capacity(compiled.len());
     for cf in &compiled {
-        let tr = usize::from(greedy_first_match(&model, &tok, &cf.train_ids[0], &cf.entry.answer, &scope_all, &dev)?)
-            + usize::from(greedy_first_match(&model, &tok, &cf.train_ids[1], &cf.entry.answer, &scope_all, &dev)?);
-        let en0 = greedy_first_match(&model, &tok, &cf.en0_ids, &cf.entry.answer, &scope_all, &dev)?;
-        let en1 = greedy_first_match(&model, &tok, &cf.en1_ids, &cf.entry.answer, &scope_all, &dev)?;
+        let tr = usize::from(greedy_first_match(
+            &model,
+            &tok,
+            &cf.train_ids[0],
+            &cf.entry.answer,
+            &scope_all,
+            &dev,
+        )?) + usize::from(greedy_first_match(
+            &model,
+            &tok,
+            &cf.train_ids[1],
+            &cf.entry.answer,
+            &scope_all,
+            &dev,
+        )?);
+        let en0 = greedy_first_match(
+            &model,
+            &tok,
+            &cf.en0_ids,
+            &cf.entry.answer,
+            &scope_all,
+            &dev,
+        )?;
+        let en1 = greedy_first_match(
+            &model,
+            &tok,
+            &cf.en1_ids,
+            &cf.entry.answer,
+            &scope_all,
+            &dev,
+        )?;
         let ml = greedy_first_match(&model, &tok, &cf.ml_ids, &cf.entry.answer, &scope_all, &dev)?;
         let (m0, _) = eval_seq_margin(&model, &cf.en0_ids, &cf.tgt_ids, &scope_all, &dev)?;
         let (m1, _) = eval_seq_margin(&model, &cf.en1_ids, &cf.tgt_ids, &scope_all, &dev)?;
@@ -1312,7 +1383,10 @@ fn main() -> Result<()> {
     // Stage 2B: Isolated Per-Domain Bank (N=5)
     let mut dom_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, cf) in compiled.iter().enumerate() {
-        dom_indices.entry(cf.entry.domain_bank.clone()).or_default().push(i);
+        dom_indices
+            .entry(cf.entry.domain_bank.clone())
+            .or_default()
+            .push(i);
     }
     let mut s2_dom_res = vec![(false, false, false); compiled.len()];
     let mut dom_banks_plain: Vec<MemoryBank> = Vec::new();
@@ -1332,9 +1406,24 @@ fn main() -> Result<()> {
         overlay.mount(bank_plain.clone())?;
         for &i in idxs {
             let cf = &compiled[i];
-            let en0 = greedy_first_match(&model, &tok, &cf.en0_ids, &cf.entry.answer, &scope_all, &dev)?;
-            let en1 = greedy_first_match(&model, &tok, &cf.en1_ids, &cf.entry.answer, &scope_all, &dev)?;
-            let ml = greedy_first_match(&model, &tok, &cf.ml_ids, &cf.entry.answer, &scope_all, &dev)?;
+            let en0 = greedy_first_match(
+                &model,
+                &tok,
+                &cf.en0_ids,
+                &cf.entry.answer,
+                &scope_all,
+                &dev,
+            )?;
+            let en1 = greedy_first_match(
+                &model,
+                &tok,
+                &cf.en1_ids,
+                &cf.entry.answer,
+                &scope_all,
+                &dev,
+            )?;
+            let ml =
+                greedy_first_match(&model, &tok, &cf.ml_ids, &cf.entry.answer, &scope_all, &dev)?;
             s2_dom_res[i] = (en0, en1, ml);
         }
         dom_banks_plain.push(bank_plain);
@@ -1367,8 +1456,22 @@ fn main() -> Result<()> {
     }
     let mut s3_all_res = Vec::with_capacity(compiled.len());
     for cf in &compiled {
-        let en0 = greedy_first_match(&model, &tok, &cf.en0_ids, &cf.entry.answer, &scope_all, &dev)?;
-        let en1 = greedy_first_match(&model, &tok, &cf.en1_ids, &cf.entry.answer, &scope_all, &dev)?;
+        let en0 = greedy_first_match(
+            &model,
+            &tok,
+            &cf.en0_ids,
+            &cf.entry.answer,
+            &scope_all,
+            &dev,
+        )?;
+        let en1 = greedy_first_match(
+            &model,
+            &tok,
+            &cf.en1_ids,
+            &cf.entry.answer,
+            &scope_all,
+            &dev,
+        )?;
         let ml = greedy_first_match(&model, &tok, &cf.ml_ids, &cf.entry.answer, &scope_all, &dev)?;
         s3_all_res.push((en0, en1, ml));
     }
@@ -1379,7 +1482,15 @@ fn main() -> Result<()> {
         model.reset_single_slot_cache()?;
         let ids = Tensor::from_slice(pids, (1, pids.len()), &dev)?;
         let l = model
-            .forward_with_scope(&ids, &[Vec::new()], &[0], vec![(pids.len() - 1, 1)], None, &scope_all, snap)?
+            .forward_with_scope(
+                &ids,
+                &[Vec::new()],
+                &[0],
+                vec![(pids.len() - 1, 1)],
+                None,
+                &scope_all,
+                snap,
+            )?
             .to_dtype(DType::F32)?
             .to_device(&Device::Cpu)?
             .flatten_all()?
@@ -1415,8 +1526,22 @@ fn main() -> Result<()> {
     }
     let mut s3_cn_res = Vec::with_capacity(compiled.len());
     for cf in &compiled {
-        let en0 = greedy_first_match(&model, &tok, &cf.en0_ids, &cf.entry.answer, &scope_all, &dev)?;
-        let en1 = greedy_first_match(&model, &tok, &cf.en1_ids, &cf.entry.answer, &scope_all, &dev)?;
+        let en0 = greedy_first_match(
+            &model,
+            &tok,
+            &cf.en0_ids,
+            &cf.entry.answer,
+            &scope_all,
+            &dev,
+        )?;
+        let en1 = greedy_first_match(
+            &model,
+            &tok,
+            &cf.en1_ids,
+            &cf.entry.answer,
+            &scope_all,
+            &dev,
+        )?;
         let ml = greedy_first_match(&model, &tok, &cf.ml_ids, &cf.entry.answer, &scope_all, &dev)?;
         s3_cn_res.push((en0, en1, ml));
     }
@@ -1484,49 +1609,117 @@ fn main() -> Result<()> {
         n_facts: n,
         single_tok_facts,
         multi_tok_facts,
-        mean_gate_train0_before: per_fact.iter().map(|f| f.gate_train0_before).sum::<f64>() / (n as f64),
-        mean_gate_train0_after: per_fact.iter().map(|f| f.gate_train0_after).sum::<f64>() / (n as f64),
+        mean_gate_train0_before: per_fact.iter().map(|f| f.gate_train0_before).sum::<f64>()
+            / (n as f64),
+        mean_gate_train0_after: per_fact.iter().map(|f| f.gate_train0_after).sum::<f64>()
+            / (n as f64),
         mean_gate_en0_after: per_fact.iter().map(|f| f.gate_en0_after).sum::<f64>() / (n as f64),
         mean_gate_en1_after: per_fact.iter().map(|f| f.gate_en1_after).sum::<f64>() / (n as f64),
         mean_gate_ml_after: per_fact.iter().map(|f| f.gate_ml_after).sum::<f64>() / (n as f64),
-        s1_iso_train: format!("{}/{}", per_fact.iter().map(|f| f.s1_iso_train_hits).sum::<usize>(), 2 * n),
-        s1_iso_en_total: format!(
+        s1_iso_train: format!(
             "{}/{}",
-            per_fact.iter().map(|f| usize::from(f.s1_iso_en0_hit) + usize::from(f.s1_iso_en1_hit)).sum::<usize>(),
+            per_fact.iter().map(|f| f.s1_iso_train_hits).sum::<usize>(),
             2 * n
         ),
-        s1_iso_en0_early: format!("{}/{}", per_fact.iter().filter(|f| f.s1_iso_en0_hit).count(), n),
-        s1_iso_en1_late: format!("{}/{}", per_fact.iter().filter(|f| f.s1_iso_en1_hit).count(), n),
-        s1_iso_ml: format!("{}/{}", per_fact.iter().filter(|f| f.s1_iso_ml_hit).count(), n),
+        s1_iso_en_total: format!(
+            "{}/{}",
+            per_fact
+                .iter()
+                .map(|f| usize::from(f.s1_iso_en0_hit) + usize::from(f.s1_iso_en1_hit))
+                .sum::<usize>(),
+            2 * n
+        ),
+        s1_iso_en0_early: format!(
+            "{}/{}",
+            per_fact.iter().filter(|f| f.s1_iso_en0_hit).count(),
+            n
+        ),
+        s1_iso_en1_late: format!(
+            "{}/{}",
+            per_fact.iter().filter(|f| f.s1_iso_en1_hit).count(),
+            n
+        ),
+        s1_iso_ml: format!(
+            "{}/{}",
+            per_fact.iter().filter(|f| f.s1_iso_ml_hit).count(),
+            n
+        ),
         s1_iso_en_single_tok: format!("{}/{}", s1_en_single, 2 * single_tok_facts),
         s1_iso_en_multi_tok: format!("{}/{}", s1_en_multi, 2 * multi_tok_facts),
         s2_dom5_en_total: format!(
             "{}/{}",
-            per_fact.iter().map(|f| usize::from(f.s2_dom_en0_hit) + usize::from(f.s2_dom_en1_hit)).sum::<usize>(),
+            per_fact
+                .iter()
+                .map(|f| usize::from(f.s2_dom_en0_hit) + usize::from(f.s2_dom_en1_hit))
+                .sum::<usize>(),
             2 * n
         ),
-        s2_dom5_ml: format!("{}/{}", per_fact.iter().filter(|f| f.s2_dom_ml_hit).count(), n),
-        s2_joint20_train: format!("{}/{}", per_fact.iter().map(|f| f.s2_joint_train_hits).sum::<usize>(), 2 * n),
+        s2_dom5_ml: format!(
+            "{}/{}",
+            per_fact.iter().filter(|f| f.s2_dom_ml_hit).count(),
+            n
+        ),
+        s2_joint20_train: format!(
+            "{}/{}",
+            per_fact
+                .iter()
+                .map(|f| f.s2_joint_train_hits)
+                .sum::<usize>(),
+            2 * n
+        ),
         s2_joint20_en_total: format!(
             "{}/{}",
-            per_fact.iter().map(|f| usize::from(f.s2_joint_en0_hit) + usize::from(f.s2_joint_en1_hit)).sum::<usize>(),
+            per_fact
+                .iter()
+                .map(|f| usize::from(f.s2_joint_en0_hit) + usize::from(f.s2_joint_en1_hit))
+                .sum::<usize>(),
             2 * n
         ),
-        s2_joint20_en0_early: format!("{}/{}", per_fact.iter().filter(|f| f.s2_joint_en0_hit).count(), n),
-        s2_joint20_en1_late: format!("{}/{}", per_fact.iter().filter(|f| f.s2_joint_en1_hit).count(), n),
-        s2_joint20_ml: format!("{}/{}", per_fact.iter().filter(|f| f.s2_joint_ml_hit).count(), n),
+        s2_joint20_en0_early: format!(
+            "{}/{}",
+            per_fact.iter().filter(|f| f.s2_joint_en0_hit).count(),
+            n
+        ),
+        s2_joint20_en1_late: format!(
+            "{}/{}",
+            per_fact.iter().filter(|f| f.s2_joint_en1_hit).count(),
+            n
+        ),
+        s2_joint20_ml: format!(
+            "{}/{}",
+            per_fact.iter().filter(|f| f.s2_joint_ml_hit).count(),
+            n
+        ),
         s3_4bank_all_en_total: format!(
             "{}/{}",
-            per_fact.iter().map(|f| usize::from(f.s3_4bank_all_en0_hit) + usize::from(f.s3_4bank_all_en1_hit)).sum::<usize>(),
+            per_fact
+                .iter()
+                .map(|f| usize::from(f.s3_4bank_all_en0_hit) + usize::from(f.s3_4bank_all_en1_hit))
+                .sum::<usize>(),
             2 * n
         ),
-        s3_4bank_all_ml: format!("{}/{}", per_fact.iter().filter(|f| f.s3_4bank_all_ml_hit).count(), n),
+        s3_4bank_all_ml: format!(
+            "{}/{}",
+            per_fact.iter().filter(|f| f.s3_4bank_all_ml_hit).count(),
+            n
+        ),
         s3_4bank_crossnull_en_total: format!(
             "{}/{}",
-            per_fact.iter().map(|f| usize::from(f.s3_4bank_crossnull_en0_hit) + usize::from(f.s3_4bank_crossnull_en1_hit)).sum::<usize>(),
+            per_fact
+                .iter()
+                .map(|f| usize::from(f.s3_4bank_crossnull_en0_hit)
+                    + usize::from(f.s3_4bank_crossnull_en1_hit))
+                .sum::<usize>(),
             2 * n
         ),
-        s3_4bank_crossnull_ml: format!("{}/{}", per_fact.iter().filter(|f| f.s3_4bank_crossnull_ml_hit).count(), n),
+        s3_4bank_crossnull_ml: format!(
+            "{}/{}",
+            per_fact
+                .iter()
+                .filter(|f| f.s3_4bank_crossnull_ml_hit)
+                .count(),
+            n
+        ),
         joint20_gram_diag_min: dmin,
         joint20_gram_diag_max: dmax,
         joint20_v_frob: vfrob,

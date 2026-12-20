@@ -567,9 +567,9 @@ impl Sdpa {
                         }
                         None => &lsa_cfg,
                     };
-                    let min_trigger = effective_cfg
-                        .min_seq_len
-                        .max(effective_cfg.window_size + effective_cfg.sink_size + effective_cfg.top_k);
+                    let min_trigger = effective_cfg.min_seq_len.max(
+                        effective_cfg.window_size + effective_cfg.sink_size + effective_cfg.top_k,
+                    );
                     if kv_len > min_trigger {
                         return lsa_sdpa(q, k, v, sdpa_params, effective_cfg, None);
                     }

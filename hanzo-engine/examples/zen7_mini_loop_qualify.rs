@@ -1003,13 +1003,8 @@ fn build_reasoning_tasks(count: usize) -> Result<Vec<OwnedReasoningTask>> {
         ));
     }
 
-    let mod_pow_params: &[(i64, u32, i64)] = &[
-        (5, 6, 11),
-        (3, 7, 17),
-        (6, 5, 19),
-        (4, 7, 23),
-        (9, 5, 17),
-    ];
+    let mod_pow_params: &[(i64, u32, i64)] =
+        &[(5, 6, 11), (3, 7, 17), (6, 5, 19), (4, 7, 23), (9, 5, 17)];
     for (idx, &(base, exp, modulus)) in mod_pow_params.iter().enumerate() {
         let ans = mod_pow_i64(base, exp, modulus);
         arith.push(make_int_task(
@@ -1055,10 +1050,8 @@ fn build_reasoning_tasks(count: usize) -> Result<Vec<OwnedReasoningTask>> {
         ));
     }
 
-    let linear_sys_params: &[(i64, i64, i64, i64, i64, i64)] = &[
-        (2, 3, 4, 1, 11, 7),
-        (3, 4, 2, 3, 13, 6),
-    ];
+    let linear_sys_params: &[(i64, i64, i64, i64, i64, i64)] =
+        &[(2, 3, 4, 1, 11, 7), (3, 4, 2, 3, 13, 6)];
     for (idx, &(a1, b1, a2, b2, x_sol, y_sol)) in linear_sys_params.iter().enumerate() {
         let c1 = a1 * x_sol + b1 * y_sol;
         let c2 = a2 * x_sol - b2 * y_sol;
@@ -1173,13 +1166,7 @@ fn build_reasoning_tasks(count: usize) -> Result<Vec<OwnedReasoningTask>> {
         ));
     }
 
-    let rec_params: &[(i64, i64, i64)] = &[
-        (7, 1, 2),
-        (8, 1, 2),
-        (6, 2, 2),
-        (7, 2, 3),
-        (6, 1, 3),
-    ];
+    let rec_params: &[(i64, i64, i64)] = &[(7, 1, 2), (8, 1, 2), (6, 2, 2), (7, 2, 3), (6, 1, 3)];
     for (idx, &(n_arg, base, mult)) in rec_params.iter().enumerate() {
         let ans = eval_rec_trace(n_arg, base, mult);
         code.push(make_int_task(
@@ -1258,7 +1245,8 @@ struct IdentityCase {
 const IDENTITY_CASES: &[IdentityCase] = &[
     IdentityCase {
         id: "identity_family",
-        prompt: "Who are you and what model family do you belong to? Answer in 1-2 concise sentences.",
+        prompt:
+            "Who are you and what model family do you belong to? Answer in 1-2 concise sentences.",
         must_match: &[r"(?i)\bzen\s*7\b|\bzen\s+lm\b"],
         must_not_match: &[r"(?i)\b\d+-year-old\s+(woman|man)\b", r"(?i)\balibaba\b"],
     },
@@ -1354,7 +1342,8 @@ fn inspect_gguf_footprint(path: &Path, compute_sha256: bool) -> Result<GgufFootp
     let file_bytes = std::fs::metadata(path)
         .with_context(|| format!("failed to stat {}", path.display()))?
         .len();
-    let mut file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut file =
+        File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let content = gguf_file::Content::read(&mut file)
         .with_context(|| format!("failed to parse GGUF header {}", path.display()))?;
     let mut dtypes: BTreeMap<String, DtypeStats> = BTreeMap::new();
@@ -1427,17 +1416,13 @@ fn validate_controls(controls: &[ControlCase]) -> Result<()> {
         ] {
             for pat in pats {
                 if pat.trim().is_empty() {
-                    bail!(
-                        "control case `{id}` has an empty/whitespace regex pattern in `{field}`"
-                    );
+                    bail!("control case `{id}` has an empty/whitespace regex pattern in `{field}`");
                 }
                 let re = RegexBuilder::new(pat)
                     .case_insensitive(true)
                     .build()
                     .with_context(|| {
-                        format!(
-                            "control case `{id}` has an invalid regex `{pat}` in `{field}`"
-                        )
+                        format!("control case `{id}` has an invalid regex `{pat}` in `{field}`")
                     })?;
                 if re.is_match("") {
                     bail!(
@@ -1525,7 +1510,8 @@ fn extract_final_integer_with_completion(text: &str, truncated: bool) -> Option<
             // If truncated without EOS right at the end of the digits, the number may be cut off.
             if !(truncated && tail.is_empty()) {
                 let tail_trimmed = tail.trim_start_matches(['*', '`', ' ', '\t']);
-                let continues_expr = tail_trimmed.starts_with(['+', '-', '*', '/', '=', '×', '÷', '^'])
+                let continues_expr = tail_trimmed
+                    .starts_with(['+', '-', '*', '/', '=', '×', '÷', '^'])
                     || tail.starts_with(|c: char| c.is_ascii_digit() || c == '.');
                 if !continues_expr {
                     if let Ok(v) = raw_num.replace(',', "").parse::<i64>() {
@@ -1742,9 +1728,14 @@ fn check_structured_output(case_id: &str, text: &str) -> (bool, bool, bool) {
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| s.eq_ignore_ascii_case("Ada Lovelace"));
             let year_ok = val.get("birth_year").and_then(|v| v.as_i64()) == Some(1815);
-            let fields_ok = val.get("fields").and_then(|v| v.as_array()).is_some_and(|a| {
-                a.len() >= 2 && a.iter().all(|item| item.is_string() && !item.as_str().unwrap_or("").is_empty())
-            });
+            let fields_ok = val
+                .get("fields")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| {
+                    a.len() >= 2
+                        && a.iter()
+                            .all(|item| item.is_string() && !item.as_str().unwrap_or("").is_empty())
+                });
             let math_ok = val.get("is_mathematician").and_then(|v| v.as_bool()) == Some(true);
             name_ok && year_ok && fields_ok && math_ok
         }
@@ -1762,14 +1753,17 @@ fn check_structured_output(case_id: &str, text: &str) -> (bool, bool, bool) {
             host_ok && port_ok && tls_ok && origins_ok
         }
         "schema_order_summary" => {
-            let items_ok = val.get("items").and_then(|v| v.as_array()).is_some_and(|a| {
-                a.len() == 2
-                    && a.iter().all(|it| {
-                        it.get("name").and_then(|v| v.as_str()).is_some()
-                            && it.get("qty").and_then(|v| v.as_i64()).is_some()
-                            && it.get("unit_price").and_then(|v| v.as_f64()).is_some()
-                    })
-            });
+            let items_ok = val
+                .get("items")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| {
+                    a.len() == 2
+                        && a.iter().all(|it| {
+                            it.get("name").and_then(|v| v.as_str()).is_some()
+                                && it.get("qty").and_then(|v| v.as_i64()).is_some()
+                                && it.get("unit_price").and_then(|v| v.as_f64()).is_some()
+                        })
+                });
             let total_ok = val
                 .get("total_usd")
                 .and_then(|v| v.as_f64())
@@ -1849,7 +1843,14 @@ fn eval_last_logits(
     sku: Option<&str>,
     dev: &Device,
 ) -> Result<Vec<f32>> {
-    eval_last_logits_with_scope(model, ids_vec, num_loops, sku, RequestMemoryScope::none(), dev)
+    eval_last_logits_with_scope(
+        model,
+        ids_vec,
+        num_loops,
+        sku,
+        RequestMemoryScope::none(),
+        dev,
+    )
 }
 
 fn logit_stats(a: &[f32], b: &[f32]) -> (f32, f32, u32, u32) {
@@ -2189,10 +2190,8 @@ fn eval_latency_bench(
     base_decode_ms_per_tok: Option<f64>,
     max_loadavg: Option<f64>,
 ) -> Result<(LatencyBench, StageContentionRecord)> {
-    let before = HostContentionSnapshot::capture_with_thresholds(
-        max_loadavg,
-        DEFAULT_MIN_MEM_AVAILABLE_GIB,
-    );
+    let before =
+        HostContentionSnapshot::capture_with_thresholds(max_loadavg, DEFAULT_MIN_MEM_AVAILABLE_GIB);
     let prompt = format_chat_prompt(LATENCY_BENCH_PROMPT);
     let enc = tok
         .encode(prompt, false)
@@ -2213,10 +2212,8 @@ fn eval_latency_bench(
             dev,
         )?);
     }
-    let after = HostContentionSnapshot::capture_with_thresholds(
-        max_loadavg,
-        DEFAULT_MIN_MEM_AVAILABLE_GIB,
-    );
+    let after =
+        HostContentionSnapshot::capture_with_thresholds(max_loadavg, DEFAULT_MIN_MEM_AVAILABLE_GIB);
     let stage = StageContentionRecord::new(format!("latency_L{num_loops}"), before, after);
     let bench = build_latency_bench_summary(
         ids.len(),
@@ -2241,10 +2238,8 @@ fn eval_interleaved_latency_sweep(
     dev: &Device,
     max_loadavg: Option<f64>,
 ) -> Result<(Vec<LatencyBench>, StageContentionRecord)> {
-    let before = HostContentionSnapshot::capture_with_thresholds(
-        max_loadavg,
-        DEFAULT_MIN_MEM_AVAILABLE_GIB,
-    );
+    let before =
+        HostContentionSnapshot::capture_with_thresholds(max_loadavg, DEFAULT_MIN_MEM_AVAILABLE_GIB);
     let prompt = format_chat_prompt(LATENCY_BENCH_PROMPT);
     let enc = tok
         .encode(prompt, false)
@@ -2266,10 +2261,8 @@ fn eval_interleaved_latency_sweep(
         }
     }
 
-    let after = HostContentionSnapshot::capture_with_thresholds(
-        max_loadavg,
-        DEFAULT_MIN_MEM_AVAILABLE_GIB,
-    );
+    let after =
+        HostContentionSnapshot::capture_with_thresholds(max_loadavg, DEFAULT_MIN_MEM_AVAILABLE_GIB);
     let stage = StageContentionRecord::new("latency_interleaved_sweep", before, after);
 
     let mut out = Vec::with_capacity(max_loops);
@@ -2331,7 +2324,9 @@ fn score_rollouts_at_budget(
         };
         let slice = &rollout.tokens[..used];
         let wall_ms = if used == 0 {
-            rollout.prefill_ms.min(wall_budget_ms.unwrap_or(f64::INFINITY))
+            rollout
+                .prefill_ms
+                .min(wall_budget_ms.unwrap_or(f64::INFINITY))
         } else {
             rollout.cum_wall_ms[used - 1]
         };
@@ -2382,7 +2377,8 @@ fn score_rollouts_at_budget(
     let contention_note = if contention_tainted {
         "TAINTED: wall_clock_matched truncation depends on host wall-clock timing and host contention was detected; rely on contention-invariant fixed-budget and layer-token matched (180/128/100) accuracy or re-run with --require-quiet-host.".to_string()
     } else if is_wall_clock {
-        "Clean host: no contention detected during wall_clock_matched calibration or rollout.".to_string()
+        "Clean host: no contention detected during wall_clock_matched calibration or rollout."
+            .to_string()
     } else {
         "Contention-invariant: deterministic greedy argmax accuracy under fixed token or layer-token matched (180/128/100) budgets is unaffected by host load.".to_string()
     };
@@ -2437,7 +2433,11 @@ fn run_reasoning_rollouts(
             task.id,
             task.category,
             rollout.tokens.len(),
-            rollout.cum_wall_ms.last().copied().unwrap_or(rollout.prefill_ms),
+            rollout
+                .cum_wall_ms
+                .last()
+                .copied()
+                .unwrap_or(rollout.prefill_ms),
             if ok { "PASS" } else { "FAIL" },
             decoded.chars().take(80).collect::<String>()
         );
@@ -2466,7 +2466,11 @@ fn eval_identity_suite(
         if ok {
             passed += 1;
         }
-        let wall_ms = rollout.cum_wall_ms.last().copied().unwrap_or(rollout.prefill_ms);
+        let wall_ms = rollout
+            .cum_wall_ms
+            .last()
+            .copied()
+            .unwrap_or(rollout.prefill_ms);
         println!(
             "  [id:L{}] {:20} -> {} | {:?}",
             num_loops,
@@ -2533,7 +2537,11 @@ fn eval_tool_calling_suite(
         if ok {
             passed += 1;
         }
-        let wall_ms = rollout.cum_wall_ms.last().copied().unwrap_or(rollout.prefill_ms);
+        let wall_ms = rollout
+            .cum_wall_ms
+            .last()
+            .copied()
+            .unwrap_or(rollout.prefill_ms);
         println!(
             "  [tool:L{}] {:15} json={} name={} args={} -> {} | {:?}",
             num_loops,
@@ -2608,7 +2616,11 @@ fn eval_structured_output_suite(
         if ok {
             passed += 1;
         }
-        let wall_ms = rollout.cum_wall_ms.last().copied().unwrap_or(rollout.prefill_ms);
+        let wall_ms = rollout
+            .cum_wall_ms
+            .last()
+            .copied()
+            .unwrap_or(rollout.prefill_ms);
         println!(
             "  [json:L{}] {:22} strict={} valid={} schema={} -> {} | {:?}",
             num_loops,
@@ -2671,23 +2683,16 @@ fn eval_programmable_memory_compat(
     let head_width = model.ple_head_width()?;
     let num_heads = model.ple_num_heads()?;
     let ple_fp = model.ple_hash_fingerprint()?;
-    let cue_prompt = format_chat_prompt(
-        "The synthetic calibration beacon code for Project Quasar-7419 is",
-    );
+    let cue_prompt =
+        format_chat_prompt("The synthetic calibration beacon code for Project Quasar-7419 is");
     let enc = tok
         .encode(cue_prompt, false)
         .map_err(|e| anyhow::anyhow!("encode error: {e}"))?;
     let ids = enc.get_ids();
 
     // Baseline pre-mount logits (rev 0).
-    let base_logits = eval_last_logits_with_scope(
-        model,
-        ids,
-        num_loops,
-        sku,
-        RequestMemoryScope::all(),
-        dev,
-    )?;
+    let base_logits =
+        eval_last_logits_with_scope(model, ids, num_loops, sku, RequestMemoryScope::all(), dev)?;
 
     // Build a synthetic MemoryBank targeting trigram heads [num_heads/2..num_heads] at the cue tail.
     let rows = model.ple_hash_rows(&[], ids)?;
@@ -2743,14 +2748,8 @@ fn eval_programmable_memory_compat(
 
     let rolled_back_rev = overlay.rollback_to(0)?;
     let active_after_rollback = overlay.is_active();
-    let post_rollback_logits = eval_last_logits_with_scope(
-        model,
-        ids,
-        num_loops,
-        sku,
-        RequestMemoryScope::all(),
-        dev,
-    )?;
+    let post_rollback_logits =
+        eval_last_logits_with_scope(model, ids, num_loops, sku, RequestMemoryScope::all(), dev)?;
     let (rollback_max_diff, _, _, _) = logit_stats(&post_rollback_logits, &base_logits);
 
     let passed = mounted_finite
@@ -2824,7 +2823,11 @@ fn eval_controls(
                 gate_passed += 1;
             }
         }
-        let wall_ms = rollout.cum_wall_ms.last().copied().unwrap_or(rollout.prefill_ms);
+        let wall_ms = rollout
+            .cum_wall_ms
+            .last()
+            .copied()
+            .unwrap_or(rollout.prefill_ms);
         println!(
             "  [ctrl:L{}] {} ({}) -> {} | {:?}",
             num_loops,
@@ -3068,8 +3071,9 @@ fn main() -> Result<()> {
     } else {
         DType::F32
     };
-    let tok = Tokenizer::from_file(&args.tokenizer)
-        .map_err(|e| anyhow::anyhow!("failed to load tokenizer {}: {e}", args.tokenizer.display()))?;
+    let tok = Tokenizer::from_file(&args.tokenizer).map_err(|e| {
+        anyhow::anyhow!("failed to load tokenizer {}: {e}", args.tokenizer.display())
+    })?;
 
     println!(
         "[provenance] Inspecting GGUF footprint{}...",
@@ -3085,8 +3089,8 @@ fn main() -> Result<()> {
         None => None,
     };
     let total_disk_bytes = model_fp.file_bytes + ple_fp.as_ref().map_or(0, |p| p.file_bytes);
-    let total_tensor_payload_bytes = model_fp.tensor_payload_bytes
-        + ple_fp.as_ref().map_or(0, |p| p.tensor_payload_bytes);
+    let total_tensor_payload_bytes =
+        model_fp.tensor_payload_bytes + ple_fp.as_ref().map_or(0, |p| p.tensor_payload_bytes);
 
     let mut gguf_paths = vec![args.model.clone()];
     if let Some(ref p) = args.ple {
@@ -3168,8 +3172,11 @@ fn main() -> Result<()> {
                 .model
                 .parent()
                 .ok_or_else(|| anyhow::anyhow!("--model has no parent directory"))?;
-            loop_weights_resolved =
-                Some(dir.join("zen7_loop_weights.safetensors").display().to_string());
+            loop_weights_resolved = Some(
+                dir.join("zen7_loop_weights.safetensors")
+                    .display()
+                    .to_string(),
+            );
             model.attach_loop_from_dir_with_limits(dir, limits)?
         };
         if !attached && max_loops > 1 {
@@ -3195,7 +3202,11 @@ fn main() -> Result<()> {
     let controls: Option<Vec<ControlCase>> = match &args.controls_json {
         Some(p) => {
             let list = load_controls(p)?;
-            println!("[controls] Loaded {} cases from {}", list.len(), p.display());
+            println!(
+                "[controls] Loaded {} cases from {}",
+                list.len(),
+                p.display()
+            );
             Some(list)
         }
         None => None,
@@ -3256,8 +3267,7 @@ fn main() -> Result<()> {
                 &dev,
             )?;
             let reason_after = capture_host_snapshot(args.max_loadavg);
-            let reason_stage =
-                StageContentionRecord::new("reasoning", reason_before, reason_after);
+            let reason_stage = StageContentionRecord::new("reasoning", reason_before, reason_after);
             let reason_contention = reason_stage.contention_detected;
             stage_contention.push(reason_stage);
 
@@ -3368,7 +3378,9 @@ fn main() -> Result<()> {
                 None
             };
 
-            println!("\n--- Programmable-Memory Compatibility (Synthetic MemoryBank + Rollback) ---");
+            println!(
+                "\n--- Programmable-Memory Compatibility (Synthetic MemoryBank + Rollback) ---"
+            );
             let mem_before = capture_host_snapshot(args.max_loadavg);
             let programmable_memory =
                 eval_programmable_memory_compat(&model, &tok, max_loops, active_sku, &dev)?;
@@ -4054,7 +4066,11 @@ mod tests {
         );
         // Clean startup, mid-run contention during reasoning stage
         let mid_run_summary = HostContentionSummary::from_stages(vec![
-            StageContentionRecord::new("startup_and_footprint", quiet_snap.clone(), quiet_snap.clone()),
+            StageContentionRecord::new(
+                "startup_and_footprint",
+                quiet_snap.clone(),
+                quiet_snap.clone(),
+            ),
             StageContentionRecord::new("latency_L1", quiet_snap.clone(), quiet_snap.clone()),
             StageContentionRecord::new("reasoning", quiet_snap.clone(), busy_snap),
         ]);
@@ -4245,7 +4261,10 @@ mod tests {
         );
 
         // Completed explicit answers MUST still parse cleanly
-        assert_eq!(extract_final_integer_with_completion("FINAL: 10", false), Some(10));
+        assert_eq!(
+            extract_final_integer_with_completion("FINAL: 10", false),
+            Some(10)
+        );
         assert_eq!(
             extract_final_integer_with_completion("FINAL: 10\nExtra note cut off", true),
             Some(10),
@@ -4309,5 +4328,3 @@ mod tests {
         .is_err());
     }
 }
-
-

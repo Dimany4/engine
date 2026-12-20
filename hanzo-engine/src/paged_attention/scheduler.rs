@@ -2247,7 +2247,8 @@ mod continuous_batching_tests {
             );
             if first_is_prompt {
                 // Every prompt in a prefill batch must agree on `prefill_chunk_offset == 0`.
-                let first_is_fresh = get_mut_arcmutex!(out.scheduled[0]).prefill_chunk_offset() == 0;
+                let first_is_fresh =
+                    get_mut_arcmutex!(out.scheduled[0]).prefill_chunk_offset() == 0;
                 assert!(
                     out.scheduled
                         .iter()
@@ -2279,7 +2280,10 @@ mod continuous_batching_tests {
         }
         assert!(saw_prefill_2, "Seq 2 must have prefilled with prefix hit");
         assert!(saw_prefill_3, "Seq 3 must have prefilled fresh at offset 0");
-        assert!(converged, "Seq 1, 2, and 3 must converge into batched decode");
+        assert!(
+            converged,
+            "Seq 1, 2, and 3 must converge into batched decode"
+        );
     }
 
     #[test]
@@ -2563,7 +2567,10 @@ mod continuous_batching_tests {
             short_done_before_second_long_finished, 16,
             "all 16 short prompts must bypass queued 68K-78K prompts and finish early"
         );
-        assert_eq!(long_done, 4, "all 4 × 62K-78K long prompts must complete cleanly");
+        assert_eq!(
+            long_done, 4,
+            "all 4 × 62K-78K long prompts must complete cleanly"
+        );
         assert_eq!(sched.waiting_len(), 0);
         assert_eq!(sched.running_len(), 0);
     }
@@ -2577,7 +2584,11 @@ mod continuous_batching_tests {
         // 7 blocks total => 6 usable blocks = 96 tokens at BLOCK_SIZE=16.
         let mut sched = scheduler(4, 7);
         let (tx_ok, _rx_ok) = channel::<Response>(1);
-        prefill_each(&mut sched, &[2 * BLOCK_SIZE - 1, 2 * BLOCK_SIZE - 1], &tx_ok);
+        prefill_each(
+            &mut sched,
+            &[2 * BLOCK_SIZE - 1, 2 * BLOCK_SIZE - 1],
+            &tx_ok,
+        );
         assert_eq!(sched.running_len(), 2);
 
         let (tx_big, mut rx_big) = channel::<Response>(1);

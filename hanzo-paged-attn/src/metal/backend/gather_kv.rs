@@ -66,7 +66,9 @@ pub fn gather_kv_cache(
             PackedKvFormat::Q4 { .. } => false,
             PackedKvFormat::Q3 { .. } => true,
             PackedKvFormat::Int8 { .. } => {
-                hanzo_ml::bail!("Int8 U32 KV cache gather is not supported on Metal; use Q4, Q3, or F8E4M3")
+                hanzo_ml::bail!(
+                    "Int8 U32 KV cache gather is not supported on Metal; use Q4, Q3, or F8E4M3"
+                )
             }
         };
         let num_kv_heads = k_dims5.1;

@@ -302,9 +302,7 @@ impl TrainableVariableManifest {
             return Err("Tier 3 manifest must keep Zen 7 base weights frozen".to_string());
         }
         if self.variables.is_empty() {
-            return Err(
-                "Tier 3 manifest must declare at least one trainable variable".to_string(),
-            );
+            return Err("Tier 3 manifest must declare at least one trainable variable".to_string());
         }
         for var in &self.variables {
             if var.name.trim().is_empty() {
@@ -1420,7 +1418,13 @@ mod tests {
             MemoryCompilationTier::Tier2ConstrainedLocalFit
         );
         assert_eq!(runner_missing.tier3_calls, 0);
-        assert!(!receipt_missing.attempts.last().unwrap().nonlinear_eval_executed);
+        assert!(
+            !receipt_missing
+                .attempts
+                .last()
+                .unwrap()
+                .nonlinear_eval_executed
+        );
         assert!(
             receipt_missing.final_reason.contains("mandatory"),
             "{}",
@@ -1443,8 +1447,10 @@ mod tests {
             probe: passing_probe(),
         }];
 
-        let receipt_escalated =
-            engine.evaluate("req-t2-zero-res-nonlinear-fail", &mut runner_failed_nonlinear);
+        let receipt_escalated = engine.evaluate(
+            "req-t2-zero-res-nonlinear-fail",
+            &mut runner_failed_nonlinear,
+        );
         assert_eq!(receipt_escalated.status, TierDecisionStatus::Accepted);
         assert_eq!(
             receipt_escalated.selected_tier,
@@ -1542,7 +1548,10 @@ mod tests {
             t3.tier3_stop_reason,
             Some(Tier3StopReason::AcceptedEarly { step: 2 })
         );
-        assert!(t3.tier3_manifest_digest.as_ref().is_some_and(|d| d.len() == 64));
+        assert!(t3
+            .tier3_manifest_digest
+            .as_ref()
+            .is_some_and(|d| d.len() == 64));
     }
 
     #[test]

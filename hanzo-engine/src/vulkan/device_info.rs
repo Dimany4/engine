@@ -337,7 +337,11 @@ impl VulkanDeviceInfo {
 
     /// Driver capability tag for [`crate::models::compiled_graph::detect_hw_profile`].
     pub fn compiled_graph_driver_tag(&self) -> &'static str {
-        match (self.vendor, self.intel_arch, self.coopmat.active_f16_tile.is_some()) {
+        match (
+            self.vendor,
+            self.intel_arch,
+            self.coopmat.active_f16_tile.is_some(),
+        ) {
             (VulkanVendor::Intel, Some(IntelGpuArch::Xe3), true) => "vulkan-intel-xe3-xmx-w32",
             (VulkanVendor::Intel, Some(IntelGpuArch::Xe3), false) => "vulkan-intel-xe3-w32",
             (VulkanVendor::Intel, Some(IntelGpuArch::Xe2BattlemageDiscrete), true) => {
@@ -419,7 +423,10 @@ impl VulkanDeviceInfo {
             format!("{}.{} GiB", tenths / 10, tenths % 10)
         };
         let sg_str = match self.required_subgroup_size {
-            Some(pin) => format!("sg={} (native={}, pinned={pin})", self.subgroup_size, self.native_subgroup_size),
+            Some(pin) => format!(
+                "sg={} (native={}, pinned={pin})",
+                self.subgroup_size, self.native_subgroup_size
+            ),
             None => format!("sg={}", self.subgroup_size),
         };
         format!(
@@ -510,7 +517,8 @@ pub fn query_vulkan_device_info(
 
             // Memory heaps: sum DEVICE_LOCAL heaps for total VRAM, and VK_EXT_memory_budget for live free.
             let mem_props = instance.get_physical_device_memory_properties(pdev);
-            let heap_count = (mem_props.memory_heap_count as usize).min(mem_props.memory_heaps.len());
+            let heap_count =
+                (mem_props.memory_heap_count as usize).min(mem_props.memory_heaps.len());
             let mut device_local_bytes = 0u64;
             for heap in &mem_props.memory_heaps[..heap_count] {
                 if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
@@ -815,7 +823,10 @@ mod tests {
         );
         assert_eq!(lnl.intel_arch, Some(IntelGpuArch::Xe2Integrated));
         assert!(lnl.is_unified_memory());
-        assert_eq!(lnl.recommended_profile_name(), "intel-core-ultra-xe2-vulkan");
+        assert_eq!(
+            lnl.recommended_profile_name(),
+            "intel-core-ultra-xe2-vulkan"
+        );
         assert_eq!(lnl.recommended_max_seqs(), 8);
         assert!(!lnl.paged_attn_default());
         assert_eq!(lnl.compiled_graph_driver_tag(), "vulkan-intel-xe2-xmx-w32");
@@ -833,7 +844,10 @@ mod tests {
         );
         assert_eq!(ptl.intel_arch, Some(IntelGpuArch::Xe3));
         assert!(ptl.is_unified_memory());
-        assert_eq!(ptl.recommended_profile_name(), "intel-core-ultra-xe3-vulkan");
+        assert_eq!(
+            ptl.recommended_profile_name(),
+            "intel-core-ultra-xe3-vulkan"
+        );
         assert_eq!(ptl.recommended_max_seqs(), 4);
         assert!(!ptl.paged_attn_default());
         assert_eq!(ptl.compiled_graph_driver_tag(), "vulkan-intel-xe3-xmx-w32");
@@ -863,7 +877,10 @@ mod tests {
             amd_caps,
         );
         assert!(strix_halo.is_unified_memory());
-        assert_eq!(strix_halo.recommended_profile_name(), "amd-radeon-apu-vulkan");
+        assert_eq!(
+            strix_halo.recommended_profile_name(),
+            "amd-radeon-apu-vulkan"
+        );
         assert!(!strix_halo.paged_attn_default());
         assert!(strix_halo.supports_mmq_q4k_wave64);
         assert_eq!(strix_halo.compiled_graph_driver_tag(), "vulkan-spirv-w64");

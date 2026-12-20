@@ -155,12 +155,8 @@ mod tests {
             for &(num_seqs, num_heads, head_size) in &[(1, 16, 256), (4, 16, 256), (8, 32, 128)] {
                 let max_num_partitions = seq_len.div_ceil(PARTITION_SIZE);
                 let stats = num_seqs * num_heads * max_num_partitions;
-                let layout = PartitionScratchLayout::new(
-                    num_seqs,
-                    num_heads,
-                    head_size,
-                    max_num_partitions,
-                );
+                let layout =
+                    PartitionScratchLayout::new(num_seqs, num_heads, head_size, max_num_partitions);
                 // All 3 regions must be 16-byte (4-float) aligned and strictly disjoint.
                 assert_eq!(layout.tmp_out_off % 4, 0);
                 assert_eq!(layout.exp_sums_off % 4, 0);
@@ -282,7 +278,10 @@ mod tests {
                 |buf| Ok(buf.as_ptr()),
             )
             .unwrap();
-        assert_ne!(p_a, p_b, "distinct streams must have disjoint scratch buffers");
+        assert_ne!(
+            p_a, p_b,
+            "distinct streams must have disjoint scratch buffers"
+        );
         assert_eq!(pool.alloc_count(), 2);
         assert_eq!(pool.sync_count(), 0);
     }

@@ -616,7 +616,9 @@ impl RocmIndexedMoeDispatch {
         let total = num_tokens
             .checked_mul(top_k)
             .and_then(|v| v.checked_mul(dim))
-            .ok_or_else(|| hanzo_ml::Error::Msg("ROCm SwiGLU element count overflow".to_string()))?;
+            .ok_or_else(|| {
+                hanzo_ml::Error::Msg("ROCm SwiGLU element count overflow".to_string())
+            })?;
         if total == 0 {
             hanzo_ml::bail!(
                 "RocmIndexedMoeDispatch: non-zero SwiGLU dims required (tokens={num_tokens}, top_k={top_k}, dim={dim})"
@@ -629,10 +631,7 @@ impl RocmIndexedMoeDispatch {
     }
 
     /// Compute HIP grid/block dimensions for fused SwiGLU + top-k weighted scatter-add combine.
-    pub fn swiglu_combine_dispatch_grid(
-        num_tokens: usize,
-        dim: usize,
-    ) -> Result<RocmDispatchGrid> {
+    pub fn swiglu_combine_dispatch_grid(num_tokens: usize, dim: usize) -> Result<RocmDispatchGrid> {
         if num_tokens == 0 || dim == 0 {
             hanzo_ml::bail!(
                 "RocmIndexedMoeDispatch: non-zero combine dims required (tokens={num_tokens}, dim={dim})"
@@ -1171,40 +1170,20 @@ impl RocmIndexedMoeDispatch {
             .contiguous()?;
 
         let gate_out = self.dispatch_q4_group64(
-            dev,
-            &x_mm,
-            gate,
-            &topk_ids,
-            num_tokens,
-            inter,
-            hidden_dim,
-            false,
+            dev, &x_mm, gate, &topk_ids, num_tokens, inter, hidden_dim, false,
         )?;
         let up_out = self.dispatch_q4_group64(
-            dev,
-            &x_mm,
-            up,
-            &topk_ids,
-            num_tokens,
-            inter,
-            hidden_dim,
-            false,
+            dev, &x_mm, up, &topk_ids, num_tokens, inter, hidden_dim, false,
         )?;
         let hidden = self.dispatch_swiglu_act(dev, &gate_out, &up_out, num_tokens, inter)?;
         let down_out = self.dispatch_q4_group64(
-            dev,
-            &hidden,
-            down,
-            &topk_ids,
-            num_tokens,
-            hidden_dim,
-            inter,
-            true,
+            dev, &hidden, down, &topk_ids, num_tokens, hidden_dim, inter, true,
         )?;
-        let combined = match self.dispatch_swiglu_combine(&down_out, &down_out, topk_weights, false)? {
-            Some(t) => t,
-            None => return Ok(None),
-        };
+        let combined =
+            match self.dispatch_swiglu_combine(&down_out, &down_out, topk_weights, false)? {
+                Some(t) => t,
+                None => return Ok(None),
+            };
         if combined.dtype() == orig_dtype {
             Ok(Some(combined))
         } else {
@@ -1358,9 +1337,7 @@ pub fn cpu_rocm_safe_cmp_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metal::moe::{
-        dequantize_afq_q4_group64, pack_afq_q4_group64, swiglu_elem_f32,
-    };
+    use crate::metal::moe::{dequantize_afq_q4_group64, pack_afq_q4_group64, swiglu_elem_f32};
 
     /// Deterministic PRNG so every CPU numerical test is 100% reproducible.
     struct Lcg(u64);
@@ -1591,7 +1568,8 @@ mod tests {
     #[test]
     fn test_rocm_dispatch_grid_sizing_wave32_and_wave64() {
         // Strix Halo (gfx1151, Wave32): M=1, top_k=8, inter=512 -> grid=(128, 8, 1), block=(32, 4, 1)
-        let halo_dispatch = RocmIndexedMoeDispatch::new(RocmIndexedMoeConfig::zen7_default()).unwrap();
+        let halo_dispatch =
+            RocmIndexedMoeDispatch::new(RocmIndexedMoeConfig::zen7_default()).unwrap();
         let g_halo = halo_dispatch.plan_gemv(1, 512).unwrap();
         assert_eq!(g_halo.grid, (128, 8, 1));
         assert_eq!(g_halo.block, (32, 4, 1));
@@ -1632,12 +1610,18 @@ mod tests {
         let num_tokens = 2;
 
         let x = rng.vec_f32(num_tokens * rocm_cfg.hidden_dim, 0.5);
-        let gate_w =
-            rng.vec_f32(rocm_cfg.num_experts * rocm_cfg.intermediate_dim * rocm_cfg.hidden_dim, 0.2);
-        let up_w =
-            rng.vec_f32(rocm_cfg.num_experts * rocm_cfg.intermediate_dim * rocm_cfg.hidden_dim, 0.2);
-        let down_w =
-            rng.vec_f32(rocm_cfg.num_experts * rocm_cfg.hidden_dim * rocm_cfg.intermediate_dim, 0.2);
+        let gate_w = rng.vec_f32(
+            rocm_cfg.num_experts * rocm_cfg.intermediate_dim * rocm_cfg.hidden_dim,
+            0.2,
+        );
+        let up_w = rng.vec_f32(
+            rocm_cfg.num_experts * rocm_cfg.intermediate_dim * rocm_cfg.hidden_dim,
+            0.2,
+        );
+        let down_w = rng.vec_f32(
+            rocm_cfg.num_experts * rocm_cfg.hidden_dim * rocm_cfg.intermediate_dim,
+            0.2,
+        );
 
         let topk_ids = vec![
             0u32, 17, 63, 128, 179, 211, 240, 255, // tok 0
@@ -1687,7 +1671,10 @@ mod tests {
 
         assert_eq!(max_abs_diff(&rocm_out, &shared_ref), 0.0);
         let err = max_abs_diff(&rocm_out, &naive_f64);
-        assert!(err < 1e-5, "Zen 7 256-expert top_k=8 ROCm dense parity error {err}");
+        assert!(
+            err < 1e-5,
+            "Zen 7 256-expert top_k=8 ROCm dense parity error {err}"
+        );
     }
 
     #[test]
@@ -1697,12 +1684,18 @@ mod tests {
         let num_tokens = 2;
 
         let x = rng.vec_f32(num_tokens * rocm_cfg.hidden_dim, 0.5);
-        let gate_fp =
-            rng.vec_f32(rocm_cfg.num_experts * rocm_cfg.intermediate_dim * rocm_cfg.hidden_dim, 0.2);
-        let up_fp =
-            rng.vec_f32(rocm_cfg.num_experts * rocm_cfg.intermediate_dim * rocm_cfg.hidden_dim, 0.2);
-        let down_fp =
-            rng.vec_f32(rocm_cfg.num_experts * rocm_cfg.hidden_dim * rocm_cfg.intermediate_dim, 0.2);
+        let gate_fp = rng.vec_f32(
+            rocm_cfg.num_experts * rocm_cfg.intermediate_dim * rocm_cfg.hidden_dim,
+            0.2,
+        );
+        let up_fp = rng.vec_f32(
+            rocm_cfg.num_experts * rocm_cfg.intermediate_dim * rocm_cfg.hidden_dim,
+            0.2,
+        );
+        let down_fp = rng.vec_f32(
+            rocm_cfg.num_experts * rocm_cfg.hidden_dim * rocm_cfg.intermediate_dim,
+            0.2,
+        );
 
         let (gq, gs, gb) = pack_afq_q4_group64(
             &gate_fp,
@@ -1858,7 +1851,10 @@ mod tests {
             cfg.swiglu_limit,
         );
         let err = max_abs_diff(&got, &want);
-        assert!(err < 1e-5, "ROCm clamped batched odd-dim parity error {err}");
+        assert!(
+            err < 1e-5,
+            "ROCm clamped batched odd-dim parity error {err}"
+        );
 
         // Asymmetric SwiGLU clamp: negative gate stays unclamped, up clamps symmetrically to [-lim, lim].
         let v = swiglu_elem_f32(-6.0, 9.0, Some(1.75));
@@ -1875,15 +1871,23 @@ mod tests {
         let up_w = rng.vec_f32(cfg.num_experts * cfg.intermediate_dim * cfg.hidden_dim, 0.2);
         let down_w = rng.vec_f32(cfg.num_experts * cfg.hidden_dim * cfg.intermediate_dim, 0.2);
 
-        let (gq, gs, gb) =
-            pack_afq_q4_group64(&gate_w, cfg.num_experts, cfg.intermediate_dim, cfg.hidden_dim)
-                .unwrap();
+        let (gq, gs, gb) = pack_afq_q4_group64(
+            &gate_w,
+            cfg.num_experts,
+            cfg.intermediate_dim,
+            cfg.hidden_dim,
+        )
+        .unwrap();
         let (uq, us, ub) =
             pack_afq_q4_group64(&up_w, cfg.num_experts, cfg.intermediate_dim, cfg.hidden_dim)
                 .unwrap();
-        let (dq, ds, db) =
-            pack_afq_q4_group64(&down_w, cfg.num_experts, cfg.hidden_dim, cfg.intermediate_dim)
-                .unwrap();
+        let (dq, ds, db) = pack_afq_q4_group64(
+            &down_w,
+            cfg.num_experts,
+            cfg.hidden_dim,
+            cfg.intermediate_dim,
+        )
+        .unwrap();
 
         for bad_id in [4u32, u32::MAX] {
             let dense_oob = rocm_cpu_indexed_moe_reference(
@@ -1971,9 +1975,18 @@ mod tests {
         assert!(max_abs_diff(&dup, &single) < 1e-5);
 
         // Empty batch returns empty Vec cleanly.
-        assert!(rocm_cpu_indexed_moe_reference(&cfg_dup, &[], &gate_w, &up_w, &down_w, &[], &[], 0)
-            .unwrap()
-            .is_empty());
+        assert!(rocm_cpu_indexed_moe_reference(
+            &cfg_dup,
+            &[],
+            &gate_w,
+            &up_w,
+            &down_w,
+            &[],
+            &[],
+            0
+        )
+        .unwrap()
+        .is_empty());
     }
 
     #[test]

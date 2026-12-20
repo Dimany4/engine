@@ -1083,17 +1083,14 @@ pub fn cuda_topk_batched_packed_cached(
             inv_temperatures.len()
         );
     }
-    if inv_temperatures
-        .iter()
-        .any(|&t| !t.is_finite() || t <= 0.0)
-    {
-        hanzo_ml::bail!("cuda_topk_batched_packed_cached requires positive finite inv_temperatures");
+    if inv_temperatures.iter().any(|&t| !t.is_finite() || t <= 0.0) {
+        hanzo_ml::bail!(
+            "cuda_topk_batched_packed_cached requires positive finite inv_temperatures"
+        );
     }
     let k = k.min(ncols);
     if k == 0 || k > MAX_K {
-        hanzo_ml::bail!(
-            "cuda_topk_batched_packed_cached k={k} must be in [1, {MAX_K}]"
-        );
+        hanzo_ml::bail!("cuda_topk_batched_packed_cached k={k} must be in [1, {MAX_K}]");
     }
 
     let nblocks = ncols.div_ceil(CUDA_BATCHED_TOPK_CHUNK_SIZE);
@@ -4587,7 +4584,11 @@ mod dsl_oracle_tests {
         let g_v: Vec<f32> = (0..(b * s * d))
             .map(|i| ((i as f32) * 0.31 - 0.5).cos() * 3.0)
             .collect();
-        for &(dt, tol) in &[(DType::F32, 1e-6f32), (DType::F16, 2e-3), (DType::BF16, 2e-2)] {
+        for &(dt, tol) in &[
+            (DType::F32, 1e-6f32),
+            (DType::F16, 2e-3),
+            (DType::BF16, 2e-2),
+        ] {
             let y_cpu = Tensor::from_vec(y_v.clone(), (b, s, d), &Device::Cpu)?.to_dtype(dt)?;
             let g_cpu = Tensor::from_vec(g_v.clone(), (b, s, d), &Device::Cpu)?.to_dtype(dt)?;
             let ref_out = y_cpu
@@ -4604,10 +4605,7 @@ mod dsl_oracle_tests {
                 Some(out) => out,
                 None => y_dev.broadcast_mul(&hanzo_nn::ops::sigmoid(&g_dev)?)?,
             };
-            let got_v = got
-                .to_dtype(DType::F32)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
+            let got_v = got.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
             let max_diff = got_v
                 .iter()
                 .zip(ref_out.iter())

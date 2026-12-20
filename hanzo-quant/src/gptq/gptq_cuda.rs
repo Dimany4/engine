@@ -22,7 +22,9 @@ use hanzo_ml::{
 };
 
 use crate::{
-    dispatch::{gpu_caps_for_device, select_plan, DispatchOverrides, GemmShape, KernelPlan, QuantOp},
+    dispatch::{
+        gpu_caps_for_device, select_plan, DispatchOverrides, GemmShape, KernelPlan, QuantOp,
+    },
     gptq::marlin_backend::{marlin_matmul, marlin_weight_repack},
     has_missing_required_tensors, make_dummy_or_error,
     utils::get_cuda_device,

@@ -482,12 +482,7 @@ impl JepaHashProjector {
         sig: &ActionStateSignature,
     ) -> Vec<f32> {
         let content = self.encode_content_raw(key_opt, value);
-        combine_content_with_orthogonal_subspaces(
-            &content,
-            self.action_dim,
-            self.state_dim(),
-            sig,
-        )
+        combine_content_with_orthogonal_subspaces(&content, self.action_dim, self.state_dim(), sig)
     }
 }
 
@@ -621,7 +616,9 @@ pub fn retrieve_authorized_symbols_scored(
 
     match mode {
         RetrievalMode::Lexical => retrieve_lexical(namespace, bank, query_text, max_hits),
-        RetrievalMode::Semantic => retrieve_semantic(namespace, bank, query_text, max_hits, encoder),
+        RetrievalMode::Semantic => {
+            retrieve_semantic(namespace, bank, query_text, max_hits, encoder)
+        }
     }
 }
 
@@ -1335,8 +1332,14 @@ impl JinScope {
 /// Fail-closed error codes for Arm A2 encoder loading and Zen evidence formatting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JinEncoderError {
-    ScopeMismatch { expected: JinScope, actual: JinScope },
-    DigestMismatch { expected: String, actual: String },
+    ScopeMismatch {
+        expected: JinScope,
+        actual: JinScope,
+    },
+    DigestMismatch {
+        expected: String,
+        actual: String,
+    },
     ShapeMismatch(String),
     NonFiniteValue(String),
     InvalidSchema(String),
@@ -1551,8 +1554,9 @@ impl JinProjectionBundle {
                 .layer2
                 .as_ref()
                 .map_or(0, |l| l.weight.data.len() + l.bias.len());
-        let mut out =
-            Vec::with_capacity(JIN_PROJECTION_BINARY_MAGIC.len() + 4 + header_bytes.len() + float_count * 4);
+        let mut out = Vec::with_capacity(
+            JIN_PROJECTION_BINARY_MAGIC.len() + 4 + header_bytes.len() + float_count * 4,
+        );
         out.extend_from_slice(JIN_PROJECTION_BINARY_MAGIC);
         out.extend_from_slice(&header_len.to_le_bytes());
         out.extend_from_slice(&header_bytes);
@@ -1596,9 +1600,9 @@ impl JinProjectionBundle {
             let nbytes = count.checked_mul(4).ok_or_else(|| {
                 JinEncoderError::ShapeMismatch("tensor byte length overflow".into())
             })?;
-            let end = cursor.checked_add(nbytes).ok_or_else(|| {
-                JinEncoderError::ShapeMismatch("tensor cursor overflow".into())
-            })?;
+            let end = cursor
+                .checked_add(nbytes)
+                .ok_or_else(|| JinEncoderError::ShapeMismatch("tensor cursor overflow".into()))?;
             if end > bytes.len() {
                 return Err(JinEncoderError::ShapeMismatch(
                     "truncated binary projection tensor payload".into(),
@@ -2427,8 +2431,8 @@ mod tests {
             // Layer 2 carries Delta = W - I mapped back through signed permutation (scaled by 2.0
             // to compensate for the 0.5 pre-tanh gain).
             for out_r in 0..d {
-                let delta_entry =
-                    linear.layer1.weight.data[out_r * d + src] - if out_r == src { 1.0 } else { 0.0 };
+                let delta_entry = linear.layer1.weight.data[out_r * d + src]
+                    - if out_r == src { 1.0 } else { 0.0 };
                 w2[out_r * d + h] = 2.0 * sign * delta_entry;
             }
         }
@@ -2460,7 +2464,11 @@ mod tests {
         }
     }
 
-    fn identity_linear_bundle(scope: JinScope, base_dim: usize, latent_dim: usize) -> JinProjectionBundle {
+    fn identity_linear_bundle(
+        scope: JinScope,
+        base_dim: usize,
+        latent_dim: usize,
+    ) -> JinProjectionBundle {
         let base = JepaHashProjector::new(base_dim);
         let d = base.content_dim();
         let mut w = vec![0.0f32; latent_dim * d];

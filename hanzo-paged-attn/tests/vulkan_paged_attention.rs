@@ -36,7 +36,11 @@ fn vulkan_gather_kv_standard_f32_and_copy_blocks_parity() -> Result<()> {
         DType::F32,
         &dev,
     )?;
-    let mut v_cache = Tensor::zeros((num_blocks, kv_heads, head_size, block_size), DType::F32, &dev)?;
+    let mut v_cache = Tensor::zeros(
+        (num_blocks, kv_heads, head_size, block_size),
+        DType::F32,
+        &dev,
+    )?;
 
     // Seq 0 -> blocks [2, 0]; Seq 1 -> blocks [4, 1]
     let bt_rows = [vec![2i32, 0], vec![4, 1]];
@@ -60,7 +64,11 @@ fn vulkan_gather_kv_standard_f32_and_copy_blocks_parity() -> Result<()> {
 
     // Test gather_kv_cache with I32 block_table (verifies DSL path + I32 conversion)
     let bt_i32 = Tensor::from_vec(vec![2i32, 0, 4, 1], (2, 2), &dev)?;
-    let cu = Tensor::from_vec(vec![0u32, seq_lens[0] as u32, total_tokens as u32], (3,), &dev)?;
+    let cu = Tensor::from_vec(
+        vec![0u32, seq_lens[0] as u32, total_tokens as u32],
+        (3,),
+        &dev,
+    )?;
     let (gk, gv) = hanzo_paged_attn::gather_kv_cache(
         &k_cache,
         &v_cache,
@@ -70,8 +78,14 @@ fn vulkan_gather_kv_standard_f32_and_copy_blocks_parity() -> Result<()> {
         &cu,
         DType::F32,
     )?;
-    let gk_host = gk.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
-    let gv_host = gv.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+    let gk_host = gk
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let gv_host = gv
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
     let max_k_err = gk_host
         .iter()
         .zip(&k_data)
@@ -167,17 +181,16 @@ fn vulkan_gather_kv_int8_u32_parity() -> Result<()> {
 
     let bt = Tensor::from_vec(phys.to_vec(), (1, 2), &dev)?;
     let cu = Tensor::from_vec(vec![0u32, seq_len as u32], (2,), &dev)?;
-    let (gk, gv) = hanzo_paged_attn::gather_kv_cache(
-        &k_cache,
-        &v_cache,
-        None,
-        None,
-        &bt,
-        &cu,
-        DType::F32,
-    )?;
-    let gk_host = gk.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
-    let gv_host = gv.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+    let (gk, gv) =
+        hanzo_paged_attn::gather_kv_cache(&k_cache, &v_cache, None, None, &bt, &cu, DType::F32)?;
+    let gk_host = gk
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let gv_host = gv
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
     let max_k_err = gk_host
         .iter()
         .zip(&k_data)
@@ -188,7 +201,9 @@ fn vulkan_gather_kv_int8_u32_parity() -> Result<()> {
         .zip(&v_data)
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
-    eprintln!("vulkan int8 gather_kv_cache parity: max_k_err={max_k_err:.5} max_v_err={max_v_err:.5}");
+    eprintln!(
+        "vulkan int8 gather_kv_cache parity: max_k_err={max_k_err:.5} max_v_err={max_v_err:.5}"
+    );
     assert!(max_k_err < 0.02, "vulkan int8 gather K max_err={max_k_err}");
     assert!(max_v_err < 0.02, "vulkan int8 gather V max_err={max_v_err}");
     Ok(())

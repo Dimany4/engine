@@ -60,7 +60,8 @@ impl PagedCacheType {
                     * act_dtype.size_in_bytes()
             }
             Self::F8E4M3 => model_config.kv_cache_elements_per_token_for_layer(layer_idx),
-            Self::Int8 | Self::Q4 | Self::Q3 => match model_config.kv_cache_layout_for_layer(layer_idx)
+            Self::Int8 | Self::Q4 | Self::Q3 => match model_config
+                .kv_cache_layout_for_layer(layer_idx)
             {
                 KvCacheLayout::Mla {
                     kv_lora_rank,
@@ -92,11 +93,7 @@ impl PagedCacheType {
     }
 
     /// Exact KV-cache storage bytes per token across all cached layers of `model_config`.
-    pub fn bytes_per_token(
-        self,
-        model_config: &dyn ModelConfigLike,
-        act_dtype: DType,
-    ) -> usize {
+    pub fn bytes_per_token(self, model_config: &dyn ModelConfigLike, act_dtype: DType) -> usize {
         model_config
             .kv_layers()
             .into_iter()
@@ -173,13 +170,8 @@ impl CacheEngine {
         layer_devices: Vec<Option<Device>>,
     ) -> Result<Self> {
         let dtype = cache_config.cache_type.to_dtype(dtype);
-        let (gpu_cache, layer_specs) = Self::allocate_gpu_cache(
-            model_config,
-            cache_config,
-            dtype,
-            device,
-            layer_devices,
-        )?;
+        let (gpu_cache, layer_specs) =
+            Self::allocate_gpu_cache(model_config, cache_config, dtype, device, layer_devices)?;
         let has_lazy = layer_specs.iter().any(|s| !s.allocated);
         let materialized_passes = if has_lazy { 1 } else { usize::MAX };
         Ok(Self {

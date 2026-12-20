@@ -393,14 +393,17 @@ fn pack_contextual_gate(
     } else {
         let mut rk: Vec<f32> = w_b.iter().map(|&v| (v / norm) as f32).collect();
         // Re-normalize in f32 so ||router_key||_2 == 1.0 to single-precision accuracy.
-        let rk_norm = rk.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt();
+        let rk_norm = rk
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            .sqrt();
         if rk_norm > 1e-12 {
             for v in &mut rk {
                 *v = (f64::from(*v) / rk_norm) as f32;
             }
         }
-        let temp = (1.0 / norm)
-            .clamp(cfg.min_temperature.max(1e-4), cfg.max_temperature) as f32;
+        let temp = (1.0 / norm).clamp(cfg.min_temperature.max(1e-4), cfg.max_temperature) as f32;
         MoDEGate::Contextual {
             router_key: rk,
             temperature: temp,
@@ -463,9 +466,7 @@ pub fn train_contextual_router(
         }
         if let Some(b) = s.bank_idx {
             if b >= num_banks {
-                bail!(
-                    "train_contextual_router: sample {i} bank_idx {b} >= num_banks {num_banks}"
-                );
+                bail!("train_contextual_router: sample {i} bank_idx {b} >= num_banks {num_banks}");
             }
             pos_counts[b] += 1;
         } else {
@@ -851,11 +852,29 @@ mod tests {
             let orig = bias[b];
             bias[b] = orig + eps;
             let lp = loss_and_grad_batch(
-                num_banks, d, &features, &labels, &batch, &w, &bias, &cfg, &mut tmp_gw, &mut tmp_gb,
+                num_banks,
+                d,
+                &features,
+                &labels,
+                &batch,
+                &w,
+                &bias,
+                &cfg,
+                &mut tmp_gw,
+                &mut tmp_gb,
             );
             bias[b] = orig - eps;
             let lm = loss_and_grad_batch(
-                num_banks, d, &features, &labels, &batch, &w, &bias, &cfg, &mut tmp_gw, &mut tmp_gb,
+                num_banks,
+                d,
+                &features,
+                &labels,
+                &batch,
+                &w,
+                &bias,
+                &cfg,
+                &mut tmp_gw,
+                &mut tmp_gb,
             );
             bias[b] = orig;
             let fd = (lp - lm) / (2.0 * eps);
@@ -869,12 +888,28 @@ mod tests {
                 let ow = w[b][j];
                 w[b][j] = ow + eps;
                 let lp = loss_and_grad_batch(
-                    num_banks, d, &features, &labels, &batch, &w, &bias, &cfg, &mut tmp_gw,
+                    num_banks,
+                    d,
+                    &features,
+                    &labels,
+                    &batch,
+                    &w,
+                    &bias,
+                    &cfg,
+                    &mut tmp_gw,
                     &mut tmp_gb,
                 );
                 w[b][j] = ow - eps;
                 let lm = loss_and_grad_batch(
-                    num_banks, d, &features, &labels, &batch, &w, &bias, &cfg, &mut tmp_gw,
+                    num_banks,
+                    d,
+                    &features,
+                    &labels,
+                    &batch,
+                    &w,
+                    &bias,
+                    &cfg,
+                    &mut tmp_gw,
                     &mut tmp_gb,
                 );
                 w[b][j] = ow;
@@ -980,7 +1015,10 @@ mod tests {
 
         // Verify determinism: identical inputs + seed produce bit-exact identical gates.
         let report2 = train_contextual_router(num_banks, hidden_dim, &train_samples, &cfg)?;
-        assert_eq!(report.gates, report2.gates, "router training must be bit-exact deterministic");
+        assert_eq!(
+            report.gates, report2.gates,
+            "router training must be bit-exact deterministic"
+        );
 
         // Evaluate on unseen held-out test vectors (4 domain banks + 3 distractor banks + controls).
         let eval_all = evaluate_contextual_router(&report.gates, &test_samples);
@@ -1066,7 +1104,13 @@ mod tests {
             } else {
                 format!("distractor-{}", b - num_domain)
             };
-            let mut bank = MemoryBank::new(id, "tenant/alpha", 4, RowQuant::Int8, report.gates[b].clone());
+            let mut bank = MemoryBank::new(
+                id,
+                "tenant/alpha",
+                4,
+                RowQuant::Int8,
+                report.gates[b].clone(),
+            );
             bank.insert_row(1, &[b as f32 + 1.0, 0.0, 0.0, 0.0])?;
             overlay.mount(bank)?;
         }

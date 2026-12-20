@@ -62,7 +62,9 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-pub(crate) fn sha256_file_streaming(path: &Path) -> std::result::Result<String, AdapterLineageError> {
+pub(crate) fn sha256_file_streaming(
+    path: &Path,
+) -> std::result::Result<String, AdapterLineageError> {
     Ok(sha256_reader(&mut hanzo_quant::pinned::reader(path)?)?)
 }
 
@@ -834,7 +836,10 @@ impl SwitchLinearAdapterRegistry {
 
     /// [`Self::from_base_dir`] with the `canonical_base_sha256` the loader measured, in place of a
     /// scan of `base_dir` that would fold every checkpoint file the directory happens to hold.
-    pub fn from_base(base_dir: &Path, live_sha: String) -> std::result::Result<Self, AdapterLineageError> {
+    pub fn from_base(
+        base_dir: &Path,
+        live_sha: String,
+    ) -> std::result::Result<Self, AdapterLineageError> {
         let manifest_path = base_dir.join(RELEASE_MANIFEST_FILENAME);
         if manifest_path.is_file() {
             let raw = read_text(&manifest_path)?;
@@ -1856,7 +1861,9 @@ pub(crate) fn apply_batch_compressed_delta(
             .any(|(bundle, gain)| *gain != 0.0 && bundle.get_target(layer_idx, target).is_some())
         {
             let x_row = x.narrow(0, b, 1)?;
-            rows.push(apply_stack_to_tensor(&x_row, y_row, layer_idx, target, stack)?);
+            rows.push(apply_stack_to_tensor(
+                &x_row, y_row, layer_idx, target, stack,
+            )?);
         } else {
             rows.push(y_row);
         }

@@ -126,7 +126,12 @@ impl RunBinding {
     /// This binding as the model is when the run is recorded: the identity and the mounted
     /// adapters taken again, joined to the ones the run was admitted under when a requantization
     /// or a mount changed them mid-run, and what is unmeasured now added to what was.
-    pub fn retaken(mut self, identity: String, mounted: Option<String>, unmeasured: Vec<String>) -> Self {
+    pub fn retaken(
+        mut self,
+        identity: String,
+        mounted: Option<String>,
+        unmeasured: Vec<String>,
+    ) -> Self {
         self.identity_sha256 = join(&self.identity_sha256, &Some(identity));
         self.mounted_sha256 = join(&self.mounted_sha256, &mounted);
         for label in unmeasured {
@@ -212,7 +217,8 @@ impl ChoiceRun {
     pub(crate) fn absorb(&mut self, tokens: &[u32], prompt_len: usize) {
         let cut = prompt_len.min(tokens.len());
         let seen = self.ids.len();
-        let extends = seen > 0 && cut == self.cut && tokens.len() >= seen && tokens[..seen] == self.ids[..];
+        let extends =
+            seen > 0 && cut == self.cut && tokens.len() >= seen && tokens[..seen] == self.ids[..];
         if !extends {
             self.input = Running::new(INPUT);
             self.output = Running::new(OUTPUT);
@@ -319,11 +325,19 @@ impl RunRecord {
         if sorted.iter().any(|c| c.opaque_processors) {
             runtime_state.push("logits_processor".to_string());
         }
-        if sorted.iter().any(|c| c.temperature.is_some_and(|t| t > 0.0) && !c.seeded) {
+        if sorted
+            .iter()
+            .any(|c| c.temperature.is_some_and(|t| t > 0.0) && !c.seeded)
+        {
             runtime_state.push("unseeded_sampling".to_string());
         }
         let mut binding = sorted[0].binding.clone();
-        runtime_state.extend(binding.unmeasured.drain(..).map(|label| unmeasured_state(&label)));
+        runtime_state.extend(
+            binding
+                .unmeasured
+                .drain(..)
+                .map(|label| unmeasured_state(&label)),
+        );
         runtime_state.sort();
         Some(Self {
             input_ids_sha256: hex::encode(fold(&prompts)),
@@ -379,7 +393,12 @@ impl RunRecord {
             runtime_state: Vec::new(),
             binding: self.binding.then(&next.binding),
         }
-        .flagged(self.runtime_state.iter().chain(&next.runtime_state).map(String::as_str))
+        .flagged(
+            self.runtime_state
+                .iter()
+                .chain(&next.runtime_state)
+                .map(String::as_str),
+        )
     }
 }
 
@@ -437,7 +456,10 @@ mod tests {
         let reverse = RunRecord::of_choices(&[c1, c0]).unwrap();
         assert_eq!(forward, reverse);
         assert_eq!(forward.output_tokens, 2);
-        assert_ne!(forward.output_ids_sha256, one(&[1, 2, 10], 2).output_ids_sha256);
+        assert_ne!(
+            forward.output_ids_sha256,
+            one(&[1, 2, 10], 2).output_ids_sha256
+        );
     }
 
     #[test]
@@ -659,10 +681,15 @@ mod tests {
         };
         assert_eq!(run(Some(0.7), None).runtime_state, ["unseeded_sampling"]);
         assert!(run(Some(0.7), Some(7)).runtime_state.is_empty());
-        assert!(run(Some(0.0), None).runtime_state.is_empty(), "greedy needs no seed");
+        assert!(
+            run(Some(0.0), None).runtime_state.is_empty(),
+            "greedy needs no seed"
+        );
         assert!(run(None, None).runtime_state.is_empty());
         assert_eq!(
-            run(Some(0.7), None).then(&run(Some(0.7), Some(1))).runtime_state,
+            run(Some(0.7), None)
+                .then(&run(Some(0.7), Some(1)))
+                .runtime_state,
             ["unseeded_sampling"]
         );
     }
@@ -687,7 +714,14 @@ mod tests {
         assert_eq!(record.binding.identity_sha256, Some("i".repeat(64)));
         assert_eq!(record.runtime_state, ["unmeasured:anymoe"]);
         let json = serde_json::to_value(&record).unwrap();
-        for key in ["identity_sha256", "mounted_sha256", "adapter", "delta", "memory", "drafter"] {
+        for key in [
+            "identity_sha256",
+            "mounted_sha256",
+            "adapter",
+            "delta",
+            "memory",
+            "drafter",
+        ] {
             assert!(json.get(key).is_some(), "{key}");
         }
         assert!(json.get("unmeasured").is_none());
@@ -695,7 +729,14 @@ mod tests {
         assert_eq!(back, record);
 
         let bare = serde_json::to_value(one(&[1, 2, 3], 2)).unwrap();
-        for key in ["identity_sha256", "mounted_sha256", "adapter", "delta", "memory", "drafter"] {
+        for key in [
+            "identity_sha256",
+            "mounted_sha256",
+            "adapter",
+            "delta",
+            "memory",
+            "drafter",
+        ] {
             assert!(bare.get(key).is_none(), "{key}");
         }
     }
@@ -703,7 +744,10 @@ mod tests {
     #[test]
     fn rounds_that_ran_under_different_state_name_both() {
         let with = |adapter: Option<&str>| {
-            bound(RunBinding { adapter: adapter.map(str::to_string), ..Default::default() })
+            bound(RunBinding {
+                adapter: adapter.map(str::to_string),
+                ..Default::default()
+            })
         };
         let same = with(Some("a")).then(&with(Some("a")));
         assert_eq!(same.binding.adapter.as_deref(), Some("a"));
@@ -719,9 +763,17 @@ mod tests {
             unmeasured: vec!["draft".into()],
             ..Default::default()
         };
-        let same = admitted.clone().retaken("old".into(), None, vec!["draft".into()]);
-        assert_eq!(same, admitted, "a model that did not change leaves the binding as it was");
-        let changed = admitted.clone().retaken("new".into(), Some("mount".into()), vec!["anymoe".into()]);
+        let same = admitted
+            .clone()
+            .retaken("old".into(), None, vec!["draft".into()]);
+        assert_eq!(
+            same, admitted,
+            "a model that did not change leaves the binding as it was"
+        );
+        let changed =
+            admitted
+                .clone()
+                .retaken("new".into(), Some("mount".into()), vec!["anymoe".into()]);
         assert_eq!(changed.identity_sha256.as_deref(), Some("old+new"));
         assert_eq!(changed.mounted_sha256.as_deref(), Some("none+mount"));
         assert_eq!(changed.unmeasured, ["draft", "anymoe"]);

@@ -252,12 +252,12 @@ pub fn interference_regularization_loss(
         }
         let a = f.a.as_tensor(); // [r, in]
         let b = f.b.as_tensor(); // [out, r]
-        // Exact ||scale * B A||_F^2 / (out * in) = scale^2 * sum((B^T B) * (A A^T)) / (out * in)
+                                 // Exact ||scale * B A||_F^2 / (out * in) = scale^2 * sum((B^T B) * (A A^T)) / (out * in)
         let btb = b.t()?.matmul(b)?; // [r, r]
         let aat = a.matmul(&a.t()?)?; // [r, r]
         let denom = (a.dim(1)? * b.dim(0)?) as f64;
-        let term = (((btb * aat)?.sum_all()? * (scale_sq / denom.max(1.0)))?)
-            .to_dtype(DType::F32)?;
+        let term =
+            (((btb * aat)?.sum_all()? * (scale_sq / denom.max(1.0)))?).to_dtype(DType::F32)?;
         total = Some(match total {
             Some(acc) => (acc + term)?,
             None => term,
@@ -524,13 +524,7 @@ impl<'a> Trainer<'a> {
             scale_v: 1.0 / (1.0 - self.adam_params.beta2.powi(step_i32)),
             grad_scale: shrink,
         };
-        for (((var, g), m), v) in self
-            .vars
-            .iter()
-            .zip(&grads)
-            .zip(&self.m)
-            .zip(&self.v)
-        {
+        for (((var, g), m), v) in self.vars.iter().zip(&grads).zip(&self.m).zip(&self.v) {
             adamw(var, g, m, v, &u)?;
         }
         Ok((grad_norm, rate))
@@ -581,15 +575,16 @@ impl<'a> Trainer<'a> {
         }
         let loss_answer = ans_sum * inv;
 
-        let add_grad_vec = |acc: &mut [Tensor], extra: Vec<Option<Tensor>>, scale: f64| -> Result<()> {
-            for (dst, src) in acc.iter_mut().zip(extra) {
-                if let Some(g) = src {
-                    let g = (g.to_dtype(DType::F32)? * scale)?;
-                    *dst = (dst.clone() + g)?;
+        let add_grad_vec =
+            |acc: &mut [Tensor], extra: Vec<Option<Tensor>>, scale: f64| -> Result<()> {
+                for (dst, src) in acc.iter_mut().zip(extra) {
+                    if let Some(g) = src {
+                        let g = (g.to_dtype(DType::F32)? * scale)?;
+                        *dst = (dst.clone() + g)?;
+                    }
                 }
-            }
-            Ok(())
-        };
+                Ok(())
+            };
 
         // 2. L_preservation (KL divergence against frozen base on anchor prompts)
         //    + off-cue target-token leakage part of L_routing (sharing the anchor forward pass!)
@@ -672,7 +667,11 @@ impl<'a> Trainer<'a> {
         // 3. Discriminative PLE gate part of L_routing when PLE rows or ple.key_proj are active
         let has_ple_routing = weights.lambda_r > 0.0
             && (self.ple_rows.is_some()
-                || self.adapter.modules.keys().any(|k| k.ends_with(".ple.key_proj")));
+                || self
+                    .adapter
+                    .modules
+                    .keys()
+                    .any(|k| k.ends_with(".ple.key_proj")));
         if has_ple_routing {
             let mut gate_loss_acc = 0.0;
             let mut gate_terms = 0usize;
@@ -802,7 +801,10 @@ impl<'a> Trainer<'a> {
             idx += 1;
         }
         if let Some(ref tbl) = self.ple_rows {
-            tensors.insert("ple_rows.deltas".to_string(), tbl.deltas.as_tensor().clone());
+            tensors.insert(
+                "ple_rows.deltas".to_string(),
+                tbl.deltas.as_tensor().clone(),
+            );
             tensors.insert(
                 "ple_rows.deltas.m".to_string(),
                 self.m[idx].as_tensor().clone(),

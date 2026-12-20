@@ -30,12 +30,12 @@ pub use crate::models::zen7_adapters::{
     SwitchLinearAdapterRegistry, SwitchLinearAdapterSpec, SwitchLinearExpertDelta,
     SwitchLinearProjection,
 };
-pub use hanzo_quant::{
-    CompressedDeltaBundle, CompressedDeltaModule, CompressedDeltaTarget, FactorEncoding,
-};
 pub use hanzo_ml::ple_ngram::{
     Int4Group64Row, ModeBankRegistry, ModeMemoryBank, ModeNamespace, ModeVerificationReport,
     SparseMemoryOverlay,
+};
+pub use hanzo_quant::{
+    CompressedDeltaBundle, CompressedDeltaModule, CompressedDeltaTarget, FactorEncoding,
 };
 
 use crate::kv_cache::{

@@ -180,9 +180,9 @@ impl Loader for DiffusionLmLoader {
         let mut model = llada::Model::new(&config, vb, device, &multi_progress)?;
 
         let tokenizer = get_tokenizer(paths.get_tokenizer_filename(), None)?;
-        let gen_conf: Option<GenerationConfig> = paths
-            .get_gen_conf_filename()
-            .map(|f| serde_json::from_str(&hanzo_quant::pinned::read_to_string(f).unwrap()).unwrap());
+        let gen_conf: Option<GenerationConfig> = paths.get_gen_conf_filename().map(|f| {
+            serde_json::from_str(&hanzo_quant::pinned::read_to_string(f).unwrap()).unwrap()
+        });
         let chat_template = get_chat_template(paths, None, None, None, None);
         let mut eos = calculate_eos_tokens(&chat_template, gen_conf.as_ref(), &tokenizer);
         if !eos.contains(&config.eos_token_id) {

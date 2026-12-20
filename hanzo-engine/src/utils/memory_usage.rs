@@ -206,8 +206,7 @@ impl MemoryUsage {
                 // Arc Pro B60 24GB) from unified-memory iGPUs/APUs (Core Ultra Xe2/Xe3, AMD 8060S).
                 if let Some(info) = crate::vulkan::device_info::vulkan_device_info(device) {
                     if !info.is_unified_memory() && info.device_local_bytes > 0 {
-                        let total = usize::try_from(info.device_local_bytes)
-                            .unwrap_or(usize::MAX);
+                        let total = usize::try_from(info.device_local_bytes).unwrap_or(usize::MAX);
                         let free = info
                             .available_memory_bytes
                             .and_then(|b| usize::try_from(b).ok())
@@ -224,15 +223,16 @@ impl MemoryUsage {
                     let drm = read_linux_drm_gpu_memory();
                     #[cfg(not(target_os = "linux"))]
                     let drm = None;
-                    let DeviceMemory::Unified { mut budget, allocated } =
-                        unified_apu_device_memory(drm, total_bytes, avail_bytes, fraction)
+                    let DeviceMemory::Unified {
+                        mut budget,
+                        allocated,
+                    } = unified_apu_device_memory(drm, total_bytes, avail_bytes, fraction)
                     else {
                         unreachable!()
                     };
                     let mut free = budget.saturating_sub(allocated);
                     if info.device_local_bytes > 0 {
-                        let vk_cap = usize::try_from(info.device_local_bytes)
-                            .unwrap_or(usize::MAX);
+                        let vk_cap = usize::try_from(info.device_local_bytes).unwrap_or(usize::MAX);
                         budget = budget.min(vk_cap);
                         if let Some(vk_avail) = info
                             .available_memory_bytes

@@ -354,8 +354,8 @@ async fn run_one_coupled_rep(
         .map(|n| n.get() as f64)
         .unwrap_or(16.0);
     // Flag host contention when 1-minute loadavg exceeds 75% of logical cores.
-    let host_contention_detected = load_start.is_some_and(|l| l > 0.75 * cpus)
-        || load_end.is_some_and(|l| l > 0.75 * cpus);
+    let host_contention_detected =
+        load_start.is_some_and(|l| l > 0.75 * cpus) || load_end.is_some_and(|l| l > 0.75 * cpus);
 
     let mut hasher = Sha256::new();
     hasher.update(out_text.as_bytes());
@@ -454,10 +454,7 @@ pub async fn run_coupled(hanzo: &Hanzo, spec: &CoupledSpec) -> Result<CoupledRep
             .map(|r| r.steady_state_graph_replay_pct)
             .sum::<f64>()
             / n;
-        let first_sha = reps
-            .first()
-            .map(|r| r.output_sha256.as_str())
-            .unwrap_or("");
+        let first_sha = reps.first().map(|r| r.output_sha256.as_str()).unwrap_or("");
         let deterministic_output_match = reps.iter().all(|r| r.output_sha256 == first_sha);
         let any_contention_detected = reps.iter().any(|r| r.host_contention_detected);
 

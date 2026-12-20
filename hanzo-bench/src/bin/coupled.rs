@@ -20,7 +20,10 @@ use hanzo_engine::{
 use hanzo_ml::Device;
 
 #[derive(Parser)]
-#[command(name = "coupled", about = "Coupled prefill+decode and QSA boundary benchmark")]
+#[command(
+    name = "coupled",
+    about = "Coupled prefill+decode and QSA boundary benchmark"
+)]
 struct Args {
     #[command(subcommand)]
     model: ModelSelected,

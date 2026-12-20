@@ -516,7 +516,10 @@ pub fn fake_quantize_factor(t: &Tensor, encoding: hanzo_quant::FactorEncoding) -
         hanzo_quant::FactorEncoding::Int8PerRow => {
             let (rows, cols) = det.dims2()?;
             let dev = det.device().clone();
-            let host = det.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+            let host = det
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
             let (q, scales) = quantize_factor_per_row_i8(&host, rows, cols);
             let mut dq = Vec::with_capacity(rows * cols);
             for r in 0..rows {
@@ -609,8 +612,16 @@ pub fn export_lora_to_compressed_delta_bundle(
             continue;
         };
 
-        let a_t = factors.a.as_tensor().to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
-        let b_t = factors.b.as_tensor().to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+        let a_t = factors
+            .a
+            .as_tensor()
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        let b_t = factors
+            .b
+            .as_tensor()
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
         let (rank_a, k_in) = a_t.dims2()?;
         let (n_out, rank_b) = b_t.dims2()?;
         if rank_a != rank_b || rank_a == 0 {
@@ -777,12 +788,22 @@ pub fn export_ple_value_lora_to_low_rank_delta(
         return Ok(None);
     };
     let scale = adapter.spec.scale() as f32;
-    let a = factors.a.as_tensor().to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
-    let b = factors.b.as_tensor().to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
+    let a = factors
+        .a
+        .as_tensor()
+        .to_dtype(DType::F32)?
+        .to_device(&Device::Cpu)?;
+    let b = factors
+        .b
+        .as_tensor()
+        .to_dtype(DType::F32)?
+        .to_device(&Device::Cpu)?;
     let (rank, embed_dim) = a.dims2()?;
     let (hidden, rank_b) = b.dims2()?;
     if rank != rank_b || rank == 0 {
-        hanzo_ml::bail!("ple.value_proj rank mismatch: A=({rank},{embed_dim}), B=({hidden},{rank_b})");
+        hanzo_ml::bail!(
+            "ple.value_proj rank mismatch: A=({rank},{embed_dim}), B=({hidden},{rank_b})"
+        );
     }
     let u: Vec<f32> = b
         .flatten_all()?

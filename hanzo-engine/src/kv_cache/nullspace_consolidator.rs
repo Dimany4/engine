@@ -81,7 +81,9 @@ pub enum NullSpaceError {
     #[error("manifest guard violation: {0}")]
     ManifestGuard(#[from] ManifestGuardViolation),
 
-    #[error("blocked non-routed-expert target '{target}': P1 consolidation permits routed experts only")]
+    #[error(
+        "blocked non-routed-expert target '{target}': P1 consolidation permits routed experts only"
+    )]
     NonRoutedExpertTarget { target: String },
 
     #[error("routed expert '{tensor_name}' is not registered in consolidator")]
@@ -378,9 +380,9 @@ impl NullSpaceProjector {
                 "covariance dim must be > 0".to_string(),
             ));
         }
-        let expected_len = dim.checked_mul(dim).ok_or_else(|| {
-            NullSpaceError::InvalidDimension("dim * dim overflow".to_string())
-        })?;
+        let expected_len = dim
+            .checked_mul(dim)
+            .ok_or_else(|| NullSpaceError::InvalidDimension("dim * dim overflow".to_string()))?;
         if cov_in.len() != expected_len {
             return Err(NullSpaceError::InvalidDimension(format!(
                 "expected {expected_len} covariance entries ({dim} x {dim}), got {}",
@@ -1288,9 +1290,11 @@ impl SparseExpertNullSpaceConsolidator {
         weights: RoutedExpertWeights,
     ) -> Result<(), NullSpaceError> {
         let name = weights.target.tensor_name.as_str();
-        if let Err(err) =
-            self.validate_target_write(name, &weights.target.quant_format, &weights.target.quant_format)
-        {
+        if let Err(err) = self.validate_target_write(
+            name,
+            &weights.target.quant_format,
+            &weights.target.quant_format,
+        ) {
             self.stats.guard_rejections += 1;
             return Err(err);
         }
@@ -1339,11 +1343,9 @@ impl SparseExpertNullSpaceConsolidator {
             });
         };
 
-        if let Err(err) = self.validate_target_write(
-            tensor_name,
-            source_quant,
-            &expert.target.quant_format,
-        ) {
+        if let Err(err) =
+            self.validate_target_write(tensor_name, source_quant, &expert.target.quant_format)
+        {
             self.stats.guard_rejections += 1;
             return Err(err);
         }
@@ -1971,8 +1973,13 @@ mod tests {
                 _ => 0.9,
             };
             for r in 0..actual_rank {
-                let coeff = task_scale * (0.4 + 0.6 * splitmix64(&mut rng).abs())
-                    * if splitmix64(&mut rng) >= 0.0 { 1.0 } else { -1.0 };
+                let coeff = task_scale
+                    * (0.4 + 0.6 * splitmix64(&mut rng).abs())
+                    * if splitmix64(&mut rng) >= 0.0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
                 for m in 0..dim {
                     anchors[s * dim + m] += coeff * basis[r][m];
                 }
@@ -2064,7 +2071,9 @@ mod tests {
 
         let mut rng = 0xCAFE_1234;
         // Left projection: DeltaW is [24, 18]
-        let raw_left: Vec<f64> = (0..(dim * 18)).map(|_| splitmix64(&mut rng) * 3.0).collect();
+        let raw_left: Vec<f64> = (0..(dim * 18))
+            .map(|_| splitmix64(&mut rng) * 3.0)
+            .collect();
         let leak_left = proj
             .nullspace_leak_left(&raw_left, dim, 18)
             .expect("left leak");
@@ -2075,7 +2084,9 @@ mod tests {
         );
 
         // Right projection: DeltaW is [18, 24]
-        let raw_right: Vec<f64> = (0..(18 * dim)).map(|_| splitmix64(&mut rng) * 3.0).collect();
+        let raw_right: Vec<f64> = (0..(18 * dim))
+            .map(|_| splitmix64(&mut rng) * 3.0)
+            .collect();
         let leak_right = proj
             .nullspace_leak_right(&raw_right, 18, dim)
             .expect("right leak");
@@ -2128,11 +2139,19 @@ mod tests {
             .collect();
 
         let dual_delta = NullSpaceProjector::project_delta_dual(
-            &left_proj, &right_proj, &raw_delta, out_dim, in_dim,
+            &left_proj,
+            &right_proj,
+            &raw_delta,
+            out_dim,
+            in_dim,
         )
         .expect("dual projection");
         let (left_leak, right_leak) = NullSpaceProjector::dual_nullspace_leaks(
-            &left_proj, &right_proj, &raw_delta, out_dim, in_dim,
+            &left_proj,
+            &right_proj,
+            &raw_delta,
+            out_dim,
+            in_dim,
         )
         .expect("dual leaks");
         println!(
@@ -2320,7 +2339,11 @@ mod tests {
         cons.register_routed_expert(weights).unwrap();
 
         let raw_delta = vec![0.05f64; 4 * dim];
-        for bad_quant in [QuantFormatTag::Q4K, QuantFormatTag::Nvfp4, QuantFormatTag::Q8_0] {
+        for bad_quant in [
+            QuantFormatTag::Q4K,
+            QuantFormatTag::Nvfp4,
+            QuantFormatTag::Q8_0,
+        ] {
             let err = cons
                 .consolidate_routed_expert(
                     tensor,
@@ -2377,7 +2400,10 @@ mod tests {
 
         // Record exact baseline outputs on all 80 foundational anchor inputs.
         let baseline_anchor_outputs: Vec<Vec<f64>> = (0..n_anchors)
-            .map(|s| w0.forward_f64(&anchors[s * in_dim..(s + 1) * in_dim]).unwrap())
+            .map(|s| {
+                w0.forward_f64(&anchors[s * in_dim..(s + 1) * in_dim])
+                    .unwrap()
+            })
             .collect();
 
         // Construct a new routed-expert task with a hidden linear target W_task operating on
@@ -2601,7 +2627,9 @@ mod tests {
         let init_sha = w.sha256_hex();
         cons.register_routed_expert(w).unwrap();
 
-        let raw_delta: Vec<f64> = (0..(6 * dim)).map(|_| 0.15 * splitmix64(&mut rng)).collect();
+        let raw_delta: Vec<f64> = (0..(6 * dim))
+            .map(|_| 0.15 * splitmix64(&mut rng))
+            .collect();
         let staged = cons
             .stage_routed_expert_update(tensor, &raw_delta, &QuantFormatTag::BF16)
             .unwrap();
@@ -2619,8 +2647,13 @@ mod tests {
         ));
 
         // 2. Self-issued verifiers -> rejected + bit-exact rollback.
-        for bad_verifier in ["self:zen8", "model:local", "agent:autonomy", "exp_run_42", "rsi:loop"]
-        {
+        for bad_verifier in [
+            "self:zen8",
+            "model:local",
+            "agent:autonomy",
+            "exp_run_42",
+            "rsi:loop",
+        ] {
             let mut r = make_valid_receipt(&staged.artifact_sha256);
             r.verifier_id = bad_verifier.to_string();
             let err = cons
@@ -2645,7 +2678,11 @@ mod tests {
         // 4. Artifact hash mismatch -> rejected + bit-exact rollback.
         let mismatched_r = make_valid_receipt(&"a".repeat(64));
         assert!(cons
-            .commit_staged(&staged, PromotionTier::FoundationDurable, Some(&mismatched_r))
+            .commit_staged(
+                &staged,
+                PromotionTier::FoundationDurable,
+                Some(&mismatched_r)
+            )
             .is_err());
 
         // Verify bit-exact rollback after all 8 rejected attempts!
@@ -2668,7 +2705,10 @@ mod tests {
             outcome.verification_receipt_sha256.as_deref(),
             Some(valid_r.digest_sha256().as_str())
         );
-        assert_eq!(cons.expert(tensor).unwrap().sha256_hex(), staged.post_weight_sha256);
+        assert_eq!(
+            cons.expert(tensor).unwrap().sha256_hex(),
+            staged.post_weight_sha256
+        );
         assert_eq!(cons.stats().foundation_promotions, 1);
         assert_eq!(cons.stats().commits_accepted, 1);
     }
@@ -2777,7 +2817,10 @@ mod tests {
         };
         absorber.on_evict(&block);
         assert!(absorber.runtime_state().updates_applied > 0);
-        assert_ne!(absorber.weights_digest_sha256(), baseline_snap.weights_sha256);
+        assert_ne!(
+            absorber.weights_digest_sha256(),
+            baseline_snap.weights_sha256
+        );
 
         // 3. Register two routed experts:
         //    - gate_proj `[hidden_dim, dim]` fed by W1Delta
@@ -2795,22 +2838,34 @@ mod tests {
             RoutedExpertTarget::new(t_w1, 5, 9, QuantFormatTag::BF16),
             hidden_dim,
             dim,
-            (0..(hidden_dim * dim)).map(|_| 0.2 * splitmix64(&mut rng)).collect(),
+            (0..(hidden_dim * dim))
+                .map(|_| 0.2 * splitmix64(&mut rng))
+                .collect(),
         )
         .unwrap();
         let eff_expert = RoutedExpertWeights::new(
             RoutedExpertTarget::new(t_eff, 5, 9, QuantFormatTag::BF16),
             dim,
             dim,
-            (0..(dim * dim)).map(|_| 0.2 * splitmix64(&mut rng)).collect(),
+            (0..(dim * dim))
+                .map(|_| 0.2 * splitmix64(&mut rng))
+                .collect(),
         )
         .unwrap();
 
         let base_out_w1: Vec<Vec<f64>> = (0..n_anchors)
-            .map(|s| w1_expert.forward_f64(&anchors[s * dim..(s + 1) * dim]).unwrap())
+            .map(|s| {
+                w1_expert
+                    .forward_f64(&anchors[s * dim..(s + 1) * dim])
+                    .unwrap()
+            })
             .collect();
         let base_out_eff: Vec<Vec<f64>> = (0..n_anchors)
-            .map(|s| eff_expert.forward_f64(&anchors[s * dim..(s + 1) * dim]).unwrap())
+            .map(|s| {
+                eff_expert
+                    .forward_f64(&anchors[s * dim..(s + 1) * dim])
+                    .unwrap()
+            })
             .collect();
         let pre_w1_bits: Vec<u64> = w1_expert.as_slice().iter().map(|x| x.to_bits()).collect();
 
@@ -3079,7 +3134,10 @@ mod tests {
         let bad_row = [1.0f32, f32::NAN, 0.0, 0.0];
         let bad_rows: [&[f32]; 2] = [&row0, &bad_row];
         assert!(matches!(
-            NullSpaceProjector::from_anchor_rows_f32(&bad_rows, NullSpaceProjectorConfig::default()),
+            NullSpaceProjector::from_anchor_rows_f32(
+                &bad_rows,
+                NullSpaceProjectorConfig::default()
+            ),
             Err(NullSpaceError::NonFiniteInput(_))
         ));
 
@@ -3132,10 +3190,15 @@ mod tests {
         let tensor = "model.layers.3.routed_experts.5.w_in.weight";
         let target = RoutedExpertTarget::new(tensor, 3, 5, QuantFormatTag::F32)
             .with_projection_side(ProjectionSide::Left);
-        let init_w = RoutedExpertWeights::new(target, in_dim, out_dim, vec![0.3f64; in_dim * out_dim])
-            .unwrap();
+        let init_w =
+            RoutedExpertWeights::new(target, in_dim, out_dim, vec![0.3f64; in_dim * out_dim])
+                .unwrap();
         let baseline_outputs: Vec<Vec<f64>> = (0..48)
-            .map(|s| init_w.forward_f64(&anchors[s * in_dim..(s + 1) * in_dim]).unwrap())
+            .map(|s| {
+                init_w
+                    .forward_f64(&anchors[s * in_dim..(s + 1) * in_dim])
+                    .unwrap()
+            })
             .collect();
         cons.register_routed_expert(init_w).unwrap();
 
@@ -3156,7 +3219,11 @@ mod tests {
 
         let updated = cons.expert(tensor).unwrap();
         let max_err = max_anchor_output_delta(updated, &anchors, 48, in_dim, &baseline_outputs);
-        assert!(max_err < 1e-11, "Left-projected anchor drift = {:.3e}", max_err);
+        assert!(
+            max_err < 1e-11,
+            "Left-projected anchor drift = {:.3e}",
+            max_err
+        );
         assert_eq!(updated.to_f32_vec().len(), in_dim * out_dim);
     }
 }

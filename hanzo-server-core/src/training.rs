@@ -582,7 +582,10 @@ pub async fn training_sample(
                 )
             })
             .collect();
-        Ok((sequences, hanzo_engine::run_record::RunRecord::of_choices(&runs)))
+        Ok((
+            sequences,
+            hanzo_engine::run_record::RunRecord::of_choices(&runs),
+        ))
     })
     .await
     .map_err(internal)?

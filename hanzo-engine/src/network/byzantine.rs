@@ -28,7 +28,9 @@ pub enum ByzantineError {
     NoSurvivingSubmissions,
     #[error("invalid aggregation rule configuration: {0}")]
     InvalidRuleConfig(String),
-    #[error("insufficient surviving peers ({surviving}) for rule requirements (need >= {required})")]
+    #[error(
+        "insufficient surviving peers ({surviving}) for rule requirements (need >= {required})"
+    )]
     InsufficientPeers { surviving: usize, required: usize },
     #[error("adapter module `{module}` shape mismatch: {reason}")]
     InvalidModuleShape { module: String, reason: String },
@@ -141,10 +143,7 @@ impl LowRankModuleDelta {
     /// Reconstructs a `LowRankModuleDelta` with this module's metadata from a flat `f64` slice.
     pub fn from_flat_f64(&self, flat: &[f64]) -> Self {
         let a_len = self.factor_a.len();
-        let factor_a = flat[..a_len]
-            .iter()
-            .map(|&v| f64_to_f32(v))
-            .collect();
+        let factor_a = flat[..a_len].iter().map(|&v| f64_to_f32(v)).collect();
         let factor_b = flat[a_len..a_len + self.factor_b.len()]
             .iter()
             .map(|&v| f64_to_f32(v))
@@ -196,12 +195,18 @@ pub struct AdapterDeltaSubmission {
 impl AdapterDeltaSubmission {
     /// Returns `true` if any module contains NaN or Inf values.
     pub fn has_non_finite(&self) -> bool {
-        self.modules.values().any(LowRankModuleDelta::has_non_finite)
+        self.modules
+            .values()
+            .any(LowRankModuleDelta::has_non_finite)
     }
 
     /// Flattens all modules in canonical `BTreeMap` key order into a single `f64` parameter vector.
     pub fn flatten_f64(&self) -> Vec<f64> {
-        let total: usize = self.modules.values().map(LowRankModuleDelta::flat_len).sum();
+        let total: usize = self
+            .modules
+            .values()
+            .map(LowRankModuleDelta::flat_len)
+            .sum();
         let mut out = Vec::with_capacity(total);
         for module in self.modules.values() {
             module.write_flat_f64(&mut out);
@@ -277,7 +282,10 @@ pub enum AggregationRule {
     CoordinateTrimmedMean { trim_fraction: f64 },
     /// Multi-Krum (Blanchard et al., 2017): scores each peer by the sum of squared Euclidean
     /// distances to its `n - f - 2` nearest neighbors and averages the `select_m` lowest-score peers.
-    MultiKrum { max_byzantine: usize, select_m: usize },
+    MultiKrum {
+        max_byzantine: usize,
+        select_m: usize,
+    },
     /// Norm-clipped cosine median: computes coordinate-wise median reference, drops peers with
     /// cosine similarity `< min_median_cosine`, clips remaining L2 norms to `max_l2_norm`, and
     /// aggregates via coordinate-wise median.
@@ -629,7 +637,10 @@ impl ByzantineAggregator {
         }
 
         // Pass 2: Robust median-based statistical anomaly detection (norm explosion & sign-flip).
-        let raw_vecs: Vec<&[f64]> = finite_candidates.iter().map(|(_, v)| v.as_slice()).collect();
+        let raw_vecs: Vec<&[f64]> = finite_candidates
+            .iter()
+            .map(|(_, v)| v.as_slice())
+            .collect();
         let median_vec = coordinate_wise_median(&raw_vecs);
         let median_vec_norm = vec_l2_norm(&median_vec);
         let norms: Vec<f64> = raw_vecs.iter().map(|v| vec_l2_norm(v)).collect();
@@ -642,8 +653,8 @@ impl ByzantineAggregator {
             let mut quarantined_now = false;
             let mut rejection_reason: Option<String> = None;
 
-            let exploded_rel = median_norm > 1e-12
-                && norm > policy.norm_explosion_multiplier * median_norm;
+            let exploded_rel =
+                median_norm > 1e-12 && norm > policy.norm_explosion_multiplier * median_norm;
             let exploded_abs = policy.absolute_max_norm.is_some_and(|cap| norm > cap);
             if exploded_rel || exploded_abs {
                 let ref_norm = if exploded_rel {
@@ -1003,18 +1014,22 @@ mod tests {
     fn true_honest_factors() -> (Vec<f32>, Vec<f32>) {
         // rank = 2, k_in = 8, n_out = 6 => factor_a len 16, factor_b len 12.
         let a = vec![
-            0.30, -0.45, 0.22, 0.61, -0.18, 0.54, -0.37, 0.41,
-            -0.25, 0.49, -0.52, 0.19, 0.63, -0.31, 0.28, -0.44,
+            0.30, -0.45, 0.22, 0.61, -0.18, 0.54, -0.37, 0.41, -0.25, 0.49, -0.52, 0.19, 0.63,
+            -0.31, 0.28, -0.44,
         ];
         let b = vec![
-            0.40, -0.20, 0.55, 0.15, -0.48, 0.36,
-            -0.33, 0.51, 0.27, -0.60, 0.42, -0.17,
+            0.40, -0.20, 0.55, 0.15, -0.48, 0.36, -0.33, 0.51, 0.27, -0.60, 0.42, -0.17,
         ];
         (a, b)
     }
 
-    fn make_submission(peer_id: &str, factor_a: Vec<f32>, factor_b: Vec<f32>) -> AdapterDeltaSubmission {
-        let delta = LowRankModuleDelta::new(MODULE_NAME, 6, 8, 2, 16.0, factor_a, factor_b).unwrap();
+    fn make_submission(
+        peer_id: &str,
+        factor_a: Vec<f32>,
+        factor_b: Vec<f32>,
+    ) -> AdapterDeltaSubmission {
+        let delta =
+            LowRankModuleDelta::new(MODULE_NAME, 6, 8, 2, 16.0, factor_a, factor_b).unwrap();
         assert_eq!(
             delta.compressed_delta_target(),
             Some((24, CompressedDeltaTarget::LinearAttnOut))
@@ -1032,7 +1047,9 @@ mod tests {
 
     /// Generates 7 honest peers (true update + tiny deterministic IID-like noise) and
     /// 3 malicious peers performing `attack`.
-    fn build_7_honest_3_byzantine_round(attack: AttackKind) -> (Vec<AdapterDeltaSubmission>, Vec<f64>) {
+    fn build_7_honest_3_byzantine_round(
+        attack: AttackKind,
+    ) -> (Vec<AdapterDeltaSubmission>, Vec<f64>) {
         let (true_a, true_b) = true_honest_factors();
         let mut true_flat: Vec<f64> = true_a.iter().map(|&x| f64::from(x)).collect();
         true_flat.extend(true_b.iter().map(|&x| f64::from(x)));
@@ -1086,9 +1103,7 @@ mod tests {
 
     fn all_rules() -> [AggregationRule; 3] {
         [
-            AggregationRule::CoordinateTrimmedMean {
-                trim_fraction: 0.3,
-            },
+            AggregationRule::CoordinateTrimmedMean { trim_fraction: 0.3 },
             AggregationRule::MultiKrum {
                 max_byzantine: 3,
                 select_m: 5,
@@ -1182,7 +1197,8 @@ mod tests {
             let true_norm = vec_l2_norm(&true_flat);
 
             for rule in all_rules() {
-                let mut agg = ByzantineAggregator::new(rule, PeerQuarantine::new(passive_policy.clone()));
+                let mut agg =
+                    ByzantineAggregator::new(rule, PeerQuarantine::new(passive_policy.clone()));
                 let result = agg.aggregate(&subs).unwrap();
                 let mut rec_flat = Vec::new();
                 result.aggregated_modules[MODULE_NAME].write_flat_f64(&mut rec_flat);
@@ -1199,7 +1215,10 @@ mod tests {
                 );
                 // Strikes were still recorded even though immediate quarantine was disabled.
                 for m in 0..3 {
-                    let rec = agg.quarantine.peer_record(&format!("malicious-{m}")).unwrap();
+                    let rec = agg
+                        .quarantine
+                        .peer_record(&format!("malicious-{m}"))
+                        .unwrap();
                     assert!(rec.total_strikes >= 1);
                 }
             }
@@ -1219,7 +1238,8 @@ mod tests {
             token_pos: 2,
         };
 
-        let forged_leaf = CheckpointLeaf::from_values(coord, &[9.0, -9.0, 4.0, -4.0], 1e-4).unwrap();
+        let forged_leaf =
+            CheckpointLeaf::from_values(coord, &[9.0, -9.0, 4.0, -4.0], 1e-4).unwrap();
         let tree = CheckpointMerkleTree::build(vec![forged_leaf]).unwrap();
         let mut commit = ExecutionCommitment {
             job_id: "train-step-77".to_string(),
@@ -1247,7 +1267,8 @@ mod tests {
             verifier_peer_id: "verifier-01".to_string(),
             verifier_profile: profile,
         };
-        let verifier = ChallengeVerifier::new("verifier-01", NumericalTolerance::bf16_cross_hardware());
+        let verifier =
+            ChallengeVerifier::new("verifier-01", NumericalTolerance::bf16_cross_hardware());
         let verdict = verifier.verify_challenge(
             &commit,
             &cheater_pk,
@@ -1261,9 +1282,10 @@ mod tests {
             VerificationVerdict::Verified(_) => panic!("expected FraudProof"),
         };
 
-        let mut agg = ByzantineAggregator::with_default_quarantine(
-            AggregationRule::CoordinateTrimmedMean { trim_fraction: 0.2 },
-        );
+        let mut agg =
+            ByzantineAggregator::with_default_quarantine(AggregationRule::CoordinateTrimmedMean {
+                trim_fraction: 0.2,
+            });
         assert!(agg.quarantine.record_fraud_proof(&fraud, 1));
         assert!(agg.quarantine.is_quarantined("peer-cheater"));
 

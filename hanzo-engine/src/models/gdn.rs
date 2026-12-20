@@ -613,14 +613,17 @@ pub fn l2_norm(x: &Tensor, eps: f64) -> Result<Tensor> {
     // GDN decode / speculative verify doesn't allocate 60 GPU buffers + 60 affine
     // kernels per forward pass (and stays CUDA-graph safe).
     static WEIGHT_CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<(usize, DType, hanzo_ml::DeviceLocation), Tensor>>,
+        std::sync::Mutex<
+            std::collections::HashMap<(usize, DType, hanzo_ml::DeviceLocation), Tensor>,
+        >,
     > = std::sync::OnceLock::new();
     let n = x.dim(D::Minus1)?;
     let dtype = x.dtype();
     let dev = x.device();
     let key = (n, dtype, dev.location());
     let weight = {
-        let cache = WEIGHT_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cache =
+            WEIGHT_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = guard.get(&key).filter(|w| w.device().same_device(dev)) {
             w.clone()
@@ -1851,7 +1854,11 @@ mod tests {
             assert_eq!(pool_perm.get_seqlen_offset(ps as usize), 1);
         }
         assert_eq!(
-            pool_contig.conv_state.i(0)?.flatten_all()?.to_vec1::<f32>()?,
+            pool_contig
+                .conv_state
+                .i(0)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
             vec![0.0; 6]
         );
         Ok(())
@@ -1953,7 +1960,10 @@ mod tests {
             .max(0)?
             .to_scalar::<f32>()?;
         assert!(diff_out <= 1e-5, "active row output diverged: {diff_out}");
-        assert!(diff_state <= 1e-5, "active row state diverged: {diff_state}");
+        assert!(
+            diff_state <= 1e-5,
+            "active row state diverged: {diff_state}"
+        );
         Ok(())
     }
 
@@ -1988,8 +1998,16 @@ mod tests {
             (4usize, [0u32, 2u32]), // permuted: fresh slot 0 first + continuing slot 2 second
         ] {
             let prompt_len = 5usize;
-            let cont_slot = if slots == [0, 2] { 2usize } else { slots[0] as usize };
-            let fresh_slot = if slots == [0, 2] { 0usize } else { slots[1] as usize };
+            let cont_slot = if slots == [0, 2] {
+                2usize
+            } else {
+                slots[0] as usize
+            };
+            let fresh_slot = if slots == [0, 2] {
+                0usize
+            } else {
+                slots[1] as usize
+            };
 
             let x_prompt = synthetic(prompt_len * hidden, 101 + seq_len, &dev)?
                 .reshape((1, prompt_len, hidden))?;
@@ -2041,7 +2059,9 @@ mod tests {
                 |c| gdn.forward(&x_prompt, c),
             )?;
             let dirty_conv = Tensor::full(9.5f32, (1, conv_dim, conv_kernel_size), &dev)?;
-            mixed_pool.conv_state.slice_set(&dirty_conv, 0, fresh_slot)?;
+            mixed_pool
+                .conv_state
+                .slice_set(&dirty_conv, 0, fresh_slot)?;
             assert_eq!(mixed_pool.get_seqlen_offset(cont_slot), prompt_len);
             assert_eq!(mixed_pool.get_seqlen_offset(fresh_slot), 0);
 
@@ -2101,7 +2121,10 @@ mod tests {
                     &ref_fresh_pool.recurrent_state.narrow(0, 0, 1)?,
                 )? < 1e-5
             );
-            assert_eq!(mixed_pool.get_seqlen_offset(cont_slot), prompt_len + seq_len);
+            assert_eq!(
+                mixed_pool.get_seqlen_offset(cont_slot),
+                prompt_len + seq_len
+            );
             assert_eq!(mixed_pool.get_seqlen_offset(fresh_slot), seq_len);
         }
 
@@ -3654,8 +3677,9 @@ mod tests {
 
         // 2) Full-snapshot DSL trail (`S=16` full [BH, K, V] copies via canonical DSL).
         let mut old_state = s0.copy()?;
-        let (old_out, old_trail) = recurrence_dsl_with_trail(&q, &k, &v, &g, &beta, &mut old_state)?
-            .expect("canonical DSL gdn_scan_trail available on Metal");
+        let (old_out, old_trail) =
+            recurrence_dsl_with_trail(&q, &k, &v, &g, &beta, &mut old_state)?
+                .expect("canonical DSL gdn_scan_trail available on Metal");
 
         // 3) New GdnDeltaTape via GdnLayerCache::recurrence.
         let mut cache = GdnLayerCache {

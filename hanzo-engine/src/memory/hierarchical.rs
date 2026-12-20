@@ -202,9 +202,8 @@ impl HierarchicalAddress {
     pub fn unpack_u64(packed: u64) -> Self {
         let local_row_id = (packed & u64::from(MAX_LOCAL_ROW_ID)) as u32;
         let shard_id = ((packed >> LOCAL_ROW_ID_BITS) & u64::from(MAX_SHARD_ID)) as u32;
-        let namespace_hash =
-            ((packed >> (LOCAL_ROW_ID_BITS + SHARD_ID_BITS)) & u64::from(MAX_NAMESPACE_HASH))
-                as u16;
+        let namespace_hash = ((packed >> (LOCAL_ROW_ID_BITS + SHARD_ID_BITS))
+            & u64::from(MAX_NAMESPACE_HASH)) as u16;
         let domain_id = ((packed >> (LOCAL_ROW_ID_BITS + SHARD_ID_BITS + NAMESPACE_HASH_BITS))
             & u64::from(MAX_DOMAIN_ID)) as u16;
         Self {
@@ -302,7 +301,11 @@ impl LatentDictionary {
 
     fn ensure_cache(&mut self) {
         if self.decoded_cache.len() != self.codewords.len() {
-            self.decoded_cache = self.codewords.iter().map(QuantizedDeltaRow::decode).collect();
+            self.decoded_cache = self
+                .codewords
+                .iter()
+                .map(QuantizedDeltaRow::decode)
+                .collect();
         }
     }
 
@@ -1879,7 +1882,11 @@ impl HierarchicalMoDERouter {
             .values()
             .map(|d| 48 + d.domain_name.len() + d.centroid.len() * 4)
             .sum();
-        let shard_bytes: usize = self.shards.iter().map(ShardDescriptor::metadata_bytes).sum();
+        let shard_bytes: usize = self
+            .shards
+            .iter()
+            .map(ShardDescriptor::metadata_bytes)
+            .sum();
         let index_bytes = self.shards.len() * 32;
         dom_bytes + shard_bytes + index_bytes
     }
@@ -2275,11 +2282,7 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8], tick: u64) -> Result<()> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("artifact");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        tick
-    ));
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{}", std::process::id(), tick));
     {
         let mut f = OpenOptions::new()
             .create(true)
@@ -3049,11 +3052,7 @@ impl TieredMemoryPager {
         Ok(payload)
     }
 
-    fn admit_l0_from_payload(
-        &mut self,
-        key: &ShardKey,
-        payload: Arc<ShardPayload>,
-    ) -> Result<()> {
+    fn admit_l0_from_payload(&mut self, key: &ShardKey, payload: Arc<ShardPayload>) -> Result<()> {
         let needed = payload.uncompressed_gpu_bytes();
         if needed > self.config.max_l0_gpu_bytes {
             bail!(
@@ -3197,10 +3196,7 @@ impl TieredMemoryPager {
                 .entries
                 .values()
                 .filter(|e| {
-                    e.in_l2
-                        && e.in_l3
-                        && !e.pinned_l0
-                        && exclude.is_none_or(|ex| &e.key != ex)
+                    e.in_l2 && e.in_l3 && !e.pinned_l0 && exclude.is_none_or(|ex| &e.key != ex)
                 })
                 .min_by(|a, b| self.eviction_cmp(a, b))
                 .map(|e| e.key.clone());
@@ -3238,11 +3234,7 @@ impl TieredMemoryPager {
             .map(|e| e.key.clone())
     }
 
-    fn eviction_cmp(
-        &self,
-        a: &ShardResidencyEntry,
-        b: &ShardResidencyEntry,
-    ) -> std::cmp::Ordering {
+    fn eviction_cmp(&self, a: &ShardResidencyEntry, b: &ShardResidencyEntry) -> std::cmp::Ordering {
         match self.config.eviction_policy {
             EvictionPolicy::Lru => a
                 .last_access_tick
@@ -3302,7 +3294,10 @@ impl TieredMemoryPager {
         if let Some(ref path) = entry.nvme_path {
             return read_shard_mmap(path, entry.nvme_sha256.as_deref());
         }
-        bail!("shard {} is not locally materialized (L3 only)", key.file_stem())
+        bail!(
+            "shard {} is not locally materialized (L3 only)",
+            key.file_stem()
+        )
     }
 
     /// Persist a mutated payload atomically back to L2 NVMe and refresh L1/L0/router coherently.
@@ -3617,8 +3612,11 @@ mod tests {
                 MoDEGate::Constant { gain: 1.0 },
                 16,
             );
-            let expected_delta: Vec<f32> = (0..8).map(|j| (i as f32 + 1.0) * (j as f32 + 0.5)).collect();
-            let haddr = shard.insert_fact(shared_trigram, format!("fact-shared-{i}"), &expected_delta)?;
+            let expected_delta: Vec<f32> = (0..8)
+                .map(|j| (i as f32 + 1.0) * (j as f32 + 0.5))
+                .collect();
+            let haddr =
+                shard.insert_fact(shared_trigram, format!("fact-shared-{i}"), &expected_delta)?;
             assert!(
                 unique_packed_addrs.insert(haddr.pack_u64()),
                 "duplicate 64-bit HierarchicalAddress for shard {i}"
@@ -3666,7 +3664,10 @@ mod tests {
         // Tombstone an earlier key in the chain and verify later keys remain intact, then compact.
         assert!(table.tombstone(shared_trigram, "collide-10") || true);
         let cstats = table.compact();
-        assert_eq!(cstats.tombstones_reclaimed, table.tombstone_count + cstats.tombstones_reclaimed);
+        assert_eq!(
+            cstats.tombstones_reclaimed,
+            table.tombstone_count + cstats.tombstones_reclaimed
+        );
         assert_eq!(table.tombstone_count, 0);
         for k in 0..12u32 {
             if k == 10 && table.live_count == 11 {
@@ -3841,7 +3842,8 @@ mod tests {
             min_gate_gain: 1e-7,
         };
 
-        let mut pager = TieredMemoryPager::new(cfg.clone(), router_cfg.clone(), Arc::clone(&overlay))?;
+        let mut pager =
+            TieredMemoryPager::new(cfg.clone(), router_cfg.clone(), Arc::clone(&overlay))?;
         // Verify full NVMe directory layout exists.
         assert!(pager.layout().manifest_path.exists());
         assert!(pager.layout().project_dir.is_dir());
@@ -3869,11 +3871,21 @@ mod tests {
             let s = make_shard(id, "tenant/a")?;
             let key = s.key.clone();
             let remote_manifest = if id == 2 {
-                Some(remote.put_shard(format!("s3://hanzo-mem/s{id}.hshard"), &s, vec!["tenant/a".into()], 1)?)
+                Some(remote.put_shard(
+                    format!("s3://hanzo-mem/s{id}.hshard"),
+                    &s,
+                    vec!["tenant/a".into()],
+                    1,
+                )?)
             } else {
                 None
             };
-            pager.ingest_shard(s, vec![1.0, 0.0, 0.0, 0.0], ResidentTier::GpuActive, remote_manifest)?;
+            pager.ingest_shard(
+                s,
+                vec![1.0, 0.0, 0.0, 0.0],
+                ResidentTier::GpuActive,
+                remote_manifest,
+            )?;
             pager.residency_telemetry().verify_caps()?;
             keys.push(key);
         }
@@ -3951,7 +3963,10 @@ mod tests {
         assert!(pager.evict_l2_to_l3(&keys[0]).is_err());
         let reclaimed_l2 = pager.evict_l2_to_l3(&keys[2])?;
         assert!(reclaimed_l2 > 0);
-        assert_eq!(pager.tier_of(&keys[2]), Some(ResidentTier::DistributedRemote));
+        assert_eq!(
+            pager.tier_of(&keys[2]),
+            Some(ResidentTier::DistributedRemote)
+        );
 
         // Snapshot manifest into snapshots/ and reopen a fresh pager from NVMe `manifest.toml`!
         let snap_path = pager.snapshot_nvme_manifest("checkpoint-v1")?;
@@ -3969,7 +3984,12 @@ mod tests {
         // Verify fail-closed SHA-256 tamper detection on L3 fetch!
         let tamper_key = ShardKey::new(0, "code", "tenant/a", 99)?;
         let s99 = make_shard(99, "tenant/a")?;
-        let m99 = remote.put_shard("s3://hanzo-mem/s99.hshard", &s99, vec!["tenant/a".into()], 1)?;
+        let m99 = remote.put_shard(
+            "s3://hanzo-mem/s99.hshard",
+            &s99,
+            vec!["tenant/a".into()],
+            1,
+        )?;
         // Corrupt remote object bytes AFTER manifest was signed!
         let mut bad_bytes = s99.to_binary_bytes()?;
         bad_bytes[50] ^= 0xFF;

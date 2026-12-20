@@ -36,9 +36,14 @@ struct Reference {
 
 impl Reference {
     fn new(dir: &Path) -> Result<Self, Error> {
-        let idx: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("model.safetensors.index.json"))?)?;
+        let idx: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("model.safetensors.index.json"))?)?;
         let map = serde_json::from_value(idx["weight_map"].clone())?;
-        Ok(Self { map, dir: dir.into(), open: HashMap::new() })
+        Ok(Self {
+            map,
+            dir: dir.into(),
+            open: HashMap::new(),
+        })
     }
 
     fn get(&mut self, name: &str) -> Result<(Dtype, Vec<u8>), Error> {
@@ -62,7 +67,12 @@ impl Reference {
 
 /// Quantize experts `experts` of the fused BF16 tensor `name` (`...mlp.experts.gate_up_proj` or
 /// `...down_proj`) in `bf16_shard` and compare against `reference` (a ModelOpt checkpoint dir).
-pub fn expert_parity(bf16_shard: &Path, name: &str, reference: &Path, experts: &[usize]) -> Result<Report, Error> {
+pub fn expert_parity(
+    bf16_shard: &Path,
+    name: &str,
+    reference: &Path,
+    experts: &[usize],
+) -> Result<Report, Error> {
     let map = unsafe { memmap2::Mmap::map(&File::open(bf16_shard)?)? };
     let st = SafeTensors::deserialize(&map)?;
     let t = st.tensor(name)?;
@@ -71,7 +81,11 @@ pub fn expert_parity(bf16_shard: &Path, name: &str, reference: &Path, experts: &
     let (rows, cols) = (s[1], s[2]);
     let gate_up = tail == "gate_up_proj";
     let half = if gate_up { rows / 2 } else { rows };
-    let projs: &[&str] = if gate_up { &["gate_proj", "up_proj"] } else { &["down_proj"] };
+    let projs: &[&str] = if gate_up {
+        &["gate_proj", "up_proj"]
+    } else {
+        &["down_proj"]
+    };
     let mut r = Reference::new(reference)?;
     let mut rep = Report::default();
     let (mut se_ours, mut se_theirs) = (0f64, 0f64);
@@ -123,7 +137,12 @@ pub struct TableReport {
 
 /// Quantize the BF16 table tensor `name` of `bf16_shard` with `amax` (over the whole table) and
 /// compare with the same tensor and `weight_scale` of `reference`.
-pub fn table_parity(bf16_shard: &Path, name: &str, reference: &Path, amax: f32) -> Result<TableReport, Error> {
+pub fn table_parity(
+    bf16_shard: &Path,
+    name: &str,
+    reference: &Path,
+    amax: f32,
+) -> Result<TableReport, Error> {
     let map = unsafe { memmap2::Mmap::map(&File::open(bf16_shard)?)? };
     let st = SafeTensors::deserialize(&map)?;
     let v: Vec<f32> = st
@@ -139,10 +158,17 @@ pub fn table_parity(bf16_shard: &Path, name: &str, reference: &Path, amax: f32) 
     let (_, theirs) = r.get(name)?;
     let table = name.rsplit_once(".shard_").unwrap().0;
     let theirs_scale = r.scalar(&format!("{table}.weight_scale"))?;
-    let mut rep = TableReport { scale_ours: scale, scale_theirs: theirs_scale, bytes: q.len(), ..Default::default() };
+    let mut rep = TableReport {
+        scale_ours: scale,
+        scale_theirs: theirs_scale,
+        bytes: q.len(),
+        ..Default::default()
+    };
     for (a, b) in q.iter().zip(&theirs) {
         rep.bytes_equal += (a == b) as usize;
-        let d = (float8::F8E4M3::from_bits(*a).to_f32() * scale - float8::F8E4M3::from_bits(*b).to_f32() * theirs_scale).abs();
+        let d = (float8::F8E4M3::from_bits(*a).to_f32() * scale
+            - float8::F8E4M3::from_bits(*b).to_f32() * theirs_scale)
+            .abs();
         rep.max_dequant_diff = rep.max_dequant_diff.max(d);
     }
     Ok(rep)

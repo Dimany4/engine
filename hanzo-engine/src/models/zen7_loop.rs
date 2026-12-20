@@ -372,10 +372,17 @@ pub(crate) fn sidecar_files(dir: &Path) -> Vec<PathBuf> {
         }
         v.as_str().map(str::to_string)
     };
-    let mut names = vec!["zen7_loop.json".to_string(), "zen7_loop_weights.safetensors".to_string()];
+    let mut names = vec![
+        "zen7_loop.json".to_string(),
+        "zen7_loop_weights.safetensors".to_string(),
+    ];
     names.extend(named("config.json", &["zen7_loop", "weights_file"]));
     names.extend(named("zen7_loop.json", &["weights_file"]));
-    names.into_iter().map(|n| dir.join(n)).filter(|p| p.is_file()).collect()
+    names
+        .into_iter()
+        .map(|n| dir.join(n))
+        .filter(|p| p.is_file())
+        .collect()
 }
 
 /// Discover a [`LoopConfig`] matching an explicit loop weights safetensors file path.

@@ -204,7 +204,10 @@ pub fn classify_rocm_is_unified_apu(
     // Explicit unified APUs: Instinct MI300A (CDNA3 APU) and Ryzen AI Strix Point/Halo (RDNA3.5).
     if lower.contains("mi300a")
         || matches!(arch, RocmArch::Rdna35)
-        || matches!(gcn_arch_base, "gfx1103" | "gfx1150" | "gfx1151" | "gfx1152" | "gfx1153")
+        || matches!(
+            gcn_arch_base,
+            "gfx1103" | "gfx1150" | "gfx1151" | "gfx1152" | "gfx1153"
+        )
         || lower.contains("strix")
         || lower.contains("8060s")
         || lower.contains("8050s")
@@ -255,7 +258,8 @@ impl RocmGpuCaps {
     ) -> Self {
         let base = strip_gcn_target_features(gcn_arch_name);
         let arch = RocmArch::from_gcn_arch_name(&base);
-        let is_unified_apu = classify_rocm_is_unified_apu(&arch, &base, device_name, hip_integrated);
+        let is_unified_apu =
+            classify_rocm_is_unified_apu(&arch, &base, device_name, hip_integrated);
         let wave = match wavefront_size {
             Some(32 | 64) => wavefront_size.unwrap(),
             _ => arch.wavefront_size(),
@@ -276,13 +280,25 @@ impl RocmGpuCaps {
     /// Reference hardware profile for AMD Instinct MI355X (`CDNA4 gfx950`, 288 GiB HBM3E).
     pub fn mi355x() -> Self {
         const GIB: u64 = 1024 * 1024 * 1024;
-        Self::from_device("gfx950", "AMD Instinct MI355X", 288 * GIB, Some(64), Some(false))
+        Self::from_device(
+            "gfx950",
+            "AMD Instinct MI355X",
+            288 * GIB,
+            Some(64),
+            Some(false),
+        )
     }
 
     /// Reference hardware profile for AMD Instinct MI350X (`CDNA4 gfx950`, 288 GiB HBM3E).
     pub fn mi350x() -> Self {
         const GIB: u64 = 1024 * 1024 * 1024;
-        Self::from_device("gfx950", "AMD Instinct MI350X", 288 * GIB, Some(64), Some(false))
+        Self::from_device(
+            "gfx950",
+            "AMD Instinct MI350X",
+            288 * GIB,
+            Some(64),
+            Some(false),
+        )
     }
 
     /// Reference hardware profile for AMD Instinct MI325X (`CDNA3 gfx942`, 256 GiB HBM3E).
@@ -634,19 +650,52 @@ mod tests {
 
     #[test]
     fn parses_kfd_gfx_target_versions() {
-        assert_eq!(kfd_gfx_target_version_to_name(90_010).as_deref(), Some("gfx90a"));
-        assert_eq!(kfd_gfx_target_version_to_name(90_402).as_deref(), Some("gfx942"));
-        assert_eq!(kfd_gfx_target_version_to_name(90_500).as_deref(), Some("gfx950"));
-        assert_eq!(kfd_gfx_target_version_to_name(110_000).as_deref(), Some("gfx1100"));
-        assert_eq!(kfd_gfx_target_version_to_name(110_501).as_deref(), Some("gfx1151"));
-        assert_eq!(kfd_gfx_target_version_to_name(120_001).as_deref(), Some("gfx1201"));
+        assert_eq!(
+            kfd_gfx_target_version_to_name(90_010).as_deref(),
+            Some("gfx90a")
+        );
+        assert_eq!(
+            kfd_gfx_target_version_to_name(90_402).as_deref(),
+            Some("gfx942")
+        );
+        assert_eq!(
+            kfd_gfx_target_version_to_name(90_500).as_deref(),
+            Some("gfx950")
+        );
+        assert_eq!(
+            kfd_gfx_target_version_to_name(110_000).as_deref(),
+            Some("gfx1100")
+        );
+        assert_eq!(
+            kfd_gfx_target_version_to_name(110_501).as_deref(),
+            Some("gfx1151")
+        );
+        assert_eq!(
+            kfd_gfx_target_version_to_name(120_001).as_deref(),
+            Some("gfx1201")
+        );
         assert_eq!(kfd_gfx_target_version_to_name(0), None);
 
-        assert_eq!(RocmArch::from_kfd_gfx_target_version(90_010), RocmArch::Cdna2);
-        assert_eq!(RocmArch::from_kfd_gfx_target_version(90_402), RocmArch::Cdna3);
-        assert_eq!(RocmArch::from_kfd_gfx_target_version(90_500), RocmArch::Cdna4);
-        assert_eq!(RocmArch::from_kfd_gfx_target_version(110_501), RocmArch::Rdna35);
-        assert_eq!(RocmArch::from_kfd_gfx_target_version(120_001), RocmArch::Rdna4);
+        assert_eq!(
+            RocmArch::from_kfd_gfx_target_version(90_010),
+            RocmArch::Cdna2
+        );
+        assert_eq!(
+            RocmArch::from_kfd_gfx_target_version(90_402),
+            RocmArch::Cdna3
+        );
+        assert_eq!(
+            RocmArch::from_kfd_gfx_target_version(90_500),
+            RocmArch::Cdna4
+        );
+        assert_eq!(
+            RocmArch::from_kfd_gfx_target_version(110_501),
+            RocmArch::Rdna35
+        );
+        assert_eq!(
+            RocmArch::from_kfd_gfx_target_version(120_001),
+            RocmArch::Rdna4
+        );
     }
 
     #[test]
@@ -763,7 +812,11 @@ mod tests {
         }
 
         // CDNA3 (MI325X / MI300X / MI300A gfx942): FP8 MFMA / rocBLASLt FP8, MXFP4 falls back to BF16 MFMA
-        for caps in [RocmGpuCaps::mi325x(), RocmGpuCaps::mi300x(), RocmGpuCaps::mi300a()] {
+        for caps in [
+            RocmGpuCaps::mi325x(),
+            RocmGpuCaps::mi300x(),
+            RocmGpuCaps::mi300a(),
+        ] {
             assert_eq!(
                 select_rocm_plan(&caps, &full, RocmQuantOp::Mxfp4Dense, prefill),
                 RocmKernelPlan::DequantRocblasBf16

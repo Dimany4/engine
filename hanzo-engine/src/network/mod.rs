@@ -43,7 +43,7 @@ pub use verifiable_compute::{
     ChallengeGenerator, ChallengeSpec, ChallengeVerifier, CheckpointCoord, CheckpointLeaf,
     CheckpointMerkleTree, CheckpointOpening, ConsensusOutcome, DeterministicProfile,
     DivergenceMetrics, EncryptionMetadata, ExecutionCommitment, FraudProof, FraudReason, JobKind,
-    MerkleProof, MerkleProofStep, NumericalTolerance, PrivacyBoundaryError, ProviderSubmission,
-    ProviderSigningKey, ProviderVerifyingKey, PublicNetworkJobPayload, RecomputationTrace,
+    MerkleProof, MerkleProofStep, NumericalTolerance, PrivacyBoundaryError, ProviderSigningKey,
+    ProviderSubmission, ProviderVerifyingKey, PublicNetworkJobPayload, RecomputationTrace,
     ReplicatedExecutionConsensus, VerifiableComputeError, VerificationVerdict, VerifiedWorkReceipt,
 };

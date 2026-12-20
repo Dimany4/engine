@@ -508,7 +508,9 @@ impl ChatCompletionResponder {
     pub fn into_framed_response(self, framing: &Framing) -> axum::response::Response {
         let framed = self.framed(framing);
         let overlay_rev = match &framed {
-            ChatCompletionResponder::Sse(_) => Some(framing.memory_metering.as_ref().map(|m| m.overlay_rev)),
+            ChatCompletionResponder::Sse(_) => {
+                Some(framing.memory_metering.as_ref().map(|m| m.overlay_rev))
+            }
             ChatCompletionResponder::Json(s) => Some(
                 s.usage
                     .memory_overlay_rev
@@ -1932,7 +1934,9 @@ mod served_identity_tests {
             served: Some(served.clone()),
             ..Framing::default()
         };
-        let body = read(ChatCompletionResponder::Json(finished("hi")).into_framed_response(&framing)).await;
+        let body =
+            read(ChatCompletionResponder::Json(finished("hi")).into_framed_response(&framing))
+                .await;
         assert_eq!(body["served_identity"], served);
         assert_eq!(body["choices"][0]["message"]["content"], "hi");
         assert_eq!(body["usage"]["completion_tokens"], 0);
@@ -1940,7 +1944,8 @@ mod served_identity_tests {
 
     #[tokio::test]
     async fn a_chat_body_the_engine_did_not_measure_has_no_served_identity() {
-        let framed = ChatCompletionResponder::Json(finished("hi")).into_framed_response(&Framing::default());
+        let framed =
+            ChatCompletionResponder::Json(finished("hi")).into_framed_response(&Framing::default());
         assert!(read(framed).await.get("served_identity").is_none());
         let plain = ChatCompletionResponder::Json(finished("hi")).into_response();
         assert!(read(plain).await.get("served_identity").is_none());
@@ -1958,7 +1963,10 @@ mod served_identity_tests {
             served: Some(served.clone()),
             ..Framing::default()
         };
-        let body = read(ChatCompletionResponder::Json(finished("not json")).into_framed_response(&framing)).await;
+        let body = read(
+            ChatCompletionResponder::Json(finished("not json")).into_framed_response(&framing),
+        )
+        .await;
         assert_eq!(body["partial_response"]["served_identity"], served);
     }
 }

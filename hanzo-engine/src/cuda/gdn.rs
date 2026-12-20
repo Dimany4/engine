@@ -52,7 +52,6 @@ where
     Ok(())
 }
 
-
 /// CUDA-accelerated gated delta rule recurrence.
 ///
 /// Inputs (all contiguous, f32):
@@ -704,9 +703,7 @@ pub fn causal_conv1d_update_indexed_cuda(
     ) -> Result<Tensor> {
         let (batch_size, seq_len, conv_dim) = x.dims3()?;
         if seq_len != 1 {
-            hanzo_ml::bail!(
-                "causal_conv1d_update_indexed_cuda expects seq_len=1, got {seq_len}"
-            );
+            hanzo_ml::bail!("causal_conv1d_update_indexed_cuda expects seq_len=1, got {seq_len}");
         }
         let (pool_cap, pool_cd, pool_ks) = conv_state_pool.dims3()?;
         if pool_cd != conv_dim || pool_ks != kernel_size {
@@ -723,7 +720,9 @@ pub fn causal_conv1d_update_indexed_cuda(
             slot_indices.to_dtype(DType::U32)?.contiguous()?
         };
         if !conv_state_pool.is_contiguous() {
-            hanzo_ml::bail!("causal_conv1d_update_indexed_cuda requires contiguous conv_state_pool");
+            hanzo_ml::bail!(
+                "causal_conv1d_update_indexed_cuda requires contiguous conv_state_pool"
+            );
         }
         let dev = x.device().as_cuda_device()?;
         let (x_s, x_l) = x.storage_and_layout();
@@ -753,8 +752,12 @@ pub fn causal_conv1d_update_indexed_cuda(
             crate::cuda::ffi::causal_conv1d_update_indexed(
                 x_s.slice(x_l.start_offset()..).device_ptr(x_s.stream()).0 as *const c_void,
                 w_s.slice(w_l.start_offset()..).device_ptr(w_s.stream()).0 as *const c_void,
-                cs_s.slice(cs_l.start_offset()..).device_ptr(cs_s.stream()).0 as *mut c_void,
-                sl_s.slice(sl_l.start_offset()..).device_ptr(sl_s.stream()).0 as *const u32,
+                cs_s.slice(cs_l.start_offset()..)
+                    .device_ptr(cs_s.stream())
+                    .0 as *mut c_void,
+                sl_s.slice(sl_l.start_offset()..)
+                    .device_ptr(sl_s.stream())
+                    .0 as *const u32,
                 out_buf.device_ptr(out_buf.stream()).0 as *mut c_void,
                 batch_size as i32,
                 pool_cap as i32,
@@ -1121,9 +1124,9 @@ pub fn scatter_rows_indexed_cuda(
         DType::F32 => launch_typed::<f32>(
             &values, dst_pool, sl_ptr, batch_size, pool_cap, row_elems, 4, stream,
         ),
-        other => hanzo_ml::bail!(
-            "scatter_rows_indexed_cuda only supports f16/bf16/f32, got {other:?}"
-        ),
+        other => {
+            hanzo_ml::bail!("scatter_rows_indexed_cuda only supports f16/bf16/f32, got {other:?}")
+        }
     }
 }
 
@@ -1248,8 +1251,14 @@ mod tests {
                 &mut st_hm,
             )
             .unwrap();
-            let eo_hm = err(&out_hm.flatten_all().unwrap().to_vec1::<f32>().unwrap(), &want_out);
-            let es_hm = err(&st_hm.flatten_all().unwrap().to_vec1::<f32>().unwrap(), &want_st);
+            let eo_hm = err(
+                &out_hm.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                &want_out,
+            );
+            let es_hm = err(
+                &st_hm.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                &want_st,
+            );
 
             // 2) Layout-native [B=2, S, H=3, D] path (q passed UNSCALED; kernel multiplies by 1/sqrt(K))
             let (b, h) = (2usize, 3usize);
@@ -1285,14 +1294,26 @@ mod tests {
             .unwrap()
             .contiguous()
             .unwrap();
-            let eo_nat = err(&out_nat.flatten_all().unwrap().to_vec1::<f32>().unwrap(), &want_out);
-            let es_nat = err(&st_nat.flatten_all().unwrap().to_vec1::<f32>().unwrap(), &want_st);
+            let eo_nat = err(
+                &out_nat.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                &want_out,
+            );
+            let es_nat = err(
+                &st_nat.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                &want_st,
+            );
 
             println!(
                 "CUDA WY PARITY seq={s:4} | head_major: out={eo_hm:.2e} st={es_hm:.2e} | native: out={eo_nat:.2e} st={es_nat:.2e}"
             );
-            assert!(eo_hm < 1e-3 && es_hm < 1e-3, "head_major seq={s}: out={eo_hm} st={es_hm}");
-            assert!(eo_nat < 1e-3 && es_nat < 1e-3, "native seq={s}: out={eo_nat} st={es_nat}");
+            assert!(
+                eo_hm < 1e-3 && es_hm < 1e-3,
+                "head_major seq={s}: out={eo_hm} st={es_hm}"
+            );
+            assert!(
+                eo_nat < 1e-3 && es_nat < 1e-3,
+                "native seq={s}: out={eo_nat} st={es_nat}"
+            );
         }
     }
 
@@ -1436,8 +1457,7 @@ mod tests {
         let cs_g = conv_ref.index_select(&slot_ids, 0).unwrap();
         let mut rs_g = rec_ref.index_select(&slot_ids, 0).unwrap();
         let x_t = x_bf16.transpose(1, 2).unwrap().contiguous().unwrap();
-        let (conv_out_ref, new_cs) =
-            causal_conv1d_cuda(&x_t, &w_bf16, &cs_g, ks, true).unwrap();
+        let (conv_out_ref, new_cs) = causal_conv1d_cuda(&x_t, &w_bf16, &cs_g, ks, true).unwrap();
         let conv_out_ref = conv_out_ref
             .transpose(1, 2)
             .unwrap()

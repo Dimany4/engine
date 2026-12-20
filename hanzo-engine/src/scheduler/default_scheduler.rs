@@ -270,8 +270,7 @@ impl<Backer: FcfsBacker> DefaultScheduler<Backer> {
         let mut new_waiting = Backer::new();
         for seq in waiting.into_iter() {
             if self.sequence_fits(&running, &seq) {
-                if seq.is_waiting()
-                    || matches!(seq.getstate(), SequenceState::RunningPrefillPrompt)
+                if seq.is_waiting() || matches!(seq.getstate(), SequenceState::RunningPrefillPrompt)
                 {
                     seq.set_state(SequenceState::RunningPrompt);
                 }
@@ -431,7 +430,10 @@ mod tests {
 
         // Seq 2 arrives concurrently with a prefix cache hit (RunningPrefillPrompt).
         let seq2 = make_seq(2, 100).prefill_v2_normal(vec![None], vec![10, 11, 12], 50);
-        assert!(matches!(seq2.getstate(), SequenceState::RunningPrefillPrompt));
+        assert!(matches!(
+            seq2.getstate(),
+            SequenceState::RunningPrefillPrompt
+        ));
         sched.add_seq(seq2);
 
         // Step 1: admit seq 2 alongside running seq 1; seq 2 must transition to RunningPrompt

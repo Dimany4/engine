@@ -969,7 +969,10 @@ impl Engine {
                     memory: memory_salt_tag.clone(),
                     session_memory: None,
                     drafter: attached_drafter.as_ref().map(|d| d.name().to_string()),
-                    unmeasured: measured.as_ref().map(|m| m.unmeasured()).unwrap_or_default(),
+                    unmeasured: measured
+                        .as_ref()
+                        .map(|m| m.unmeasured())
+                        .unwrap_or_default(),
                 },
                 measured,
             );
@@ -977,9 +980,7 @@ impl Engine {
             seq.set_passes(passes);
             seq.set_auto_passes(auto_passes);
             seq.set_loop_mode(seq_loop_mode);
-            seq.set_inference_policy(
-                (!effective_policy.is_default()).then_some(effective_policy),
-            );
+            seq.set_inference_policy((!effective_policy.is_default()).then_some(effective_policy));
             seq.set_execution_admission(exec_backend, passes, auto_passes);
             seq.set_adapter_sku(active_adapter_sku.clone());
             let latent_salt_tag = if let Some(ref plan) = request.latent_edit {

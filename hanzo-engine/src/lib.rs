@@ -81,42 +81,42 @@ mod embedding_models;
 mod kv_cache;
 mod legacy;
 pub use kv_cache::{
-    active_hybrid_residency_policy, active_kv_phase_policy, compute_page_landmark,
-    compute_sparse_page_hashes, estimate_zen7_multitenant_vram,
-    evaluate_multiturn_hybrid_prefix_reuse, evaluate_phase_aware_kv_precision, hash_sparse_page,
-    hybrid_prefix_cache_enabled, qsa_attend_gathered, score_query_against_landmarks,
+    active_hybrid_residency_policy, active_kv_phase_policy, apply_rope_in_place,
+    compute_effective_rank, compute_page_landmark, compute_sparse_page_hashes,
+    estimate_zen7_kv_bytes, estimate_zen7_multitenant_vram, evaluate_multiturn_hybrid_prefix_reuse,
+    evaluate_phase_aware_kv_precision, fuse_qsa_and_ttt, fuse_qsa_and_ttt_detailed,
+    hash_sparse_page, hybrid_prefix_cache_enabled, is_routed_expert_tensor_name, kai_fusion_weight,
+    kai_fusion_weight_with_config, qsa_attend_gathered, score_query_against_landmarks,
     select_top_k_indices_deterministic, set_hybrid_initial_pool_capacity_hint,
-    set_hybrid_prefix_cache_override, set_kv_phase_policy_override,
-    verify_hybrid_prefix_provenance_isolation, CacheProvenance, FlexOutcome, HybridBudgetDims,
+    set_hybrid_prefix_cache_override, set_kv_phase_policy_override, unlimited_qsa_sdpa,
+    unrotate_rope_in_place, verify_hybrid_prefix_provenance_isolation, ActiveKvView,
+    CacheProvenance, CausalStepReport, ConsolidationConfig, ConsolidationOutcome,
+    ConsolidatorStats, EvictedKvBlock, EvictedLandmark, EvictionAbsorber,
+    ExternalVerificationReceipt, FlexOutcome, GdnRecurrentSummary, HybridBudgetDims,
     HybridEvalConfig, HybridMultiturnEvalReport, HybridPrefixCheckpoint, HybridPrefixRadixCache,
     HybridPrefixStats, HybridReplayStep, HybridRequestBinding, HybridResidencyBudget,
-    HybridResidencyPolicy, HybridStateCheckpoint, HybridStateContract, KvPhaseEvalReport,
-    KvPhasePointMetrics, KvPhasePolicy, MultiUserVramReport, PageId, PageTier,
-    PleResidencyController, PleResidencyStats, PleResidencyTier, ProvenanceIsolationReport,
-    RecurrentPrecisionFloor, RestoreOutcome, SessionResidencyState, SharedPrefixAttachment,
-    SparseKvTierConfig, SparseKvTierStats, SummaryStats, TieredQsaSelection,
-    TieredSparseKvManager, TurnReuseMetrics, Zen7ArchDims, DEFAULT_GPU_HOT_BUDGET_BYTES,
-    DEFAULT_HOST_WARM_BUDGET_BYTES, DEFAULT_IDLE_FLEX_THRESHOLD_MS, DEFAULT_MIN_FP8_DECODE_CTX,
-    DEFAULT_NVME_COLD_BUDGET_BYTES, DEFAULT_PLE_GPU_BUDGET_BYTES,
-    DEFAULT_SPARSE_KV_HOT_PAGES_PER_SESSION, DEFAULT_SPARSE_KV_MIN_OFFLOAD_CONTEXT,
-    DEFAULT_SPARSE_KV_PAGE_SIZE, ENV_ENGINE_HYBRID_PREFIX_CACHE,
-    ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_IDLE_FLEX_MS, ENV_ENGINE_KV_PHASE_POLICY,
-    ENV_ENGINE_SPARSE_KV_HOT_PAGES, ENV_ENGINE_SPARSE_KV_NVME_DIR, ENV_ENGINE_SPARSE_KV_TIER,
-    apply_rope_in_place, compute_effective_rank, estimate_zen7_kv_bytes, fuse_qsa_and_ttt,
-    fuse_qsa_and_ttt_detailed, is_routed_expert_tensor_name, kai_fusion_weight,
-    kai_fusion_weight_with_config, unlimited_qsa_sdpa, unrotate_rope_in_place, ActiveKvView,
-    CausalStepReport, ConsolidationConfig, ConsolidationOutcome, ConsolidatorStats, EvictedKvBlock,
-    EvictedLandmark, EvictionAbsorber, ExternalVerificationReceipt, GdnRecurrentSummary,
-    JinLatentHealth, KaiFusionConfig, KaiFusionOutput, LandmarkEvictionPolicy, LatentCommitEntry,
-    LatentMvccError, LatentWorkspaceMvcc, LatentWorkspaceRegistry, LatentWorkspaceState,
-    ManifestGuard, ManifestGuardViolation, NoopEvictionAbsorber, NullSpaceError,
-    NullSpaceProjector, NullSpaceProjectorConfig, NullSpaceProjectorDiagnostics, ProjectionSide,
-    PromotionTier, QsaCacheSnapshotMeta, QuantFormatTag, RoutedExpertTarget, RoutedExpertWeights,
-    SparseExpertNullSpaceConsolidator, StagedConsolidation, TenantWorkspaceId, TttAbsorberConfig,
-    TttAnalyticalGradients, TttConsolidationExtractionMode, TttEvictionAbsorber, TttFastWeights,
-    TttFusedAttentionOutput, TttRuntimeState, TttWeightsSnapshot, UnlimitedQsaAttentionOutput,
+    HybridResidencyPolicy, HybridStateCheckpoint, HybridStateContract, JinLatentHealth,
+    KaiFusionConfig, KaiFusionOutput, KvPhaseEvalReport, KvPhasePointMetrics, KvPhasePolicy,
+    LandmarkEvictionPolicy, LatentCommitEntry, LatentMvccError, LatentWorkspaceMvcc,
+    LatentWorkspaceRegistry, LatentWorkspaceState, ManifestGuard, ManifestGuardViolation,
+    MultiUserVramReport, NoopEvictionAbsorber, NullSpaceError, NullSpaceProjector,
+    NullSpaceProjectorConfig, NullSpaceProjectorDiagnostics, PageId, PageTier,
+    PleResidencyController, PleResidencyStats, PleResidencyTier, ProjectionSide, PromotionTier,
+    ProvenanceIsolationReport, QsaCacheSnapshotMeta, QuantFormatTag, RecurrentPrecisionFloor,
+    RestoreOutcome, RoutedExpertTarget, RoutedExpertWeights, SessionResidencyState,
+    SharedPrefixAttachment, SparseExpertNullSpaceConsolidator, SparseKvTierConfig,
+    SparseKvTierStats, StagedConsolidation, SummaryStats, TenantWorkspaceId, TieredQsaSelection,
+    TieredSparseKvManager, TttAbsorberConfig, TttAnalyticalGradients,
+    TttConsolidationExtractionMode, TttEvictionAbsorber, TttFastWeights, TttFusedAttentionOutput,
+    TttRuntimeState, TttWeightsSnapshot, TurnReuseMetrics, UnlimitedQsaAttentionOutput,
     UnlimitedQsaCache, UnlimitedQsaConfig, UnlimitedQsaMemoryEstimate, WriteTargetSpec,
-    PROTECTED_DENSE_WRITE_PREFIXES,
+    Zen7ArchDims, DEFAULT_GPU_HOT_BUDGET_BYTES, DEFAULT_HOST_WARM_BUDGET_BYTES,
+    DEFAULT_IDLE_FLEX_THRESHOLD_MS, DEFAULT_MIN_FP8_DECODE_CTX, DEFAULT_NVME_COLD_BUDGET_BYTES,
+    DEFAULT_PLE_GPU_BUDGET_BYTES, DEFAULT_SPARSE_KV_HOT_PAGES_PER_SESSION,
+    DEFAULT_SPARSE_KV_MIN_OFFLOAD_CONTEXT, DEFAULT_SPARSE_KV_PAGE_SIZE,
+    ENV_ENGINE_HYBRID_PREFIX_CACHE, ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_IDLE_FLEX_MS,
+    ENV_ENGINE_KV_PHASE_POLICY, ENV_ENGINE_SPARSE_KV_HOT_PAGES, ENV_ENGINE_SPARSE_KV_NVME_DIR,
+    ENV_ENGINE_SPARSE_KV_TIER, PROTECTED_DENSE_WRITE_PREFIXES,
 };
 pub use models::compiled_graph::{
     compiled_graph_enabled, detect_hw_profile, dtype_to_quant_format,
@@ -275,10 +275,10 @@ pub mod pipeline_parallel;
 pub mod precompile_bridge;
 mod prefix_cacher;
 pub mod reasoning_parsers;
-pub mod run_record;
 pub mod remote_fetch;
 mod request;
 mod response;
+pub mod run_record;
 mod sampler;
 mod scheduler;
 mod sequence;
@@ -512,6 +512,14 @@ pub use rocm::device_info::{
     classify_rocm_device, log_selected_rocm_device, parse_kfd_topology, parse_rocm_smi_output,
     query_rocm_device_info, rocm_device_info, KfdNodeInfo, RocmDeviceInfo, RocmSmiEntry,
 };
+pub use rocm::moe::{
+    cpu_rocm_safe_cmp_mask, cpu_rocm_safe_max_reduce, rocm_cpu_indexed_moe_q4_g64_reference,
+    rocm_cpu_indexed_moe_reference, rocm_indexed_moe_available, rocm_wavefront_size_for_arch,
+    RocmDispatchGrid, RocmIndexedMoeConfig, RocmIndexedMoeDispatch, RocmSafeCmpOp,
+    ENV_DISABLE_ROCM_INDEXED_MOE, ROCM_INDEXED_MOE_COMBINE_BLOCK, ROCM_INDEXED_MOE_Q4_GROUP_SIZE,
+    ROCM_INDEXED_MOE_Q4_PER_U32, ROCM_INDEXED_MOE_ROWS_PER_BLOCK, ROCM_INDEXED_MOE_SOURCE,
+    ROCM_INDEXED_MOE_WAVEFRONT_CDNA, ROCM_INDEXED_MOE_WAVEFRONT_RDNA,
+};
 pub use sampler::{
     CustomLogitsProcessor, DrySamplingParams, ModelGenerationDefaults, SamplingParams, StopTokens,
     TopLogprob,
@@ -538,14 +546,6 @@ pub use utils::memory_usage::MemoryUsage;
 pub use utils::normal::{
     cuda_device_compute_cap, cuda_device_selection_info, log_selected_cuda_device,
     CudaDeviceSelectionInfo, ModelDType, TryIntoDType,
-};
-pub use rocm::moe::{
-    cpu_rocm_safe_cmp_mask, cpu_rocm_safe_max_reduce, rocm_cpu_indexed_moe_q4_g64_reference,
-    rocm_cpu_indexed_moe_reference, rocm_indexed_moe_available, rocm_wavefront_size_for_arch,
-    RocmDispatchGrid, RocmIndexedMoeConfig, RocmIndexedMoeDispatch, RocmSafeCmpOp,
-    ENV_DISABLE_ROCM_INDEXED_MOE, ROCM_INDEXED_MOE_COMBINE_BLOCK, ROCM_INDEXED_MOE_Q4_GROUP_SIZE,
-    ROCM_INDEXED_MOE_Q4_PER_U32, ROCM_INDEXED_MOE_ROWS_PER_BLOCK, ROCM_INDEXED_MOE_SOURCE,
-    ROCM_INDEXED_MOE_WAVEFRONT_CDNA, ROCM_INDEXED_MOE_WAVEFRONT_RDNA,
 };
 pub use utils::{paged_attn_default, paged_attn_supported, using_flash_attn};
 pub use vulkan::device_info::{
@@ -2099,7 +2099,10 @@ impl Hanzo {
                 .map_err(|_| "Failed to acquire write lock on adapter_files")?;
             let entry = files.entry(sku.clone()).or_default();
             for f in measured {
-                if !entry.iter().any(|e| e.name == f.name && e.sha256 == f.sha256) {
+                if !entry
+                    .iter()
+                    .any(|e| e.name == f.name && e.sha256 == f.sha256)
+                {
                     entry.push(f);
                 }
             }
@@ -2330,7 +2333,9 @@ impl Hanzo {
             GIT_REVISION,
             option_env!("HANZO_ENGINE_BUILD_GIT_SOURCE").unwrap_or("unknown"),
         );
-        let provenance = LearningIdentityProvenance { git_rev: git_source };
+        let provenance = LearningIdentityProvenance {
+            git_rev: git_source,
+        };
         let (weights_sha256, weights_scheme) = measured.weights_sha256();
         let mut artifacts: Vec<ArtifactDigest> = measured
             .files()
@@ -2347,7 +2352,10 @@ impl Hanzo {
             if !status.banks.is_empty() {
                 artifacts.push(runtime_artifact(
                     "memory_banks",
-                    &format!("rev={};content={}", status.mvcc_rev, status.content_digest_sha256),
+                    &format!(
+                        "rev={};content={}",
+                        status.mvcc_rev, status.content_digest_sha256
+                    ),
                 ));
             }
         }
@@ -2356,7 +2364,11 @@ impl Hanzo {
         }
         let adapter_sha256 = fold_adapters(&adapters);
         let identity = LearningModelIdentity {
-            model_id: if adapters.is_empty() { resolved } else { requested },
+            model_id: if adapters.is_empty() {
+                resolved
+            } else {
+                requested
+            },
             loaded_models,
             base_model_sha256: Some(measured.base_sha256()),
             tokenizer_sha256: measured.tokenizer_sha256(),
@@ -3438,7 +3450,9 @@ fn runtime_artifact(name: &str, state: &str) -> ArtifactDigest {
 }
 
 /// The adapter files a SKU is registered from, hashed off the async runtime.
-async fn measure_adapter(weights: &std::path::Path) -> Result<Vec<pipeline::measured::Opened>, String> {
+async fn measure_adapter(
+    weights: &std::path::Path,
+) -> Result<Vec<pipeline::measured::Opened>, String> {
     let weights = weights.to_path_buf();
     tokio::task::spawn_blocking(move || pipeline::measured::adapter_files(&weights))
         .await
@@ -3462,7 +3476,10 @@ fn hash_running_binary() -> Option<String> {
 }
 
 async fn binary_sha256() -> Option<String> {
-    tokio::task::spawn_blocking(hash_running_binary).await.ok().flatten()
+    tokio::task::spawn_blocking(hash_running_binary)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// SHA-256 of the chat template the loaded tokenizer renders prompts with, read from the loaded
@@ -3536,7 +3553,11 @@ mod loaded_identity_tests {
         assert_eq!(super::effective_chat_template_sha256(None), None);
     }
 
-    fn measured_adapter(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Vec<super::pipeline::measured::Opened> {
+    fn measured_adapter(
+        dir: &std::path::Path,
+        name: &str,
+        bytes: &[u8],
+    ) -> Vec<super::pipeline::measured::Opened> {
         let weights = dir.join(name);
         std::fs::write(&weights, bytes).unwrap();
         super::pipeline::measured::adapter_files(&weights).unwrap()
@@ -3546,8 +3567,14 @@ mod loaded_identity_tests {
     fn an_adapter_sku_or_stack_has_the_files_of_its_adapters_and_the_base_has_none() {
         let dir = tempfile::tempdir().unwrap();
         let mut files = std::collections::HashMap::new();
-        files.insert("zen7-coder".to_string(), measured_adapter(dir.path(), "coder.safetensors", b"coder"));
-        files.insert("zen7-x".to_string(), measured_adapter(dir.path(), "x.safetensors", b"x"));
+        files.insert(
+            "zen7-coder".to_string(),
+            measured_adapter(dir.path(), "coder.safetensors", b"coder"),
+        );
+        files.insert(
+            "zen7-x".to_string(),
+            measured_adapter(dir.path(), "x.safetensors", b"x"),
+        );
         let is_sku = |p: &str| p.starts_with("zen7-");
         let is_base = |p: &str| p == "zen7";
         let of = |req: &str| super::stack_adapters(req, &files, is_sku, is_base);
@@ -3562,19 +3589,37 @@ mod loaded_identity_tests {
             ["0/zen7-coder/coder.safetensors", "1/zen7-x/x.safetensors"]
         );
         let reversed = of("zen7-x+zen7-coder").unwrap();
-        assert_eq!(reversed[0].name, "0/zen7-x/x.safetensors", "stack order is kept");
-        assert_eq!(of("zen7+zen7-coder").unwrap().len(), 1, "the base may be named in a stack");
+        assert_eq!(
+            reversed[0].name, "0/zen7-x/x.safetensors",
+            "stack order is kept"
+        );
+        assert_eq!(
+            of("zen7+zen7-coder").unwrap().len(),
+            1,
+            "the base may be named in a stack"
+        );
     }
 
     #[test]
     fn a_stack_is_its_order_and_its_multiplicity() {
         let dir = tempfile::tempdir().unwrap();
         let mut files = std::collections::HashMap::new();
-        files.insert("zen7-coder".to_string(), measured_adapter(dir.path(), "coder.safetensors", b"coder"));
-        files.insert("zen7-x".to_string(), measured_adapter(dir.path(), "x.safetensors", b"x"));
+        files.insert(
+            "zen7-coder".to_string(),
+            measured_adapter(dir.path(), "coder.safetensors", b"coder"),
+        );
+        files.insert(
+            "zen7-x".to_string(),
+            measured_adapter(dir.path(), "x.safetensors", b"x"),
+        );
         let of = |req: &str| {
-            let stack = super::stack_adapters(req, &files, |p| p.starts_with("zen7-"), |p| p == "zen7").unwrap();
-            let named: Vec<(String, String)> = stack.iter().map(|f| (f.name.clone(), f.sha256.clone())).collect();
+            let stack =
+                super::stack_adapters(req, &files, |p| p.starts_with("zen7-"), |p| p == "zen7")
+                    .unwrap();
+            let named: Vec<(String, String)> = stack
+                .iter()
+                .map(|f| (f.name.clone(), f.sha256.clone()))
+                .collect();
             super::models::zen7_adapters::fold_canonical(&named)
         };
         let folds = [
@@ -3611,7 +3656,10 @@ mod loaded_identity_tests {
     fn a_part_without_a_measurement_is_refused_not_resolved_to_the_base() {
         let dir = tempfile::tempdir().unwrap();
         let mut files = std::collections::HashMap::new();
-        files.insert("zen7-coder".to_string(), measured_adapter(dir.path(), "coder.safetensors", b"c"));
+        files.insert(
+            "zen7-coder".to_string(),
+            measured_adapter(dir.path(), "coder.safetensors", b"c"),
+        );
         let is_sku = |p: &str| p == "zen7-coder" || p == "zen7-unmeasured";
         let is_base = |p: &str| p == "zen7";
         let of = |req: &str| super::stack_adapters(req, &files, is_sku, is_base);
@@ -3642,7 +3690,10 @@ mod loaded_identity_tests {
         let source = option_env!("HANZO_ENGINE_BUILD_GIT_SOURCE").unwrap_or("unknown");
         let (rev, from) = build_revision(super::GIT_REVISION, source);
         assert_eq!(rev.is_some(), from.is_some());
-        assert_eq!(rev.is_none(), source == "unknown" || super::GIT_REVISION == "unknown");
+        assert_eq!(
+            rev.is_none(),
+            source == "unknown" || super::GIT_REVISION == "unknown"
+        );
     }
 }
 

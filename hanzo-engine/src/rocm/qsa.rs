@@ -162,7 +162,10 @@ fn rocm_ptr_at(storage: &Storage, layout: &Layout) -> Result<*const c_void> {
         RocmStorageSlice::U8(m) | RocmStorageSlice::F8E4M3(m) => unsafe { m.offset_ptr(off) },
         RocmStorageSlice::U32(m) => unsafe { m.offset_ptr(off) },
         RocmStorageSlice::I32(m) => unsafe { m.offset_ptr(off) },
-        other => hanzo_ml::bail!("QSA ROCm kernel unsupported slice dtype {:?}", other.dtype()),
+        other => hanzo_ml::bail!(
+            "QSA ROCm kernel unsupported slice dtype {:?}",
+            other.dtype()
+        ),
     };
     Ok(ptr as *const c_void)
 }
@@ -371,7 +374,12 @@ pub(crate) fn try_qsa_sparse_prefill_paged_rocm(
     let (kv_heads, k_x) = if is_hnd {
         let (kb, kh, kbs, khd) = k_cache.dims4()?;
         let (vb, vh, vbs, vhd) = v_cache.dims4()?;
-        if kb != vb || kh != vh || kbs != block_size || vbs != block_size || khd != 256 || vhd != 256
+        if kb != vb
+            || kh != vh
+            || kbs != block_size
+            || vbs != block_size
+            || khd != 256
+            || vhd != 256
         {
             return Ok(None);
         }
@@ -634,7 +642,9 @@ pub(crate) fn qsa_gather_batched_index_values_rocm(
         DType::BF16 => 1,
         DType::F32 => 2,
         DType::F8E4M3 => 3,
-        dt => hanzo_ml::bail!("qsa_gather_batched_index_values_rocm unsupported cache dtype {dt:?}"),
+        dt => {
+            hanzo_ml::bail!("qsa_gather_batched_index_values_rocm unsupported cache dtype {dt:?}")
+        }
     };
     let out_dtype_code = match out_dtype {
         DType::F16 => 0i32,
@@ -720,7 +730,9 @@ pub(crate) fn qsa_gather_batched_index_values_rocm(
     drop(pt_s);
     drop(cm_s);
     if status != 0 {
-        hanzo_ml::bail!("qsa_gather_batched_index_values_rocm HIP launch failed with status {status}");
+        hanzo_ml::bail!(
+            "qsa_gather_batched_index_values_rocm HIP launch failed with status {status}"
+        );
     }
 
     Ok(Tensor::from_storage(
@@ -780,7 +792,9 @@ mod tests {
         let phys_blocks = [4u32, 1u32, 5u32];
         let mut slots = Vec::with_capacity(seq_len);
         for tok in 0..seq_len {
-            slots.push((phys_blocks[tok / block_size] as usize * block_size + tok % block_size) as i64);
+            slots.push(
+                (phys_blocks[tok / block_size] as usize * block_size + tok % block_size) as i64,
+            );
         }
         let slot_mapping = Tensor::from_vec(slots, (seq_len,), &dev)?;
         hanzo_paged_attn::reshape_and_cache(
@@ -877,7 +891,8 @@ mod tests {
         let idx_v_raw: Vec<f32> = (0..idx_seq * idx_dim)
             .map(|i| (((i * 9 + 1) % 37) as f32 - 18.0) * 0.03)
             .collect();
-        let idx_kt = Tensor::from_vec(idx_k_raw, (idx_seq, 1, idx_dim), &dev)?.to_dtype(DType::F16)?;
+        let idx_kt =
+            Tensor::from_vec(idx_k_raw, (idx_seq, 1, idx_dim), &dev)?.to_dtype(DType::F16)?;
         let idx_vt = Tensor::from_vec(idx_v_raw.clone(), (idx_seq, 1, idx_dim), &dev)?
             .to_dtype(DType::F16)?;
         let mut idx_kc = Tensor::zeros((4, 1, idx_dim / x, block_size, x), DType::F8E4M3, &dev)?;
@@ -924,7 +939,10 @@ mod tests {
             false,
             DType::F32,
         )?;
-        let gathered_got = gathered.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+        let gathered_got = gathered
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
         let mut max_gather_err = 0.0f32;
         let pt_vals = [0usize, 15, 16, 5, 6, 7, 17, 25, 31, 1, 2, 3];
         let cm_vals = [1.0f32, 0.0, 1.0, 0.0];

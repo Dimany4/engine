@@ -922,8 +922,8 @@ pub trait IsqModel {
                     .map_err(hanzo_ml::Error::msg)?;
 
                 if let Some(template_filename) = template_filename {
-                    let template =
-                        hanzo_quant::pinned::read(template_filename).map_err(hanzo_ml::Error::msg)?;
+                    let template = hanzo_quant::pinned::read(template_filename)
+                        .map_err(hanzo_ml::Error::msg)?;
 
                     if template_filename.extension().map(|e| e.to_str()) == Some(Some("jinja")) {
                         info!(
@@ -965,7 +965,8 @@ pub trait IsqModel {
                         gen_cfg_out.display()
                     );
 
-                    let cfg = hanzo_quant::pinned::read(generation_config).map_err(hanzo_ml::Error::msg)?;
+                    let cfg = hanzo_quant::pinned::read(generation_config)
+                        .map_err(hanzo_ml::Error::msg)?;
                     std::fs::write(&gen_cfg_out, cfg).map_err(hanzo_ml::Error::msg)?;
                 }
 
@@ -975,7 +976,8 @@ pub trait IsqModel {
                         processor_out.display()
                     );
 
-                    let cfg = hanzo_quant::pinned::read(processor_config).map_err(hanzo_ml::Error::msg)?;
+                    let cfg = hanzo_quant::pinned::read(processor_config)
+                        .map_err(hanzo_ml::Error::msg)?;
                     std::fs::write(&processor_out, cfg).map_err(hanzo_ml::Error::msg)?;
                 }
 
@@ -985,7 +987,8 @@ pub trait IsqModel {
                         preprocessor_out.display()
                     );
 
-                    let cfg = hanzo_quant::pinned::read(preprocessor_config).map_err(hanzo_ml::Error::msg)?;
+                    let cfg = hanzo_quant::pinned::read(preprocessor_config)
+                        .map_err(hanzo_ml::Error::msg)?;
                     std::fs::write(&preprocessor_out, cfg).map_err(hanzo_ml::Error::msg)?;
                 }
 

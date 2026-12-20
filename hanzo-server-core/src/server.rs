@@ -1147,7 +1147,8 @@ impl ServerBuilder {
         auto_profile.set_effective_kv_cache_type(effective_cache_type);
         auto_profile.apply_runtime_defaults(&device);
         auto_profile.log_startup();
-        let multi_model_hint = model_id_hint(&model).unwrap_or_else(|| first_model.model_id.clone());
+        let multi_model_hint =
+            model_id_hint(&model).unwrap_or_else(|| first_model.model_id.clone());
         let effective_dflash = if self.draft_model.is_some() || self.mtp_config.is_some() {
             self.dflash.clone()
         } else {

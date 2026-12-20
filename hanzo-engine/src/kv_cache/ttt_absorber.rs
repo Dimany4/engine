@@ -190,7 +190,10 @@ impl TttAbsorberConfig {
     /// Validate all configuration invariants before allocation.
     pub fn validate(&self) -> std::result::Result<(), String> {
         if self.dim == 0 || self.dim > 4_096 {
-            return Err(format!("ttt_absorber.dim must be in 1..=4096, got {}", self.dim));
+            return Err(format!(
+                "ttt_absorber.dim must be in 1..=4096, got {}",
+                self.dim
+            ));
         }
         if self.hidden_dim == 0 || self.hidden_dim > 8_192 {
             return Err(format!(
@@ -992,7 +995,8 @@ impl TttEvictionAbsorber {
         if self.runtime.tokens_absorbed == 0 {
             self.runtime.surprise_ema = surprise;
         } else {
-            self.runtime.surprise_ema = decay * self.runtime.surprise_ema + (1.0 - decay) * surprise;
+            self.runtime.surprise_ema =
+                decay * self.runtime.surprise_ema + (1.0 - decay) * surprise;
         }
         self.runtime.last_surprise = surprise;
         self.runtime.last_loss = loss;
@@ -1068,17 +1072,19 @@ impl TttEvictionAbsorber {
             };
         }
 
-        let clip_scale = if self.config.grad_clip_norm > 0.0 && grad_norm > self.config.grad_clip_norm
-        {
-            self.config.grad_clip_norm / grad_norm
-        } else {
-            1.0
-        };
+        let clip_scale =
+            if self.config.grad_clip_norm > 0.0 && grad_norm > self.config.grad_clip_norm {
+                self.config.grad_clip_norm / grad_norm
+            } else {
+                1.0
+            };
 
         // Surprise-boosted normalized LMS contraction step size:
         // guarantees monotone local contraction without overshooting across any (d, h).
-        let surprise_ratio = (surprise / baseline.max(1e-4)).clamp(1.0, self.config.high_surprise_boost);
-        let contraction_rate = (self.config.base_lr * gate * surprise_ratio).min(self.config.max_lr);
+        let surprise_ratio =
+            (surprise / baseline.max(1e-4)).clamp(1.0, self.config.high_surprise_boost);
+        let contraction_rate =
+            (self.config.base_lr * gate * surprise_ratio).min(self.config.max_lr);
         let eta_eff = contraction_rate * (d as f64) / (1.0 + a_norm_sq + k_hat_norm_sq);
         let step_scale = eta_eff * clip_scale;
         // Surprise-gated L2 decay: quiet tokens never erode memorized needles.
@@ -1088,19 +1094,43 @@ impl TttEvictionAbsorber {
         // Mutate CoW Arc<Vec<f32>> buffers in place (0 allocations outside tx; single CoW inside tx).
         {
             let w1_mut = &mut Arc::make_mut(&mut self.weights.w1)[w1_off..w1_off + h * d];
-            update_and_project_norm(w1_mut, &self.scratch.gw1, step_scale, decay_factor, max_norm);
+            update_and_project_norm(
+                w1_mut,
+                &self.scratch.gw1,
+                step_scale,
+                decay_factor,
+                max_norm,
+            );
         }
         {
             let b1_mut = &mut Arc::make_mut(&mut self.weights.b1)[b1_off..b1_off + h];
-            update_and_project_norm(b1_mut, &self.scratch.gb1, step_scale, decay_factor, max_norm);
+            update_and_project_norm(
+                b1_mut,
+                &self.scratch.gb1,
+                step_scale,
+                decay_factor,
+                max_norm,
+            );
         }
         {
             let w2_mut = &mut Arc::make_mut(&mut self.weights.w2)[w2_off..w2_off + d * h];
-            update_and_project_norm(w2_mut, &self.scratch.gw2, step_scale, decay_factor, max_norm);
+            update_and_project_norm(
+                w2_mut,
+                &self.scratch.gw2,
+                step_scale,
+                decay_factor,
+                max_norm,
+            );
         }
         {
             let b2_mut = &mut Arc::make_mut(&mut self.weights.b2)[b2_off..b2_off + d];
-            update_and_project_norm(b2_mut, &self.scratch.gb2, step_scale, decay_factor, max_norm);
+            update_and_project_norm(
+                b2_mut,
+                &self.scratch.gb2,
+                step_scale,
+                decay_factor,
+                max_norm,
+            );
         }
 
         self.runtime.last_eta = eta_eff;
@@ -1161,8 +1191,16 @@ impl TttEvictionAbsorber {
             "query_fast_weights_head_into: head_idx {head_idx} >= num_heads {}",
             self.config.num_heads
         );
-        assert_eq!(query.len(), d, "query_fast_weights_head_into: query len mismatch");
-        assert_eq!(out.len(), d, "query_fast_weights_head_into: out len mismatch");
+        assert_eq!(
+            query.len(),
+            d,
+            "query_fast_weights_head_into: query len mismatch"
+        );
+        assert_eq!(
+            out.len(),
+            d,
+            "query_fast_weights_head_into: out len mismatch"
+        );
 
         if !query.iter().all(|x| x.is_finite()) {
             out.fill(0.0);
@@ -1482,35 +1520,53 @@ mod tests {
 
         let grads = absorber.analytical_gradients_f64(0, &key, &val)?;
 
-        let mut w1: Vec<f64> = absorber.weights().w1.iter().map(|&x| f64::from(x)).collect();
-        let mut b1: Vec<f64> = absorber.weights().b1.iter().map(|&x| f64::from(x)).collect();
-        let mut w2: Vec<f64> = absorber.weights().w2.iter().map(|&x| f64::from(x)).collect();
-        let mut b2: Vec<f64> = absorber.weights().b2.iter().map(|&x| f64::from(x)).collect();
+        let mut w1: Vec<f64> = absorber
+            .weights()
+            .w1
+            .iter()
+            .map(|&x| f64::from(x))
+            .collect();
+        let mut b1: Vec<f64> = absorber
+            .weights()
+            .b1
+            .iter()
+            .map(|&x| f64::from(x))
+            .collect();
+        let mut w2: Vec<f64> = absorber
+            .weights()
+            .w2
+            .iter()
+            .map(|&x| f64::from(x))
+            .collect();
+        let mut b2: Vec<f64> = absorber
+            .weights()
+            .b2
+            .iter()
+            .map(|&x| f64::from(x))
+            .collect();
 
         let eps = 1e-5f64;
         let mut max_abs_err = 0.0f64;
         let mut max_rel_err = 0.0f64;
 
-        let mut check_param = |idx: usize,
-                               buf: &mut [f64],
-                               analytical: f64,
-                               eval_fn: &dyn Fn(&[f64]) -> f64| {
-            let orig = buf[idx];
-            buf[idx] = orig + eps;
-            let lp = eval_fn(buf);
-            buf[idx] = orig - eps;
-            let lm = eval_fn(buf);
-            buf[idx] = orig;
-            let fd = (lp - lm) / (2.0 * eps);
-            let abs_err = (fd - analytical).abs();
-            let rel_err = abs_err / fd.abs().max(analytical.abs()).max(1e-8);
-            if abs_err > max_abs_err {
-                max_abs_err = abs_err;
-            }
-            if rel_err > max_rel_err {
-                max_rel_err = rel_err;
-            }
-        };
+        let mut check_param =
+            |idx: usize, buf: &mut [f64], analytical: f64, eval_fn: &dyn Fn(&[f64]) -> f64| {
+                let orig = buf[idx];
+                buf[idx] = orig + eps;
+                let lp = eval_fn(buf);
+                buf[idx] = orig - eps;
+                let lm = eval_fn(buf);
+                buf[idx] = orig;
+                let fd = (lp - lm) / (2.0 * eps);
+                let abs_err = (fd - analytical).abs();
+                let rel_err = abs_err / fd.abs().max(analytical.abs()).max(1e-8);
+                if abs_err > max_abs_err {
+                    max_abs_err = abs_err;
+                }
+                if rel_err > max_rel_err {
+                    max_rel_err = rel_err;
+                }
+            };
 
         for idx in 0..w1.len() {
             let b1_c = b1.clone();
@@ -1787,7 +1843,10 @@ mod tests {
             initial_bytes, final_bytes,
             "TTT absorber memory must be strictly O(1): initial={initial_bytes}, final={final_bytes}"
         );
-        assert!(absorber.is_all_finite(), "non-finite weights detected after 1M tokens");
+        assert!(
+            absorber.is_all_finite(),
+            "non-finite weights detected after 1M tokens"
+        );
         assert_eq!(absorber.runtime_state().nan_guard_trips, 0);
 
         let w1_norm: f64 = absorber
@@ -1839,13 +1898,8 @@ mod tests {
             .with_weight_decay(0.0)
             .with_surprise_gate(6.0, 0.06);
 
-        let mut cache = UnlimitedQsaCache::with_ttt_absorber(
-            qsa_cfg,
-            0,
-            num_kv_heads,
-            head_dim,
-            ttt_cfg,
-        )?;
+        let mut cache =
+            UnlimitedQsaCache::with_ttt_absorber(qsa_cfg, 0, num_kv_heads, head_dim, ttt_cfg)?;
 
         // 1. Pinned sinks (2 tokens)
         for pos in 0..2 {
@@ -2033,7 +2087,14 @@ mod tests {
             cache.append_token_slices(&k, &v)?;
         }
         assert_eq!(cache.total_evicted_tokens(), 0);
-        assert_eq!(cache.ttt_absorber().unwrap().runtime_state().tokens_absorbed, 0);
+        assert_eq!(
+            cache
+                .ttt_absorber()
+                .unwrap()
+                .runtime_state()
+                .tokens_absorbed,
+            0
+        );
 
         let (qk, _) = haystack_kv(3, 1, 8);
         let q = Tensor::from_vec(qk, (1, 1, 1, 8), &Device::Cpu)?;

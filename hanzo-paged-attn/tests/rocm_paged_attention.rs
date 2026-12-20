@@ -350,8 +350,8 @@ fn rocm_paged_attention_fp8_v1_and_gather_parity() -> Result<(), Box<dyn std::er
         .to_dtype(DType::F16)?;
     let v_in = Tensor::from_vec(v_host, (total_tokens, num_kv_heads, head_size), &dev)?
         .to_dtype(DType::F16)?;
-    let q_in = Tensor::from_vec(q_host, (num_seqs, num_heads, head_size), &dev)?
-        .to_dtype(DType::F16)?;
+    let q_in =
+        Tensor::from_vec(q_host, (num_seqs, num_heads, head_size), &dev)?.to_dtype(DType::F16)?;
 
     // Non-identity block mapping across 2 sequences (2 blocks per seq).
     let bt_host: Vec<i32> = vec![3, 1, 5, 0];
@@ -368,7 +368,13 @@ fn rocm_paged_attention_fp8_v1_and_gather_parity() -> Result<(), Box<dyn std::er
 
     // F16 baseline cache
     let k_cache_f16 = Tensor::zeros(
-        (num_blocks, num_kv_heads, head_size / x_f16, block_size, x_f16),
+        (
+            num_blocks,
+            num_kv_heads,
+            head_size / x_f16,
+            block_size,
+            x_f16,
+        ),
         DType::F16,
         &dev,
     )?;
@@ -408,7 +414,13 @@ fn rocm_paged_attention_fp8_v1_and_gather_parity() -> Result<(), Box<dyn std::er
     let v_scale = Tensor::from_vec(vec![1.0f32 / 240.0f32], (1,), &dev)?;
     hanzo_paged_attn::kv_scale_update(&k_in, &v_in, &k_scale, &v_scale)?;
     let k_cache_fp8 = Tensor::zeros(
-        (num_blocks, num_kv_heads, head_size / x_fp8, block_size, x_fp8),
+        (
+            num_blocks,
+            num_kv_heads,
+            head_size / x_fp8,
+            block_size,
+            x_fp8,
+        ),
         DType::F8E4M3,
         &dev,
     )?;
@@ -477,6 +489,9 @@ fn rocm_paged_attention_fp8_v1_and_gather_parity() -> Result<(), Box<dyn std::er
         .max_all()?
         .to_scalar::<f32>()?;
     eprintln!("rocm fp8 gather_kv_cache max_k_err={k_diff} max_v_err={v_diff}");
-    assert!(k_diff < 0.08 && v_diff < 0.08, "k_diff={k_diff} v_diff={v_diff}");
+    assert!(
+        k_diff < 0.08 && v_diff < 0.08,
+        "k_diff={k_diff} v_diff={v_diff}"
+    );
     Ok(())
 }

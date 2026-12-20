@@ -82,22 +82,22 @@ impl QuantMethod for UnquantLinear {
         //    `lm_head [248320, 2048]` whenever `bsize >= 5` (e.g. `10 * 248320 * 2048 =
         //    5,085,593,600 > 2,147,483,647`), and
         // 2. Forces degenerate B-way strided batched GEMMs instead of one coalesced 2D GEMM.
-        let (a_mat, out_dims): (Tensor, Option<Vec<usize>>) =
-            if self.w.rank() == 2 && a.rank() >= 3 {
-                let dims = a.dims();
-                let k = dims[dims.len() - 1];
-                let m: usize = dims[..dims.len() - 1].iter().product();
-                let out_features = self.w.dim(0)?;
-                let mut out_dims = dims.to_vec();
-                out_dims[dims.len() - 1] = out_features;
-                if m == 0 {
-                    return Tensor::zeros(out_dims, a.dtype(), a.device());
-                }
-                let a_2d = a.contiguous()?.reshape((m, k))?;
-                (a_2d, Some(out_dims))
-            } else {
-                (a.clone(), None)
-            };
+        let (a_mat, out_dims): (Tensor, Option<Vec<usize>>) = if self.w.rank() == 2 && a.rank() >= 3
+        {
+            let dims = a.dims();
+            let k = dims[dims.len() - 1];
+            let m: usize = dims[..dims.len() - 1].iter().product();
+            let out_features = self.w.dim(0)?;
+            let mut out_dims = dims.to_vec();
+            out_dims[dims.len() - 1] = out_features;
+            if m == 0 {
+                return Tensor::zeros(out_dims, a.dtype(), a.device());
+            }
+            let a_2d = a.contiguous()?.reshape((m, k))?;
+            (a_2d, Some(out_dims))
+        } else {
+            (a.clone(), None)
+        };
 
         let y = match a_mat.device().location() {
             DeviceLocation::Cpu => {
@@ -660,7 +660,10 @@ mod tests {
         assert_eq!(y3_b.dims(), &[10, 1, 4]);
 
         let ref_2d = Tensor::from_vec(x3_vals, (10, 3), &device)?.matmul(&w.t()?)?;
-        let ref_nb = ref_2d.reshape((10, 1, 4))?.flatten_all()?.to_vec1::<f32>()?;
+        let ref_nb = ref_2d
+            .reshape((10, 1, 4))?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
         let ref_b = ref_2d
             .broadcast_add(&b)?
             .reshape((10, 1, 4))?

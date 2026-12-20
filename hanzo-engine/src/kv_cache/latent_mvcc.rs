@@ -120,7 +120,10 @@ pub enum LatentMvccError {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ManifestGuardViolation {
     #[error("blocked dense write to protected layer '{target}' (matched rule '{matched_rule}')")]
-    ProtectedLayerDenseWrite { target: String, matched_rule: String },
+    ProtectedLayerDenseWrite {
+        target: String,
+        matched_rule: String,
+    },
 
     #[error(
         "blocked cross-quantization raw merge from '{source_quant:?}' into '{target_quant:?}'"
@@ -589,7 +592,11 @@ pub fn compute_effective_rank(samples: &[&[f32]]) -> f64 {
         return 0.0;
     }
     let d = samples[0].len();
-    if d == 0 || samples.iter().any(|s| s.len() != d || !s.iter().all(|x| x.is_finite())) {
+    if d == 0
+        || samples
+            .iter()
+            .any(|s| s.len() != d || !s.iter().all(|x| x.is_finite()))
+    {
         return 0.0;
     }
 
@@ -761,7 +768,12 @@ impl LatentWorkspaceState {
             h.update(x.to_bits().to_le_bytes());
         }
         h.update(self.jin_health.effective_rank.to_bits().to_le_bytes());
-        h.update(self.jin_health.cosine_drift_from_ema.to_bits().to_le_bytes());
+        h.update(
+            self.jin_health
+                .cosine_drift_from_ema
+                .to_bits()
+                .to_le_bytes(),
+        );
         h.update(self.jin_health.nan_or_inf_events.to_le_bytes());
         h.update(self.jin_health.turns_observed.to_le_bytes());
 
@@ -1577,7 +1589,10 @@ mod tests {
         ] {
             let res = guard.validate_write_target(protected, true);
             assert!(
-                matches!(res, Err(ManifestGuardViolation::ProtectedLayerDenseWrite { .. })),
+                matches!(
+                    res,
+                    Err(ManifestGuardViolation::ProtectedLayerDenseWrite { .. })
+                ),
                 "expected dense write to '{protected}' to be blocked, got {res:?}"
             );
         }
@@ -1718,15 +1733,15 @@ mod tests {
             .with_dim(16)
             .with_hidden_dim(32)
             .with_num_heads(1);
-        let mut cache =
-            UnlimitedQsaCache::with_ttt_absorber(qsa_cfg, 0, 1, 16, ttt_cfg).unwrap();
+        let mut cache = UnlimitedQsaCache::with_ttt_absorber(qsa_cfg, 0, 1, 16, ttt_cfg).unwrap();
 
         for i in 0..16 {
             let k = vec![(i as f32) * 0.1 + 0.2; 16];
             let v = vec![(i as f32) * 0.05 - 0.1; 16];
             cache.append_token_slices(&k, &v).unwrap();
         }
-        ws.capture_unlimited_qsa_layer("tenant-zen", &cache).unwrap();
+        ws.capture_unlimited_qsa_layer("tenant-zen", &cache)
+            .unwrap();
         ws.update_gdn_summary(
             "tenant-zen",
             GdnRecurrentSummary::from_raw_states(
@@ -1739,7 +1754,12 @@ mod tests {
         )
         .unwrap();
         let c1 = ws
-            .commit("tenant-zen", "turn-1", PromotionTier::WorkspacePersistent, None)
+            .commit(
+                "tenant-zen",
+                "turn-1",
+                PromotionTier::WorkspacePersistent,
+                None,
+            )
             .unwrap();
         let committed_hash = ws.preview_state_hash();
 
@@ -1750,7 +1770,8 @@ mod tests {
             let v = vec![-(i as f32) * 0.3; 16];
             cache.append_token_slices(&k, &v).unwrap();
         }
-        ws.capture_unlimited_qsa_layer("tenant-zen", &cache).unwrap();
+        ws.capture_unlimited_qsa_layer("tenant-zen", &cache)
+            .unwrap();
         ws.record_jin_turn("tenant-zen", &[9.0, 8.0, 7.0, 6.0], None)
             .unwrap();
         assert_ne!(ws.preview_state_hash(), committed_hash);
@@ -1766,7 +1787,12 @@ mod tests {
         ws.record_jin_turn("tenant-zen", &[0.5, 0.4, 0.3, 0.2], None)
             .unwrap();
         let c2 = ws
-            .commit("tenant-zen", "turn-2", PromotionTier::WorkspacePersistent, None)
+            .commit(
+                "tenant-zen",
+                "turn-2",
+                PromotionTier::WorkspacePersistent,
+                None,
+            )
             .unwrap();
         assert_ne!(c2.state_hash, c1.state_hash);
 
@@ -1781,7 +1807,10 @@ mod tests {
         eprintln!(
             "[latent_mvcc::rollback] tx_rollback={tx_rb_us:.3}us commit_rollback={commit_rb_us:.3}us"
         );
-        assert!(tx_rb_us < 1_000.0, "tx rollback exceeded 1ms: {tx_rb_us:.2}us");
+        assert!(
+            tx_rb_us < 1_000.0,
+            "tx rollback exceeded 1ms: {tx_rb_us:.2}us"
+        );
         assert!(
             commit_rb_us < 1_000.0,
             "commit rollback exceeded 1ms: {commit_rb_us:.2}us"
@@ -1876,9 +1905,8 @@ mod tests {
     #[test]
     fn test_tenant_isolation_and_cross_tenant_merge_blocked() {
         let mut registry = LatentWorkspaceRegistry::new();
-        let id_a =
-            TenantWorkspaceId::new("tenant-a", "shared-name", "zen8", QuantFormatTag::BF16)
-                .unwrap();
+        let id_a = TenantWorkspaceId::new("tenant-a", "shared-name", "zen8", QuantFormatTag::BF16)
+            .unwrap();
         let id_b =
             TenantWorkspaceId::new("tenant-b", "only-b", "zen8", QuantFormatTag::BF16).unwrap();
 
@@ -1948,12 +1976,22 @@ mod tests {
         let mut ws = sample_workspace("tenant-audit", "ws-ledger", QuantFormatTag::BF16);
         ws.record_jin_turn("tenant-audit", &[1.0, 2.0, 3.0], None)
             .unwrap();
-        ws.commit("tenant-audit", "c1", PromotionTier::WorkspacePersistent, None)
-            .unwrap();
+        ws.commit(
+            "tenant-audit",
+            "c1",
+            PromotionTier::WorkspacePersistent,
+            None,
+        )
+        .unwrap();
         ws.record_jin_turn("tenant-audit", &[4.0, 5.0, 6.0], None)
             .unwrap();
-        ws.commit("tenant-audit", "c2", PromotionTier::WorkspacePersistent, None)
-            .unwrap();
+        ws.commit(
+            "tenant-audit",
+            "c2",
+            PromotionTier::WorkspacePersistent,
+            None,
+        )
+        .unwrap();
         assert!(ws.verify_ledger_integrity().is_ok());
 
         // Tamper with historical commit note -> chain verification MUST fail!
@@ -2005,8 +2043,13 @@ mod tests {
     fn test_latent_mvcc_multi_turn_cross_session_satori_lifecycle() {
         // Turn 1: stream tokens into UnlimitedQsaCache + TttEvictionAbsorber, capture into
         // LatentWorkspaceMvcc, persist to binary bytes.
-        let id = TenantWorkspaceId::new("tenant-satori", "session-01", "zen8-35b", QuantFormatTag::BF16)
-            .unwrap();
+        let id = TenantWorkspaceId::new(
+            "tenant-satori",
+            "session-01",
+            "zen8-35b",
+            QuantFormatTag::BF16,
+        )
+        .unwrap();
         let mut ws = LatentWorkspaceMvcc::new(id);
 
         let qsa_cfg = UnlimitedQsaConfig::default()
@@ -2027,9 +2070,17 @@ mod tests {
             cache.append_token_slices(&k, &v).unwrap();
         }
         assert!(cache.total_evicted_tokens() > 0);
-        assert!(cache.ttt_absorber().unwrap().runtime_state().tokens_absorbed > 0);
+        assert!(
+            cache
+                .ttt_absorber()
+                .unwrap()
+                .runtime_state()
+                .tokens_absorbed
+                > 0
+        );
 
-        ws.capture_unlimited_qsa_layer("tenant-satori", &cache).unwrap();
+        ws.capture_unlimited_qsa_layer("tenant-satori", &cache)
+            .unwrap();
         ws.update_gdn_summary(
             "tenant-satori",
             GdnRecurrentSummary::from_raw_states(

@@ -1174,8 +1174,8 @@ fn try_sparse_prefill_rocm(
                     }
                 };
                 crate::rocm::qsa::try_qsa_sparse_prefill_paged_rocm(
-                    q_part, k, v, *k_scale, *v_scale, bt_gpu, *size, is_hnd, top_groups,
-                    cfg.ratio, p_start,
+                    q_part, k, v, *k_scale, *v_scale, bt_gpu, *size, is_hnd, top_groups, cfg.ratio,
+                    p_start,
                 )
             }
         }
@@ -2227,10 +2227,8 @@ impl Batch {
                         .as_ref()
                         .or(meta.block_tables_row0_cpu.as_ref())
                         .is_some_and(|r| !r.is_empty());
-                let lens = if let Some(host_lens) = meta
-                    .slot_real_lens_cpu
-                    .as_ref()
-                    .filter(|l| l.len() == b_sz)
+                let lens = if let Some(host_lens) =
+                    meta.slot_real_lens_cpu.as_ref().filter(|l| l.len() == b_sz)
                 {
                     host_lens.clone()
                 } else if seq == 1
@@ -2439,12 +2437,11 @@ impl Batch {
                                 Some((packed_t.reshape((ts.len() * max_len,))?, max_len));
                             let mut views = Vec::with_capacity(ts.len());
                             for (b, row) in ts.iter().enumerate() {
-                                views.push(
-                                    packed_t
-                                        .narrow(0, b, 1)?
-                                        .squeeze(0)?
-                                        .narrow(0, 0, row.len())?,
-                                );
+                                views.push(packed_t.narrow(0, b, 1)?.squeeze(0)?.narrow(
+                                    0,
+                                    0,
+                                    row.len(),
+                                )?);
                             }
                             Some(views)
                         }
@@ -2571,13 +2568,13 @@ impl Batch {
         let table_gpu = pick(&meta.block_table).ok_or_else(|| {
             hanzo_ml::Error::msg("QSA batched graph decode: missing device block table")
         })?;
-        let batch_prior_tokens = meta
-            .batch_prior_tokens
-            .as_ref()
-            .and_then(pick)
-            .ok_or_else(|| {
-                hanzo_ml::Error::msg("QSA batched graph decode: missing batch_prior_tokens")
-            })?;
+        let batch_prior_tokens =
+            meta.batch_prior_tokens
+                .as_ref()
+                .and_then(pick)
+                .ok_or_else(|| {
+                    hanzo_ml::Error::msg("QSA batched graph decode: missing batch_prior_tokens")
+                })?;
         let batch_group_start_pos = meta
             .batch_group_start_pos
             .as_ref()
@@ -2735,8 +2732,13 @@ fn try_run_batched_sparse_decode_cuda(
         idx_x_vec,
         idx_is_hnd,
     )?;
-    let Some(top_groups) =
-        hanzo_ml::dflash2_qsa::try_qsa_topk_expand(&scores_gpu, row_meta, cfg.blocks, 1, cfg.blocks)?
+    let Some(top_groups) = hanzo_ml::dflash2_qsa::try_qsa_topk_expand(
+        &scores_gpu,
+        row_meta,
+        cfg.blocks,
+        1,
+        cfg.blocks,
+    )?
     else {
         return Ok(None);
     };
@@ -2906,7 +2908,9 @@ pub(crate) fn forward_with_deltas(
                 return attn.output_with_deltas(&y, &gate, u.dtype(), layer_idx, deltas);
             };
             if attn.stateless() {
-                hanzo_ml::bail!("training attends densely: the context must fit the indexer budget");
+                hanzo_ml::bail!(
+                    "training attends densely: the context must fit the indexer budget"
+                );
             }
             let (_heads, kv_heads, head_dim) = attn.heads();
             let kv_rows = |t: &Tensor| t.transpose(1, 2)?.reshape((b_sz, kv_heads, head_dim));
@@ -4362,10 +4366,7 @@ mod tests {
         assert_eq!(batch_multi.spans, vec![(17, 1), (35, 1), (7, 1), (19, 1)]);
         assert_eq!(
             batch_multi.tables,
-            Some((
-                vec![vec![0, 4], vec![1, 5, 9], vec![2], vec![3, 6]],
-                16
-            ))
+            Some((vec![vec![0, 4], vec![1, 5, 9], vec![2], vec![3, 6]], 16))
         );
         Ok(())
     }
@@ -4551,14 +4552,8 @@ mod tests {
         );
         let table = [1u32, 0u32]; // logical block 0 -> phys 1, logical block 1 -> phys 0
         let kv_pair = (k_cache, v_cache);
-        let pair = Pair::paged_with_scales(
-            &kv_pair,
-            (None, None),
-            Some(DType::F32),
-            &table,
-            None,
-            size,
-        )?;
+        let pair =
+            Pair::paged_with_scales(&kv_pair, (None, None), Some(DType::F32), &table, None, size)?;
         let tokens = [0u32, 3u32, 5u32, 7u32];
         let at = pair.at(&tokens)?;
         let k_got = pair.keys(&at)?.to_vec3::<f32>()?;
@@ -4617,10 +4612,8 @@ mod tests {
                         for d in 0..dim {
                             let tk = (b * 97 + h * 53 + s * 29 + d * 13 + 1) as f32;
                             let tv = (b * 89 + h * 47 + s * 23 + d * 17 + 3) as f32;
-                            ref_k[flat_row * dim + d] =
-                                (tk * 0.31).sin() + 0.5 * (tk * 0.73).cos();
-                            ref_v[flat_row * dim + d] =
-                                (tv * 0.27).cos() - 0.4 * (tv * 0.61).sin();
+                            ref_k[flat_row * dim + d] = (tk * 0.31).sin() + 0.5 * (tk * 0.73).cos();
+                            ref_v[flat_row * dim + d] = (tv * 0.27).cos() - 0.4 * (tv * 0.61).sin();
                         }
                     }
                 }
@@ -4689,12 +4682,24 @@ mod tests {
                         dim,
                         &mut exact_v,
                     );
-                    assert_eq!(k_got_v[h][ti], exact_k, "Q4 K must match q4_dequantize_token bit-for-bit");
-                    assert_eq!(v_got_v[h][ti], exact_v, "Q4 V must match q4_dequantize_token bit-for-bit");
+                    assert_eq!(
+                        k_got_v[h][ti], exact_k,
+                        "Q4 K must match q4_dequantize_token bit-for-bit"
+                    );
+                    assert_eq!(
+                        v_got_v[h][ti], exact_v,
+                        "Q4 V must match q4_dequantize_token bit-for-bit"
+                    );
                     let ck = cosine(&k_got_v[h][ti], rk);
                     let cv = cosine(&v_got_v[h][ti], rv);
-                    assert!(ck > 0.98, "Q4 K cosine too low ({ck:.4}) dim={dim} tok={tok}");
-                    assert!(cv > 0.98, "Q4 V cosine too low ({cv:.4}) dim={dim} tok={tok}");
+                    assert!(
+                        ck > 0.98,
+                        "Q4 K cosine too low ({ck:.4}) dim={dim} tok={tok}"
+                    );
+                    assert!(
+                        cv > 0.98,
+                        "Q4 V cosine too low ({cv:.4}) dim={dim} tok={tok}"
+                    );
                 }
             }
 
@@ -4760,8 +4765,14 @@ mod tests {
                         dim,
                         &mut exact_v,
                     );
-                    assert_eq!(k_got_v[h][ti], exact_k, "Q3 K must match q3_dequantize_key_token bit-for-bit");
-                    assert_eq!(v_got_v[h][ti], exact_v, "Q3 V must match q3_dequantize_value_token bit-for-bit");
+                    assert_eq!(
+                        k_got_v[h][ti], exact_k,
+                        "Q3 K must match q3_dequantize_key_token bit-for-bit"
+                    );
+                    assert_eq!(
+                        v_got_v[h][ti], exact_v,
+                        "Q3 V must match q3_dequantize_value_token bit-for-bit"
+                    );
                     let ck = cosine(&k_got_v[h][ti], rk);
                     let cv = cosine(&v_got_v[h][ti], rv);
                     assert!(
@@ -4858,14 +4869,8 @@ mod tests {
         let q3_k = Tensor::from_vec(q3_k_buf, (blocks, heads, size, q3_kw, 1), &dev)?;
         let q3_v = Tensor::from_vec(q3_v_buf, (blocks, heads, size, q3_vw), &dev)?;
         let pair_t = (q3_k, q3_v);
-        let pair = Pair::paged_with_scales(
-            &pair_t,
-            (None, None),
-            Some(DType::BF16),
-            &table,
-            None,
-            size,
-        )?;
+        let pair =
+            Pair::paged_with_scales(&pair_t, (None, None), Some(DType::BF16), &table, None, size)?;
         let prior = pair.values(&pair.at(&[0u32, 1u32, 2u32])?)?.squeeze(0)?;
         let raw_2d = Tensor::zeros((1, dim), DType::BF16, &dev)?;
         let keys = Tensor::cat(&[&prior, &raw_2d], 0)?;
@@ -6713,12 +6718,19 @@ mod tests {
         let inv_sqrt = 1.0f64 / (dim as f64).sqrt();
         for dev in devices {
             for dtype in [DType::F32, DType::BF16] {
-                let q = Tensor::from_vec(q_data.clone(), (rows, heads, dim), &dev)?
-                    .to_dtype(dtype)?;
-                let kc = Tensor::from_vec(kc_data.clone(), (groups, dim), &dev)?
-                    .to_dtype(dtype)?;
-                let q_exact = q.to_dtype(DType::F32)?.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
-                let kc_exact = kc.to_dtype(DType::F32)?.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?;
+                let q =
+                    Tensor::from_vec(q_data.clone(), (rows, heads, dim), &dev)?.to_dtype(dtype)?;
+                let kc = Tensor::from_vec(kc_data.clone(), (groups, dim), &dev)?.to_dtype(dtype)?;
+                let q_exact = q
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let kc_exact = kc
+                    .to_dtype(DType::F32)?
+                    .to_device(&Device::Cpu)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
 
                 let got = scores(&q, &kc)?.to_device(&Device::Cpu)?.to_vec2::<f32>()?;
                 assert_eq!(got.len(), rows);
@@ -6777,8 +6789,8 @@ mod tests {
             .to_dtype(DType::BF16)?;
         let v_all = Tensor::randn(0.0f32, 0.25, (1, kv_heads, max_ctx, head_dim), &dev)?
             .to_dtype(DType::BF16)?;
-        let kc_all = Tensor::randn(0.0f32, 0.25, (max_groups, cfg.dim), &dev)?
-            .to_dtype(DType::BF16)?;
+        let kc_all =
+            Tensor::randn(0.0f32, 0.25, (max_groups, cfg.dim), &dev)?.to_dtype(DType::BF16)?;
 
         let cases: &[(&str, usize, usize, bool)] = &[
             ("512_short_dense", 0, 512, true),
@@ -6796,8 +6808,8 @@ mod tests {
             let k_slice = k_all.narrow(2, 0, total_len)?.contiguous()?;
             let v_slice = v_all.narrow(2, 0, total_len)?.contiguous()?;
             let kc = kc_all.narrow(0, 0, total_len / cfg.ratio)?.contiguous()?;
-            let q_seq = Tensor::randn(0.0f32, 0.25, (heads, n, head_dim), &dev)?
-                .to_dtype(DType::BF16)?;
+            let q_seq =
+                Tensor::randn(0.0f32, 0.25, (heads, n, head_dim), &dev)?.to_dtype(DType::BF16)?;
             let iq = Tensor::randn(0.0f32, 0.25, (n, cfg.heads, cfg.dim), &dev)?
                 .to_dtype(DType::BF16)?;
             let main = Pair::Eager(k_slice.clone(), v_slice.clone());
@@ -6811,12 +6823,27 @@ mod tests {
 
             let run_fused = || -> Result<Tensor> {
                 if dense_expected == n {
-                    Ok(try_dense_prefix_gpu(&q_seq, &main, a, dense_expected, heads, kv_heads, head_dim)?
-                        .expect("CUDA dense prefix"))
+                    Ok(try_dense_prefix_gpu(
+                        &q_seq,
+                        &main,
+                        a,
+                        dense_expected,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                    )?
+                    .expect("CUDA dense prefix"))
                 } else if dense_expected > 0 {
-                    let y_dense =
-                        try_dense_prefix_gpu(&q_seq, &main, a, dense_expected, heads, kv_heads, head_dim)?
-                            .expect("CUDA dense prefix");
+                    let y_dense = try_dense_prefix_gpu(
+                        &q_seq,
+                        &main,
+                        a,
+                        dense_expected,
+                        heads,
+                        kv_heads,
+                        head_dim,
+                    )?
+                    .expect("CUDA dense prefix");
                     let y_sparse = try_sparse_prefill_cuda(
                         &q_seq.narrow(1, dense_expected, sparse_expected)?,
                         &iq.narrow(0, dense_expected, sparse_expected)?,
@@ -6876,12 +6903,8 @@ mod tests {
                 let tail_off = n - sample_n;
                 let pos: Vec<usize> = (a + tail_off..a + n).collect();
                 let sel = select(&iq.narrow(0, tail_off, sample_n)?, &kc, &pos, &cfg)?;
-                let y_ref_tail = sparse(
-                    &q_seq.narrow(1, tail_off, sample_n)?,
-                    &sel,
-                    &main,
-                    kv_heads,
-                )?;
+                let y_ref_tail =
+                    sparse(&q_seq.narrow(1, tail_off, sample_n)?, &sel, &main, kv_heads)?;
                 let y_fast_tail = y_fast.narrow(1, tail_off, sample_n)?;
                 max_diff = (&y_ref_tail.to_dtype(DType::F32)?
                     - &y_fast_tail.to_dtype(DType::F32)?)?
@@ -6957,11 +6980,7 @@ mod tests {
                     } else {
                         -q_sig[d] * 0.15 + noise
                     };
-                    v_f32[base + d] = if is_salient {
-                        0.75 + noise
-                    } else {
-                        noise
-                    };
+                    v_f32[base + d] = if is_salient { 0.75 + noise } else { noise };
                 }
             }
         }
@@ -7023,10 +7042,18 @@ mod tests {
                 max_d = max_d.max(d);
                 sum_d += d;
             }
-            (dot / (na.sqrt() * nb.sqrt()).max(1e-12), max_d, sum_d / a.len() as f64)
+            (
+                dot / (na.sqrt() * nb.sqrt()).max(1e-12),
+                max_d,
+                sum_d / a.len() as f64,
+            )
         };
 
-        let q_dt = if dev.is_metal() { DType::BF16 } else { DType::F32 };
+        let q_dt = if dev.is_metal() {
+            DType::BF16
+        } else {
+            DType::F32
+        };
         for &(label, kv_dt, k_scale_v, v_scale_v, min_cos) in &[
             ("paged_bf16", q_dt, 1.0f32, 1.0f32, 0.9999f64),
             ("paged_fp8", DType::F8E4M3, 0.75f32, 1.25f32, 0.9995f64),
@@ -7041,15 +7068,24 @@ mod tests {
             let chunks = head_dim / x_vec;
             let mut kb = vec![0.0f32; num_blocks * kv_heads * chunks * block_size * x_vec];
             let mut vb = vec![0.0f32; num_blocks * kv_heads * head_dim * block_size];
-            let inv_ks = if kv_dt == DType::F8E4M3 { 1.0 / k_scale_v } else { 1.0 };
-            let inv_vs = if kv_dt == DType::F8E4M3 { 1.0 / v_scale_v } else { 1.0 };
+            let inv_ks = if kv_dt == DType::F8E4M3 {
+                1.0 / k_scale_v
+            } else {
+                1.0
+            };
+            let inv_vs = if kv_dt == DType::F8E4M3 {
+                1.0 / v_scale_v
+            } else {
+                1.0
+            };
             for h in 0..kv_heads {
                 for tok in 0..total {
                     let blk = table[tok / block_size] as usize;
                     let off = tok % block_size;
                     let src = (h * total + tok) * head_dim;
                     for d in 0..head_dim {
-                        let k_idx = (((blk * kv_heads + h) * chunks + d / x_vec) * block_size + off)
+                        let k_idx = (((blk * kv_heads + h) * chunks + d / x_vec) * block_size
+                            + off)
                             * x_vec
                             + (d % x_vec);
                         let v_idx = ((blk * kv_heads + h) * head_dim + d) * block_size + off;
@@ -7088,14 +7124,15 @@ mod tests {
                 Some(&table_gpu),
                 block_size,
             )?;
-            let q_seq =
-                Tensor::from_vec(q_f32.clone(), (heads, n_prefill, head_dim), &dev)?.to_dtype(q_dt)?;
+            let q_seq = Tensor::from_vec(q_f32.clone(), (heads, n_prefill, head_dim), &dev)?
+                .to_dtype(q_dt)?;
             let iq = Tensor::from_vec(iq_f32.clone(), (n_prefill, cfg.heads, cfg.dim), &dev)?
                 .to_dtype(q_dt)?;
             let kc = Tensor::from_vec(kc_f32.clone(), (groups, cfg.dim), &dev)?.to_dtype(q_dt)?;
 
             // 1. 24K QSA sparse prefill (`try_sparse_prefill_gpu` on GPU, `select + sparse` fallback on CPU)
-            let y_prefill = match try_sparse_prefill_gpu(&q_seq, &iq, &kc, &main, a_prefill, &cfg)? {
+            let y_prefill = match try_sparse_prefill_gpu(&q_seq, &iq, &kc, &main, a_prefill, &cfg)?
+            {
                 Some(y) => y,
                 None => {
                     let pos: Vec<usize> = (a_prefill..total).collect();
@@ -7113,7 +7150,10 @@ mod tests {
             let iq_dec = iq.narrow(0, n_prefill - 1, 1)?;
             let pos_dec = total - 1;
             let visible_g = cfg.visible(pos_dec).min(groups);
-            assert!(visible_g > cfg.blocks, "24K decode must enter sparse QSA path");
+            assert!(
+                visible_g > cfg.blocks,
+                "24K decode must enter sparse QSA path"
+            );
             let y_decode = if !dev.is_cpu() {
                 let tail_start = visible_g * cfg.ratio;
                 let tail_len = (pos_dec + 1).saturating_sub(tail_start);

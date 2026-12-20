@@ -2391,7 +2391,8 @@ impl SequenceGroup {
         let at = match self.runs.iter().position(|r| r.index() == index) {
             Some(at) => at,
             None => {
-                self.runs.push(fresh(crate::run_record::ChoiceRun::new(index)));
+                self.runs
+                    .push(fresh(crate::run_record::ChoiceRun::new(index)));
                 self.runs.len() - 1
             }
         };
@@ -2404,7 +2405,9 @@ impl SequenceGroup {
         let trace = &self.execution_trace;
         let more_than_one = |n: usize| n > 1;
         let passes = match &self.loop_telemetry {
-            Some(lt) => lt.auto || more_than_one(lt.passes_requested) || more_than_one(lt.passes_executed),
+            Some(lt) => {
+                lt.auto || more_than_one(lt.passes_requested) || more_than_one(lt.passes_executed)
+            }
             None => {
                 more_than_one(trace.passes_requested)
                     || more_than_one(trace.passes_selected)
@@ -2976,7 +2979,8 @@ mod tests {
             None,
             None,
         );
-        let measured = crate::pipeline::Measured::of(&paths, &[], None, None, Default::default()).unwrap();
+        let measured =
+            crate::pipeline::Measured::of(&paths, &[], None, None, Default::default()).unwrap();
         let admitted = measured.identity_sha256();
         let run_of = |measured: &std::sync::Arc<crate::pipeline::Measured>| {
             let mut seq = test_sequence(vec![1, 2, 3], None);
@@ -2991,7 +2995,10 @@ mod tests {
             let run = seq.get_mut_group().get_usage().run.unwrap();
             run
         };
-        assert_eq!(run_of(&measured).binding.identity_sha256, Some(admitted.clone()));
+        assert_eq!(
+            run_of(&measured).binding.identity_sha256,
+            Some(admitted.clone())
+        );
         measured.requantized(hanzo_quant::IsqType::Q4K);
         assert_eq!(
             run_of(&measured).binding.identity_sha256,
@@ -3331,7 +3338,10 @@ mod tests {
         };
         report(&mut group, 1, &[1, 2, 9, 9]);
         let one = group.get_usage().run.expect("one choice reported");
-        assert_eq!((one.prompt_tokens, one.output_tokens, one.rounds), (2, 2, 1));
+        assert_eq!(
+            (one.prompt_tokens, one.output_tokens, one.rounds),
+            (2, 2, 1)
+        );
 
         // The same choice reports again with a longer output: it extends, it does not add.
         report(&mut group, 1, &[1, 2, 9, 9, 9]);

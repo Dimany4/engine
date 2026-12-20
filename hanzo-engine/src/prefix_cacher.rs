@@ -2123,8 +2123,8 @@ mod speculative_encoding_prefix_tests {
         use crate::paged_attention::block_hash::compute_block_hashes;
         use hanzo_ml::Tensor;
 
-        let mut mgr = PrefixCacheManagerV2::new(8, false, true)
-            .with_host_tiered_recurrent_prefixes(true);
+        let mut mgr =
+            PrefixCacheManagerV2::new(8, false, true).with_host_tiered_recurrent_prefixes(true);
         let scope = RecurrentPrefixScope {
             model_fingerprint: 0x7777,
             quantization: Some("nvfp4|kv:F8E4M3".into()),

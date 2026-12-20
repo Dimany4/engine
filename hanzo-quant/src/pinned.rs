@@ -219,7 +219,9 @@ impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = match &self.source {
             Source::Held(bytes) => {
-                let start = usize::try_from(self.pos).unwrap_or(usize::MAX).min(bytes.len());
+                let start = usize::try_from(self.pos)
+                    .unwrap_or(usize::MAX)
+                    .min(bytes.len());
                 let n = buf.len().min(bytes.len() - start);
                 buf[..n].copy_from_slice(&bytes[start..start + n]);
                 n
@@ -457,8 +459,15 @@ mod tests {
 
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&b, &link).unwrap();
-        assert_eq!(read(&path).unwrap(), b"measured", "while the link names the other");
-        assert!(pin.check().is_err(), "the path no longer names what was measured");
+        assert_eq!(
+            read(&path).unwrap(),
+            b"measured",
+            "while the link names the other"
+        );
+        assert!(
+            pin.check().is_err(),
+            "the path no longer names what was measured"
+        );
 
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&a, &link).unwrap();
@@ -505,7 +514,10 @@ mod tests {
             digest: OnceLock::new(),
         };
         assert!(pin.is_held());
-        assert!(pin.file().is_err(), "a mapping would fault in bytes the share can change");
+        assert!(
+            pin.file().is_err(),
+            "a mapping would fault in bytes the share can change"
+        );
         let mut text = String::new();
         let mut reader = pin.reader().unwrap();
         reader.read_to_string(&mut text).unwrap();

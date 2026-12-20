@@ -15,7 +15,11 @@ use hanzo_ml::{DType, Device, Result, Tensor};
 fn read_index_vec(t: &Tensor) -> Result<Vec<usize>> {
     let t = t.to_device(&Device::Cpu)?.contiguous()?;
     Ok(match t.dtype() {
-        DType::U32 => t.to_vec1::<u32>()?.into_iter().map(|v| v as usize).collect(),
+        DType::U32 => t
+            .to_vec1::<u32>()?
+            .into_iter()
+            .map(|v| v as usize)
+            .collect(),
         DType::I32 => t
             .to_vec1::<i32>()?
             .into_iter()
@@ -101,9 +105,16 @@ fn gather_int8_cache(
             dt => hanzo_ml::bail!("vulkan gather_kv_cache unexpected packed dtype {dt:?}"),
         }
     };
-    let k_packed = read_u32_rows(key_cache.reshape((total_rows, wpt))?.index_select(&idx_gpu, 0)?)?;
-    let v_packed =
-        read_u32_rows(value_cache.reshape((total_rows, wpt))?.index_select(&idx_gpu, 0)?)?;
+    let k_packed = read_u32_rows(
+        key_cache
+            .reshape((total_rows, wpt))?
+            .index_select(&idx_gpu, 0)?,
+    )?;
+    let v_packed = read_u32_rows(
+        value_cache
+            .reshape((total_rows, wpt))?
+            .index_select(&idx_gpu, 0)?,
+    )?;
 
     let total_elems = num_tokens * num_kv_heads * head_size;
     let mut k_f32 = vec![0.0f32; total_elems];
@@ -195,7 +206,11 @@ pub fn gather_kv_cache(
                 .iter()
                 .flat_map(|r| r.iter().copied())
                 .collect();
-            Some(Tensor::from_vec(flat, (block_table_rows.len(), max_blocks), device)?)
+            Some(Tensor::from_vec(
+                flat,
+                (block_table_rows.len(), max_blocks),
+                device,
+            )?)
         } else {
             None
         };
@@ -334,8 +349,16 @@ mod tests {
         let mut q4_k = vec![0u32; nb * nkv * bs * q4_wpt];
         let mut q4_v = vec![0u32; nb * nkv * bs * q4_wpt];
         for r in 0..(nb * nkv * bs) {
-            q4_quantize_token(&src[r * dim..(r + 1) * dim], true, &mut q4_k[r * q4_wpt..(r + 1) * q4_wpt]);
-            q4_quantize_token(&src[r * dim..(r + 1) * dim], false, &mut q4_v[r * q4_wpt..(r + 1) * q4_wpt]);
+            q4_quantize_token(
+                &src[r * dim..(r + 1) * dim],
+                true,
+                &mut q4_k[r * q4_wpt..(r + 1) * q4_wpt],
+            );
+            q4_quantize_token(
+                &src[r * dim..(r + 1) * dim],
+                false,
+                &mut q4_v[r * q4_wpt..(r + 1) * q4_wpt],
+            );
         }
         let kc4 = Tensor::from_vec(q4_k, (nb, nkv, bs, q4_wpt / 2, 2), &dev)?;
         let vc4 = Tensor::from_vec(q4_v, (nb, nkv, bs, q4_wpt), &dev)?;
@@ -349,8 +372,14 @@ mod tests {
         let mut q3_k = vec![0u32; nb * nkv * bs * q3_kw];
         let mut q3_v = vec![0u32; nb * nkv * bs * q3_vw];
         for r in 0..(nb * nkv * bs) {
-            q3_quantize_key_token(&src[r * dim..(r + 1) * dim], &mut q3_k[r * q3_kw..(r + 1) * q3_kw]);
-            q3_quantize_value_token(&src[r * dim..(r + 1) * dim], &mut q3_v[r * q3_vw..(r + 1) * q3_vw]);
+            q3_quantize_key_token(
+                &src[r * dim..(r + 1) * dim],
+                &mut q3_k[r * q3_kw..(r + 1) * q3_kw],
+            );
+            q3_quantize_value_token(
+                &src[r * dim..(r + 1) * dim],
+                &mut q3_v[r * q3_vw..(r + 1) * q3_vw],
+            );
         }
         let kc3 = Tensor::from_vec(q3_k, (nb, nkv, bs, q3_kw, 1), &dev)?;
         let vc3 = Tensor::from_vec(q3_v, (nb, nkv, bs, q3_vw), &dev)?;

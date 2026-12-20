@@ -1358,7 +1358,10 @@ pub fn call_paged_attention_packed(
 
     if use_partitioning {
         let reduce_name = format!("paged_attention_packed_reduce_{}", ty.to_repr());
-        let reduce_constants = Some(ConstantValues::new(vec![(40, Value::Bool(sinks.is_some()))]));
+        let reduce_constants = Some(ConstantValues::new(vec![(
+            40,
+            Value::Bool(sinks.is_some()),
+        )]));
         let reduce_pipeline =
             kernels.load_pipeline_with_constants(device, reduce_name, reduce_constants)?;
 

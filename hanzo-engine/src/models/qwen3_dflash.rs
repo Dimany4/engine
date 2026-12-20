@@ -1633,8 +1633,7 @@ impl Qwen3DFlash2 {
             layer_starts.push(layer_ctx_start);
 
             let max_dist = (anchor_pos + bs - 1).saturating_sub(layer_ctx_start);
-            let all_unmasked =
-                ctx_end <= anchor_pos && window.is_none_or(|w| max_dist < w);
+            let all_unmasked = ctx_end <= anchor_pos && window.is_none_or(|w| max_dist < w);
             let mask = if all_unmasked {
                 None
             } else if let Some(earlier) = (0..layer_idx)

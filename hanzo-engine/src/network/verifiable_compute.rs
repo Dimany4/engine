@@ -438,7 +438,13 @@ impl ExecutionCommitment {
         out.extend_from_slice(&self.checkpoint_count.to_be_bytes());
         push_len_prefixed(&mut out, self.deterministic_profile.profile_id.as_bytes());
         push_len_prefixed(&mut out, self.deterministic_profile.dtype.as_bytes());
-        out.extend_from_slice(&self.deterministic_profile.bucket_step.to_bits().to_be_bytes());
+        out.extend_from_slice(
+            &self
+                .deterministic_profile
+                .bucket_step
+                .to_bits()
+                .to_be_bytes(),
+        );
         out.extend_from_slice(&self.deterministic_profile.seed.to_be_bytes());
         out.push(u8::from(self.deterministic_profile.fixed_reduction_order));
         out.extend_from_slice(&self.flops_claimed.to_be_bytes());
@@ -485,12 +491,13 @@ impl ExecutionCommitment {
                 reason: e.to_string(),
             }
         })?;
-        let sig_enc = EncodedSignature::<MlDsa65>::try_from(sig_bytes.as_slice()).map_err(|_| {
-            VerifiableComputeError::InvalidSignature(format!(
-                "expected {MLDSA65_SIGNATURE_LENGTH} signature bytes, got {}",
-                sig_bytes.len()
-            ))
-        })?;
+        let sig_enc =
+            EncodedSignature::<MlDsa65>::try_from(sig_bytes.as_slice()).map_err(|_| {
+                VerifiableComputeError::InvalidSignature(format!(
+                    "expected {MLDSA65_SIGNATURE_LENGTH} signature bytes, got {}",
+                    sig_bytes.len()
+                ))
+            })?;
         let sig = Signature::<MlDsa65>::decode(&sig_enc).ok_or_else(|| {
             VerifiableComputeError::InvalidSignature("malformed signature encoding".to_string())
         })?;
@@ -722,11 +729,16 @@ pub enum FraudReason {
     /// Reconstructed checkpoint contained non-finite values or invalid bucket step.
     NonFiniteValues,
     /// Claimed checkpoint dimension did not match independent recomputation.
-    DimensionMismatch { claimed_len: usize, expected_len: usize },
+    DimensionMismatch {
+        claimed_len: usize,
+        expected_len: usize,
+    },
     /// Committed values diverged from independent recomputation beyond [`NumericalTolerance`].
     NumericalDivergence,
     /// Final output digest claimed by provider did not match independent recomputation.
-    OutputDigestMismatch { expected_output_digest_sha256: String },
+    OutputDigestMismatch {
+        expected_output_digest_sha256: String,
+    },
 }
 
 /// Self-contained cryptographic proof that a compute provider cheated or returned invalid output.
@@ -839,7 +851,11 @@ impl FraudProof {
                     ));
                 }
                 let claimed = opening.leaf.dequantize();
-                let expected: Vec<f64> = recomp.recomputed_values.iter().map(|&v| f64::from(v)).collect();
+                let expected: Vec<f64> = recomp
+                    .recomputed_values
+                    .iter()
+                    .map(|&v| f64::from(v))
+                    .collect();
                 let metrics =
                     compute_divergence_metrics(&claimed, &expected, opening.leaf.bucket_step)
                         .ok_or_else(|| {
@@ -1004,14 +1020,10 @@ impl ChallengeVerifier {
             )));
         };
 
-        let opening_map: HashMap<CheckpointCoord, &CheckpointOpening> = openings
-            .iter()
-            .map(|o| (o.leaf.coord, o))
-            .collect();
-        let recomp_map: HashMap<CheckpointCoord, &RecomputationTrace> = recomputations
-            .iter()
-            .map(|r| (r.coord, r))
-            .collect();
+        let opening_map: HashMap<CheckpointCoord, &CheckpointOpening> =
+            openings.iter().map(|o| (o.leaf.coord, o)).collect();
+        let recomp_map: HashMap<CheckpointCoord, &RecomputationTrace> =
+            recomputations.iter().map(|r| (r.coord, r)).collect();
 
         let mut worst_max_abs_diff = 0.0_f64;
         let mut worst_cosine = 1.0_f64;
@@ -1242,7 +1254,8 @@ impl ReplicatedExecutionConsensus {
                 || sub.commitment.tokenizer_sha256 != expected_tokenizer_sha256
                 || sub.commitment.input_digest_sha256 != expected_input_digest_sha256
             {
-                peer_diagnostics.insert(peer.clone(), "job/model/input binding mismatch".to_string());
+                peer_diagnostics
+                    .insert(peer.clone(), "job/model/input binding mismatch".to_string());
                 divergent_peers.push(peer.clone());
                 continue;
             }
@@ -1317,9 +1330,8 @@ impl ReplicatedExecutionConsensus {
         }
 
         let rep_orig_idx = valid[best_cluster[0]].0;
-        let representative_commitment_digest = submissions[rep_orig_idx]
-            .commitment
-            .commitment_digest_hex();
+        let representative_commitment_digest =
+            submissions[rep_orig_idx].commitment.commitment_digest_hex();
 
         ConsensusOutcome::QuorumReached {
             honest_peers,
@@ -1560,7 +1572,10 @@ mod tests {
         hex::encode(Sha256::digest(data))
     }
 
-    fn make_trace(values_per_coord: &[(CheckpointCoord, Vec<f32>)], bucket_step: f64) -> CheckpointMerkleTree {
+    fn make_trace(
+        values_per_coord: &[(CheckpointCoord, Vec<f32>)],
+        bucket_step: f64,
+    ) -> CheckpointMerkleTree {
         let leaves = values_per_coord
             .iter()
             .map(|(coord, vals)| CheckpointLeaf::from_values(*coord, vals, bucket_step).unwrap())
@@ -1606,10 +1621,22 @@ mod tests {
         let profile = DeterministicProfile::zen7_bf16_default(42);
 
         let coords = vec![
-            CheckpointCoord { layer_idx: 0, token_pos: 1 },
-            CheckpointCoord { layer_idx: 8, token_pos: 1 },
-            CheckpointCoord { layer_idx: 16, token_pos: 1 },
-            CheckpointCoord { layer_idx: 24, token_pos: 1 },
+            CheckpointCoord {
+                layer_idx: 0,
+                token_pos: 1,
+            },
+            CheckpointCoord {
+                layer_idx: 8,
+                token_pos: 1,
+            },
+            CheckpointCoord {
+                layer_idx: 16,
+                token_pos: 1,
+            },
+            CheckpointCoord {
+                layer_idx: 24,
+                token_pos: 1,
+            },
         ];
         let honest_vectors: Vec<(CheckpointCoord, Vec<f32>)> = vec![
             (coords[0], vec![0.42, -1.15, 0.88, 2.04, -0.33, 0.77]),
@@ -1704,14 +1731,32 @@ mod tests {
         let tolerance = NumericalTolerance::bf16_cross_hardware(); // eps_abs = 2e-3, min_cos = 0.999
 
         let coords = vec![
-            CheckpointCoord { layer_idx: 4, token_pos: 10 },
-            CheckpointCoord { layer_idx: 12, token_pos: 10 },
-            CheckpointCoord { layer_idx: 20, token_pos: 10 },
+            CheckpointCoord {
+                layer_idx: 4,
+                token_pos: 10,
+            },
+            CheckpointCoord {
+                layer_idx: 12,
+                token_pos: 10,
+            },
+            CheckpointCoord {
+                layer_idx: 20,
+                token_pos: 10,
+            },
         ];
         let verifier_ref: Vec<(CheckpointCoord, Vec<f32>)> = vec![
-            (coords[0], vec![1.25, -0.75, 0.50, 2.00, -1.50, 0.85, -0.40, 1.10]),
-            (coords[1], vec![-0.60, 1.80, -1.20, 0.45, 0.95, -0.35, 1.65, -0.90]),
-            (coords[2], vec![0.30, -1.45, 1.90, -0.80, 0.70, 1.35, -1.05, 0.55]),
+            (
+                coords[0],
+                vec![1.25, -0.75, 0.50, 2.00, -1.50, 0.85, -0.40, 1.10],
+            ),
+            (
+                coords[1],
+                vec![-0.60, 1.80, -1.20, 0.45, 0.95, -0.35, 1.65, -0.90],
+            ),
+            (
+                coords[2],
+                vec![0.30, -1.45, 1.90, -0.80, 0.70, 1.35, -1.05, 0.55],
+            ),
         ];
 
         // Case A: Small cross-hardware BF16 rounding perturbation (max ~4e-4 < 1e-3 < eps_abs=2e-3).
@@ -1739,13 +1784,8 @@ mod tests {
             &out_digest,
             profile.clone(),
         );
-        let challenge = ChallengeGenerator::generate(
-            &honest_commit,
-            b"beacon-round-99",
-            &coords,
-            3,
-        )
-        .unwrap();
+        let challenge =
+            ChallengeGenerator::generate(&honest_commit, b"beacon-round-99", &coords, 3).unwrap();
         let openings: Vec<CheckpointOpening> = challenge
             .challenged_coords
             .iter()
@@ -1777,7 +1817,10 @@ mod tests {
                 assert!(receipt.worst_cosine_similarity > 0.9999);
             }
             VerificationVerdict::Fraud(f) => {
-                panic!("honest BF16 rounding should pass, got fraud: {:?}", f.reason);
+                panic!(
+                    "honest BF16 rounding should pass, got fraud: {:?}",
+                    f.reason
+                );
             }
         }
 
@@ -1792,13 +1835,8 @@ mod tests {
             &out_digest,
             profile,
         );
-        let corrupt_challenge = ChallengeGenerator::generate(
-            &corrupt_commit,
-            b"beacon-round-100",
-            &coords,
-            3,
-        )
-        .unwrap();
+        let corrupt_challenge =
+            ChallengeGenerator::generate(&corrupt_commit, b"beacon-round-100", &coords, 3).unwrap();
         let corrupt_openings: Vec<CheckpointOpening> = corrupt_challenge
             .challenged_coords
             .iter()
@@ -1852,7 +1890,9 @@ mod tests {
             encryption: Some(valid_enc.clone()),
         };
         assert!(raw_prompt.validate_metadata().is_ok());
-        assert!(raw_prompt.validate_for_public_network_publication().is_err());
+        assert!(raw_prompt
+            .validate_for_public_network_publication()
+            .is_err());
 
         let kv_cache = AccessControlledArtifactDescriptor {
             artifact_id: "art-kv-1".to_string(),
@@ -1874,7 +1914,9 @@ mod tests {
             encryption: Some(valid_enc.clone()),
         };
         assert!(private_hmem.validate_metadata().is_ok());
-        assert!(private_hmem.validate_for_public_network_publication().is_err());
+        assert!(private_hmem
+            .validate_for_public_network_publication()
+            .is_err());
 
         // Defense-in-depth: even if someone mislabels an `.hmem` file as `PublicAdapterUpdate`,
         // the URI guard STILL fails closed!
@@ -1906,7 +1948,8 @@ mod tests {
 
         // Attempting to build a PublicNetworkJobPayload with any sensitive artifact fails closed.
         assert!(
-            PublicNetworkJobPayload::try_new("job-1", JobKind::Inference, vec![raw_prompt]).is_err()
+            PublicNetworkJobPayload::try_new("job-1", JobKind::Inference, vec![raw_prompt])
+                .is_err()
         );
         assert!(
             PublicNetworkJobPayload::try_new("job-2", JobKind::Inference, vec![kv_cache]).is_err()
@@ -2030,7 +2073,9 @@ mod tests {
             "a7d0af37f4cb69548ce89d4d9fc49372cf144befa3c2b4fefaed2c93521108e8"
         );
         let decoded = Signature::<MlDsa65>::decode(&sig).unwrap();
-        assert!(key.verifying_key().verify_with_context(message, b"", &decoded));
+        assert!(key
+            .verifying_key()
+            .verify_with_context(message, b"", &decoded));
     }
 
     /// Commitments carry 1952-byte public keys and 3309-byte signatures; any other signature size,
@@ -2041,13 +2086,25 @@ mod tests {
         let pk = sk.expanded_key().verifying_key();
         let profile = DeterministicProfile::zen7_bf16_default(7);
         let tree = make_trace(
-            &[(CheckpointCoord { layer_idx: 0, token_pos: 0 }, vec![0.5, -0.5])],
+            &[(
+                CheckpointCoord {
+                    layer_idx: 0,
+                    token_pos: 0,
+                },
+                vec![0.5, -0.5],
+            )],
             profile.bucket_step,
         );
         let good = make_signed_commitment(&sk, "peer-sizes", &tree, &sha256_hex(b"out"), profile);
 
-        assert_eq!(good.provider_pubkey_hex.len(), 2 * MLDSA65_PUBLIC_KEY_LENGTH);
-        assert_eq!(good.provider_signature_hex.len(), 2 * MLDSA65_SIGNATURE_LENGTH);
+        assert_eq!(
+            good.provider_pubkey_hex.len(),
+            2 * MLDSA65_PUBLIC_KEY_LENGTH
+        );
+        assert_eq!(
+            good.provider_signature_hex.len(),
+            2 * MLDSA65_SIGNATURE_LENGTH
+        );
         assert!(good.verify_signature(&pk).is_ok());
 
         let mut tampered = good.clone();

@@ -72,13 +72,13 @@ use rand_isaac::Isaac64Rng;
 use regex_automata::meta::Regex;
 use std::any::Any;
 use std::borrow::Cow;
+use std::env;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
-use std::env;
 use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 use tracing::{debug, info, trace, warn};
@@ -507,8 +507,9 @@ impl Loader for NormalLoader {
             let (layer_sizes_in_bytes, non_mapped_size_in_bytes, total_model_size_in_bytes) =
                 if let Some(serialized) = &*self.from_uqff.read().unwrap() {
                     let weight_pack_factor = {
-                        let ser_artifacts =
-                            unsafe { hanzo_quant::safetensors::MmapedSafetensors::multi(serialized)? };
+                        let ser_artifacts = unsafe {
+                            hanzo_quant::safetensors::MmapedSafetensors::multi(serialized)?
+                        };
                         let mut total_pack_factors = 0;
                         let total_tensors = ser_artifacts.tensors().len();
                         for (_, artifact) in ser_artifacts.tensors() {
@@ -637,7 +638,10 @@ impl Loader for NormalLoader {
         let dtype = mapper.get_min_dtype(dtype)?;
         measured.applied("dtype", &format!("{dtype:?}"));
         if in_situ_quant.is_some() {
-            measured.applied("isq_organization", &format!("{:?}", self.config.organization));
+            measured.applied(
+                "isq_organization",
+                &format!("{:?}", self.config.organization),
+            );
         }
 
         // TODO: PagedAttention is not supported with CPU for now.
@@ -932,7 +936,9 @@ impl Loader for NormalLoader {
 
         let tokenizer = get_tokenizer(paths.get_tokenizer_filename(), None)?;
         let gen_conf: Option<GenerationConfig> = paths.get_gen_conf_filename().and_then(|f| {
-            match serde_json::from_str::<GenerationConfig>(&hanzo_quant::pinned::read_to_string(f).unwrap()) {
+            match serde_json::from_str::<GenerationConfig>(
+                &hanzo_quant::pinned::read_to_string(f).unwrap(),
+            ) {
                 Ok(conf) => Some(conf),
                 Err(e) => {
                     warn!("Failed to parse generation_config.json: {}", e);
