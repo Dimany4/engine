@@ -988,6 +988,16 @@ impl HybridCache {
             .min()
     }
 
+    /// Effective concurrent slot limit across all recurrent pools: the tighter of
+    /// each pool's current allocated `capacity` and configured `max_capacity`.
+    pub fn effective_recurrent_capacity(&self) -> usize {
+        let min_cap = self.min_recurrent_capacity();
+        match self.max_recurrent_slots() {
+            Some(max_cap) => min_cap.min(max_cap),
+            None => min_cap,
+        }
+    }
+
     /// Apply a maximum concurrent recurrent slot cap across all recurrent pools.
     pub fn set_max_recurrent_slots(&mut self, max_slots: Option<usize>) {
         for cache in &mut self.caches {
@@ -1058,9 +1068,22 @@ impl HybridCache {
 
             if let Some(expected) = expected_slot {
                 if slot_idx != expected {
-                    tracing::warn!(
-                        "Hybrid recurrent pool slot mismatch: expected {expected}, got {slot_idx}. Rolling back allocation."
-                    );
+                    static SLOT_MISMATCH_WARN_LIMITER: crate::engine::WarnRateLimiter =
+                        crate::engine::WarnRateLimiter::from_secs(5);
+                    if let Some(suppressed) = SLOT_MISMATCH_WARN_LIMITER.check() {
+                        tracing::warn!(
+                            expected,
+                            got = slot_idx,
+                            suppressed,
+                            "Hybrid recurrent pool slot mismatch: expected {expected}, got {slot_idx}. Rolling back allocation."
+                        );
+                    } else {
+                        tracing::debug!(
+                            expected,
+                            got = slot_idx,
+                            "Hybrid recurrent pool slot mismatch: expected {expected}, got {slot_idx}. Rolling back allocation."
+                        );
+                    }
                     if let HybridLayerCache::Recurrent(pool) = &mut self.caches[layer_idx] {
                         pool.free(slot_idx);
                     }
@@ -2225,6 +2248,23 @@ mod tests {
         assert_eq!(
             compute_safe_recurrent_pool_cap(1536 * 1024 * 1024, zen7_slot, 4, 8, Some(16)),
             8
+        );
+
+        // Tighter max_recurrent_slots below allocated capacity must be respected by
+        // `effective_recurrent_capacity()` so the scheduler never widens past the cap.
+        let mut tighter_cache = HybridCache::new(
+            HybridCacheConfig::uniform(
+                vec![HybridLayerType::Recurrent, HybridLayerType::Attention],
+                256,
+                config(&STATE, DType::BF16, DType::F32),
+            ),
+            &Device::Cpu,
+        )?;
+        assert!(tighter_cache.min_recurrent_capacity() >= 1);
+        tighter_cache.set_max_recurrent_slots(Some(2));
+        assert_eq!(
+            tighter_cache.effective_recurrent_capacity(),
+            tighter_cache.min_recurrent_capacity().min(2)
         );
         Ok(())
     }
