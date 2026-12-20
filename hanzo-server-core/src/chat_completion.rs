@@ -1346,8 +1346,21 @@ pub async fn chatcompletions(
         );
     }
 
+    // If continuous learning is explicitly enabled and consented for this tenant, run Kai's
+    // selective retrieval gate (strict no-op when disabled/unconsented or on Grid/trivial tasks).
+    if let Either::Left(ref mut msgs) = oairequest.messages {
+        let _ = crate::hmem_control::attach_kai_selective_memory_evidence(
+            crate::hmem_control::global_hmem2_store(),
+            &headers,
+            msgs,
+        );
+    }
+
     let requested_salt = oairequest.cache_salt.take();
     let adaptive_req = oairequest.adaptive_recurrence.take();
+    let recovery_cfg = crate::hmem_control::AdaptiveRecoveryRequest::resolve(
+        oairequest.adaptive_recovery.take().as_ref(),
+    );
     let requested_latent_edit = oairequest.latent_edit.take();
     let resolved_latent_edit = if let Some(ref le_req) = requested_latent_edit {
         match crate::latent_edit::resolve_chat_latent_edit(
@@ -1437,6 +1450,96 @@ pub async fn chatcompletions(
         }
     }
 
+    // Deterministic Adaptive Recovery Hook (strictly gated behind `recovery_cfg.enabled`,
+    // default OFF so frozen benchmark / HMEM=OFF mode executes the exact untouched baseline path).
+    if !is_streaming && recovery_cfg.enabled {
+        let hook = hanzo_engine::adaptive_recovery::AdaptiveRecoveryHook::new(recovery_cfg);
+        let base_max_tokens = oairequest
+            .max_tokens
+            .and_then(|v| usize::try_from(v).ok());
+        let base_req = oairequest;
+        let result = hook
+            .execute_completion_with_recovery(base_max_tokens, |directive| {
+                let mut attempt_req = base_req.clone();
+                if let Some(dir) = directive {
+                    attempt_req.presence_penalty = Some(
+                        attempt_req
+                            .presence_penalty
+                            .unwrap_or(0.0)
+                            .max(dir.presence_penalty),
+                    );
+                    if let Some(rec_max) = dir.recommended_max_tokens {
+                        if let Ok(rec_i64) = i64::try_from(rec_max) {
+                            attempt_req.max_tokens = Some(rec_i64);
+                        }
+                    }
+                    if dir.force_close_think {
+                        attempt_req.enable_thinking = Some(false);
+                    }
+                    if let Either::Left(ref mut msgs) = attempt_req.messages {
+                        if let Ok(hint_content) = serde_json::from_value::<
+                            crate::openai::MessageContent,
+                        >(serde_json::Value::String(
+                            dir.recovery_hint,
+                        )) {
+                            msgs.push(crate::openai::Message {
+                                content: Some(hint_content),
+                                role: "user".to_string(),
+                                name: Some("adaptive_recovery".to_string()),
+                                tool_calls: None,
+                                tool_call_id: None,
+                                reasoning_content: None,
+                            });
+                        }
+                    }
+                }
+                let state_c = state.clone();
+                let defaults_c = defaults.clone();
+                let headers_c = headers.clone();
+                let salt_c = requested_salt.clone();
+                let dispatch_c = dispatch.clone();
+                let model_id_c = model_id.clone();
+                let tool_url_c = agentic_defaults.tool_dispatch_url.clone();
+                let latent_edit_c = resolved_latent_edit.clone();
+                async move {
+                    let (tx_r, mut rx_r) = create_response_channel(None);
+                    let (mut req, _) = parse_request(
+                        attempt_req,
+                        state_c.clone(),
+                        &defaults_c,
+                        tx_r,
+                        tool_url_c,
+                        None,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| handle_request_error(state_c.clone(), e))?;
+                    if let Request::Normal(ref mut normal) = req {
+                        normal.latent_edit = latent_edit_c;
+                    }
+                    crate::tenant::partition_for_headers(&mut req, &headers_c, salt_c);
+                    crate::learning::apply_project_dispatch_to_request(&mut req, &dispatch_c);
+                    send_request_with_model(&state_c, req, model_id_c.as_deref())
+                        .await
+                        .map_err(|e| handle_error(state_c.clone(), e.into()))?;
+                    match process_non_streaming_response(&mut rx_r, state_c).await {
+                        ChatCompletionResponder::Json(resp) => Ok(resp),
+                        other => Err(other),
+                    }
+                }
+            })
+            .await;
+
+        let mut resp = match result {
+            Ok((completed, _report)) => ChatCompletionResponder::Json(completed)
+                .framed(&framing)
+                .into_response(),
+            Err(responder) => responder.framed(&framing).into_response(),
+        };
+        crate::learning::attach_delta_attribution_headers(resp.headers_mut(), &dispatch);
+        return resp;
+    }
+
     // tool_dispatch_url is server-level only (not settable per-request via HTTP API) for security
     let (mut request, is_streaming) = match parse_request(
         oairequest,
@@ -1466,7 +1569,8 @@ pub async fn chatcompletions(
     }
 
     let mut resp = if is_streaming {
-        ChatCompletionResponder::Sse(create_streamer(rx, state, None, None, framing))
+        let on_chunk = crate::hmem_control::build_stream_recovery_callback(recovery_cfg);
+        ChatCompletionResponder::Sse(create_streamer(rx, state, on_chunk, None, framing))
             .into_response()
     } else {
         process_non_streaming_response(&mut rx, state)

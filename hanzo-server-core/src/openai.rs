@@ -734,6 +734,12 @@ pub struct ChatCompletionRequest {
     #[schema(value_type = Option<Object>)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latent_edit: Option<crate::latent_edit::RequestLatentEdit>,
+    /// Optional deterministic adaptive recovery configuration (default OFF; when omitted and
+    /// `ENGINE_ADAPTIVE_RECOVERY` / `HANZO_ADAPTIVE_RECOVERY` are unset, outputs remain
+    /// bit-identical to pure baseline inference).
+    #[schema(value_type = Option<Object>)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_recovery: Option<crate::hmem_control::AdaptiveRecoveryRequest>,
 }
 
 /// Function for ChatCompletionRequest.messages Schema generation to handle `Either`

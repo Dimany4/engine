@@ -22,9 +22,36 @@
 //! always share identical bank selection, tenant authorization, and MoDE gains.
 
 pub mod hierarchical;
+pub mod hmem2;
+pub mod hmempkg;
+pub mod kai_governance;
 pub mod router;
 pub mod solver;
 pub mod tier_policy;
+
+pub use hmem2::{
+    canonical_json_bytes, canonical_json_string, constant_time_eq, format_utc_ms,
+    is_valid_sha256_hex, now_unix_ms, sha256_hex, to_canonical_json_bytes, AuditEntry,
+    ContinuousLearningConfig, HmemError, HmemProvenance, HmemRecord, HmemScope, HmemStatus,
+    HmemStoreStatus, Hmem2Store, SemanticSkill, TenantIdentity, VerificationEvidence, VerifierKind,
+    VersionSnapshot, ENGINE_CONTINUOUS_LEARNING_ENV, ENGINE_LEARNING_CONSENT_ENV,
+    HANZO_CONTINUOUS_LEARNING_ENV, HANZO_LEARNING_CONSENT_ENV,
+};
+pub use hmempkg::{
+    decode_and_import_hmempkg_bytes, encode_hmempkg_bytes, export_hmempkg, import_hmempkg,
+    inspect_hmempkg, inspect_hmempkg_bytes, HmemPkgHeader, HmemPkgInspection, HmemPkgKeyMaterial,
+    HmemPkgManifest, DEFAULT_KDF_ITERATIONS, HMEMPKG_CIPHER_AES_256_GCM, HMEMPKG_FORMAT_VERSION,
+    HMEMPKG_KDF_KMS_HKDF, HMEMPKG_KDF_PASSPHRASE, HMEMPKG_MAGIC,
+};
+pub use kai_governance::{
+    classify_task_domain, ActorKind, ActorPrincipal, AdmissionOutcome, IdleComputeBudget,
+    ImmutableSafetyBoundary, InvalidationReason, KaiGovernor, LifecycleSweepReport,
+    MemoryAdmissionInput, RetrievalDecision, RetrievalQuery, RuntimeEnvironment,
+    SelectedMemoryItem, SkillAdmissionInput, TaskDifficulty, TaskDomain, HARD_MAX_CPU_PERCENT,
+    HARD_MAX_GPU_PERCENT, HARD_MAX_MINUTES_PER_DAY, HARD_MAX_RECOVERY_ATTEMPTS,
+    HARD_MAX_RECOVERY_BUDGET_MULTIPLIER, HARD_MAX_RECOVERY_PRESENCE_PENALTY,
+    HARD_MAX_RETRIEVAL_TOKENS, HARD_MIN_PROMOTION_CONFIDENCE, HARD_MIN_USER_IDLE_SECONDS,
+};
 
 pub use router::{
     evaluate_contextual_router, train_contextual_router, ContextualRouterConfig,

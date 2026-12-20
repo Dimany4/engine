@@ -74,6 +74,45 @@ pub const LEARNING_ACTIVATE_ROUTE: RouteInfo =
     RouteInfo::new("/v1/learning/activate", "POST", RouteKind::Hanzo);
 pub const LEARNING_DEACTIVATE_ROUTE: RouteInfo =
     RouteInfo::new("/v1/learning/deactivate", "POST", RouteKind::Hanzo);
+pub const LEARNING_STATUS_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/status", "GET", RouteKind::Hanzo);
+pub const LEARNING_POLICY_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/policy", "PUT", RouteKind::Hanzo);
+pub const LEARNING_MEMORIES_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/memories", "GET, POST", RouteKind::Hanzo);
+pub const LEARNING_MEMORY_ROUTE: RouteInfo = RouteInfo::new(
+    "/v1/learning/memories/{entry_id}",
+    "GET, DELETE",
+    RouteKind::Hanzo,
+);
+pub const LEARNING_SKILLS_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/skills", "GET, POST", RouteKind::Hanzo);
+pub const LEARNING_SKILLS_INVALIDATE_ROUTE: RouteInfo = RouteInfo::new(
+    "/v1/learning/skills/invalidate",
+    "POST",
+    RouteKind::Hanzo,
+);
+pub const LEARNING_SWEEP_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/sweep", "POST", RouteKind::Hanzo);
+pub const LEARNING_CHECKPOINTS_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/checkpoints", "GET", RouteKind::Hanzo);
+pub const LEARNING_CHECKPOINTS_EXPORT_ROUTE: RouteInfo = RouteInfo::new(
+    "/v1/learning/checkpoints/export",
+    "POST",
+    RouteKind::Hanzo,
+);
+pub const LEARNING_CHECKPOINTS_IMPORT_ROUTE: RouteInfo = RouteInfo::new(
+    "/v1/learning/checkpoints/import",
+    "POST",
+    RouteKind::Hanzo,
+);
+pub const LEARNING_CHECKPOINTS_ROLLBACK_ROUTE: RouteInfo = RouteInfo::new(
+    "/v1/learning/checkpoints/rollback",
+    "POST",
+    RouteKind::Hanzo,
+);
+pub const LEARNING_RESET_ROUTE: RouteInfo =
+    RouteInfo::new("/v1/learning/reset", "DELETE", RouteKind::Hanzo);
 pub const LATENT_EDIT_CAPABILITIES_ROUTE: RouteInfo =
     RouteInfo::new("/v1/latent-edits/capabilities", "GET", RouteKind::Hanzo);
 pub const LATENT_EDIT_HANDLES_ROUTE: RouteInfo =
@@ -192,6 +231,18 @@ pub const API_ROUTES: &[RouteInfo] = &[
     LEARNING_EVALUATE_ROUTE,
     LEARNING_ACTIVATE_ROUTE,
     LEARNING_DEACTIVATE_ROUTE,
+    LEARNING_STATUS_ROUTE,
+    LEARNING_POLICY_ROUTE,
+    LEARNING_MEMORIES_ROUTE,
+    LEARNING_MEMORY_ROUTE,
+    LEARNING_SKILLS_ROUTE,
+    LEARNING_SKILLS_INVALIDATE_ROUTE,
+    LEARNING_SWEEP_ROUTE,
+    LEARNING_CHECKPOINTS_ROUTE,
+    LEARNING_CHECKPOINTS_EXPORT_ROUTE,
+    LEARNING_CHECKPOINTS_IMPORT_ROUTE,
+    LEARNING_CHECKPOINTS_ROLLBACK_ROUTE,
+    LEARNING_RESET_ROUTE,
     LATENT_EDIT_CAPABILITIES_ROUTE,
     LATENT_EDIT_HANDLES_ROUTE,
     LATENT_EDIT_HANDLE_ROUTE,

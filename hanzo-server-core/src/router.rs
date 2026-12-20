@@ -38,8 +38,12 @@ use crate::{
         COMPLETIONS_ROUTE, DECISIONS_ROUTE, EMBEDDINGS_ROUTE, FILES_ROUTE, FILE_CONTENT_ROUTE,
         FILE_ROUTE, HEALTH_ROUTE, IMAGE_GENERATION_ROUTE, LATENT_EDIT_CAPABILITIES_ROUTE,
         LATENT_EDIT_HANDLES_ROUTE, LATENT_EDIT_HANDLE_ROUTE, LEARNING_ACTIVATE_ROUTE,
-        LEARNING_COMPILE_ROUTE, LEARNING_DEACTIVATE_ROUTE, LEARNING_IDENTITY_ROUTE,
-        LEARNING_EVALUATE_ROUTE, LEARNING_JOB_ROUTE, LIPSYNC_ROUTE, LSA_CONFIG_ROUTE,
+        LEARNING_CHECKPOINTS_EXPORT_ROUTE, LEARNING_CHECKPOINTS_IMPORT_ROUTE,
+        LEARNING_CHECKPOINTS_ROLLBACK_ROUTE, LEARNING_CHECKPOINTS_ROUTE, LEARNING_COMPILE_ROUTE,
+        LEARNING_DEACTIVATE_ROUTE, LEARNING_EVALUATE_ROUTE, LEARNING_IDENTITY_ROUTE,
+        LEARNING_JOB_ROUTE, LEARNING_MEMORIES_ROUTE, LEARNING_MEMORY_ROUTE, LEARNING_POLICY_ROUTE,
+        LEARNING_RESET_ROUTE, LEARNING_SKILLS_INVALIDATE_ROUTE, LEARNING_SKILLS_ROUTE,
+        LEARNING_STATUS_ROUTE, LEARNING_SWEEP_ROUTE, LIPSYNC_ROUTE, LSA_CONFIG_ROUTE,
         MEMORY_BANKS_MOUNT_ROUTE,
         MEMORY_BANKS_ROLLBACK_ROUTE, MEMORY_BANKS_ROUTE, MEMORY_BANKS_UNMOUNT_ROUTE, METRICS_ROUTE,
         MODELS_ROUTE, MODEL_STATUS_ROUTE, MUSIC_GENERATION_ROUTE, NEURAL_EDIT_ROUTE,
@@ -436,6 +440,57 @@ fn init_router(
         .route(
             LEARNING_DEACTIVATE_ROUTE.path,
             post(crate::learning::deactivate_project_revision),
+        )
+        .route(
+            LEARNING_STATUS_ROUTE.path,
+            get(crate::hmem_control::get_learning_status),
+        )
+        .route(
+            LEARNING_POLICY_ROUTE.path,
+            axum::routing::put(crate::hmem_control::put_learning_policy),
+        )
+        .route(
+            LEARNING_MEMORIES_ROUTE.path,
+            get(crate::hmem_control::list_learning_memories)
+                .post(crate::hmem_control::create_learning_memory),
+        )
+        .route(
+            LEARNING_MEMORY_ROUTE.path,
+            get(crate::hmem_control::inspect_learning_memory)
+                .delete(crate::hmem_control::delete_learning_memory),
+        )
+        .route(
+            LEARNING_SKILLS_ROUTE.path,
+            get(crate::hmem_control::list_learning_skills)
+                .post(crate::hmem_control::create_learning_skill),
+        )
+        .route(
+            LEARNING_SKILLS_INVALIDATE_ROUTE.path,
+            post(crate::hmem_control::invalidate_learning_skill),
+        )
+        .route(
+            LEARNING_SWEEP_ROUTE.path,
+            post(crate::hmem_control::sweep_learning_lifecycle),
+        )
+        .route(
+            LEARNING_CHECKPOINTS_ROUTE.path,
+            get(crate::hmem_control::list_learning_checkpoints),
+        )
+        .route(
+            LEARNING_CHECKPOINTS_EXPORT_ROUTE.path,
+            post(crate::hmem_control::export_learning_checkpoint),
+        )
+        .route(
+            LEARNING_CHECKPOINTS_IMPORT_ROUTE.path,
+            post(crate::hmem_control::import_learning_checkpoint),
+        )
+        .route(
+            LEARNING_CHECKPOINTS_ROLLBACK_ROUTE.path,
+            post(crate::hmem_control::rollback_learning_checkpoint),
+        )
+        .route(
+            LEARNING_RESET_ROUTE.path,
+            axum::routing::delete(crate::hmem_control::reset_learning_state),
         )
         .route(
             LATENT_EDIT_CAPABILITIES_ROUTE.path,
