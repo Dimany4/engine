@@ -10,6 +10,8 @@ Guidance for AI agents working in this repo. (Symlinked to `CLAUDE.md` / `AGENTS
 
 Only the native Zen path accepts `session_memory`. The server reads the controller from `HANZO_MEMORY_CONTROLLER` and checks its digest and the serving identity. One plain user turn contains history, two newlines and a question. Only complete tokens inside the pinned history contribute observations. The first key protects one direction. Later pairs update a 32-dimensional residual in the final hidden state before the language head. At most 128 pairs are retained. Modes are `off`, `fast`, `hmem`, `gate` and `combined`. The HMEM bank here is an ephemeral quantized activation bank. Personal stores, mounted banks and shared prefixes are excluded. The gate requires a separately fitted profile. Each request starts empty.
 
+The operator can install a separate development profile with `development: true` and no fitted gate. It permits only `off` and `probe`. Probe reads the same activation bank as HMEM. Before generating the first token it records normalized entropy, nearest-key salience and interference in millionths. The private Eval service pairs these three values with graded outcomes. A regular profile rejects this mode and never emits the values.
+
 Read `timings.run.session_memory` for the actual update, read, skip and post-cast change counts. Reject an absent or mismatched record. Unit fixtures check execution and isolation. Independent scoring and held-out evidence are required for behavioral claims.
 
 ## Provenance and licensing — read before touching LICENSE, NOTICE, or a manifest

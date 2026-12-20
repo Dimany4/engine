@@ -24,6 +24,8 @@ pub enum Mode {
     Off,
     Fast,
     Hmem,
+    /// Development only. Read HMEM and record the pre-generation decision inputs.
+    Probe,
     Gate,
     Combined,
 }
@@ -33,7 +35,7 @@ impl Mode {
         matches!(self, Self::Fast | Self::Combined)
     }
     fn bank(self) -> bool {
-        matches!(self, Self::Hmem | Self::Gate | Self::Combined)
+        matches!(self, Self::Hmem | Self::Probe | Self::Gate | Self::Combined)
     }
     fn gated(self) -> bool {
         matches!(self, Self::Gate | Self::Combined)
@@ -66,6 +68,8 @@ struct Controller {
     identity_sha256: String,
     gain: f32,
     learning_rate: f64,
+    #[serde(default)]
+    development: bool,
     gate: Option<Calibration>,
 }
 
@@ -88,6 +92,13 @@ impl Controller {
             || !(0.0 < c.learning_rate && c.learning_rate <= 1.0)
         {
             bail!("memory controller incompatible with serving identity or update limits");
+        }
+        if c.development {
+            if c.gate.is_some() || !matches!(request.mode, Mode::Off | Mode::Probe) {
+                bail!("development profiles allow only off and probe");
+            }
+        } else if request.mode == Mode::Probe {
+            bail!("the operator must select a development profile to collect a probe");
         }
         if request.mode.gated() && c.gate.is_none() {
             bail!("missing calibrated memory gate");
@@ -211,6 +222,9 @@ pub struct Evidence {
     pub weights_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit_sha256: Option<String>,
+    /// Entropy, salience and interference before the first answer token, in millionths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_ppm: Option<[u32; 3]>,
 }
 
 #[derive(Clone)]
@@ -349,6 +363,7 @@ impl Session {
             changed: 0,
             trace_sha256: String::new(),
             weights_sha256: None,
+            probe_ppm: None,
             fit_sha256: if mode.gated() {
                 c.gate.map(|g| g.fit_sha256)
             } else {
@@ -553,7 +568,8 @@ impl State {
                     second = second.max(cos);
                 }
             }
-            if let Some(gate) = &self.gate {
+            let probe = self.report.request.mode == Mode::Probe && self.report.steps == 0;
+            if probe || self.gate.is_some() {
                 // Shannon entropy of the projected activation's squared mass.
                 let entropy = query
                     .iter()
@@ -568,7 +584,23 @@ impl State {
                     interference_risk: (1.0 - (best.1 - second)).clamp(0.0, 1.0),
                     bank_utility_ema: 0.0,
                 };
-                if gate.decide(features) == GateAction::Skip {
+                if probe {
+                    let ppm = [
+                        features.query_entropy,
+                        features.semantic_salience,
+                        features.interference_risk,
+                    ]
+                    .map(|v| (v * 1_000_000.0).round() as u32);
+                    for value in ppm {
+                        self.trace.update(value.to_le_bytes());
+                    }
+                    self.report.probe_ppm = Some(ppm);
+                }
+                if self
+                    .gate
+                    .as_ref()
+                    .is_some_and(|g| g.decide(features) == GateAction::Skip)
+                {
                     self.report.skips += 1;
                     self.trace.update([0u8]);
                     return Ok(None);
@@ -664,6 +696,46 @@ mod tests {
     }
 
     #[test]
+    fn probe_requires_operator_consent_and_precedes_generated_tokens() -> Result<()> {
+        let (mut req, fitted, identity) = fixture(Mode::Probe, true);
+        assert!(Controller::load(&fitted, &req, &identity).is_err());
+        let mut config: serde_json::Value = serde_json::from_slice(&fitted).unwrap();
+        config["development"] = true.into();
+        let mixed = config.to_string();
+        req.controller_sha256 = sha256_hex(mixed.as_bytes());
+        assert!(Controller::load(mixed.as_bytes(), &req, &identity).is_err());
+        config.as_object_mut().unwrap().remove("gate");
+        let dev = config.to_string();
+        req.controller_sha256 = sha256_hex(dev.as_bytes());
+        for mode in [Mode::Fast, Mode::Hmem, Mode::Gate, Mode::Combined] {
+            req.mode = mode;
+            assert!(Controller::load(dev.as_bytes(), &req, &identity).is_err());
+        }
+        let h = activations(8)?;
+        for mode in [Mode::Off, Mode::Probe] {
+            req.mode = mode;
+            let profile = Controller::load(dev.as_bytes(), &req, &identity)?;
+            let s = Session::new(req.clone(), profile, 0..6, &[1; 8])?;
+            s.advance(&h, 0, &[(7, 1)])?;
+            let _ = s.read(h.narrow(1, 7, 1)?)?;
+            let first = s.evidence().unwrap();
+            assert_eq!(first.probe_ppm.is_some(), mode == Mode::Probe);
+            if let Some(p) = first.probe_ppm {
+                assert!(p[0] > 0 && p.iter().all(|v| *v <= 1_000_000));
+                assert_eq!(first.reads, 1);
+                assert_eq!(first.bank_rows, 3);
+            }
+            let next = h.narrow(1, 0, 1)?;
+            s.advance(&next, 8, &[(0, 1)])?;
+            let _ = s.read(next)?;
+            let second = s.evidence().unwrap();
+            assert_eq!(second.steps, 2);
+            assert_eq!(second.probe_ppm, first.probe_ppm);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn no_rewind_mixed_batches_or_prefix_hits() -> Result<()> {
         let s = session(Mode::Fast, true, &[1; 8])?;
         let h = activations(8)?;
@@ -748,6 +820,7 @@ mod tests {
             assert_eq!(e.weights_sha256.is_some(), mode.fast());
             assert_eq!(e.bank_rows > 0, mode.bank());
             assert_eq!(e.fit_sha256.is_some(), mode.gated());
+            assert!(e.probe_ppm.is_none());
             assert_eq!(e.reads, usize::from(mode != Mode::Off));
             assert!(output.iter().all(|f| f.is_finite()));
             if mode == Mode::Off {
