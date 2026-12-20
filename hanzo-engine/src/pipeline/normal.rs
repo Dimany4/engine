@@ -442,6 +442,12 @@ impl Loader for NormalLoader {
             self.from_uqff.read().unwrap().as_deref().unwrap_or(&[]),
             in_situ_quant,
             self.config.topology.as_ref(),
+            crate::pipeline::measured::Settings {
+                imatrix: self.config.imatrix.as_deref(),
+                calibration_file: self.config.calibration_file.as_deref(),
+                matformer_config: self.config.matformer_config_path.as_deref(),
+                matformer_slice: self.config.matformer_slice_name.as_deref(),
+            },
         )?;
 
         if !self.inner.supports_paged_attention(&config)? {
@@ -1242,6 +1248,7 @@ impl PreProcessingMixin for NormalPipeline {
 
 impl IsqPipelineMixin for NormalPipeline {
     fn re_isq_model(&mut self, dtype: IsqType) -> Result<()> {
+        self.measured.requantizing();
         let device = self.device().clone();
         let multi_progress = Arc::new(new_multi_progress());
         self.model.quantize(

@@ -289,13 +289,15 @@ taken from a directory shared with another model.
 
 | Field | Value |
 | --- | --- |
-| `base_model_sha256` | The canonical checkpoint digest: weights, `config.json`, `tokenizer.json`, `tokenizer_config.json`, folded by name |
+| `base_model_sha256` | The canonical checkpoint digest: every weight file the loader opened (`.safetensors`, `.gguf`, `.uqff`, `.bin`, `.pt`, `.pth`), `config.json`, `hf_quant_config.json`, `tokenizer.json`, `tokenizer_config.json`, folded by name |
 | `weights_sha256`, `weights_scheme` | The weights alone: the bytes of one file (`file`), or the digest of the `<hex>  <name>` manifest of several in path order (`sharded-manifest`) |
 | `tokenizer_sha256` | SHA-256 of the tokenizer file; null only when the loader opened none because the tokenizer is inside the weights |
 | `config_sha256` | The config files: `config.json`, the sibling `hf_quant_config.json`, `generation_config.json` |
 | `chat_template_sha256` | SHA-256 of the template the loaded tokenizer renders with, a template override included; null when there is none |
 | `quantization` | The in-situ quantization the model serves with, and the layers a topology quantizes, updated by `POST /re_isq`; null when none was applied. A checkpoint quantized before loading says so in its config files |
-| `artifacts` | `{role, name, sha256}` of every file the loader opened |
+| `artifacts` | `{role, name, sha256}` of every file the loader opened, the adapter files of the requested SKU or stack, the loader's imatrix, calibration, matformer and LoRA settings, and the state mounted on the engine: `memory_banks`, `lsa`, and the active projects as `project_binding` and `project_delta`, one digest each over every tenant's projects |
+| `adapter_sha256` | The adapter files of the requested SKU or stack folded by name; null for a base model. `?model=` of a SKU or `a+b` stack differs from the base, and a part with no measurement is refused |
+| `binary_sha256` | SHA-256 of the running engine executable |
 
 The response also carries the model ID, PLE fingerprint, the engine build (`engine_version`,
 `git_rev`, and `git_dirty`, whether Git reported tracked changes at build time), and the
@@ -321,7 +323,7 @@ outside the model identity and the digests: `latent_edit`, `passes` (extra recur
 `lsa` (sparse attention), `logits_processor` (a processor with no description).
 
 This endpoint describes the model at lookup time. Record generation
-settings, per-request execution counters and the executable hash separately.
+settings and per-request execution counters separately; the executable is `binary_sha256`.
 
 ### `GET /v1/system/info`
 

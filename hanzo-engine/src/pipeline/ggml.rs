@@ -271,7 +271,7 @@ impl Loader for GGMLLoader {
         }
 
         debug!("Prompt chunk size is {ATTENTION_CHUNK_SIZE}.");
-        let measured = crate::pipeline::Measured::of(&**paths, &[], None, None)?;
+        let measured = crate::pipeline::Measured::of(&**paths, &[], None, None, Default::default())?;
 
         info!(
             "Loading model `{}` on {}.",

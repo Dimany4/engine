@@ -159,7 +159,7 @@ impl Loader for DiffusionLmLoader {
         }
 
         let measured =
-            crate::pipeline::Measured::of(&**paths, &[], in_situ_quant, None)?;
+            crate::pipeline::Measured::of(&**paths, &[], in_situ_quant, None, Default::default())?;
         let config_json = std::fs::read_to_string(paths.get_config_filename())?;
         let config: llada::Config = serde_json::from_str(&config_json)?;
         let dtype = dtype.try_into_dtype(&[device])?;
@@ -320,6 +320,7 @@ impl PreProcessingMixin for DiffusionLmPipeline {
 
 impl IsqPipelineMixin for DiffusionLmPipeline {
     fn re_isq_model(&mut self, dtype: IsqType) -> Result<()> {
+        self.measured.requantizing();
         let device = self.device();
         let multi_progress = Arc::new(new_multi_progress());
         self.model.quantize(
