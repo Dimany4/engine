@@ -6,14 +6,14 @@
 //! Operates under an **adversarial, permissionless** threat model for coarse-grained Zen 7 jobs
 //! (`Inference`, `TrainingStep`, `MemoryCompilation`, `BenchmarkQualification`).
 //!
-//! **Fundamental invariant:** A valid Ed25519 signature over an [`ExecutionCommitment`] only
+//! **Fundamental invariant:** A valid ML-DSA-65 signature over an [`ExecutionCommitment`] only
 //! binds provider authorship and enables slashing — it NEVER proves numerical correctness.
 //! Correctness is established by deterministic checkpoint quantization + Merkle commitment,
 //! VRF/hash-derived randomized spot-check challenges, independent recomputation within explicit
 //! cross-hardware numerical tolerances (`max_abs_diff <= eps_abs`, `cosine_sim >= min_cos`),
 //! and self-verifying cryptographic [`FraudProof`]s.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey, SIGNATURE_LENGTH};
+use ml_dsa::{EncodedSignature, MlDsa65, Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -23,6 +23,20 @@ const MERKLE_LEAF_DOMAIN: &[u8] = b"\x00HANZO_P3_CKPT_LEAF_V1";
 const MERKLE_NODE_DOMAIN: &[u8] = b"\x01HANZO_P3_CKPT_NODE_V1";
 const CHALLENGE_VRF_DOMAIN: &[u8] = b"HANZO_PILLAR3_CHALLENGE_V1";
 const FRAUD_PROOF_DOMAIN: &[u8] = b"HANZO_PILLAR3_FRAUD_PROOF_V1";
+
+/// Provider signing key: ML-DSA-65 (FIPS 204), derived from a 32-byte seed (the key at rest).
+pub type ProviderSigningKey = SigningKey<MlDsa65>;
+/// Provider verifying key: ML-DSA-65 (FIPS 204); its FIPS 204 encoding is 1952 bytes.
+pub type ProviderVerifyingKey = VerifyingKey<MlDsa65>;
+
+/// ML-DSA-65 signature length in bytes (FIPS 204).
+pub const MLDSA65_SIGNATURE_LENGTH: usize = 3309;
+/// ML-DSA-65 public key length in bytes (FIPS 204).
+pub const MLDSA65_PUBLIC_KEY_LENGTH: usize = 1952;
+
+/// FIPS 204 context string for commitment signatures: empty. `COMMITMENT_SIGNING_DOMAIN` already
+/// separates the signed payload.
+const COMMITMENT_SIGNING_CONTEXT: &[u8] = b"";
 
 /// Exact integer precision limit in IEEE-754 `f64` (`2^53 = 9_007_199_254_740_992`).
 const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
@@ -138,7 +152,7 @@ pub enum VerifiableComputeError {
     EmptyCheckpointTree,
     #[error("invalid hex encoding for field `{field}`: {reason}")]
     InvalidHex { field: &'static str, reason: String },
-    #[error("invalid Ed25519 signature or public key: {0}")]
+    #[error("invalid ML-DSA-65 signature or public key: {0}")]
     InvalidSignature(String),
     #[error("provider public key mismatch between commitment and expected verifier key")]
     PublicKeyMismatch,
@@ -432,21 +446,28 @@ impl ExecutionCommitment {
         out
     }
 
-    /// Signs the commitment in-place using the provider's Ed25519 signing key.
-    pub fn sign(&mut self, signing_key: &SigningKey) {
-        self.provider_pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    /// Signs the commitment in-place with the provider's ML-DSA-65 key (deterministic, pure
+    /// FIPS 204, empty context) and records the 1952-byte public key in `provider_pubkey_hex`.
+    pub fn sign(&mut self, signing_key: &ProviderSigningKey) -> Result<(), VerifiableComputeError> {
+        let key = signing_key.expanded_key();
+        self.provider_pubkey_hex = hex::encode(key.verifying_key().encode());
         let payload = self.canonical_signing_bytes();
-        let sig = signing_key.sign(&payload);
-        self.provider_signature_hex = hex::encode(sig.to_bytes());
+        let sig = key
+            .sign_deterministic(&payload, COMMITMENT_SIGNING_CONTEXT)
+            .map_err(|_| {
+                VerifiableComputeError::InvalidSignature("ML-DSA-65 signing failed".to_string())
+            })?;
+        self.provider_signature_hex = hex::encode(sig.encode());
+        Ok(())
     }
 
-    /// Verifies the Ed25519 signature against `expected_pubkey`.
+    /// Verifies the ML-DSA-65 signature against `expected_pubkey`.
     ///
     /// Remember: passing this check establishes provider authorship/accountability ONLY,
     /// NOT that the AI computation was honest.
     pub fn verify_signature(
         &self,
-        expected_pubkey: &VerifyingKey,
+        expected_pubkey: &ProviderVerifyingKey,
     ) -> Result<(), VerifiableComputeError> {
         let pk_bytes = hex::decode(&self.provider_pubkey_hex).map_err(|e| {
             VerifiableComputeError::InvalidHex {
@@ -454,7 +475,7 @@ impl ExecutionCommitment {
                 reason: e.to_string(),
             }
         })?;
-        if pk_bytes.as_slice() != expected_pubkey.as_bytes() {
+        if pk_bytes.as_slice() != expected_pubkey.encode().as_slice() {
             return Err(VerifiableComputeError::PublicKeyMismatch);
         }
 
@@ -464,20 +485,23 @@ impl ExecutionCommitment {
                 reason: e.to_string(),
             }
         })?;
-        if sig_bytes.len() != SIGNATURE_LENGTH {
-            return Err(VerifiableComputeError::InvalidSignature(format!(
-                "expected {SIGNATURE_LENGTH} signature bytes, got {}",
+        let sig_enc = EncodedSignature::<MlDsa65>::try_from(sig_bytes.as_slice()).map_err(|_| {
+            VerifiableComputeError::InvalidSignature(format!(
+                "expected {MLDSA65_SIGNATURE_LENGTH} signature bytes, got {}",
                 sig_bytes.len()
-            )));
-        }
-        let sig_arr: [u8; SIGNATURE_LENGTH] = sig_bytes
-            .try_into()
-            .map_err(|_| VerifiableComputeError::InvalidSignature("length mismatch".to_string()))?;
-        let sig = Signature::from_bytes(&sig_arr);
+            ))
+        })?;
+        let sig = Signature::<MlDsa65>::decode(&sig_enc).ok_or_else(|| {
+            VerifiableComputeError::InvalidSignature("malformed signature encoding".to_string())
+        })?;
         let payload = self.canonical_signing_bytes();
-        expected_pubkey
-            .verify(&payload, &sig)
-            .map_err(|e| VerifiableComputeError::InvalidSignature(e.to_string()))
+        if expected_pubkey.verify_with_context(&payload, COMMITMENT_SIGNING_CONTEXT, &sig) {
+            Ok(())
+        } else {
+            Err(VerifiableComputeError::InvalidSignature(
+                "signature does not verify".to_string(),
+            ))
+        }
     }
 
     /// Decodes the 32-byte `checkpoint_merkle_root`.
@@ -687,7 +711,7 @@ pub struct VerifiedWorkReceipt {
 /// Categorized cryptographic fraud reason inside a [`FraudProof`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FraudReason {
-    /// Commitment Ed25519 signature or public key failed verification.
+    /// Commitment ML-DSA-65 signature or public key failed verification.
     InvalidSignature,
     /// Challenge digest did not match the commitment being verified.
     ChallengeBindingMismatch,
@@ -770,7 +794,7 @@ impl FraudProof {
     /// Independently verifies this fraud proof without trusting the challenger.
     pub fn verify_standalone(
         &self,
-        provider_pubkey: &VerifyingKey,
+        provider_pubkey: &ProviderVerifyingKey,
         tolerance: &NumericalTolerance,
     ) -> Result<(), VerifiableComputeError> {
         let expected_digest = hex::encode(self.compute_digest());
@@ -919,11 +943,11 @@ impl ChallengeVerifier {
     /// Verifies a provider's [`ExecutionCommitment`] against `challenge`, provider `openings`,
     /// independent verifier `recomputations`, and an optional recomputed `expected_output_digest`.
     ///
-    /// Never treats a valid Ed25519 signature as sufficient for correctness.
+    /// Never treats a valid ML-DSA-65 signature as sufficient for correctness.
     pub fn verify_challenge(
         &self,
         commitment: &ExecutionCommitment,
-        provider_pubkey: &VerifyingKey,
+        provider_pubkey: &ProviderVerifyingKey,
         challenge: &ChallengeSpec,
         openings: &[CheckpointOpening],
         recomputations: &[RecomputationTrace],
@@ -1148,7 +1172,7 @@ impl ChallengeVerifier {
 #[derive(Clone, Debug)]
 pub struct ProviderSubmission {
     pub commitment: ExecutionCommitment,
-    pub provider_pubkey: VerifyingKey,
+    pub provider_pubkey: ProviderVerifyingKey,
     /// Representative output logit / hidden-state summary vector for tolerance-aware clustering.
     pub output_summary: Vec<f32>,
 }
@@ -1526,9 +1550,10 @@ impl PublicNetworkJobPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ml_dsa::Seed;
 
-    fn test_signing_key(seed_byte: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed_byte; 32])
+    fn test_signing_key(seed_byte: u8) -> ProviderSigningKey {
+        ProviderSigningKey::from_seed(&Seed::from([seed_byte; 32]))
     }
 
     fn sha256_hex(data: &[u8]) -> String {
@@ -1544,7 +1569,7 @@ mod tests {
     }
 
     fn make_signed_commitment(
-        signing_key: &SigningKey,
+        signing_key: &ProviderSigningKey,
         peer_id: &str,
         tree: &CheckpointMerkleTree,
         output_digest: &str,
@@ -1566,18 +1591,18 @@ mod tests {
             timestamp_unix_secs: 1_765_000_000,
             provider_signature_hex: String::new(),
         };
-        c.sign(signing_key);
+        c.sign(signing_key).unwrap();
         c
     }
 
     /// Adversarial test 1: Signed-lie detection.
-    /// A malicious provider produces a VALID Ed25519-signed ExecutionCommitment over forged
+    /// A malicious provider produces a VALID ML-DSA-65-signed ExecutionCommitment over forged
     /// logits/hidden states. `ChallengeVerifier` catches the divergence and emits a self-verifying
     /// cryptographic `FraudProof` (proving signature != correctness!).
     #[test]
     fn signed_lie_detection_emits_verifiable_fraud_proof() {
         let provider_sk = test_signing_key(0x11);
-        let provider_pk = provider_sk.verifying_key();
+        let provider_pk = provider_sk.expanded_key().verifying_key();
         let profile = DeterministicProfile::zen7_bf16_default(42);
 
         let coords = vec![
@@ -1674,7 +1699,7 @@ mod tests {
     #[test]
     fn cross_hardware_bf16_rounding_passes_and_subtle_corruption_fails_closed() {
         let provider_sk = test_signing_key(0x22);
-        let provider_pk = provider_sk.verifying_key();
+        let provider_pk = provider_sk.expanded_key().verifying_key();
         let profile = DeterministicProfile::zen7_bf16_default(7);
         let tolerance = NumericalTolerance::bf16_cross_hardware(); // eps_abs = 2e-3, min_cos = 0.999
 
@@ -1923,7 +1948,7 @@ mod tests {
         let mut submissions = Vec::new();
         for (i, delta) in [0.0_f32, 2e-4, -3e-4].iter().enumerate() {
             let sk = test_signing_key(0x30 + u8::try_from(i).unwrap());
-            let pk = sk.verifying_key();
+            let pk = sk.expanded_key().verifying_key();
             let commit = make_signed_commitment(
                 &sk,
                 &format!("honest-peer-{i}"),
@@ -1940,7 +1965,7 @@ mod tests {
         }
         // Add 1 malicious divergent peer (validly signed, wrong output).
         let mal_sk = test_signing_key(0x99);
-        let mal_pk = mal_sk.verifying_key();
+        let mal_pk = mal_sk.expanded_key().verifying_key();
         let mal_commit = make_signed_commitment(
             &mal_sk,
             "malicious-peer-0",
@@ -1980,5 +2005,69 @@ mod tests {
             }
             ConsensusOutcome::NoQuorum { .. } => panic!("expected majority quorum"),
         }
+    }
+
+    /// Known-answer vector shared with Go stdlib `crypto/mldsa`: seed `0x00..0x1f`, pure ML-DSA-65,
+    /// deterministic, empty context.
+    #[test]
+    fn mldsa65_known_answer_matches_go_stdlib() {
+        let seed: [u8; 32] = std::array::from_fn(|i| u8::try_from(i).unwrap());
+        let sk = ProviderSigningKey::from_seed(&Seed::from(seed));
+        let key = sk.expanded_key();
+        let message = b"hanzo-pq-kat/1\nthe message\n";
+
+        let pk = key.verifying_key().encode();
+        let sig = key.sign_deterministic(message, b"").unwrap().encode();
+
+        assert_eq!(pk.len(), MLDSA65_PUBLIC_KEY_LENGTH);
+        assert_eq!(sig.len(), MLDSA65_SIGNATURE_LENGTH);
+        assert_eq!(
+            sha256_hex(pk.as_slice()),
+            "d666806e11cee19a7c989f7445f90dd419cf4d2d51db8c0fdb4c0f0a542238c9"
+        );
+        assert_eq!(
+            sha256_hex(sig.as_slice()),
+            "a7d0af37f4cb69548ce89d4d9fc49372cf144befa3c2b4fefaed2c93521108e8"
+        );
+        let decoded = Signature::<MlDsa65>::decode(&sig).unwrap();
+        assert!(key.verifying_key().verify_with_context(message, b"", &decoded));
+    }
+
+    /// Commitments carry 1952-byte public keys and 3309-byte signatures; any other signature size,
+    /// a tampered payload, or a different key is refused.
+    #[test]
+    fn commitment_signature_sizes_and_rejections() {
+        let sk = test_signing_key(0x41);
+        let pk = sk.expanded_key().verifying_key();
+        let profile = DeterministicProfile::zen7_bf16_default(7);
+        let tree = make_trace(
+            &[(CheckpointCoord { layer_idx: 0, token_pos: 0 }, vec![0.5, -0.5])],
+            profile.bucket_step,
+        );
+        let good = make_signed_commitment(&sk, "peer-sizes", &tree, &sha256_hex(b"out"), profile);
+
+        assert_eq!(good.provider_pubkey_hex.len(), 2 * MLDSA65_PUBLIC_KEY_LENGTH);
+        assert_eq!(good.provider_signature_hex.len(), 2 * MLDSA65_SIGNATURE_LENGTH);
+        assert!(good.verify_signature(&pk).is_ok());
+
+        let mut tampered = good.clone();
+        tampered.flops_claimed += 1;
+        assert!(matches!(
+            tampered.verify_signature(&pk),
+            Err(VerifiableComputeError::InvalidSignature(_))
+        ));
+
+        let mut ed25519_sized = good.clone();
+        ed25519_sized.provider_signature_hex.truncate(2 * 64);
+        assert!(matches!(
+            ed25519_sized.verify_signature(&pk),
+            Err(VerifiableComputeError::InvalidSignature(_))
+        ));
+
+        let other_pk = test_signing_key(0x42).expanded_key().verifying_key();
+        assert_eq!(
+            good.verify_signature(&other_pk),
+            Err(VerifiableComputeError::PublicKeyMismatch)
+        );
     }
 }

@@ -82,6 +82,7 @@ csv.workspace = true
 reqwest.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
+ml-dsa.workspace = true
 bytemuck_derive.workspace = true
 hanzo-paged-attn.workspace = true
 hanzo-quant.workspace = true
