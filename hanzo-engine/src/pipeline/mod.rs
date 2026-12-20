@@ -1355,7 +1355,15 @@ fn announce_forward<P: Pipeline + ?Sized>(
     } else {
         crate::recurrence::loop_mode()
     };
-    let allow_auto_halt = adaptive_halt_allowed(&rows, single_chunk, step_mode);
+    let step_policy = seq_indices
+        .iter()
+        .filter_map(|&idx| input_seqs[idx].inference_policy())
+        .next()
+        .unwrap_or_default()
+        .merge_with_default(&crate::policy::default_inference_policy());
+    let allow_auto_halt = adaptive_halt_allowed(&rows, single_chunk, step_mode)
+        || (single_chunk && step_policy.early_halt_rms.is_some());
+    crate::policy::set_step_policy(step_policy);
     crate::recurrence::begin_step_observation_with_mode(allow_auto_halt, step_mode);
     if pipeline.has_hybrid_cache() {
         let verify_len =
@@ -1415,6 +1423,7 @@ fn finish_forward_step<P: Pipeline + ?Sized>(
     input_seqs: &mut [&mut Sequence],
     seq_indices: &[usize],
 ) {
+    crate::policy::clear_step_policy();
     let telemetry = pipeline.take_forward_step_telemetry();
     let loop_trace = crate::recurrence::take_step_trace();
     // Capture the physical group's budget before any row can narrow its next step.

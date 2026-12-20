@@ -7,6 +7,13 @@ use hanzo_engine::{ChatCompletionChunkResponse, ChatCompletionResponse, Usage};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+/// Request-scoped `.hmem` metering context resolved before inference dispatch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryMeteringContext {
+    pub banks: Vec<String>,
+    pub overlay_rev: u32,
+}
+
 /// Per-request settings for how responses are written.
 #[derive(Debug, Clone, Default)]
 pub struct Framing {
@@ -21,6 +28,8 @@ pub struct Framing {
     /// Optional JSON Schema from `response_format` (`json_schema` or `json_object`) validated
     /// against the finalized JSON content on both streaming and non-streaming responses.
     pub structured_schema: Option<Value>,
+    /// Optional per-request `.hmem` memory bank metering context (`x_hanzo_memory_usage`).
+    pub memory_metering: Option<MemoryMeteringContext>,
 }
 
 impl Framing {
@@ -215,18 +224,65 @@ pub fn timings(u: &Usage) -> Value {
     out
 }
 
-/// A finished chat or completions body: its `usage` rendered with details, and `timings`.
+/// Build the per-request `x_hanzo_memory_usage` metering payload when `.hmem` banks were
+/// requested or activated on the pinned MVCC overlay snapshot.
+pub fn memory_usage(
+    request_id: &str,
+    u: &Usage,
+    metering: Option<&MemoryMeteringContext>,
+) -> Option<hanzo_engine::memory::MemoryUsageTelemetry> {
+    let overlay_rev = u
+        .memory_overlay_rev
+        .or_else(|| metering.map(|m| m.overlay_rev))?;
+    let banks = if !u.memory_active_banks.is_empty() {
+        u.memory_active_banks.clone()
+    } else if let Some(m) = metering {
+        m.banks.clone()
+    } else {
+        return None;
+    };
+    if banks.is_empty() && metering.is_none() {
+        return None;
+    }
+    Some(hanzo_engine::memory::MemoryUsageTelemetry {
+        banks,
+        overlay_rev,
+        prompt_tokens: u.prompt_tokens,
+        completion_tokens: u.completion_tokens,
+        request_id: request_id.to_string(),
+    })
+}
+
+/// A finished chat or completions body: its `usage` rendered with details, `timings`, and
+/// optional `x_hanzo_memory_usage` telemetry when `.hmem` banks were active.
 pub fn body<T: Serialize>(response: &T, u: &Usage) -> Value {
+    body_with_metering(response, u, None)
+}
+
+/// A finished chat or completions body with explicit request framing (`memory_metering`).
+pub fn body_with_framing<T: Serialize>(response: &T, u: &Usage, framing: &Framing) -> Value {
+    body_with_metering(response, u, framing.memory_metering.as_ref())
+}
+
+fn body_with_metering<T: Serialize>(
+    response: &T,
+    u: &Usage,
+    metering: Option<&MemoryMeteringContext>,
+) -> Value {
     let mut out = json!(response);
     out["usage"] = usage(u);
     out["timings"] = timings(u);
+    let req_id = out["id"].as_str().unwrap_or("");
+    if let Some(mu) = memory_usage(req_id, u, metering) {
+        out["x_hanzo_memory_usage"] = json!(mu);
+    }
     out
 }
 
 /// Frames one streamed chunk. The chunk that carries the usage gets
-/// `timings`. Without `include_usage` no chunk carries `usage`; with it every chunk carries
-/// `"usage": null`, and the usage goes in a chunk of its own with no choices, returned second,
-/// to be sent just before `[DONE]`.
+/// `timings` (and `x_hanzo_memory_usage` when `.hmem` banks are metered). Without `include_usage`
+/// no chunk carries `usage`; with it every chunk carries `"usage": null`, and the usage goes in a
+/// chunk of its own with no choices, returned second, to be sent just before `[DONE]`.
 pub fn chunk<T: Serialize>(
     chunk: &T,
     u: Option<&Usage>,
@@ -239,15 +295,20 @@ pub fn chunk<T: Serialize>(
     if let Some(object) = out.as_object_mut() {
         object.remove("usage");
     }
+    let req_id = out["id"].as_str().unwrap_or("").to_string();
+    let mem_usage = u.and_then(|u| memory_usage(&req_id, u, framing.memory_metering.as_ref()));
     if let Some(u) = u {
         out["timings"] = timings(u);
     }
     if !framing.include_usage {
+        if let Some(mu) = mem_usage {
+            out["x_hanzo_memory_usage"] = json!(mu);
+        }
         return (out, None);
     }
     out["usage"] = Value::Null;
     let tail = u.map(|u| {
-        json!({
+        let mut tail_val = json!({
             "id": out["id"],
             "object": out["object"],
             "created": out["created"],
@@ -256,7 +317,11 @@ pub fn chunk<T: Serialize>(
             "choices": [],
             "usage": usage(u),
             "timings": timings(u),
-        })
+        });
+        if let Some(mu) = mem_usage {
+            tail_val["x_hanzo_memory_usage"] = json!(mu);
+        }
+        tail_val
     });
     (out, tail)
 }
@@ -479,6 +544,7 @@ mod tests {
             single_call: false,
             structured: false,
             structured_schema: None,
+            memory_metering: None,
         };
         let plain = chat_chunk(None, None, None);
         let (frame, tail) = chunk(&plain, None, &framing);

@@ -227,8 +227,10 @@ async fn oneshot_text(
         files: None,
         cache_salt: None,
         memory_namespaces: None,
+        memory_banks: None,
         passes: None,
         latent_edit: None,
+        inference_policy: None,
     }));
     sender.send(req).await.unwrap();
     let start_ttft = Instant::now();
@@ -407,8 +409,10 @@ async fn oneshot_multimodal(
         files: None,
         cache_salt: None,
         memory_namespaces: None,
+        memory_banks: None,
         passes: None,
         latent_edit: None,
+        inference_policy: None,
     }));
     sender.send(req).await.unwrap();
     let start_ttft = Instant::now();
@@ -832,8 +836,10 @@ async fn text_interactive_mode(
             files: None,
             cache_salt: None,
             memory_namespaces: None,
+            memory_banks: None,
             passes: None,
             latent_edit: None,
+            inference_policy: None,
         }));
         sender.send(req).await.unwrap();
         let start_ttft = Instant::now();
@@ -1490,8 +1496,10 @@ async fn multimodal_interactive_mode(
             files: None,
             cache_salt: None,
             memory_namespaces: None,
+            memory_banks: None,
             passes: None,
             latent_edit: None,
+            inference_policy: None,
         }));
         sender.send(req).await.unwrap();
         let start_ttft = Instant::now();
@@ -1653,8 +1661,10 @@ async fn diffusion_interactive_mode(
             files: None,
             cache_salt: None,
             memory_namespaces: None,
+            memory_banks: None,
             passes: None,
             latent_edit: None,
+            inference_policy: None,
         }));
 
         let start = Instant::now();
@@ -1769,8 +1779,10 @@ async fn speech_interactive_mode(
             files: None,
             cache_salt: None,
             memory_namespaces: None,
+            memory_banks: None,
             passes: None,
             latent_edit: None,
+            inference_policy: None,
         }));
 
         let start = Instant::now();

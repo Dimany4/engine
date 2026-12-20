@@ -1337,8 +1337,10 @@ impl Runner {
                     .map(|fs| fs.into_iter().map(Into::into).collect()),
                 cache_salt: None,
                 memory_namespaces: None,
+                memory_banks: None,
                 passes: None,
                 latent_edit: None,
+                inference_policy: None,
             }));
 
             let is_streaming = request.stream;
@@ -1430,8 +1432,10 @@ impl Runner {
                         files: None,
                         cache_salt: None,
                         memory_namespaces: None,
+                        memory_banks: None,
                         passes: None,
                         latent_edit: None,
+                        inference_policy: None,
                     }));
 
                     sender
@@ -1562,8 +1566,10 @@ impl Runner {
                 files: None,
                 cache_salt: None,
                 memory_namespaces: None,
+                memory_banks: None,
                 passes: None,
                 latent_edit: None,
+                inference_policy: None,
             }));
 
             let debug_repr = format!("{request:?}");
@@ -1634,8 +1640,10 @@ impl Runner {
             files: None,
             cache_salt: None,
             memory_namespaces: None,
+            memory_banks: None,
             passes: None,
             latent_edit: None,
+            inference_policy: None,
         }));
 
         let runner = self.runner.clone();
@@ -1698,8 +1706,10 @@ impl Runner {
             files: None,
             cache_salt: None,
             memory_namespaces: None,
+            memory_banks: None,
             passes: None,
             latent_edit: None,
+            inference_policy: None,
         }));
 
         let runner = self.runner.clone();
@@ -2257,8 +2267,10 @@ impl Runner {
                     .map(|fs| fs.into_iter().map(Into::into).collect()),
                 cache_salt: None,
                 memory_namespaces: None,
+                memory_banks: None,
                 passes: None,
                 latent_edit: None,
+                inference_policy: None,
             }));
 
             let is_streaming = request.stream;
@@ -2377,8 +2389,10 @@ impl Runner {
                 files: None,
                 cache_salt: None,
                 memory_namespaces: None,
+                memory_banks: None,
                 passes: None,
                 latent_edit: None,
+                inference_policy: None,
             }));
 
             let debug_repr = format!("{request:?}");

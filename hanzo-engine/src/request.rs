@@ -308,6 +308,11 @@ pub struct NormalRequest {
     /// `HANZO_MEMORY_ALLOW_UNSCOPED=1` is explicitly configured for a dedicated single-tenant host.
     #[serde(default)]
     pub memory_namespaces: Option<Vec<String>>,
+    /// Optional per-request allowlist of mounted `.hmem` bank IDs (`bank_id` or `namespace/bank_id`).
+    /// When `Some`, ONLY the listed banks (also authorized by `memory_namespaces`) may activate
+    /// for this request via `RequestMemoryScope`.
+    #[serde(default)]
+    pub memory_banks: Option<Vec<String>>,
     /// Passes of a looped model's span: 1, 2, 3 or `auto`. `None` takes the server default.
     #[serde(default)]
     pub passes: Option<crate::recurrence::Passes>,
@@ -316,6 +321,10 @@ pub struct NormalRequest {
     /// cancellation, or failure.
     #[serde(default, skip)]
     pub latent_edit: Option<Arc<crate::latent_edit::LatentEditPlan>>,
+    /// Optional per-request inference policy overrides (`loop_passes`, `early_halt_rms`,
+    /// `qsa_top_k`, `router_temp`, `effort_gate`). `None` runs the default engine hot path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_policy: Option<crate::policy::InferencePolicy>,
 }
 
 impl NormalRequest {
@@ -355,8 +364,10 @@ impl NormalRequest {
             files: None,
             cache_salt: None,
             memory_namespaces: None,
+            memory_banks: None,
             passes: None,
             latent_edit: None,
+            inference_policy: None,
         }
     }
 }

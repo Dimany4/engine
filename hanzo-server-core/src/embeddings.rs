@@ -237,8 +237,10 @@ async fn fetch_embedding(
         files: None,
         cache_salt: None,
         memory_namespaces: None,
+        memory_banks: None,
         passes: None,
         latent_edit: None,
+        inference_policy: None,
     }));
 
     send_request_with_model(&state, request, model_id)
@@ -284,8 +286,10 @@ async fn fetch_embedding_tokens(
         files: None,
         cache_salt: None,
         memory_namespaces: None,
+        memory_banks: None,
         passes: None,
         latent_edit: None,
+        inference_policy: None,
     }));
 
     send_request_with_model(&state, request, model_id)
@@ -336,8 +340,10 @@ async fn fetch_embedding_image(
         files: None,
         cache_salt: None,
         memory_namespaces: None,
+        memory_banks: None,
         passes: None,
         latent_edit: None,
+        inference_policy: None,
     }));
 
     send_request_with_model(&state, request, model_id)

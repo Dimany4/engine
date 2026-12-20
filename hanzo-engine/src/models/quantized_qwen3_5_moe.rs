@@ -1019,6 +1019,8 @@ impl FusedMoe {
     /// `(ids [t, k], weights [t, k] f32)`: softmax in f32 over the logits, the top k by
     /// probability (ties to the lower index), renormalized in f32.
     pub(crate) fn route(&self, logits: &Tensor) -> Result<(Tensor, Tensor)> {
+        let scaled_logits = crate::policy::maybe_scale_active_router_logits(logits)?;
+        let logits = scaled_logits.as_ref().unwrap_or(logits);
         if !logits.track_op() {
             if let Some((indices, scores)) = hanzo_ml::zen6::try_moe_route(
                 logits,
