@@ -124,6 +124,11 @@ pub use models::compiled_graph::{
     ENV_HANZO_COMPILED_GRAPH,
 };
 pub mod latent_edit;
+pub mod latent_state;
+pub use latent_state::{
+    FastWeightConfig, FastWeightKind, FastWeightObservation, FastWeightSnapshot, FastWeightState,
+    FastWeightUpdateReport, LatentState, LatentStateError, LatentStateHistory,
+};
 pub mod license;
 pub use license::{
     load_and_verify as load_and_verify_license, verify_license, License, LicenseError,
