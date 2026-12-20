@@ -70,7 +70,7 @@ use std::str::FromStr;
 use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
-use std::{env, fs};
+use std::env;
 use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 use tracing::{debug, info, trace, warn};
@@ -317,6 +317,8 @@ impl Loader for MultimodalLoader {
                 calibration_file: self.config.calibration_file.as_deref(),
                 matformer_config: self.config.matformer_config_path.as_deref(),
                 matformer_slice: self.config.matformer_slice_name.as_deref(),
+                jinja_explicit: self.jinja_explicit.as_deref(),
+                chat_template: self.chat_template.as_deref(),
                 ..Default::default()
             },
         )?;
@@ -403,7 +405,7 @@ impl Loader for MultimodalLoader {
                 if let Some(serialized) = &*self.from_uqff.read().unwrap() {
                     let weight_pack_factor = {
                         let ser_artifacts =
-                            unsafe { hanzo_ml::safetensors::MmapedSafetensors::multi(serialized)? };
+                            unsafe { hanzo_quant::safetensors::MmapedSafetensors::multi(serialized)? };
                         let mut total_pack_factors = 0;
                         let total_tensors = ser_artifacts.tensors().len();
                         for (_, artifact) in ser_artifacts.tensors() {
@@ -721,14 +723,14 @@ impl Loader for MultimodalLoader {
         let processor_config_json = paths
             .get_processor_config()
             .as_ref()
-            .map(|f| fs::read_to_string(f).unwrap());
+            .map(|f| hanzo_quant::pinned::read_to_string(f).unwrap());
 
         // Handle models that only ship processor_config.json with nested
         // image/audio preprocessor settings and no preprocessor_config.json.
         let preprocessor_config: PreProcessorConfig = match paths.get_preprocessor_config().as_ref()
         {
             Some(preprocessor_config) => {
-                serde_json::from_str(&fs::read_to_string(preprocessor_config).unwrap()).unwrap()
+                serde_json::from_str(&hanzo_quant::pinned::read_to_string(preprocessor_config).unwrap()).unwrap()
             }
             None => processor_config_json.as_deref().map_or_else(
                 PreProcessorConfig::default,
@@ -761,7 +763,7 @@ impl Loader for MultimodalLoader {
 
         let gen_conf: Option<GenerationConfig> = paths
             .get_gen_conf_filename()
-            .map(|f| serde_json::from_str(&fs::read_to_string(f).unwrap()).unwrap());
+            .map(|f| serde_json::from_str(&hanzo_quant::pinned::read_to_string(f).unwrap()).unwrap());
         let chat_template_explicit = paths
             .get_chat_template_explicit()
             .as_ref()
@@ -794,7 +796,7 @@ impl Loader for MultimodalLoader {
         }
 
         if let Some(calibration_file) = &self.config.calibration_file {
-            let calibration_data = std::fs::read_to_string(calibration_file)?;
+            let calibration_data = hanzo_quant::pinned::read_to_string(calibration_file)?;
             // Tokenize, don't add bos yet
             let tokens = tokenizer
                 .encode_fast(calibration_data, false)

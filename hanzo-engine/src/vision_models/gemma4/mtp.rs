@@ -80,7 +80,7 @@ impl Gemma4MtpRuntime {
     ) -> Result<Self> {
         let path = config.resolve_path()?;
         let config_path = path.join("config.json");
-        let raw_config = fs::read_to_string(&config_path).map_err(|e| {
+        let raw_config = hanzo_quant::pinned::read_to_string(&config_path).map_err(|e| {
             hanzo_ml::Error::Msg(format!(
                 "failed to read MTP config at {}: {e}",
                 config_path.display()
@@ -322,7 +322,7 @@ fn read_generation_n_predict(path: &Path) -> Result<Option<usize>> {
     if !path.exists() {
         return Ok(None);
     }
-    let raw = fs::read_to_string(&path).map_err(|e| {
+    let raw = hanzo_quant::pinned::read_to_string(&path).map_err(|e| {
         hanzo_ml::Error::Msg(format!(
             "failed to read MTP generation config at {}: {e}",
             path.display()

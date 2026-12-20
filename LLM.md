@@ -791,10 +791,24 @@ manifests pin. The quantization recipe (`hf_quant_config.json`) is in `config_sh
 hashed fails the load. Each file is opened once and hashed from that open file
 (`hanzo_quant::pinned`): the loader's opens of the same path, the safetensors mmap and the GGUF
 reader included, get that file and are refused if its change time, length or inode moved since
-it was stamped; `Measured::unchanged` checks the same once the load is done. The configs the
-loader parses (`config.json`, `hf_quant_config.json`) are parsed from the bytes that were
-hashed (`Measured::config_text`). Adapter weights and the loop sidecar are read through the same
-file, so a pool reload after eviction reads the measured bytes and refuses any other. The
+it was stamped; `Measured::unchanged` checks the same once the load is done, and that no file
+the loader may read, and that was absent, has appeared. Every read of a measured file goes
+through `pinned::read` or `pinned::reader`: the tokenizer, the chat template and its
+`tokenizer_config.json`, the generation config, the calibration file, the matformer config, the
+UQFF shards and `model.safetensors.index.json` (measured as a `config` artifact: it names the
+shard that owns a tensor two shards hold). `config.json` is pinned before the loop sidecar is
+named from it. The configs the loader parses (`config.json`, `hf_quant_config.json`) are parsed
+from the bytes that were hashed (`Measured::config_text`). The chat template a pipeline is
+given (`jinja_explicit`, a `.json` template file, or a literal) and the `tokenizer_config.json`
+and `tokenizer.json` beside a `.jinja` template are measured. Adapter weights and the loop
+sidecar are read through the same file, so a pool reload after eviction reads the measured
+bytes and refuses any other. A weight shared between co-loaded models on a device is keyed by
+the file's measured SHA-256 and length, and a shard that has changed since is never read.
+A file on a network or FUSE filesystem (NFS, SMB, 9p, virtiofs, sshfs), where a second read can
+return other bytes with the same attributes, is read once into memory and every reader gets
+that buffer; one over 1 GiB, or a weights file that a loader maps, fails the load: copy it to
+a local disk. What a library reads by path and cannot be given an open file for (pickle weights,
+a GGUF-format imatrix) is named `unmeasured/<label>`, and a run lists `unmeasured:<label>`. The
 sampler-side files the loader applies (imatrix, calibration file, matformer config and slice,
 LoRA and X-LoRA configs), the adapters and bundles attached at load (`--adapters`), the
 SwitchLinear layer override, the Zen loop sidecar beside the weights (`zen7_loop.json`,

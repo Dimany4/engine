@@ -92,7 +92,7 @@ impl CollectedImatrixData {
     }
 
     pub fn load_imatrix<P: AsRef<Path>>(fname: P) -> Result<Self> {
-        let buf = fs::read(fname)?;
+        let buf = crate::pinned::read(fname.as_ref())?;
         let mut cursor = Cursor::new(buf);
 
         let mut entries = HashMap::new();
