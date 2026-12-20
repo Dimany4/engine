@@ -315,7 +315,10 @@ and fold them as above. Every text generation also returns `run` inside `usage` 
 the token ids the engine prefilled (after templating and any context it added),
 `output_ids_sha256` over the ids it produced, their counts, `sampling_sha256`, `rounds` for the
 passes of an agentic request, and `unhashed_input` when image, audio or video input is not
-covered.
+covered. `sampling_sha256` covers the sampler's values, the seed, the grammar and every
+`logit_bias` entry. `runtime_state` is absent for a plain run and otherwise lists what shaped it
+outside the model identity and the digests: `latent_edit`, `passes` (extra recurrence passes),
+`lsa` (sparse attention), `logits_processor` (a processor with no description).
 
 This endpoint describes the model at lookup time. Record generation
 settings, per-request execution counters and the executable hash separately.

@@ -277,6 +277,12 @@ impl DrySamplingParamsInner {
 pub trait CustomLogitsProcessor: Send + Sync {
     /// Logits and sequence context (prompt and generated tokens), returning modified tokens.
     fn apply(&self, logits: &Tensor, context: &[u32]) -> Result<Tensor>;
+
+    /// Every value that shapes what `apply` does, as one stable string. A processor that gives
+    /// none is opaque: its effect is in no digest of the run, and the run says so.
+    fn describe(&self) -> Option<String> {
+        None
+    }
 }
 
 impl<T: Fn(&Tensor, &[u32]) -> Result<Tensor> + Send + Sync> CustomLogitsProcessor for T {
@@ -298,6 +304,12 @@ impl CustomLogitsProcessor for LogitBias {
             }
         }
         Tensor::from_vec(values, logits.dims(), logits.device())?.to_dtype(logits.dtype())
+    }
+
+    fn describe(&self) -> Option<String> {
+        let mut bias: Vec<(u32, f32)> = self.0.iter().map(|(&t, &b)| (t, b)).collect();
+        bias.sort_by_key(|(t, _)| *t);
+        Some(format!("logit_bias{bias:?}"))
     }
 }
 
@@ -412,8 +424,13 @@ impl Sampler {
             breakers.sort_unstable();
             format!("{:?}/{:?}/{}/{breakers:?}", d.multiplier, d.base, d.allowed_length)
         });
+        let processors: Vec<String> = self
+            .logits_processors
+            .iter()
+            .map(|p| p.describe().unwrap_or_else(|| "opaque".to_string()))
+            .collect();
         format!(
-            "temperature={:?};top_k={};top_p={:?};min_p={:?};frequency_penalty={:?};presence_penalty={:?};repetition_penalty={:?};dry={dry:?};processors={}",
+            "temperature={:?};top_k={};top_p={:?};min_p={:?};frequency_penalty={:?};presence_penalty={:?};repetition_penalty={:?};dry={dry:?};processors={processors:?}",
             self.temperature,
             self.top_k,
             self.top_p,
@@ -421,8 +438,12 @@ impl Sampler {
             self.frequency_penalty,
             self.presence_penalty,
             self.repetition_penalty,
-            self.logits_processors.len(),
         )
+    }
+
+    /// Whether a logits processor shapes the pick that no description states.
+    pub(crate) fn has_opaque_processor(&self) -> bool {
+        self.logits_processors.iter().any(|p| p.describe().is_none())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1921,6 +1942,30 @@ mod tests {
         assert_eq!(greedy(HashMap::new()), 15);
         assert_eq!(greedy(HashMap::from([(15, -100.0)])), 14);
         assert_eq!(greedy(HashMap::from([(3, 100.0), (99, 100.0)])), 3);
+    }
+
+    #[test]
+    fn the_description_states_the_logit_bias_and_flags_a_processor_it_cannot_describe() {
+        use super::{CustomLogitsProcessor, LogitBias, Sampler};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let with = |processors: Vec<Arc<dyn CustomLogitsProcessor>>| {
+            Sampler::new(None, 0, None, None, None, None, None, -1, 1.0, 0.0, processors).unwrap()
+        };
+        let bias = |m: HashMap<u32, f32>| with(vec![Arc::new(LogitBias(m))]);
+        let ban = bias(HashMap::from([(15, -100.0)]));
+        assert_ne!(ban.describe(), with(vec![]).describe());
+        assert_ne!(ban.describe(), bias(HashMap::from([(15, -99.0)])).describe());
+        assert_ne!(ban.describe(), bias(HashMap::from([(16, -100.0)])).describe());
+        let two = |a, b| bias(HashMap::from([(1, a), (2, b)])).describe();
+        assert_eq!(two(1.0, 2.0), two(1.0, 2.0), "map order does not matter");
+        assert!(!ban.has_opaque_processor());
+
+        let closure: Arc<dyn CustomLogitsProcessor> = Arc::new(|l: &hanzo_ml::Tensor, _: &[u32]| Ok(l.clone()));
+        let opaque = with(vec![closure]);
+        assert!(opaque.has_opaque_processor());
+        assert!(opaque.describe().contains("opaque"));
     }
 
     #[test]

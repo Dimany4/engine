@@ -794,7 +794,11 @@ Every text generation reports its own measurement in `usage.run` and `timings.ru
 after templating and after any context the engine added, and `output_ids_sha256` over the ids it
 produced, with their counts and `sampling_sha256` for the sampler. `rounds` counts the engine
 passes of an agentic request, and `unhashed_input` marks image, audio or video input the digests
-do not cover. Chat, completions, responses and messages (streamed or not) carry it;
+do not cover. The ids are hashed as the sequence grows, so a stream costs one pass over its
+tokens. `sampling_sha256` covers the sampler's values, the seed, the grammar's digest and each
+`logit_bias` entry. `runtime_state` names what shaped the run that no digest states
+(`latent_edit`, `passes`, `lsa`, `logits_processor` for a processor with no description); a
+record that lists any is not reproducible from the model identity and the ids alone. Chat, completions, responses and messages (streamed or not) carry it;
 `POST /v1/train/clients/{id}/sample` returns it as `run`. A response without `run` produced no
 token. The engine signs nothing and holds no key: the node that owns the identity derives the
 A-Chain `PromptHash` from the request's plan (gen `spec/fixtures/preimage.json`).
