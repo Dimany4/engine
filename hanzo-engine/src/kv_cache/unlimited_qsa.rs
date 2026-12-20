@@ -35,6 +35,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::attention::SdpaParams;
 use crate::kv_cache::sparse_tier::Zen7ArchDims;
+use crate::kv_cache::ttt_absorber::{
+    fuse_qsa_and_ttt_detailed, KaiFusionConfig, TttAbsorberConfig, TttEvictionAbsorber,
+};
 
 const NORM_EPS: f32 = 1e-12;
 const SALIENCE_SOFTMAX_BETA: f32 = 2.0;
@@ -398,6 +401,26 @@ pub struct UnlimitedQsaAttentionOutput {
     pub window_attn_mass: f32,
 }
 
+/// Output and calibrated Kai confidence diagnostics of
+/// [`UnlimitedQsaCache::attend_unlimited_qsa_with_ttt`].
+#[derive(Clone, Debug)]
+pub struct TttFusedAttentionOutput {
+    /// Calibrated Kai-fused output `[1, num_q_heads, q_len, head_dim]` in query's dtype.
+    pub output: Tensor,
+    /// Pure QSA-SW attention output `[1, num_q_heads, q_len, head_dim]` in query's dtype.
+    pub qsa_output: Tensor,
+    /// Pure TTT fast-weight recall output `[1, num_q_heads, q_len, head_dim]` in query's dtype.
+    pub ttt_output: Tensor,
+    /// Bounded active KV view attended by the QSA-SW branch.
+    pub active_view: ActiveKvView,
+    /// Maximum cosine similarity between query and any active landmark or sliding-window key.
+    pub landmark_max_sim: f32,
+    /// Effective TTT surprise supplied to calibrated Kai fusion.
+    pub ttt_surprise: f32,
+    /// Mean Kai fusion weight `alpha_ttt in [0.0, 1.0]` applied across query rows.
+    pub kai_ttt_weight: f32,
+}
+
 /// Apply split-half (NeoX / partial-rotary prefix) RoPE rotation in place to a single head vector.
 ///
 /// Rotates `vec[0..effective_rot_dim]` where `effective_rot_dim = rotary_dim.min(vec.len())`
@@ -620,6 +643,8 @@ pub struct UnlimitedQsaCache {
 
     // Optional Zen 8 / Satori online TTT fast-weight eviction absorber
     absorber: Option<Box<dyn EvictionAbsorber>>,
+    // Optional native Zen 8 / Satori TTT fast-weight absorber attached via `with_ttt_absorber`
+    ttt_absorber: Option<TttEvictionAbsorber>,
 }
 
 impl std::fmt::Debug for UnlimitedQsaCache {
@@ -635,6 +660,7 @@ impl std::fmt::Debug for UnlimitedQsaCache {
             .field("total_tokens_seen", &self.total_tokens_seen)
             .field("total_evicted_tokens", &self.total_evicted_tokens)
             .field("has_absorber", &self.absorber.is_some())
+            .field("has_ttt_absorber", &self.ttt_absorber.is_some())
             .finish()
     }
 }
@@ -680,11 +706,50 @@ impl UnlimitedQsaCache {
             total_landmarks_evicted: 0,
             query_steps: 0,
             absorber: None,
+            ttt_absorber: None,
             config,
             layer_idx,
             num_kv_heads,
             head_dim,
         })
+    }
+
+    /// Convenience constructor for **Zen 8 / Satori** layers uniting [`UnlimitedQsaCache`] with a
+    /// native Rust [`TttEvictionAbsorber`] that automatically absorbs every evicted KV block into
+    /// `O(1)` CoW nonlinear fast weights.
+    pub fn with_ttt_absorber(
+        config: UnlimitedQsaConfig,
+        layer_idx: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        ttt_config: TttAbsorberConfig,
+    ) -> Result<Self> {
+        let mut cache = Self::new_for_layer(config, layer_idx, num_kv_heads, head_dim)?;
+        let absorber = TttEvictionAbsorber::new_for_layer(ttt_config, layer_idx)?;
+        cache.ttt_absorber = Some(absorber);
+        Ok(cache)
+    }
+
+    /// Attach a native [`TttEvictionAbsorber`] directly to this cache.
+    pub fn attach_ttt_absorber(&mut self, absorber: TttEvictionAbsorber) {
+        self.ttt_absorber = Some(absorber);
+    }
+
+    /// Borrow the attached native [`TttEvictionAbsorber`], if any.
+    #[inline]
+    pub fn ttt_absorber(&self) -> Option<&TttEvictionAbsorber> {
+        self.ttt_absorber.as_ref()
+    }
+
+    /// Mutably borrow the attached native [`TttEvictionAbsorber`], if any.
+    #[inline]
+    pub fn ttt_absorber_mut(&mut self) -> Option<&mut TttEvictionAbsorber> {
+        self.ttt_absorber.as_mut()
+    }
+
+    /// Detach and return the attached native [`TttEvictionAbsorber`], if any.
+    pub fn take_ttt_absorber(&mut self) -> Option<TttEvictionAbsorber> {
+        self.ttt_absorber.take()
     }
 
     /// Attach an [`EvictionAbsorber`] (e.g., Zen 8 / Satori TTT fast-weight absorber) to receive
@@ -956,6 +1021,9 @@ impl UnlimitedQsaCache {
         // 1. Zen 8 / Satori online eviction absorber hook (receives EVERY evicted block intact).
         if let Some(absorber) = self.absorber.as_mut() {
             absorber.absorb_evicted_block(&block);
+        }
+        if let Some(ttt) = self.ttt_absorber.as_mut() {
+            ttt.absorb_evicted_block(&block);
         }
 
         // 2. Compress into bounded landmark tier (`<= config.landmark_budget`).
@@ -1320,6 +1388,139 @@ impl UnlimitedQsaCache {
             sink_attn_mass: (sink_mass_sum / total_rows) as f32,
             landmark_attn_mass: (landmark_mass_sum / total_rows) as f32,
             window_attn_mass: (window_mass_sum / total_rows) as f32,
+        })
+    }
+
+    /// Execute Unlimited QSA-SW attention and fuse with the attached native
+    /// [`TttEvictionAbsorber`] using calibrated Kai confidence fusion
+    /// ([`crate::kv_cache::ttt_absorber::fuse_qsa_and_ttt_detailed`]).
+    ///
+    /// When no [`TttEvictionAbsorber`] is attached or zero tokens have been evicted so far,
+    /// returns the pure QSA-SW output bit-identically with `kai_ttt_weight == 0.0`.
+    pub fn attend_unlimited_qsa_with_ttt(
+        &mut self,
+        q: &Tensor,
+        softmax_scale: f32,
+    ) -> Result<TttFusedAttentionOutput> {
+        let qsa = self.attend_unlimited_qsa(q, softmax_scale)?;
+        let Some(ttt) = self.ttt_absorber.as_ref() else {
+            return Ok(TttFusedAttentionOutput {
+                output: qsa.output.clone(),
+                qsa_output: qsa.output.clone(),
+                ttt_output: qsa.output,
+                active_view: qsa.active_view,
+                landmark_max_sim: 1.0,
+                ttt_surprise: f32::INFINITY,
+                kai_ttt_weight: 0.0,
+            });
+        };
+
+        let (_, h_q, q_len, d) = q.dims4()?;
+        let orig_dtype = q.dtype();
+        let device = q.device();
+
+        // Zero-regression guard: before any eviction has occurred, all tokens remain resident in
+        // sinks + hot sliding window, so fail closed to bit-exact QSA output.
+        if ttt.runtime_state().tokens_absorbed == 0 || q_len == 0 {
+            return Ok(TttFusedAttentionOutput {
+                output: qsa.output.clone(),
+                qsa_output: qsa.output.clone(),
+                ttt_output: qsa.output,
+                active_view: qsa.active_view,
+                landmark_max_sim: 1.0,
+                ttt_surprise: f32::INFINITY,
+                kai_ttt_weight: 0.0,
+            });
+        }
+
+        let q_vec: Vec<f32> = q
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .contiguous()?
+            .flatten_all()?
+            .to_vec1()?;
+        let qsa_vec: Vec<f32> = qsa
+            .output
+            .to_device(&Device::Cpu)?
+            .to_dtype(DType::F32)?
+            .contiguous()?
+            .flatten_all()?
+            .to_vec1()?;
+
+        let n_kv_groups = h_q / self.num_kv_heads;
+        let stride = self.num_kv_heads * d;
+        let ttt_surprise = ttt.runtime_state().surprise_ema as f32;
+        let ttt_heads = ttt.config().num_heads;
+
+        let mut ttt_vec = vec![0.0f32; h_q * q_len * d];
+        let mut fused_vec = vec![0.0f32; h_q * q_len * d];
+        let mut max_sim_sum = 0.0f64;
+        let mut weight_sum = 0.0f64;
+        let total_rows = (h_q * q_len) as f64;
+
+        for qh in 0..h_q {
+            let kv_h = qh / n_kv_groups;
+            let ttt_h = kv_h.min(ttt_heads - 1);
+            for qi in 0..q_len {
+                let off = (qh * q_len + qi) * d;
+                let q_slice = &q_vec[off..off + d];
+                let q_norm = l2_norm_f32(q_slice);
+
+                // Compute max cosine similarity against retrieved landmarks AND active hot window.
+                let mut best_cos = -1.0f32;
+                if q_norm > NORM_EPS {
+                    let inv_q = 1.0 / q_norm;
+                    for &lm_idx in &qsa.active_view.selected_landmark_indices {
+                        let r_key = &self.landmarks[lm_idx].routing_key[kv_h * d..(kv_h + 1) * d];
+                        let cos = dot_f32(q_slice, r_key) * inv_q;
+                        if cos > best_cos {
+                            best_cos = cos;
+                        }
+                    }
+                    for i in 0..self.window_len {
+                        let slot = (self.window_head + i) % self.config.window_size;
+                        let k_off = slot * stride + kv_h * d;
+                        let k_slice = &self.window_k[k_off..k_off + d];
+                        let kn = l2_norm_f32(k_slice);
+                        if kn > NORM_EPS {
+                            let cos = dot_f32(q_slice, k_slice) * inv_q / kn;
+                            if cos > best_cos {
+                                best_cos = cos;
+                            }
+                        }
+                    }
+                }
+                if best_cos < -0.9999 {
+                    best_cos = 0.0;
+                }
+
+                ttt.query_fast_weights_head_into(ttt_h, q_slice, &mut ttt_vec[off..off + d]);
+                let fused = fuse_qsa_and_ttt_detailed(
+                    &qsa_vec[off..off + d],
+                    &ttt_vec[off..off + d],
+                    best_cos,
+                    ttt_surprise,
+                    KaiFusionConfig::default(),
+                );
+                fused_vec[off..off + d].copy_from_slice(&fused.fused);
+                max_sim_sum += f64::from(best_cos);
+                weight_sum += f64::from(fused.ttt_weight);
+            }
+        }
+
+        let output =
+            Tensor::from_vec(fused_vec, (1, h_q, q_len, d), device)?.to_dtype(orig_dtype)?;
+        let ttt_output =
+            Tensor::from_vec(ttt_vec, (1, h_q, q_len, d), device)?.to_dtype(orig_dtype)?;
+
+        Ok(TttFusedAttentionOutput {
+            output,
+            qsa_output: qsa.output,
+            ttt_output,
+            active_view: qsa.active_view,
+            landmark_max_sim: (max_sim_sum / total_rows) as f32,
+            ttt_surprise,
+            kai_ttt_weight: (weight_sum / total_rows) as f32,
         })
     }
 }
