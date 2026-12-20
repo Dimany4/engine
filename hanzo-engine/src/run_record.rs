@@ -9,7 +9,13 @@
 //! node that owns the identity (gen `spec/fixtures/preimage.json`), and the engine only measures.
 //!
 //! The ids are hashed as they arrive, so a streamed generation costs one pass over its tokens,
-//! not one per chunk. A digest is `SHA-256(domain || ids as u32 le || count as u64 le)`.
+//! not one per chunk. A digest is `SHA-256(domain || ids as u32 le || count as u64 le)`. The
+//! choices of one pass fold as `SHA-256("hanzo/run/fold/v1" || u64le(n) || parts)`; the rounds of
+//! one request chain left to right as `SHA-256("hanzo/run/rounds/v1" || earlier || later)`, so a
+//! request of two rounds never reads as one pass of two choices.
+//!
+//! The record is bound to what ran: the digest of the model's measured identity, the adapters
+//! mounted, the adapter, delta bundle, memory snapshot and drafter the request used.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,6 +24,7 @@ const INPUT: &[u8] = b"hanzo/run/input-ids/v1";
 const OUTPUT: &[u8] = b"hanzo/run/output-ids/v1";
 const SAMPLING: &[u8] = b"hanzo/run/sampling/v1";
 const FOLD: &[u8] = b"hanzo/run/fold/v1";
+const ROUNDS: &[u8] = b"hanzo/run/rounds/v1";
 
 /// A hash that takes ids as they come and can be read at any length.
 #[derive(Debug, Clone)]
@@ -55,13 +62,69 @@ pub struct ChoiceRun {
     output: Running,
     /// Ids of the prompt: the first `cut` ids hashed so far went to `input`.
     cut: usize,
-    /// Ids hashed so far, and the last of them.
-    seen: usize,
-    last: Option<u32>,
+    /// The ids hashed so far, kept to tell an extension of them from a rewrite.
+    ids: Vec<u32>,
     unhashed_input: bool,
     sampling: [u8; 32],
     temperature: Option<f64>,
+    seeded: bool,
     opaque_processors: bool,
+    binding: RunBinding,
+}
+
+/// What a run was admitted under, none of it in the ids: the measured identity of the model, the
+/// adapters mounted on it, and the adapter, delta bundle, memory snapshot and drafter the request
+/// used. A field is absent when the run used none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunBinding {
+    /// `identity_sha256` of the model's identity (`/v1/learning/identity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_sha256: Option<String>,
+    /// Every adapter mounted on the model, by SKU and file, when any was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounted_sha256: Option<String>,
+    /// The adapter SKU the request used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    /// The delta bundle cache tag the request ran under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<String>,
+    /// The memory snapshot and the scope it was read under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
+    /// The speculative drafter attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafter: Option<String>,
+    /// What serves beside the model and was not measured (named in `runtime_state`).
+    #[serde(skip)]
+    pub unmeasured: Vec<String>,
+}
+
+impl RunBinding {
+    /// This binding after `next`, the following round: a value both rounds share stands, else the
+    /// two join in round order with `+`.
+    fn then(&self, next: &RunBinding) -> RunBinding {
+        let join = |a: &Option<String>, b: &Option<String>| {
+            if a == b {
+                a.clone()
+            } else {
+                Some(format!(
+                    "{}+{}",
+                    a.as_deref().unwrap_or("none"),
+                    b.as_deref().unwrap_or("none")
+                ))
+            }
+        };
+        RunBinding {
+            identity_sha256: join(&self.identity_sha256, &next.identity_sha256),
+            mounted_sha256: join(&self.mounted_sha256, &next.mounted_sha256),
+            adapter: join(&self.adapter, &next.adapter),
+            delta: join(&self.delta, &next.delta),
+            memory: join(&self.memory, &next.memory),
+            drafter: join(&self.drafter, &next.drafter),
+            unmeasured: Vec::new(),
+        }
+    }
 }
 
 fn fold(parts: &[[u8; 32]]) -> [u8; 32] {
@@ -79,6 +142,15 @@ fn fold(parts: &[[u8; 32]]) -> [u8; 32] {
     }
 }
 
+/// The record of a request's later round chained after its earlier ones.
+fn chain(earlier: &[u8; 32], later: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(ROUNDS);
+    h.update(earlier);
+    h.update(later);
+    h.finalize().into()
+}
+
 impl ChoiceRun {
     pub(crate) fn index(&self) -> usize {
         self.index
@@ -90,12 +162,13 @@ impl ChoiceRun {
             input: Running::new(INPUT),
             output: Running::new(OUTPUT),
             cut: 0,
-            seen: 0,
-            last: None,
+            ids: Vec::new(),
             unhashed_input: false,
             sampling: sampling_digest(""),
             temperature: None,
+            seeded: false,
             opaque_processors: false,
+            binding: RunBinding::default(),
         }
     }
 
@@ -107,27 +180,24 @@ impl ChoiceRun {
     }
 
     /// Brings the run up to `tokens`, hashing only the ids added since the last call. A sequence
-    /// that is not an extension of what was hashed (shorter, another cut, another last id) is
-    /// hashed again from the start.
+    /// that is not an extension of every id hashed (shorter, another cut, any earlier id
+    /// replaced) is hashed again from the start.
     pub(crate) fn absorb(&mut self, tokens: &[u32], prompt_len: usize) {
         let cut = prompt_len.min(tokens.len());
-        let extends = self.seen > 0
-            && tokens.len() >= self.seen
-            && cut == self.cut
-            && self.last == tokens.get(self.seen - 1).copied();
+        let seen = self.ids.len();
+        let extends = seen > 0 && cut == self.cut && tokens.len() >= seen && tokens[..seen] == self.ids[..];
         if !extends {
             self.input = Running::new(INPUT);
             self.output = Running::new(OUTPUT);
-            self.seen = 0;
+            self.ids.clear();
             self.cut = cut;
         }
-        if self.seen < cut {
-            self.input.push(&tokens[self.seen..cut]);
-            self.seen = cut;
+        let seen = self.ids.len();
+        if seen < cut {
+            self.input.push(&tokens[seen..cut]);
         }
-        self.output.push(&tokens[self.seen..]);
-        self.seen = tokens.len();
-        self.last = tokens.last().copied();
+        self.output.push(&tokens[seen.max(cut)..]);
+        self.ids.extend_from_slice(&tokens[seen..]);
     }
 
     /// The request carried image, audio or video bytes, which no token id stands for.
@@ -146,6 +216,19 @@ impl ChoiceRun {
     pub fn sampled(mut self, description: &str, temperature: Option<f64>) -> Self {
         self.sampling = sampling_digest(description);
         self.temperature = temperature;
+        self
+    }
+
+    /// The seed the sampler's RNG started from, when the request had one. A sampled pick with no
+    /// seed draws from the engine's shared RNG and cannot be replayed.
+    pub fn with_seed(mut self, seed: Option<u64>) -> Self {
+        self.seeded = seed.is_some();
+        self
+    }
+
+    /// What the run was admitted under.
+    pub fn bound(mut self, binding: RunBinding) -> Self {
+        self.binding = binding;
         self
     }
 
@@ -182,10 +265,14 @@ pub struct RunRecord {
     /// The sampler's temperature when every choice and round used the same one.
     pub temperature: Option<f64>,
     /// State that shaped this run and no digest above states: a latent edit, extra recurrence
-    /// passes, sparse attention, a logits processor with no description. A run that names any
-    /// cannot be reproduced from the model identity and the ids alone.
+    /// passes, sparse attention, a logits processor with no description, a sampled pick with no
+    /// seed, a drafter or expert set that was not measured. A run that names any cannot be
+    /// reproduced from the model identity and the ids alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runtime_state: Vec<String>,
+    /// What the run was admitted under.
+    #[serde(flatten)]
+    pub binding: RunBinding,
 }
 
 impl RunRecord {
@@ -200,20 +287,27 @@ impl RunRecord {
         let outputs: Vec<[u8; 32]> = sorted.iter().map(|c| c.output.digest()).collect();
         let samplings: Vec<[u8; 32]> = sorted.iter().map(|c| c.sampling).collect();
         let temperature = sorted[0].temperature;
+        let mut runtime_state: Vec<String> = Vec::new();
+        if sorted.iter().any(|c| c.opaque_processors) {
+            runtime_state.push("logits_processor".to_string());
+        }
+        if sorted.iter().any(|c| c.temperature.is_some_and(|t| t > 0.0) && !c.seeded) {
+            runtime_state.push("unseeded_sampling".to_string());
+        }
+        let mut binding = sorted[0].binding.clone();
+        runtime_state.extend(binding.unmeasured.drain(..).map(|label| format!("unmeasured:{label}")));
+        runtime_state.sort();
         Some(Self {
             input_ids_sha256: hex::encode(fold(&prompts)),
             output_ids_sha256: hex::encode(fold(&outputs)),
             prompt_tokens: sorted.iter().map(|c| c.cut).sum(),
-            output_tokens: sorted.iter().map(|c| c.seen - c.cut).sum(),
+            output_tokens: sorted.iter().map(|c| c.ids.len() - c.cut).sum(),
             rounds: 1,
             unhashed_input: sorted.iter().any(|c| c.unhashed_input),
             sampling_sha256: hex::encode(fold(&samplings)),
             temperature: temperature.filter(|t| sorted.iter().all(|c| c.temperature == Some(*t))),
-            runtime_state: if sorted.iter().any(|c| c.opaque_processors) {
-                vec!["logits_processor".to_string()]
-            } else {
-                Vec::new()
-            },
+            runtime_state,
+            binding,
         })
     }
 
@@ -239,7 +333,7 @@ impl RunRecord {
                     }
                 }
             }
-            hex::encode(fold(&parts))
+            hex::encode(chain(&parts[0], &parts[1]))
         };
         RunRecord {
             input_ids_sha256: join(&self.input_ids_sha256, &next.input_ids_sha256),
@@ -255,6 +349,7 @@ impl RunRecord {
             },
             temperature: self.temperature.filter(|t| next.temperature == Some(*t)),
             runtime_state: Vec::new(),
+            binding: self.binding.then(&next.binding),
         }
         .flagged(self.runtime_state.iter().chain(&next.runtime_state).map(String::as_str))
     }
@@ -439,5 +534,151 @@ mod tests {
         assert!(clean.get("runtime_state").is_none());
         let flagged = serde_json::to_value(one(&[1, 2, 3], 2).flagged(["lsa"])).unwrap();
         assert_eq!(flagged["runtime_state"], serde_json::json!(["lsa"]));
+    }
+
+    /// The vectors of gen `spec/fixtures/preimage.json`, the one definition the verifier derives
+    /// the chain's hashes from.
+    #[test]
+    fn the_digests_are_the_published_vectors() {
+        let hexed = |d: [u8; 32]| hex::encode(d);
+        assert_eq!(
+            hexed(ids(INPUT, &[1, 2, 3])),
+            "aa1faabc22f19ca121f34a3c029147c46f292a679893805f253c9b0939375889"
+        );
+        assert_eq!(
+            hexed(ids(OUTPUT, &[1, 2, 3])),
+            "aaefa1806bc24b6f42d52e111063b7fd83222307702d3318b6d878580925f714"
+        );
+        assert_eq!(
+            hexed(ids(INPUT, &[])),
+            "a1caf371700c6551ab2cae6d1c7f9021cc12cfafa9dd25535606fb24725d92f0"
+        );
+        assert_eq!(
+            hexed(ids(OUTPUT, &[u32::MAX])),
+            "e3354c0452d7bb820db4566af44166f50f05c64d8dcac34427cc8c92b3b6e797"
+        );
+        assert_eq!(
+            hexed(ids(INPUT, &[151644, 872, 198, 9707])),
+            "91a088ce7dbc0fc6fe3f07f5dc60c47643112222958c5d449567c6424b450200"
+        );
+        let part = |h: &str| -> [u8; 32] { hex::decode(h).unwrap().try_into().unwrap() };
+        let a = part("aa1faabc22f19ca121f34a3c029147c46f292a679893805f253c9b0939375889");
+        let b = part("63ed0c84eaadee2a3faa52fc52f3a6a1132a162908e761b2e6de59e7c33a9ec3");
+        assert_eq!(fold(&[a]), a);
+        assert_eq!(
+            hexed(fold(&[a, b])),
+            "2187c184e418f067926f0b0dc2b5f331514a110bd20ebf7e5dedbd604879e40a"
+        );
+        assert_eq!(
+            hexed(fold(&[b, a])),
+            "448b9dd72933d6bb630530cbae53ff2c3cb1c91987af271749a7cb5f48cb082b"
+        );
+    }
+
+    #[test]
+    fn rounds_chain_earlier_then_later() {
+        let part = |h: &str| -> [u8; 32] { hex::decode(h).unwrap().try_into().unwrap() };
+        let a = part("aa1faabc22f19ca121f34a3c029147c46f292a679893805f253c9b0939375889");
+        let b = part("63ed0c84eaadee2a3faa52fc52f3a6a1132a162908e761b2e6de59e7c33a9ec3");
+        assert_eq!(
+            hex::encode(chain(&a, &b)),
+            "98a12e1505a21bf895dfbf5d94ee42d773d4714afc8e930094aa326851863839"
+        );
+        assert_eq!(
+            hex::encode(chain(&b, &a)),
+            "b426d67ad5ecbeb14d805eefaad8f1700ef4e8a9d471840347bb0b563c9c1358"
+        );
+    }
+
+    #[test]
+    fn two_choices_and_two_rounds_of_the_same_digests_differ() {
+        let a = ChoiceRun::of(0, &[1, 2, 3], 2);
+        let b = ChoiceRun::of(1, &[1, 2, 3], 2);
+        let choices = RunRecord::of_choices(&[a, b]).unwrap();
+        let rounds = one(&[1, 2, 3], 2).then(&one(&[1, 2, 3], 2));
+        assert_eq!(choices.rounds, 1);
+        assert_eq!(rounds.rounds, 2);
+        assert_ne!(choices.input_ids_sha256, rounds.input_ids_sha256);
+        assert_ne!(choices.output_ids_sha256, rounds.output_ids_sha256);
+    }
+
+    #[test]
+    fn an_earlier_id_replaced_under_the_same_length_and_last_id_is_hashed_again() {
+        let mut run = ChoiceRun::new(0);
+        run.absorb(&[1, 2, 3, 4, 5], 2);
+        run.absorb(&[1, 2, 9, 4, 5], 2);
+        assert_eq!(
+            RunRecord::of_choices(&[run]),
+            RunRecord::of_choices(&[ChoiceRun::of(0, &[1, 2, 9, 4, 5], 2)])
+        );
+        let mut run = ChoiceRun::new(0);
+        run.absorb(&[1, 2, 3, 4], 2);
+        run.absorb(&[7, 2, 3, 4, 5, 6], 2);
+        assert_eq!(
+            RunRecord::of_choices(&[run]),
+            RunRecord::of_choices(&[ChoiceRun::of(0, &[7, 2, 3, 4, 5, 6], 2)]),
+            "the first id, under a longer sequence"
+        );
+    }
+
+    #[test]
+    fn a_sampled_pick_with_no_seed_says_it_cannot_be_replayed() {
+        let run = |temperature, seed| {
+            RunRecord::of_choices(&[ChoiceRun::of(0, &[1, 2, 3], 2)
+                .sampled("t", temperature)
+                .with_seed(seed)])
+            .unwrap()
+        };
+        assert_eq!(run(Some(0.7), None).runtime_state, ["unseeded_sampling"]);
+        assert!(run(Some(0.7), Some(7)).runtime_state.is_empty());
+        assert!(run(Some(0.0), None).runtime_state.is_empty(), "greedy needs no seed");
+        assert!(run(None, None).runtime_state.is_empty());
+        assert_eq!(
+            run(Some(0.7), None).then(&run(Some(0.7), Some(1))).runtime_state,
+            ["unseeded_sampling"]
+        );
+    }
+
+    fn bound(binding: RunBinding) -> RunRecord {
+        RunRecord::of_choices(&[ChoiceRun::of(0, &[1, 2, 3], 2).bound(binding)]).unwrap()
+    }
+
+    #[test]
+    fn a_run_names_the_model_and_the_state_it_was_admitted_under() {
+        let full = RunBinding {
+            identity_sha256: Some("i".repeat(64)),
+            mounted_sha256: Some("m".repeat(64)),
+            adapter: Some("zen7-coder".into()),
+            delta: Some("delta_bundle:x".into()),
+            memory: Some("memory:y".into()),
+            drafter: Some("mtp".into()),
+            unmeasured: vec!["anymoe".into()],
+        };
+        let record = bound(full);
+        assert_eq!(record.binding.identity_sha256, Some("i".repeat(64)));
+        assert_eq!(record.runtime_state, ["unmeasured:anymoe"]);
+        let json = serde_json::to_value(&record).unwrap();
+        for key in ["identity_sha256", "mounted_sha256", "adapter", "delta", "memory", "drafter"] {
+            assert!(json.get(key).is_some(), "{key}");
+        }
+        assert!(json.get("unmeasured").is_none());
+        let back: RunRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(back, record);
+
+        let bare = serde_json::to_value(one(&[1, 2, 3], 2)).unwrap();
+        for key in ["identity_sha256", "mounted_sha256", "adapter", "delta", "memory", "drafter"] {
+            assert!(bare.get(key).is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn rounds_that_ran_under_different_state_name_both() {
+        let with = |adapter: Option<&str>| {
+            bound(RunBinding { adapter: adapter.map(str::to_string), ..Default::default() })
+        };
+        let same = with(Some("a")).then(&with(Some("a")));
+        assert_eq!(same.binding.adapter.as_deref(), Some("a"));
+        let mixed = with(Some("a")).then(&with(None));
+        assert_eq!(mixed.binding.adapter.as_deref(), Some("a+none"));
     }
 }

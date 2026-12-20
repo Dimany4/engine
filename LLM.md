@@ -800,12 +800,12 @@ LoRA and X-LoRA configs), the adapters and bundles attached at load (`--adapters
 SwitchLinear layer override, the Zen loop sidecar beside the weights (`zen7_loop.json`,
 `zen7_loop_weights.safetensors`, the file either config names), the load dtype and the ISQ
 scope are `config` or `adapter` artifacts. A speculative drafter is measured when it attaches
-(`draft/...`, `mtp/...` artifacts); AnyMoE experts cannot be hashed and are named `unmeasured/anymoe`.
-`quantization` also names the recipe a checkpoint was quantized with before loading
-(`checkpoint quant_method=...`). The GGUF adapter lineage check uses the digest of the loaded
-files, not a directory scan. `STREAM_EXPERTS` reads expert banks by path after the weights are
-measured, so a GGUF load refuses it. `identity_sha256` is one digest over every artifact and the
-quantization.
+(`draft/...`, `mtp/...` artifacts); AnyMoE experts cannot be hashed and are named `unmeasured/anymoe`,
+and a run that used them lists `unmeasured:anymoe` in `runtime_state`. `quantization` also names
+the recipe a checkpoint was quantized with before loading (`checkpoint quant_method=...`). The
+GGUF adapter lineage check uses the digest of the loaded files, not a directory scan.
+`STREAM_EXPERTS` reads expert banks by path after the weights are measured, so a GGUF load
+refuses it. `identity_sha256` is one digest over every artifact and the quantization.
 A registered adapter SKU (`zen7-coder`, a `+` stack, a compressed-delta bundle) is measured
 when it is registered: `?model=<sku>` adds its weights and the `zen_adapter_manifest.json` and
 `adapter_config.json` beside them as `adapter` artifacts and reports `adapter_sha256`; a stack
@@ -824,9 +824,15 @@ after templating and after any context the engine added, and `output_ids_sha256`
 produced, with their counts and `sampling_sha256` for the sampler. `rounds` counts the engine
 passes of an agentic request, and `unhashed_input` marks image, audio or video input the digests
 do not cover. The ids are hashed as the sequence grows, so a stream costs one pass over its
-tokens. `sampling_sha256` covers the sampler's values, the seed, the grammar's digest and each
-`logit_bias` entry. `runtime_state` names what shaped the run that no digest states
-(`latent_edit`, `passes`, `lsa`, `logits_processor` for a processor with no description); a
+tokens; an id replaced anywhere in what was hashed hashes the sequence again. The choices of
+one pass fold under `hanzo/run/fold/v1`; the rounds of one request chain left to right under
+`hanzo/run/rounds/v1`. `sampling_sha256` covers the sampler's values, the seed, the grammar's
+digest and each `logit_bias` entry. A record names what it ran under: `identity_sha256` (the
+model's measured identity and quantization), `mounted_sha256` (every adapter mounted), `adapter`
+(the SKU), `delta` (the bundle cache tag), `memory` (snapshot and scope) and `drafter`; rounds
+that differ in one join their values with `+`. `runtime_state` names what shaped the run that no
+digest states (`latent_edit`, `passes`, `lsa`, `logits_processor` for a processor with no
+description, `unseeded_sampling` for a sampled pick with no seed, `unmeasured:<label>`); a
 record that lists any is not reproducible from the model identity and the ids alone. Chat, completions, responses and messages (streamed or not) carry it;
 `POST /v1/train/clients/{id}/sample` returns it as `run`. A response without `run` produced no
 token. The engine signs nothing and holds no key: the node that owns the identity derives the

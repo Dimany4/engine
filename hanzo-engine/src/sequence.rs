@@ -649,6 +649,8 @@ pub struct Sequence {
     seed: Option<u64>,
     /// SHA-256 of the request's grammar constraint, when it had one.
     constraint_sha256: Option<String>,
+    /// What the request was admitted under, named in its run record.
+    run_binding: crate::run_record::RunBinding,
     /// Decode one token per forward, without the speculative proposer.
     serial: bool,
     thinking: Thinking,
@@ -777,6 +779,7 @@ impl Sequence {
             rng: None,
             seed: None,
             constraint_sha256: None,
+            run_binding: crate::run_record::RunBinding::default(),
             serial: false,
             thinking: Thinking::default(),
             held: Vec::new(),
@@ -1447,6 +1450,11 @@ impl Sequence {
         };
     }
 
+    /// Names what the request was admitted under in its run record.
+    pub fn set_run_binding(&mut self, binding: crate::run_record::RunBinding) {
+        self.run_binding = binding;
+    }
+
     /// Everything outside the model that decides which token this sequence picks: the sampler's
     /// settings, the seed and the grammar.
     fn sampling_description(&self) -> String {
@@ -1694,7 +1702,9 @@ impl Sequence {
                 || self.multimodal.has_videos(),
             |run| {
                 run.sampled(&self.sampling_description(), self.sampler.temperature())
+                    .with_seed(self.seed)
                     .with_opaque_processors(self.sampler.has_opaque_processor())
+                    .bound(self.run_binding.clone())
             },
         );
         get_mut_group!(self).total_prompt_toks = self.prompt_len;
@@ -2818,6 +2828,29 @@ mod tests {
         assert_ne!(digits, grammar(Constraint::Regex("[a-z]+".into())));
         assert_ne!(digits, grammar(Constraint::Lark("[0-9]+".into())));
         assert_eq!(digits, grammar(Constraint::Regex("[0-9]+".into())));
+    }
+
+    #[test]
+    fn a_sequences_run_names_what_it_was_admitted_under_and_whether_its_pick_can_be_replayed() {
+        let run_of = |seed: Option<u64>| {
+            let mut seq = test_sequence(vec![1, 2, 3], Some(1.0));
+            seq.set_run_binding(crate::run_record::RunBinding {
+                identity_sha256: Some("i".repeat(64)),
+                adapter: Some("zen7-coder".into()),
+                ..Default::default()
+            });
+            if let Some(seed) = seed {
+                seq.set_seed(seed);
+            }
+            seq.update_time_info();
+            let run = seq.get_mut_group().get_usage().run.unwrap();
+            run
+        };
+        let unseeded = run_of(None);
+        assert_eq!(unseeded.binding.adapter.as_deref(), Some("zen7-coder"));
+        assert_eq!(unseeded.binding.identity_sha256, Some("i".repeat(64)));
+        assert_eq!(unseeded.runtime_state, ["unseeded_sampling"]);
+        assert!(run_of(Some(7)).runtime_state.is_empty());
     }
 
     #[test]

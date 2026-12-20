@@ -298,7 +298,7 @@ taken from a directory shared with another model.
 | `artifacts` | `{role, name, sha256}` of every file the loader opened, the adapter files of the requested SKU or stack, the loader's imatrix, calibration, matformer and LoRA settings, and the state mounted on the engine: `memory_banks`, `lsa`, and the active projects as `project_binding` and `project_delta`, one digest each over every tenant's projects |
 | `adapter_sha256` | The adapter files of the requested SKU or stack folded by name; null for a base model. `?model=` of a SKU or `a+b` stack differs from the base, and a part with no measurement is refused |
 | `binary_sha256` | SHA-256 of the running engine executable's own image, taken at startup |
-| `identity_sha256` | One digest over every measured artifact (files, settings, drafters, unmeasured labels) and the quantization |
+| `identity_sha256` | One digest over every measured artifact (files, settings, drafters, unmeasured labels) and the quantization; the run records of this model name it |
 
 The response also carries the model ID, PLE fingerprint, the engine build (`engine_version`,
 `git_rev`, and `git_dirty`, whether Git reported tracked changes at build time), and the
@@ -321,7 +321,12 @@ passes of an agentic request, and `unhashed_input` when image, audio or video in
 covered. `sampling_sha256` covers the sampler's values, the seed, the grammar and every
 `logit_bias` entry. `runtime_state` is absent for a plain run and otherwise lists what shaped it
 outside the model identity and the digests: `latent_edit`, `passes` (extra recurrence passes),
-`lsa` (sparse attention), `logits_processor` (a processor with no description).
+`lsa` (sparse attention), `logits_processor` (a processor with no description),
+`unseeded_sampling` (a sampled pick with no seed) and `unmeasured:<label>` (AnyMoE experts or a
+drafter the engine could not hash). The record also names what it ran under: `identity_sha256`,
+`mounted_sha256` (every adapter mounted), `adapter`, `delta`, `memory` and `drafter`; each is
+absent when the run used none. The choices of one pass fold under `hanzo/run/fold/v1`; the
+rounds of one request chain under `hanzo/run/rounds/v1`.
 
 This endpoint describes the model at lookup time. Record generation
 settings and per-request execution counters separately; the executable is `binary_sha256`.
