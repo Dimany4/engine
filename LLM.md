@@ -783,6 +783,17 @@ checkpoint digest adapter manifests pin), `weights_sha256` with `weights_scheme`
 loaded tokenizer renders with, an override included), `quantization` (the in-situ type, the
 layers a topology quantizes, updated by `/re_isq`) and `artifacts` (every file opened, with
 its role). Nothing is declared, read from the environment or taken from a shared directory.
+`base_model_sha256` folds the canonical metadata files and every weight file the loader opened,
+whatever its extension (`.bin`, `.pt`, `.pth`, `.uqff`, `.gguf`, `.safetensors`), plus
+`hf_quant_config.json`; a UQFF load reports `quantization` `UQFF`. A file replaced after it was
+hashed fails the load. The sampler-side files the loader applies (imatrix, calibration file,
+matformer config and slice, LoRA and X-LoRA configs) are `config` or `adapter` artifacts.
+A registered adapter SKU (`zen7-coder`, a `+` stack, a compressed-delta bundle) is measured
+when it is registered: `?model=<sku>` adds its weights and the `zen_adapter_manifest.json` and
+`adapter_config.json` beside them as `adapter` artifacts and reports `adapter_sha256`; a stack
+part with no measurement is refused. Mounted state is measured too: memory banks (`memory_banks`,
+revision and content digest), `lsa`, and the active projects as `project_binding` (bindings and
+encoders) and `project_delta`, one digest each over every tenant, so no tenant is readable. `binary_sha256` is the SHA-256 of the running executable.
 A pipeline whose loader does not measure (embedding, speech, ASR, diffusion, animation)
 answers 409 `unmeasured`. The engine build is `engine_version`, `git_rev` and `git_dirty`
 (tracked files differed at build time); `build.rs` takes the revision from `git rev-parse HEAD`

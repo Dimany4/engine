@@ -727,6 +727,9 @@ pub struct Hanzo {
     /// Adapter-backed virtual model SKUs (`"zen7-coder"`, `"zen7-cyber"`) routed to one shared
     /// resident base model engine (`"zen7"`).
     adapter_models: RwLock<HashMap<String, String>>,
+    /// The files each registered adapter SKU (or compressed delta) was measured from, so its
+    /// identity differs from the base it shares.
+    adapter_files: RwLock<HashMap<String, Vec<pipeline::measured::Opened>>>,
     log: Option<String>,
     id: String,
     creation_time: u64,
@@ -1015,6 +1018,9 @@ impl Hanzo {
         let masked_diffusion_supported = pipeline_guard.is_masked_diffusion();
         let lsa_min_trigger = attention::LsaConfig::global().map(|c| c.min_trigger());
         let measured = pipeline_guard.measured();
+        if let Some(m) = &measured {
+            m.unchanged().map_err(|e| e.to_string())?;
+        }
         drop(pipeline_guard);
         let slots = method.max_seqs();
 
@@ -1498,6 +1504,7 @@ impl Hanzo {
             default_engine_id: RwLock::new(Some(id.clone())),
             model_aliases: RwLock::new(alias_map),
             adapter_models: RwLock::new(HashMap::new()),
+            adapter_files: RwLock::new(HashMap::new()),
             log,
             id,
             creation_time: SystemTime::now()
@@ -1815,6 +1822,7 @@ impl Hanzo {
         let resolved_base = self
             .resolve_alias(base_model_id)
             .map_err(|e| e.to_string())?;
+        let measured = measure_adapter(&spec.safetensors_path).await?;
         let pipeline = {
             let engines = self
                 .engines
@@ -1839,6 +1847,10 @@ impl Hanzo {
                 format!("Failed to attach SwitchLinear adapter '{sku}' onto '{resolved_base}': {e}")
             })?;
 
+        self.adapter_files
+            .write()
+            .map_err(|_| "Failed to acquire write lock on adapter_files")?
+            .insert(sku.clone(), measured);
         let mut adapters = self
             .adapter_models
             .write()
@@ -1961,6 +1973,7 @@ impl Hanzo {
         let resolved_base = self
             .resolve_alias(base_model_id)
             .map_err(|e| e.to_string())?;
+        let measured = measure_adapter(&spec.safetensors_path).await?;
         let pipeline = {
             let engines = self
                 .engines
@@ -1987,6 +2000,19 @@ impl Hanzo {
                 )
             })?;
 
+        {
+            // A bundle composed onto a SKU that already has files adds to them.
+            let mut files = self
+                .adapter_files
+                .write()
+                .map_err(|_| "Failed to acquire write lock on adapter_files")?;
+            let entry = files.entry(sku.clone()).or_default();
+            for f in measured {
+                if !entry.iter().any(|e| e.name == f.name && e.sha256 == f.sha256) {
+                    entry.push(f);
+                }
+            }
+        }
         if sku != resolved_base {
             let mut adapters = self
                 .adapter_models
@@ -2029,6 +2055,9 @@ impl Hanzo {
             inst.reboot_state.pipeline.clone()
         };
         let removed = pipeline.lock().await.unmount_compressed_delta_bundle(sku);
+        if let Ok(mut files) = self.adapter_files.write() {
+            files.remove(sku);
+        }
         if sku != resolved_base {
             if let Ok(mut adapters) = self.adapter_models.write() {
                 adapters.remove(sku);
@@ -2170,7 +2199,12 @@ impl Hanzo {
         model_id: Option<&str>,
     ) -> Result<(LearningModelIdentity, LearningIdentityProvenance), String> {
         let resolved = self.resolve_memory_target(model_id)?;
-        let (maybe_handle, loaded_models, measured, template) = {
+        let requested = model_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| resolved.clone());
+        let (maybe_handle, loaded_models, measured, template, lsa) = {
             let engines = self
                 .engines
                 .read()
@@ -2185,13 +2219,15 @@ impl Hanzo {
                 ids,
                 inst.measured.clone(),
                 effective_chat_template_sha256(inst.config.chat_template.as_deref()),
+                inst.lsa_min_trigger,
             )
         };
         let measured = measured.ok_or_else(|| {
             format!("Model '{resolved}' has no measured identity: its loader does not hash the files it opens")
         })?;
-        let (ple_supported, ple_head_width, ple_hash_fingerprint) = match maybe_handle {
-            Some(h) => (true, h.head_width, Some(h.ple_hash_fingerprint)),
+        let adapters = self.adapters_of(&requested, &resolved)?;
+        let (ple_supported, ple_head_width, ple_hash_fingerprint) = match &maybe_handle {
+            Some(h) => (true, h.head_width, Some(h.ple_hash_fingerprint.clone())),
             None => (false, 0, None),
         };
 
@@ -2201,8 +2237,37 @@ impl Hanzo {
         );
         let provenance = LearningIdentityProvenance { git_rev: git_source };
         let (weights_sha256, weights_scheme) = measured.weights_sha256();
+        let mut artifacts: Vec<ArtifactDigest> = measured
+            .files()
+            .iter()
+            .chain(adapters.iter())
+            .map(|f| ArtifactDigest {
+                role: f.role,
+                name: f.name.clone(),
+                sha256: f.sha256.clone(),
+            })
+            .collect();
+        // State mounted on the model that changes what it answers, folded in like a file.
+        if let Some(status) = maybe_handle.as_ref().and_then(|h| h.status(&resolved).ok()) {
+            if !status.banks.is_empty() {
+                artifacts.push(runtime_artifact(
+                    "memory_banks",
+                    &format!("rev={};content={}", status.mvcc_rev, status.content_digest_sha256),
+                ));
+            }
+        }
+        if let Some(trigger) = lsa {
+            artifacts.push(runtime_artifact("lsa", &format!("min_trigger={trigger}")));
+        }
+        let adapter_sha256 = (!adapters.is_empty()).then(|| {
+            let named: Vec<(String, String)> = adapters
+                .iter()
+                .map(|f| (f.name.clone(), f.sha256.clone()))
+                .collect();
+            models::zen7_adapters::fold_canonical(&named)
+        });
         let identity = LearningModelIdentity {
-            model_id: resolved,
+            model_id: if adapters.is_empty() { resolved } else { requested },
             loaded_models,
             base_model_sha256: Some(measured.base_sha256()),
             tokenizer_sha256: measured.tokenizer_sha256(),
@@ -2212,22 +2277,42 @@ impl Hanzo {
             engine_version: env!("CARGO_PKG_VERSION").to_string(),
             git_rev,
             git_dirty: bench_stats::BUILD_GIT_DIRTY.parse().ok(),
+            binary_sha256: binary_sha256().await,
             weights_sha256: Some(weights_sha256),
             weights_scheme: Some(weights_scheme.to_string()),
             config_sha256: measured.config_sha256(),
             chat_template_sha256: template,
             quantization: measured.quantization(),
-            artifacts: measured
-                .files()
-                .iter()
-                .map(|f| ArtifactDigest {
-                    role: f.role,
-                    name: f.name.clone(),
-                    sha256: f.sha256.clone(),
-                })
-                .collect(),
+            adapter_sha256,
+            artifacts,
         };
         Ok((identity, provenance))
+    }
+
+    /// The measured files of every adapter SKU in `requested` (a SKU, or a `+` stack of them).
+    fn adapters_of(
+        &self,
+        requested: &str,
+        base: &str,
+    ) -> Result<Vec<pipeline::measured::Opened>, String> {
+        let skus: std::collections::HashSet<String> = self
+            .adapter_models
+            .read()
+            .map_err(|_| "Failed to acquire read lock on adapter_models")?
+            .keys()
+            .cloned()
+            .collect();
+        let files = self
+            .adapter_files
+            .read()
+            .map_err(|_| "Failed to acquire read lock on adapter_files")?;
+        stack_adapters(
+            requested,
+            &files,
+            |part| skus.contains(part),
+            |part| self.resolve_alias(part).is_ok_and(|r| r == base),
+        )
+        .map_err(|part| format!("Adapter '{part}' has no measured identity on '{base}'"))
     }
 
     fn resolve_alias_or_default(&self, model_id: Option<&str>) -> Result<String, Error> {
@@ -2524,7 +2609,18 @@ impl Hanzo {
                 .adapter_models
                 .write()
                 .map_err(|_| "Failed to acquire write lock on adapter_models")?;
+            let gone: Vec<String> = adapters
+                .iter()
+                .filter(|(_, target)| *target == &resolved_model_id)
+                .map(|(sku, _)| sku.clone())
+                .collect();
             adapters.retain(|_, target| target != &resolved_model_id);
+            if let Ok(mut files) = self.adapter_files.write() {
+                files.remove(&resolved_model_id);
+                for sku in gone {
+                    files.remove(&sku);
+                }
+            }
 
             Ok(())
         } else {
@@ -3110,6 +3206,9 @@ pub struct LearningModelIdentity {
     pub git_rev: Option<String>,
     #[serde(default)]
     pub git_dirty: Option<bool>,
+    /// SHA-256 of the running engine executable; `None` when it could not be read.
+    #[serde(default)]
+    pub binary_sha256: Option<String>,
     /// The weights alone: the bytes of one file, or the digest of the `"<hex>  <name>\n"` manifest
     /// of several.
     #[serde(default)]
@@ -3129,7 +3228,12 @@ pub struct LearningModelIdentity {
     /// quantized before loading says so in its config files.
     #[serde(default)]
     pub quantization: Option<String>,
-    /// Every file the loader opened.
+    /// The files of the adapter SKU or stack the identity was asked for, folded; `None` for a
+    /// base model. They are also in `artifacts`, so the identity of a SKU is not its base's.
+    #[serde(default)]
+    pub adapter_sha256: Option<String>,
+    /// Every file the loader opened, the adapter files of the SKU asked for, and the state
+    /// mounted on the model.
     #[serde(default)]
     pub artifacts: Vec<ArtifactDigest>,
 }
@@ -3139,6 +3243,68 @@ pub struct ArtifactDigest {
     pub role: ArtifactRole,
     pub name: String,
     pub sha256: String,
+}
+
+/// The files of every adapter SKU in `requested`, in stack order. A part that is neither a
+/// measured SKU nor the base itself is returned as the error: its name would otherwise stand
+/// for an identity it does not have.
+fn stack_adapters(
+    requested: &str,
+    files: &HashMap<String, Vec<pipeline::measured::Opened>>,
+    is_sku: impl Fn(&str) -> bool,
+    is_base: impl Fn(&str) -> bool,
+) -> Result<Vec<pipeline::measured::Opened>, String> {
+    let mut out: Vec<pipeline::measured::Opened> = Vec::new();
+    for part in models::zen7_adapters::parse_delta_stack_skus(requested) {
+        match files.get(part) {
+            Some(measured) => {
+                for f in measured {
+                    if !out.iter().any(|o| o.name == f.name && o.sha256 == f.sha256) {
+                        out.push(f.clone());
+                    }
+                }
+            }
+            None if is_sku(part) || !is_base(part) => return Err(part.to_string()),
+            None => {}
+        }
+    }
+    Ok(out)
+}
+
+/// A piece of mounted state, named and measured as the bytes that describe it.
+fn runtime_artifact(name: &str, state: &str) -> ArtifactDigest {
+    use sha2::{Digest, Sha256};
+    ArtifactDigest {
+        role: ArtifactRole::Config,
+        name: name.to_string(),
+        sha256: hex::encode(Sha256::digest(state.as_bytes())),
+    }
+}
+
+/// The adapter files a SKU is registered from, hashed off the async runtime.
+async fn measure_adapter(weights: &std::path::Path) -> Result<Vec<pipeline::measured::Opened>, String> {
+    let weights = weights.to_path_buf();
+    tokio::task::spawn_blocking(move || pipeline::measured::adapter_files(&weights))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+/// SHA-256 of the running executable, hashed once.
+async fn binary_sha256() -> Option<String> {
+    static BINARY: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+    BINARY
+        .get_or_init(|| async {
+            tokio::task::spawn_blocking(|| {
+                let exe = std::env::current_exe().ok()?;
+                models::zen7_adapters::sha256_file_streaming(&exe).ok()
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+        .await
+        .clone()
 }
 
 /// SHA-256 of the chat template the loaded tokenizer renders prompts with, read from the loaded
@@ -3210,6 +3376,48 @@ mod loaded_identity_tests {
         assert_ne!(sha(&named), sha(&t));
         assert_eq!(sha(&none), None);
         assert_eq!(super::effective_chat_template_sha256(None), None);
+    }
+
+    fn measured_adapter(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Vec<super::pipeline::measured::Opened> {
+        let weights = dir.join(name);
+        std::fs::write(&weights, bytes).unwrap();
+        super::pipeline::measured::adapter_files(&weights).unwrap()
+    }
+
+    #[test]
+    fn an_adapter_sku_or_stack_has_the_files_of_its_adapters_and_the_base_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = std::collections::HashMap::new();
+        files.insert("zen7-coder".to_string(), measured_adapter(dir.path(), "coder.safetensors", b"coder"));
+        files.insert("zen7-x".to_string(), measured_adapter(dir.path(), "x.safetensors", b"x"));
+        let is_sku = |p: &str| p.starts_with("zen7-");
+        let is_base = |p: &str| p == "zen7";
+        let of = |req: &str| super::stack_adapters(req, &files, is_sku, is_base);
+
+        assert!(of("zen7").unwrap().is_empty(), "the base is not an adapter");
+        let coder = of("zen7-coder").unwrap();
+        assert_eq!(coder.len(), 1);
+        assert_eq!(coder[0].name, "coder.safetensors");
+        let stack = of("zen7-coder+zen7-x").unwrap();
+        assert_eq!(
+            stack.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            ["coder.safetensors", "x.safetensors"]
+        );
+        let reversed = of("zen7-x+zen7-coder").unwrap();
+        assert_eq!(reversed[0].name, "x.safetensors", "stack order is kept");
+        assert_eq!(of("zen7+zen7-coder").unwrap().len(), 1, "the base may be named in a stack");
+    }
+
+    #[test]
+    fn a_part_without_a_measurement_is_refused_not_resolved_to_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = std::collections::HashMap::new();
+        files.insert("zen7-coder".to_string(), measured_adapter(dir.path(), "coder.safetensors", b"c"));
+        let is_sku = |p: &str| p == "zen7-coder" || p == "zen7-unmeasured";
+        let is_base = |p: &str| p == "zen7";
+        let of = |req: &str| super::stack_adapters(req, &files, is_sku, is_base);
+        assert_eq!(of("zen7-coder+bogus").unwrap_err(), "bogus");
+        assert_eq!(of("zen7-unmeasured").unwrap_err(), "zen7-unmeasured");
     }
 
     #[test]

@@ -322,6 +322,12 @@ impl Loader for MultimodalLoader {
             self.from_uqff.read().unwrap().as_deref().unwrap_or(&[]),
             in_situ_quant,
             self.config.topology.as_ref(),
+            crate::pipeline::measured::Settings {
+                imatrix: self.config.imatrix.as_deref(),
+                calibration_file: self.config.calibration_file.as_deref(),
+                matformer_config: self.config.matformer_config_path.as_deref(),
+                matformer_slice: self.config.matformer_slice_name.as_deref(),
+            },
         )?;
 
         debug!("Prompt chunk size is {ATTENTION_CHUNK_SIZE}.");
@@ -1038,6 +1044,7 @@ impl PreProcessingMixin for MultimodalPipeline {
 
 impl IsqPipelineMixin for MultimodalPipeline {
     fn re_isq_model(&mut self, dtype: IsqType) -> Result<()> {
+        self.measured.requantizing();
         let device = self.device().clone();
         self.model
             .quantize(

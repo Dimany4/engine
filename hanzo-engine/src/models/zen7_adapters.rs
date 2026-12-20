@@ -25,7 +25,12 @@ use hanzo_ml::{DType, Device, Result, Tensor};
 use sha2::{Digest, Sha256};
 
 const STREAM_CHUNK_BYTES: usize = 8 * 1024 * 1024;
-const CANONICAL_META_FILES: &[&str] = &["config.json", "tokenizer.json", "tokenizer_config.json"];
+const CANONICAL_META_FILES: &[&str] = &[
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "hf_quant_config.json",
+];
 const RELEASE_MANIFEST_FILENAME: &str = "zen_release_manifest.json";
 const ADAPTER_MANIFEST_FILENAME: &str = "zen_adapter_manifest.json";
 const ADAPTER_CONFIG_FILENAME: &str = "adapter_config.json";
@@ -164,12 +169,14 @@ pub(crate) fn is_canonical(name: &str) -> bool {
     CANONICAL_META_FILES.contains(&name)
         || (name.ends_with(".safetensors") && name != "adapters.safetensors")
         || name.ends_with(".gguf")
+        || name.ends_with(".uqff")
 }
 
 /// `canonical_base_sha256`: the canonical files' names and digests, sorted by name, folded. The
-/// one fold, whether the files were found in a directory or named by a loader.
+/// one fold, whether the files were found in a directory or named by a loader; the caller
+/// chooses the files.
 pub(crate) fn fold_canonical(files: &[(String, String)]) -> String {
-    let mut sorted: Vec<&(String, String)> = files.iter().filter(|(n, _)| is_canonical(n)).collect();
+    let mut sorted: Vec<&(String, String)> = files.iter().collect();
     sorted.sort();
     let mut outer = Sha256::new();
     for (name, digest) in sorted {

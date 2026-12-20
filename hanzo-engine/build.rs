@@ -444,19 +444,17 @@ fn set_git_revision() {
     };
 
     // Check tracked working-tree modifications without letting untracked scratch files pollute provenance.
-    let git_dirty = match Command::new("git")
+    let tracked_changes = Command::new("git")
         .args(["status", "--porcelain", "--untracked-files=no"])
         .current_dir(&workspace_root)
         .output()
-    {
-        Ok(output) if output.status.success() => {
-            if String::from_utf8_lossy(&output.stdout).trim().is_empty() {
-                "false"
-            } else {
-                "true"
-            }
-        }
-        _ => "unknown",
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+    let git_dirty = match &tracked_changes {
+        Some(changes) if changes.trim().is_empty() => "false",
+        Some(_) => "true",
+        None => "unknown",
     };
 
     let build_profile = std::env::var("PROFILE").unwrap_or_else(|_| "unknown".to_string());
@@ -509,6 +507,35 @@ fn set_git_revision() {
         let packed_refs = common.join("packed-refs");
         if packed_refs.is_file() {
             println!("cargo:rerun-if-changed={}", packed_refs.display());
+        }
+    }
+
+    // `git_dirty` is only as fresh as this script's last run, so every input it describes wakes
+    // it: the engine's own sources, the workspace crates it builds from, and each tracked file
+    // that differed (reverting one rewrites it).
+    let manifest = std::fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap_or_default();
+    let builds_from = |name: &str| {
+        manifest.lines().any(|line| {
+            line.trim_start()
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with([' ', '.', '=']))
+        })
+    };
+    println!("cargo:rerun-if-changed={}", manifest_dir.join("src").display());
+    if let Ok(members) = std::fs::read_dir(&workspace_root) {
+        for member in members.flatten() {
+            let src = member.path().join("src");
+            let name = member.file_name().to_string_lossy().into_owned();
+            if member.path().join("Cargo.toml").is_file() && src.is_dir() && builds_from(&name) {
+                println!("cargo:rerun-if-changed={}", src.display());
+            }
+        }
+    }
+    for line in tracked_changes.iter().flat_map(|changes| changes.lines()) {
+        let path = line.trim_start().split_once(' ').map_or("", |(_, path)| path.trim());
+        let path = workspace_root.join(path.rsplit(" -> ").next().unwrap_or(path));
+        if path.is_file() {
+            println!("cargo:rerun-if-changed={}", path.display());
         }
     }
 

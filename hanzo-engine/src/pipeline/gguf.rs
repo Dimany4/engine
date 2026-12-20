@@ -907,7 +907,7 @@ impl Loader for GGUFLoader {
         }
 
         debug!("Prompt chunk size is {ATTENTION_CHUNK_SIZE}.");
-        let measured = crate::pipeline::Measured::of(&**paths, &[], None, None)?;
+        let measured = crate::pipeline::Measured::of(&**paths, &[], None, None, Default::default())?;
 
         let mut files = Vec::new();
         let weight_filenames: Vec<std::path::PathBuf> = paths.get_weight_filenames().to_vec();
