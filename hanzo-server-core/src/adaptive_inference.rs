@@ -410,6 +410,8 @@ fn stamp_selective_telemetry(
         .usage
         .execution
         .get_or_insert_with(|| ExecutionUsageSummary {
+            first_token_us: None,
+            token_span_us: None,
             backend: backend.to_string(),
             attention_mode: "dense".to_string(),
             generation_mode: if resp.usage.draft_tokens > 0 {

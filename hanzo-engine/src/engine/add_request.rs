@@ -90,6 +90,7 @@ impl Engine {
     }
 
     pub(super) async fn add_request(&self, request: NormalRequest) {
+        let admitted = std::time::Instant::now();
         let is_chat = matches!(
             request.messages,
             RequestMessage::Chat { .. } | RequestMessage::MultimodalChat { .. }
@@ -625,6 +626,7 @@ impl Engine {
                 logits_processors.push(Arc::new(crate::sampler::LogitBias(bias)));
             }
         }
+        let has_processors = !logits_processors.is_empty();
         let sampler = Sampler::new(
             Some(request.sampling_params.temperature.unwrap_or(1.0)),
             request.sampling_params.top_n_logprobs,
@@ -701,7 +703,7 @@ impl Engine {
                         && !request.return_raw_logits
                         && request.latent_edit.is_none()
                         && request.memory_banks.is_none()
-                        && request.logits_processors.is_none()
+                        && !has_processors
                         && !has_tools
                         && is_chat
                         && !auto_passes
@@ -911,6 +913,7 @@ impl Engine {
                 eos_toks,
             );
 
+            seq.admitted = admitted;
             let mut memory_scope = match request.memory_namespaces.as_ref() {
                 Some(ns) => crate::memory::RequestMemoryScope::namespaces(ns.iter().cloned()),
                 None if std::env::var("HANZO_MEMORY_ALLOW_UNSCOPED").ok().as_deref()

@@ -167,6 +167,12 @@ generate_repr!(CompletionChunkChoice);
 /// Served request execution trace summary surfaced inside `Usage` and `timings.execution`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
 pub struct ExecutionUsageSummary {
+    /// Engine admission to the first sampled token, including queueing and prefill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_token_us: Option<u64>,
+    /// Elapsed time from the first sampled token to the last. Absent for one token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_span_us: Option<u64>,
     pub backend: String,
     pub attention_mode: String,
     pub generation_mode: String,

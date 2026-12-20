@@ -439,6 +439,8 @@ fn lsa_sparse_attention_crossover_and_usage_execution_shape() {
         draft_tokens: 48,
         draft_accepted: 36,
         execution: Some(ExecutionUsageSummary {
+            first_token_us: None,
+            token_span_us: None,
             backend: "cuda".to_string(),
             attention_mode: "lsa_sparse".to_string(),
             generation_mode: "speculative".to_string(),

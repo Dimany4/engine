@@ -535,6 +535,9 @@ pub struct Sequence {
     prompt_len: usize,
     max_len: Option<usize>,
     timestamp: u128,
+    pub(crate) admitted: Instant,
+    first_token: Option<Instant>,
+    last_token: Option<Instant>,
     sampler: Arc<Sampler>,
     stop_tokens: Vec<u32>,
     stop_strings: Vec<String>,
@@ -710,6 +713,9 @@ impl Sequence {
             prompt_len,
             id,
             timestamp,
+            admitted: Instant::now(),
+            first_token: None,
+            last_token: None,
             state: RwLock::new(SequenceState::Waiting),
             normal_cache: vec![None; layers],
             normal_draft_cache: vec![None; layers],
@@ -1341,6 +1347,9 @@ impl Sequence {
         }
 
         self.cumulative_logprob += tok.logprob;
+        let sampled = Instant::now();
+        self.first_token.get_or_insert(sampled);
+        self.last_token = Some(sampled);
         self.tokens.push(tok.token);
         self.logprobs.push(tok);
         self.prefill_chunk_offset = self.prompt_len;
@@ -1764,6 +1773,16 @@ impl Sequence {
         get_mut_group!(self).total_cached_toks = self.prefix_cache_len;
         get_mut_group!(self).total_toks = self.len();
         let mut group = get_mut_group!(self);
+        if group.n_choices == 1 {
+            group.first_token_us = self.first_token.and_then(|t| {
+                u64::try_from(t.saturating_duration_since(self.admitted).as_micros()).ok()
+            });
+            group.token_span_us = self.first_token.zip(self.last_token).and_then(|(a, b)| {
+                (b > a)
+                    .then(|| u64::try_from((b - a).as_micros()).ok())
+                    .flatten()
+            });
+        }
         group.total_reasoning_toks = self.reasoning_tokens();
         group.reasoning_budget = self.thinking.budget;
         group.reasoning_forced_close = self.thinking.closed_at.map(|_| self.thinking.forced_close);
@@ -2159,6 +2178,8 @@ pub struct SequenceGroup {
     pub total_prompt_time: u128,
     pub total_time: u128,
     pub total_completion_time: u128,
+    first_token_us: Option<u64>,
+    token_span_us: Option<u64>,
     pub loop_telemetry: Option<crate::recurrence::LoopTelemetry>,
     pub execution_trace: RequestExecutionTrace,
     pub latent_edit_recorder: Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>,
@@ -2215,6 +2236,8 @@ impl SequenceGroup {
             total_prompt_time: 0,
             total_time: 0,
             total_completion_time: 0,
+            first_token_us: None,
+            token_span_us: None,
             loop_telemetry: None,
             execution_trace: RequestExecutionTrace::default(),
             latent_edit_recorder: None,
@@ -2309,6 +2332,8 @@ impl SequenceGroup {
                 let is_spec =
                     self.execution_trace.speculative_rounds > 0 || self.total_draft_toks > 0;
                 crate::response::ExecutionUsageSummary {
+                    first_token_us: self.first_token_us,
+                    token_span_us: self.token_span_us,
                     backend: backend.clone(),
                     attention_mode: if self.execution_trace.lsa_active {
                         "lsa_sparse".to_string()
@@ -2801,6 +2826,23 @@ mod tests {
         let mut seq = thinking_sequence();
         seq.set_tool_grammar_active(true);
         assert!(seq.grammar_binds());
+    }
+
+    #[test]
+    fn session_memory_timing_observes_token_events() {
+        let mut seq = test_sequence(vec![1, 2], None);
+        seq.set_execution_admission("cpu", 1, false);
+        seq.admitted = Instant::now() - std::time::Duration::from_secs(1);
+        push(&mut seq, 10, "a");
+        seq.update_time_info();
+        let one = seq.get_mut_group().get_usage().execution.unwrap();
+        assert!(one.first_token_us.unwrap() >= 1_000_000);
+        assert_eq!(one.token_span_us, None);
+        push(&mut seq, 11, "b");
+        seq.update_time_info();
+        let two = seq.get_mut_group().get_usage().execution.unwrap();
+        assert_eq!(one.first_token_us, two.first_token_us);
+        assert!(two.token_span_us.is_some());
     }
 
     #[test]
