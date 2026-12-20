@@ -226,6 +226,7 @@ async fn run_concurrent_projects(
                 cache_salt: Some(salt),
                 memory_namespaces: None,
                 passes: None,
+                latent_edit: None,
             }));
             let submit = Instant::now();
             sender

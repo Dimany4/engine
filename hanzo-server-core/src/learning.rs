@@ -463,6 +463,8 @@ pub struct LearningIdentityResponse {
     pub ple_hash_fingerprint: Option<String>,
     pub engine_version: String,
     pub git_rev: Option<String>,
+    #[serde(default)]
+    pub provenance: hanzo_engine::LearningIdentityProvenance,
     pub active_projects: Vec<ActiveProjectSummary>,
 }
 
@@ -2491,16 +2493,15 @@ fn write_checksums_manifest(
         .map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
-/// GET `/v1/learning/identity` — verified model/tokenizer SHA-256, PLE fingerprint, and
-/// tenant-filtered active project bindings (empty for unauthenticated callers).
+/// Model and tokenizer digests with sources, PLE fingerprint, and tenant-filtered bindings.
 pub async fn learning_identity(
     State(state): ExtractedState,
     headers: HeaderMap,
     Query(query): Query<LearningIdentityQuery>,
 ) -> Result<Json<LearningIdentityResponse>, (StatusCode, Json<Value>)> {
     let headers = sanitize_ingress_headers(&headers);
-    let identity = state
-        .learning_identity(query.model.as_deref())
+    let (identity, provenance) = state
+        .learning_identity_with_provenance(query.model.as_deref())
         .await
         .map_err(|msg| err_resp(StatusCode::NOT_FOUND, "not_found", msg))?;
 
@@ -2526,6 +2527,7 @@ pub async fn learning_identity(
         ple_hash_fingerprint: identity.ple_hash_fingerprint,
         engine_version: identity.engine_version,
         git_rev: identity.git_rev,
+        provenance,
         active_projects,
     }))
 }
@@ -4659,6 +4661,24 @@ mod tests {
     use axum::http::header::AUTHORIZATION;
     use axum::http::HeaderValue;
     use std::sync::Mutex;
+
+    #[test]
+    fn legacy_learning_identity_has_unknown_sources() {
+        let mut old: LearningIdentityResponse = serde_json::from_value(serde_json::json!({
+            "model_id":"model", "loaded_models":["model"],
+            "base_model_sha256":"1".repeat(64), "tokenizer_sha256":null,
+            "ple_supported":false, "ple_head_width":0, "engine_version":"1",
+            "active_projects":[]
+        }))
+        .unwrap();
+        assert_eq!(old.provenance, Default::default());
+        old.provenance.base_model_sha256 = Some(hanzo_engine::ArtifactHashSource::Declared);
+        let v = serde_json::to_value(old).unwrap();
+        assert_eq!(v["provenance"]["base_model_sha256"], "declared");
+        assert!(v["provenance"]["git_rev"].is_null());
+        assert!(v["provenance"]["git_dirty"].is_null());
+        assert!(v["active_projects"].as_array().unwrap().is_empty());
+    }
 
     /// Regression: the exact field shape Gen emits (`outcome` only, aliased to `decision`) parses,
     /// while a receipt carrying BOTH `decision` and its `outcome` alias is rejected outright.

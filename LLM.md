@@ -775,6 +775,12 @@ A learned policy implements `RoutePolicy` outside this repo; its fitted heads mo
 
 ## Observability: `/health`, `/metrics`, `/cache`, the request ledger
 
+`GET /v1/learning/identity` reports per-load hash sources in `provenance`. A
+`declared` hash came from a configured digest. Only a file or checkpoint source
+records a local read. Compare like digest algorithms. `git_rev` uses the engine
+build checkout with `provenance.git_dirty` when available. Earlier responses
+without provenance leave the source unknown.
+
 The bodies are built in `hanzo-server-core/src/observe.rs` from plain values, the handlers in
 `handlers.rs`.
 
@@ -817,6 +823,14 @@ The rules are pure functions in `hanzo-server-core/src/controls.rs` (checked in 
 - **Streams**: usage is on the stream only with `stream_options.include_usage` (a `choices: []`
   chunk before `[DONE]`); the finish chunk carries `timings`. Responses and Messages read usage from
   the engine's final chunk themselves, so framing lives only in the chat/completions SSE layer.
+
+## GGUF tokenization
+
+Zen 7 GGUF uses the tokenizer pre-split specified by its metadata. Combining
+marks stay with their base letters. The six infill and repository delimiters
+are atomic but survive special-token stripping. Set HANZO_TOKENIZER_GGUF
+and HANZO_TOKENIZER_JSON to matching local files to run the ignored
+compare_gguf_with_reference_tokenizer regression without network access.
 
 ## Working here
 

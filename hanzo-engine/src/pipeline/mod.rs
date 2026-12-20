@@ -1410,6 +1410,16 @@ fn finish_forward_step<P: Pipeline + ?Sized>(
 ) {
     let telemetry = pipeline.take_forward_step_telemetry();
     let loop_trace = crate::recurrence::take_step_trace();
+    // Capture the physical group's budget before any row can narrow its next step.
+    let batch_depth = if loop_trace.is_some() {
+        seq_indices
+            .iter()
+            .map(|&i| input_seqs[i].passes())
+            .max()
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let lsa_cfg = crate::attention::LsaConfig::global();
     let mut narrowed_slots: Vec<(usize, usize)> = Vec::new();
     for &idx in seq_indices {
@@ -1419,7 +1429,7 @@ fn finish_forward_step<P: Pipeline + ?Sized>(
             .is_some_and(|cfg| cfg.active_for_seq_len(seq.get_toks().len()));
         seq.record_forward_step_telemetry(telemetry, lsa_active);
         if let Some(ref trace) = loop_trace {
-            if let Some(selected) = apply_loop_trace(seq, trace) {
+            if let Some(selected) = apply_loop_trace(seq, trace, batch_depth) {
                 if let Some(abandon_from) = pipeline.recurrence_abandon_layer(selected) {
                     if let Some(slot_idx) = seq.recurrent_state_idx() {
                         narrowed_slots.push((slot_idx, abandon_from));
@@ -1455,20 +1465,19 @@ fn finish_forward_step<P: Pipeline + ?Sized>(
 ///
 /// Returns `Some(selected)` when an early halt monotonically narrowed `seq.passes()` so callers
 /// can immediately clear the abandoned higher-pass cache banks (`selected..prev_passes`).
-fn apply_loop_trace(seq: &mut Sequence, trace: &crate::recurrence::StepLapTrace) -> Option<usize> {
+fn apply_loop_trace(
+    seq: &mut Sequence,
+    trace: &crate::recurrence::StepLapTrace,
+    batch_depth: usize,
+) -> Option<usize> {
     let prev = seq.passes();
-    let halted = trace.halted_early && seq.auto_passes();
-    let selected = if halted {
-        trace.passes_executed
-    } else {
-        prev
-    };
-    seq.record_loop_step(trace, selected);
+    let halted =
+        trace.halted_early && seq.auto_passes() && (1..prev).contains(&trace.passes_executed);
+    let selected = if halted { trace.passes_executed } else { prev };
+    seq.record_batched_loop_step(trace, selected, batch_depth);
     if halted {
         seq.set_passes(selected);
-        if selected < prev {
-            return Some(selected);
-        }
+        return Some(selected);
     }
     None
 }
@@ -3188,7 +3197,7 @@ mod loop_trace_tests {
         let mut seq = test_sequence(vec![1, 2, 3], None);
         seq.set_passes(3);
         seq.set_auto_passes(true);
-        apply_loop_trace(&mut seq, &halted(2, 3));
+        apply_loop_trace(&mut seq, &halted(2, 3), 3);
 
         assert_eq!(seq.passes(), 2, "decode runs at the selected depth");
         let group = seq.get_mut_group();
@@ -3205,10 +3214,95 @@ mod loop_trace_tests {
     }
 
     #[test]
+    fn mixed_depth_preserves_row_depth_and_reports_batch_peak() {
+        let mut one = test_sequence(vec![1, 2], None);
+        let mut nine = test_sequence(vec![2, 3], None);
+        one.set_passes(1);
+        nine.set_passes(9);
+        let mut trace = halted(9, 9);
+        trace.halted_early = false;
+        trace.laps = (0..9)
+            .map(|pass| LapStat {
+                pass,
+                ..Default::default()
+            })
+            .collect();
+        apply_loop_trace(&mut one, &trace, 9);
+        apply_loop_trace(&mut nine, &trace, 9);
+        let mut single = halted(1, 1);
+        single.halted_early = false;
+        single.laps.truncate(1);
+        apply_loop_trace(&mut one, &single, 1);
+        let group = one.get_mut_group();
+        let t = group.loop_telemetry.as_ref().unwrap();
+        assert_eq!(
+            (t.steps, t.avg_passes, t.max_passes_executed),
+            (2, Some(1.0), Some(1))
+        );
+        assert_eq!(t.max_batch_passes_executed, Some(9));
+        assert_eq!(t.laps.len(), 1);
+        assert_eq!(group.execution_trace.passes_executed, 1);
+        let peer = nine.get_mut_group();
+        let stats = peer.loop_telemetry.as_ref().unwrap();
+        assert_eq!(stats.passes_executed, 9);
+        assert_eq!(stats.laps.len(), 9);
+    }
+
+    #[test]
+    fn fixed_row_does_not_inherit_a_deeper_peers_adaptive_exit() {
+        let mut seq = test_sequence(vec![1], None);
+        seq.set_passes(1);
+        let mut trace = halted(2, 9);
+        trace.adaptive_mode = true;
+        apply_loop_trace(&mut seq, &trace, 9);
+        let group = seq.get_mut_group();
+        let t = group.loop_telemetry.as_ref().unwrap();
+        assert_eq!(t.loop_mode.as_deref(), Some("fixed"));
+        assert_eq!(t.exit_reason.as_deref(), Some("single_pass_default"));
+        assert_eq!(t.halt_threshold, None);
+        assert!(!t.halted_early);
+    }
+
+    #[test]
+    fn empty_trace_cannot_narrow_a_live_sequence_to_zero() {
+        let mut row = test_sequence(vec![1], None);
+        row.set_passes(3);
+        row.set_auto_passes(true);
+        assert_eq!(apply_loop_trace(&mut row, &halted(0, 3), 3), None);
+        assert_eq!(row.passes(), 3);
+    }
+
+    #[test]
+    fn unexplained_overrun_remains_visible() {
+        let mut row = test_sequence(vec![1], None);
+        row.set_passes(1);
+        let mut trace = halted(2, 2);
+        trace.halted_early = false;
+        apply_loop_trace(&mut row, &trace, 1);
+        let group = row.get_mut_group();
+        let t = group.loop_telemetry.as_ref().unwrap();
+        assert_eq!((t.passes_requested, t.passes_executed), (1, 2));
+        assert_eq!(t.max_passes_executed, Some(2));
+    }
+
+    #[test]
+    fn a_peer_halt_cannot_raise_this_rows_depth() {
+        let mut row = test_sequence(vec![1], None);
+        row.set_passes(1);
+        row.set_auto_passes(true);
+        assert_eq!(apply_loop_trace(&mut row, &halted(2, 9), 9), None);
+        assert_eq!(row.passes(), 1);
+        let group = row.get_mut_group();
+        let t = group.loop_telemetry.as_ref().unwrap();
+        assert!(!t.halted_early);
+        assert_eq!(t.passes_executed, 1);
+    }
+
+    #[test]
     fn a_fixed_request_is_never_narrowed_by_a_trace() {
         let mut seq = test_sequence(vec![1, 2, 3], None);
         seq.set_passes(9);
-        apply_loop_trace(&mut seq, &halted(2, 9));
+        apply_loop_trace(&mut seq, &halted(2, 9), 9);
         assert_eq!(seq.passes(), 9);
     }
 }

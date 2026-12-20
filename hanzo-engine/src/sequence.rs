@@ -518,6 +518,7 @@ struct Thinking {
     opened: bool,
     /// Generated tokens up to and including the one that first closed the block.
     closed_at: Option<usize>,
+    forced_close: bool,
 }
 
 /// Length of the longest tail of `text` that is a proper start of `stop`.
@@ -1069,6 +1070,15 @@ impl Sequence {
     }
 
     pub fn record_loop_step(&self, step: &crate::recurrence::StepLapTrace, selected: usize) {
+        self.record_batched_loop_step(step, selected, self.passes);
+    }
+
+    pub(crate) fn record_batched_loop_step(
+        &self,
+        step: &crate::recurrence::StepLapTrace,
+        selected: usize,
+        batch_depth: usize,
+    ) {
         let mut group = self.get_mut_group();
         let backend = group.execution_trace.backend.clone();
         let (passes_selected, passes_executed, exit_reason) = {
@@ -1078,7 +1088,7 @@ impl Sequence {
             if entry.backend.is_none() {
                 entry.backend = backend;
             }
-            entry.merge_step(step, self.passes, selected, self.auto_passes);
+            entry.merge_batch_step(step, self.passes, selected, self.auto_passes, batch_depth);
             (
                 entry.passes_selected,
                 entry.passes_executed,
@@ -1103,15 +1113,17 @@ impl Sequence {
         trace.backend = Some(backend.to_string());
         trace.passes_requested = passes_requested;
         trace.passes_selected = passes_requested;
-        trace.passes_executed = passes_requested;
+        // A request is a budget, not a forward observation. Multi-pass
+        // evidence arrives only via record_batched_loop_step.
+        trace.passes_executed = usize::from(passes_requested == 1);
         if trace.exit_reason.is_none() {
             trace.exit_reason = Some(
-                if auto_passes {
+                if passes_requested > 1 {
+                    "unobserved_loop"
+                } else if auto_passes {
                     "auto_pending"
-                } else if passes_requested <= 1 {
-                    "single_pass_default"
                 } else {
-                    "fixed_depth"
+                    "single_pass_default"
                 }
                 .to_string(),
             );
@@ -1284,6 +1296,7 @@ impl Sequence {
             thinking.spent += 1;
             if !now_reasoning && thinking.closed_at.is_none() {
                 thinking.closed_at = Some(generated + 1);
+                thinking.forced_close = thinking.forced.front() == Some(&tok.token);
             }
         }
         if thinking.forced.front() == Some(&tok.token) {
@@ -1647,7 +1660,10 @@ impl Sequence {
         get_mut_group!(self).total_prompt_toks = self.prompt_len;
         get_mut_group!(self).total_cached_toks = self.prefix_cache_len;
         get_mut_group!(self).total_toks = self.len();
-        get_mut_group!(self).total_reasoning_toks = self.reasoning_tokens();
+        let mut group = get_mut_group!(self);
+        group.total_reasoning_toks = self.reasoning_tokens();
+        group.reasoning_budget = self.thinking.budget;
+        group.reasoning_forced_close = self.thinking.closed_at.map(|_| self.thinking.forced_close);
     }
 
     pub fn add_image_choice_to_group(&self, choice: ImageChoice) {
@@ -2033,6 +2049,8 @@ pub struct SequenceGroup {
     pub total_cached_toks: usize,
     pub total_toks: usize,
     pub total_reasoning_toks: usize,
+    reasoning_budget: Option<usize>,
+    reasoning_forced_close: Option<bool>,
     pub total_draft_toks: usize,
     pub total_draft_accepted: usize,
     pub total_prompt_time: u128,
@@ -2082,6 +2100,8 @@ impl SequenceGroup {
             total_cached_toks: 0,
             total_toks: 0,
             total_reasoning_toks: 0,
+            reasoning_budget: None,
+            reasoning_forced_close: None,
             total_draft_toks: 0,
             total_draft_accepted: 0,
             total_prompt_time: 0,
@@ -2156,6 +2176,8 @@ impl SequenceGroup {
             total_completion_time_sec: self.total_completion_time as f32 / 1000.,
             total_prompt_time_sec: self.total_prompt_time as f32 / 1000.,
             reasoning_tokens: self.total_reasoning_toks,
+            reasoning_budget: self.reasoning_budget,
+            reasoning_forced_close: self.reasoning_forced_close,
             draft_tokens: self.total_draft_toks,
             draft_accepted: self.total_draft_accepted,
             loop_telemetry: self.loop_telemetry.clone(),
@@ -2169,7 +2191,7 @@ impl SequenceGroup {
                     .unwrap_or(self.execution_trace.passes_selected.max(1));
                 let passes_executed = lt
                     .map(|l| l.passes_executed)
-                    .unwrap_or(self.execution_trace.passes_executed.max(1));
+                    .unwrap_or(self.execution_trace.passes_executed);
                 let exit_reason = lt
                     .and_then(|l| l.exit_reason.clone())
                     .or_else(|| self.execution_trace.exit_reason.clone())
@@ -2493,6 +2515,47 @@ mod tests {
         seq
     }
 
+    #[test]
+    fn depth_admission_alone_does_not_prove_execution() {
+        for (requested, auto) in [(3, false), (9, true)] {
+            let mut seq = test_sequence(vec![1, 2, 3], None);
+            seq.set_passes(requested);
+            seq.set_auto_passes(auto);
+            seq.set_execution_admission("cpu", requested, auto);
+            let usage = seq.get_mut_group().get_usage();
+            let trace = usage.execution.unwrap();
+            assert_eq!(trace.passes_requested, requested);
+            assert_eq!(trace.passes_executed, 0);
+            assert_eq!(trace.exit_reason, "unobserved_loop");
+            assert!(usage.loop_telemetry.is_none());
+
+            let actual = if auto { 2 } else { requested };
+            seq.record_loop_step(
+                &crate::recurrence::StepLapTrace {
+                    passes_requested: requested,
+                    passes_executed: actual,
+                    halted_early: auto,
+                    ..Default::default()
+                },
+                actual,
+            );
+            let observed = seq.get_mut_group().get_usage();
+            let trace = observed.execution.unwrap();
+            assert_eq!(trace.passes_executed, actual);
+            assert_ne!(trace.exit_reason, "unobserved_loop");
+            assert_eq!(
+                observed.loop_telemetry.unwrap().total_passes_executed,
+                actual
+            );
+        }
+        let single = test_sequence(vec![1, 2, 3], None);
+        single.set_execution_admission("cpu", 1, false);
+        let usage = single.get_mut_group().get_usage();
+        let trace = usage.execution.unwrap();
+        assert_eq!(trace.passes_executed, 1);
+        assert_eq!(trace.exit_reason, "single_pass_default");
+    }
+
     const CLOSE: [u32; 3] = [100, 101, 102];
     const CLOSE_TEXT: [&str; 3] = ["\n\nTime is up, answering.\n", "</think>", "\n\n"];
 
@@ -2516,6 +2579,10 @@ mod tests {
         assert!(!seq.in_reasoning());
         // Reasoning runs through the `</think>` token.
         assert_eq!(seq.reasoning_tokens(), 4);
+        seq.update_time_info();
+        let usage = serde_json::to_value(seq.get_mut_group().get_usage()).unwrap();
+        assert_eq!(usage["reasoning_budget"], 2);
+        assert_eq!(usage["reasoning_forced_close"], true);
         seq.finalize_reasoning();
         assert_eq!(
             seq.get_reasoning_content().as_deref(),
@@ -2586,6 +2653,10 @@ mod tests {
         push(&mut seq, 13, " more");
         assert_eq!(seq.forced_token(), None);
         assert_eq!(seq.reasoning_tokens(), 2);
+        seq.update_time_info();
+        let usage = seq.get_mut_group().get_usage();
+        assert_eq!(usage.reasoning_budget, Some(3));
+        assert_eq!(usage.reasoning_forced_close, Some(false));
     }
 
     #[test]
@@ -2607,7 +2678,9 @@ mod tests {
         push(&mut seq, 11, " going");
         assert_eq!(seq.reasoning_tokens(), 2);
         seq.update_time_info();
-        assert_eq!(seq.get_mut_group().get_usage().reasoning_tokens, 2);
+        let usage = seq.get_mut_group().get_usage();
+        assert_eq!(usage.reasoning_tokens, 2);
+        assert!(usage.reasoning_forced_close.is_none());
         // No think block at all.
         let mut seq = test_sequence(vec![1], None);
         push(&mut seq, 10, "plain");

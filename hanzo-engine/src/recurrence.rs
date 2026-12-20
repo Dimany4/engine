@@ -288,6 +288,10 @@ pub struct LoopTelemetry {
     /// Maximum passes executed on any single forward step across the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_passes_executed: Option<usize>,
+    /// Peak physical depth of the batch, including laps used only by another row.
+    /// Per-request depths and lap statistics above track the selected row's work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_batch_passes_executed: Option<usize>,
     /// Fraction of observed forward steps that exited before `passes_requested` (`0.0..=1.0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub early_exit_rate: Option<f32>,
@@ -309,10 +313,10 @@ pub struct LoopTelemetry {
     /// Number of forward steps (prefill + decode) aggregated into `laps`.
     pub steps: usize,
     /// Cumulative passes executed across all `steps` (used to compute `avg_passes`).
-    #[serde(skip)]
+    #[serde(default)]
     pub total_passes_executed: usize,
     /// Count of forward steps that exited early (`passes_executed < passes_requested`).
-    #[serde(skip)]
+    #[serde(default)]
     pub early_exit_steps: usize,
     /// Aggregated per-lap metrics (pass 0..passes_executed).
     pub laps: Vec<LapStat>,
@@ -330,13 +334,45 @@ impl LoopTelemetry {
         selected: usize,
         auto: bool,
     ) {
+        self.merge_batch_step(step, requested, selected, auto, requested);
+    }
+
+    pub(crate) fn merge_batch_step(
+        &mut self,
+        step: &StepLapTrace,
+        requested: usize,
+        selected: usize,
+        auto: bool,
+        batch_depth: usize,
+    ) {
+        // A shared recurrence runs to the deepest row, then selects a state per
+        // row. Only narrow telemetry if a deeper peer explains the extra laps.
+        // A single-row overrun or a malformed trace must remain observable.
+        let shared = batch_depth > requested
+            && step.passes_requested == batch_depth
+            && step.passes_executed <= batch_depth;
+        let executed = if shared {
+            requested.min(step.passes_executed)
+        } else {
+            step.passes_executed
+        };
+        // An explicitly single-pass row cannot have adaptively recurred
+        // just because a deeper peer used adaptive execution in its own laps.
+        let peer_only = shared && !auto && requested == 1 && executed == 1;
+        let adaptive_mode = step.adaptive_mode && !peer_only;
+        let halt_threshold = if peer_only { None } else { step.halt_threshold };
+        self.max_batch_passes_executed = Some(
+            self.max_batch_passes_executed
+                .unwrap_or(0)
+                .max(step.passes_executed),
+        );
         if self.steps == 0 {
             self.passes_requested = requested;
             self.auto = auto;
-            self.halt_threshold = step.halt_threshold;
+            self.halt_threshold = halt_threshold;
             self.trained_passes = step.trained_passes;
             self.loop_mode = Some(
-                if step.adaptive_mode {
+                if adaptive_mode {
                     LoopMode::Adaptive
                 } else {
                     LoopMode::Fixed
@@ -348,41 +384,36 @@ impl LoopTelemetry {
             if self.trained_passes.is_none() {
                 self.trained_passes = step.trained_passes;
             }
-            if step.adaptive_mode {
+            if adaptive_mode {
                 self.loop_mode = Some(LoopMode::Adaptive.as_str().to_string());
             }
             if self.halt_threshold.is_none() {
-                self.halt_threshold = step.halt_threshold;
+                self.halt_threshold = halt_threshold;
             }
         }
         self.passes_selected = selected;
-        self.passes_executed = step.passes_executed;
-        if step.halted_early && self.halt_delta_rms.is_none() {
+        self.passes_executed = executed;
+        let halted = step.halted_early && (!shared || executed < requested);
+        if halted && self.halt_delta_rms.is_none() {
             self.halt_delta_rms = step.laps.last().and_then(|l| l.delta_rms);
         }
-        let step_exited_early = step.halted_early
-            || (self.passes_requested > 1 && step.passes_executed < self.passes_requested);
-        self.halted_early |= step.halted_early;
+        let step_exited_early =
+            halted || (self.passes_requested > 1 && executed < self.passes_requested);
+        self.halted_early |= halted;
 
         let prev_steps = self.steps as f32;
         self.steps += 1;
         let new_steps = self.steps as f32;
 
-        self.total_passes_executed = self
-            .total_passes_executed
-            .saturating_add(step.passes_executed);
+        self.total_passes_executed = self.total_passes_executed.saturating_add(executed);
         if step_exited_early {
             self.early_exit_steps = self.early_exit_steps.saturating_add(1);
         }
-        self.max_passes_executed = Some(
-            self.max_passes_executed
-                .unwrap_or(0)
-                .max(step.passes_executed),
-        );
+        self.max_passes_executed = Some(self.max_passes_executed.unwrap_or(0).max(executed));
         self.avg_passes = Some(self.total_passes_executed as f32 / new_steps);
         self.early_exit_rate = Some(self.early_exit_steps as f32 / new_steps);
 
-        let is_adaptive = self.loop_mode.as_deref() == Some("adaptive") || step.adaptive_mode;
+        let is_adaptive = self.loop_mode.as_deref() == Some("adaptive");
         self.exit_reason = Some(
             if is_adaptive && (self.halted_early || self.early_exit_steps > 0) {
                 "adaptive_converged"
@@ -401,6 +432,9 @@ impl LoopTelemetry {
         );
 
         for lap in &step.laps {
+            if shared && lap.pass >= executed {
+                continue;
+            }
             if let Some(existing) = self.laps.iter_mut().find(|l| l.pass == lap.pass) {
                 existing.duration_ms += lap.duration_ms;
                 if let Some(d) = lap.delta_rms {
@@ -1810,8 +1844,38 @@ mod tests {
         assert_eq!(tel.passes_executed, 1);
         assert!((tel.avg_passes.unwrap() - 1.75).abs() < 1e-5);
         assert!((tel.early_exit_rate.unwrap() - 0.75).abs() < 1e-5);
+        let json = serde_json::to_value(&tel).unwrap();
+        assert_eq!(json["total_passes_executed"], 7);
+        assert_eq!(json["early_exit_steps"], 3);
+        assert_eq!(serde_json::from_value::<LoopTelemetry>(json).unwrap(), tel);
         assert_eq!(tel.exit_reason.as_deref(), Some("adaptive_converged"));
         assert_eq!(tel.loop_mode.as_deref(), Some("adaptive"));
+    }
+
+    #[test]
+    fn fixed_depth_reports_zero_early_exits_and_reads_older_receipts() {
+        let mut tel = LoopTelemetry::default();
+        let step = StepLapTrace {
+            passes_requested: 3,
+            passes_executed: 3,
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            tel.merge_step(&step, 3, 3, false);
+        }
+        let mut json = serde_json::to_value(&tel).unwrap();
+        assert_eq!(json["steps"], 4);
+        assert_eq!(json["total_passes_executed"], 12);
+        assert_eq!(json["early_exit_steps"], 0);
+
+        // Older receipts omitted these counters. Do not infer a measured
+        // count from the requested budget when reading those receipts.
+        let map = json.as_object_mut().unwrap();
+        map.remove("total_passes_executed");
+        map.remove("early_exit_steps");
+        let legacy: LoopTelemetry = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.steps, 4);
+        assert_eq!(legacy.total_passes_executed, 0);
     }
 
     #[test]

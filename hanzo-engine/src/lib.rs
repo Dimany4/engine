@@ -676,6 +676,7 @@ pub struct UnloadedModelState {
 struct EngineInstance {
     sender: Sender<Request>,
     engine_handler: JoinHandle<()>,
+    artifact_hashes: Arc<LoadedArtifactHashes>,
     reboot_state: RebootState,
     config: Config,
     category: ModelCategory,
@@ -1012,11 +1013,12 @@ impl Hanzo {
         let recurrence_span_layers = pipeline_guard.recurrence_span_layers();
         let masked_diffusion_supported = pipeline_guard.is_masked_diffusion();
         let lsa_min_trigger = attention::LsaConfig::global().map(|c| c.min_trigger());
-        let identity_warm_name = pipeline_guard.name();
+        let artifact_hashes = Arc::new(LoadedArtifactHashes::new(pipeline_guard.name()));
         drop(pipeline_guard);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let hashes = Arc::clone(&artifact_hashes);
             handle.spawn_blocking(move || {
-                let _ = resolve_verified_artifact_hashes(&identity_warm_name);
+                hashes.resolve();
             });
         }
         let slots = method.max_seqs();
@@ -1130,6 +1132,7 @@ impl Hanzo {
 
         Ok(EngineInstance {
             sender: tx,
+            artifact_hashes,
             engine_handler,
             reboot_state,
             config: hanzo_config,
@@ -1849,10 +1852,7 @@ impl Hanzo {
         Ok(())
     }
 
-    fn resolve_memory_overlay_handle(
-        &self,
-        model_id: Option<&str>,
-    ) -> Result<(String, Option<memory::LiveMemoryOverlayHandle>), String> {
+    fn resolve_memory_target(&self, model_id: Option<&str>) -> Result<String, String> {
         let requested = match model_id {
             Some(id) if !id.trim().is_empty() => id.trim().to_string(),
             _ => self
@@ -1872,6 +1872,14 @@ impl Hanzo {
                 self.resolve_alias(&requested).map_err(|e| e.to_string())?
             }
         };
+        Ok(target)
+    }
+
+    fn resolve_memory_overlay_handle(
+        &self,
+        model_id: Option<&str>,
+    ) -> Result<(String, Option<memory::LiveMemoryOverlayHandle>), String> {
+        let target = self.resolve_memory_target(model_id)?;
         let engines = self
             .engines
             .read()
@@ -2149,17 +2157,23 @@ impl Hanzo {
         handle.query_authorized_symbols(scope, query_text, max_hits)
     }
 
-    /// Return verified artifact identity for a loaded model (real SHA-256 hashes of checkpoint
-    /// manifest / GGUF and `tokenizer.json`, PLE fingerprint, and executable build metadata).
-    ///
-    /// Never synthesizes substitute hashes from model names: if a checkpoint or tokenizer artifact
-    /// path cannot be verified on disk, its SHA-256 is returned as `None`.
+    /// Loaded model identity for learning and compatibility checks.
     pub async fn learning_identity(
         &self,
         model_id: Option<&str>,
     ) -> Result<LearningModelIdentity, String> {
-        let (resolved, maybe_handle) = self.resolve_memory_overlay_handle(model_id)?;
-        let (pipeline_name, loaded_models) = {
+        self.learning_identity_with_provenance(model_id)
+            .await
+            .map(|(identity, _)| identity)
+    }
+
+    /// Resolve values and their sources from the same load, even during a model swap.
+    pub async fn learning_identity_with_provenance(
+        &self,
+        model_id: Option<&str>,
+    ) -> Result<(LearningModelIdentity, LearningIdentityProvenance), String> {
+        let resolved = self.resolve_memory_target(model_id)?;
+        let (maybe_handle, loaded_models, hashes) = {
             let engines = self
                 .engines
                 .read()
@@ -2169,12 +2183,14 @@ impl Hanzo {
                 .ok_or_else(|| format!("Model '{resolved}' not found"))?;
             let mut ids: Vec<String> = engines.keys().cloned().collect();
             ids.sort();
-            (inst.reboot_state.pipeline.clone(), ids)
+            (
+                inst.memory_overlay.clone(),
+                ids,
+                Arc::clone(&inst.artifact_hashes),
+            )
         };
-        let raw_name = pipeline_name.lock().await.name();
-
-        let (base_model_sha256, tokenizer_sha256) =
-            tokio::task::spawn_blocking(move || resolve_verified_artifact_hashes(&raw_name))
+        let (base, tokenizer) =
+            tokio::task::spawn_blocking(move || hashes.resolve())
                 .await
                 .map_err(|e| format!("failed to compute verified artifact hashes: {e}"))?;
         let (ple_supported, ple_head_width, ple_hash_fingerprint) = match maybe_handle {
@@ -2182,7 +2198,19 @@ impl Hanzo {
             None => (false, 0, None),
         };
 
-        Ok(LearningModelIdentity {
+        let (base_model_sha256, base_source) = base.unzip();
+        let (tokenizer_sha256, tokenizer_source) = tokenizer.unzip();
+        let (git_rev, git_source) = artifact_revision(
+            GIT_REVISION,
+            option_env!("HANZO_GIT_REV").or(option_env!("HANZO_ENGINE_COMMIT")),
+        );
+        let provenance = LearningIdentityProvenance {
+            base_model_sha256: base_source,
+            tokenizer_sha256: tokenizer_source,
+            git_rev: git_source,
+            git_dirty: bench_stats::BUILD_GIT_DIRTY.parse().ok(),
+        };
+        let identity = LearningModelIdentity {
             model_id: resolved,
             loaded_models,
             base_model_sha256,
@@ -2191,8 +2219,9 @@ impl Hanzo {
             ple_head_width,
             ple_hash_fingerprint,
             engine_version: env!("CARGO_PKG_VERSION").to_string(),
-            git_rev: option_env!("HANZO_GIT_REV").map(str::to_string),
-        })
+            git_rev,
+        };
+        Ok((identity, provenance))
     }
 
     fn resolve_alias_or_default(&self, model_id: Option<&str>) -> Result<String, Error> {
@@ -3055,11 +3084,7 @@ impl Hanzo {
     }
 }
 
-/// Verified artifact identity for a loaded model returned by `GET /v1/learning/identity`.
-///
-/// Compatibility hashes (`base_model_sha256`, `tokenizer_sha256`) are computed strictly from real
-/// checkpoint/tokenizer files on disk and are `None` when unverifiable — never synthesized from
-/// model names.
+/// Compatibility values for the loaded model. Use the accompanying provenance when qualifying a run.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LearningModelIdentity {
     pub model_id: String,
@@ -3096,79 +3121,234 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn resolve_verified_artifact_hashes(pipeline_name: &str) -> (Option<String>, Option<String>) {
-    use std::sync::{Mutex, OnceLock};
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactHashSource {
+    PipelineCheckpoint,
+    PipelineFile,
+    ConfiguredCheckpoint,
+    ConfiguredFile,
+    Declared,
+}
 
-    static CACHE: OnceLock<Mutex<HashMap<String, (Option<String>, Option<String>)>>> =
-        OnceLock::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevisionSource {
+    Checkout,
+    Declared,
+}
 
-    let env_dir = engine_env_var("ENGINE_MODEL_DIR", "HANZO_BASE_MODEL_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let env_tok = engine_env_var("ENGINE_TOKENIZER_PATH", "HANZO_TOKENIZER_PATH")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let env_base_sha = engine_env_var("ENGINE_BASE_MODEL_SHA256", "HANZO_BASE_MODEL_SHA256")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| is_valid_sha256_hex(s));
-    let env_tok_sha = engine_env_var("ENGINE_TOKENIZER_SHA256", "HANZO_TOKENIZER_SHA256")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| is_valid_sha256_hex(s));
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LearningIdentityProvenance {
+    pub base_model_sha256: Option<ArtifactHashSource>,
+    pub tokenizer_sha256: Option<ArtifactHashSource>,
+    pub git_rev: Option<RevisionSource>,
+    pub git_dirty: Option<bool>,
+}
 
-    let cache_key = format!(
-        "{pipeline_name}|{}|{}|{}|{}",
-        env_dir.as_deref().unwrap_or(""),
-        env_tok.as_deref().unwrap_or(""),
-        env_base_sha.as_deref().unwrap_or(""),
-        env_tok_sha.as_deref().unwrap_or(""),
-    );
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(&cache_key) {
-            return hit.clone();
+fn artifact_revision(
+    sha: &str,
+    declared: Option<&str>,
+) -> (Option<String>, Option<RevisionSource>) {
+    if matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (Some(sha.into()), Some(RevisionSource::Checkout));
+    }
+    declared
+        .map(str::trim)
+        .filter(|rev| !rev.is_empty() && *rev != "unknown")
+        .map(|rev| (rev.to_owned(), RevisionSource::Declared))
+        .unzip()
+}
+
+type SourcedHash = (String, ArtifactHashSource);
+type ArtifactPair = (Option<SourcedHash>, Option<SourcedHash>);
+
+/// Coalesce simultaneous discovery and learning requests. A reload at the
+/// same path needs a new identity, even if the process has stayed alive.
+struct LoadedArtifactHashes {
+    name: String,
+    pair: std::sync::OnceLock<ArtifactPair>,
+}
+
+impl LoadedArtifactHashes {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            pair: std::sync::OnceLock::new(),
         }
     }
 
-    let candidate_path = env_dir
-        .as_deref()
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(pipeline_name));
+    fn resolve(&self) -> ArtifactPair {
+        self.read(|| resolve_artifact_hashes(&self.name))
+    }
 
-    let base_sha = env_base_sha.or_else(|| {
-        if candidate_path.is_dir() {
-            models::zen7_adapters::compute_canonical_base_sha256(&candidate_path).ok()
-        } else if candidate_path.is_file() {
-            sha256_file_verified(&candidate_path)
+    fn read(&self, load: impl FnOnce() -> ArtifactPair) -> ArtifactPair {
+        self.pair.get_or_init(load).clone()
+    }
+}
+
+fn resolve_artifact_hashes(pipeline_name: &str) -> ArtifactPair {
+    resolve_hashes(pipeline_name, |name, legacy| {
+        engine_env_var(name, legacy).ok()
+    })
+}
+
+fn resolve_hashes(pipeline_name: &str, env: impl Fn(&str, &str) -> Option<String>) -> ArtifactPair {
+    use std::path::Path;
+    use ArtifactHashSource::*;
+
+    let path = |name, legacy| {
+        env(name, legacy)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let declared = |name, legacy| {
+        env(name, legacy)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| is_valid_sha256_hex(s))
+            .map(|s| (s, Declared))
+    };
+    let dir = path("ENGINE_MODEL_DIR", "HANZO_BASE_MODEL_DIR");
+    let candidate = Path::new(dir.as_deref().unwrap_or(pipeline_name));
+    let (checkpoint, file) = if dir.is_some() {
+        (ConfiguredCheckpoint, ConfiguredFile)
+    } else {
+        (PipelineCheckpoint, PipelineFile)
+    };
+    let base = declared("ENGINE_BASE_MODEL_SHA256", "HANZO_BASE_MODEL_SHA256").or_else(|| {
+        if candidate.is_dir() {
+            models::zen7_adapters::compute_background_base_sha256(candidate)
+                .ok()
+                .map(|sha| (sha, checkpoint))
         } else {
-            None
+            sha256_file_verified(candidate).map(|sha| (sha, file))
         }
     });
-
-    let tok_sha = env_tok_sha.or_else(|| {
-        if let Some(ref p) = env_tok {
-            if let Some(d) = sha256_file_verified(std::path::Path::new(p)) {
-                return Some(d);
+    let tokenizer = declared("ENGINE_TOKENIZER_SHA256", "HANZO_TOKENIZER_SHA256").or_else(|| {
+        if let Some(p) = path("ENGINE_TOKENIZER_PATH", "HANZO_TOKENIZER_PATH") {
+            if let Some(sha) = sha256_file_verified(Path::new(&p)) {
+                return Some((sha, ConfiguredFile));
             }
         }
-        let dir = if candidate_path.is_dir() {
-            Some(candidate_path.as_path())
-        } else if candidate_path.is_file() {
-            candidate_path.parent()
+        let parent = if candidate.is_dir() {
+            candidate
+        } else if candidate.is_file() {
+            candidate.parent()?
         } else {
-            None
+            return None;
         };
-        dir.and_then(|d| sha256_file_verified(&d.join("tokenizer.json")))
+        sha256_file_verified(&parent.join("tokenizer.json")).map(|sha| (sha, file))
     });
+    (base, tokenizer)
+}
 
-    let result = (base_sha, tok_sha);
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(cache_key, result.clone());
+#[cfg(test)]
+mod loaded_identity_tests {
+    use super::{
+        artifact_revision, resolve_hashes, ArtifactHashSource::*, LoadedArtifactHashes,
+        RevisionSource,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn cold_and_live_reads_share_one_scan_but_a_reload_does_not() {
+        let barrier = Arc::new(Barrier::new(5));
+        let hashes = Arc::new(LoadedArtifactHashes::new("test".into()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let start = barrier.clone();
+                let identity = hashes.clone();
+                let n = calls.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    identity.read(|| {
+                        n.fetch_add(1, Ordering::Relaxed);
+                        (Some(("first".into(), PipelineFile)), None)
+                    })
+                })
+            })
+            .collect();
+        barrier.wait();
+        for reader in readers {
+            assert_eq!(
+                reader.join().unwrap(),
+                (Some(("first".into(), PipelineFile)), None)
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let next = LoadedArtifactHashes::new("test".into());
+        assert_eq!(
+            next.read(|| (None, Some(("new".into(), ConfiguredFile)))),
+            (None, Some(("new".into(), ConfiguredFile)))
+        );
     }
-    result
+
+    #[test]
+    fn digest_overrides_are_declarations_even_when_the_file_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("model.gguf");
+        std::fs::write(&gguf, b"abc").unwrap();
+        std::fs::write(dir.path().join("tokenizer.json"), b"abc").unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let path = gguf.to_str().unwrap();
+        let all_disk = resolve_hashes(path, |_, _| None);
+        assert_eq!(all_disk.0, Some((abc.to_owned(), PipelineFile)));
+        assert_eq!(all_disk.0, all_disk.1);
+        let mixed = resolve_hashes(path, |name, _| match name {
+            "ENGINE_BASE_MODEL_SHA256" => Some("A".repeat(64)),
+            "ENGINE_TOKENIZER_SHA256" => Some("invalid".into()),
+            "ENGINE_TOKENIZER_PATH" => Some(dir.path().join("absent").display().to_string()),
+            _ => None,
+        });
+        assert_eq!(mixed.0, Some(("a".repeat(64), Declared)));
+        assert_eq!(mixed.1, all_disk.1);
+        let empty = dir.path().join("absent").display().to_string();
+        let missing = resolve_hashes(&empty, |name, _| {
+            (name == "ENGINE_TOKENIZER_SHA256").then(|| "0".repeat(64))
+        });
+        assert_eq!(missing, (None, Some(("0".repeat(64), Declared))));
+    }
+
+    #[test]
+    fn checkpoint_digest_and_explicit_tokenizer_keep_distinct_origins() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().to_str().unwrap();
+        std::fs::write(dir.path().join("sample.safetensors"), b"abc").unwrap();
+        let tok = dir.path().join("other.json");
+        std::fs::write(&tok, b"abc").unwrap();
+        let (native, absent) = resolve_hashes(p, |_, _| None);
+        let (sha, origin) = native.unwrap();
+        assert_eq!(origin, PipelineCheckpoint);
+        assert_eq!(absent, None);
+        let configured = resolve_hashes("no-engine-path", |name, _| match name {
+            "ENGINE_MODEL_DIR" => Some(p.into()),
+            "ENGINE_TOKENIZER_PATH" => Some(tok.to_str().unwrap().into()),
+            _ => None,
+        });
+        assert_eq!(configured.0, Some((sha, ConfiguredCheckpoint)));
+        assert_eq!(configured.1.unwrap().1, ConfiguredFile);
+        assert_eq!(
+            serde_json::to_string(&ConfiguredFile).unwrap(),
+            "\"configured_file\""
+        );
+    }
+
+    #[test]
+    fn revision_prefers_the_build_checkout_and_marks_declared_fallbacks() {
+        let rev = "4".repeat(40);
+        assert_eq!(
+            artifact_revision(&rev, Some("declared")),
+            (Some(rev), Some(RevisionSource::Checkout))
+        );
+        assert_eq!(
+            artifact_revision("unknown", Some("1234abc")),
+            (Some("1234abc".into()), Some(RevisionSource::Declared))
+        );
+        assert_eq!(artifact_revision("unknown", None), (None, None));
+        assert_eq!(artifact_revision("unknown", Some("unknown")), (None, None));
+    }
 }
 
 pub use models::zen7_tier2::NEURAL_EDIT_ID;

@@ -33,6 +33,41 @@ fn parse_semver_triple(v: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+fn git(args: &[&str]) -> Option<String> {
+    std::process::Command::new("git")
+        .args(args)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+// HEAD normally just contains "ref: refs/heads/...". A commit updates that ref,
+// not HEAD. Git resolves the right location for ordinary and linked checkouts.
+fn watch_git_stamp() {
+    let watch = |name: &str, fallback_to_parent: bool| {
+        if let Some(raw) = git(&["rev-parse", "--git-path", name]) {
+            let mut path = std::path::PathBuf::from(raw);
+            // The branch may exist only in packed-refs. Watch for its first
+            // loose update without watching the whole .git directory.
+            if fallback_to_parent {
+                while !path.exists() && path.pop() {}
+            }
+            if path.exists() {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
+    };
+    watch("HEAD", false);
+    watch("packed-refs", false);
+    watch("refs/tags", false);
+    watch("reftable/tables.list", false);
+    if let Some(reference) = git(&["symbolic-ref", "--quiet", "HEAD"]) {
+        watch(&reference, true);
+    }
+}
+
 /// The release version stamped into `--version`:
 /// 1. `HANZO_ENGINE_VERSION` env var (stripped of leading `v`), set by release workflows / Docker.
 /// 2. Exact git tag on `HEAD` (`git describe --tags --exact-match HEAD`).
@@ -45,24 +80,6 @@ fn version() -> String {
         }
     }
     let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    };
-    if let Some(packed) = git(&["rev-parse", "--git-path", "packed-refs"]) {
-        if std::path::Path::new(&packed).exists() {
-            println!("cargo:rerun-if-changed={packed}");
-        }
-    }
-    if let Some(tags_dir) = git(&["rev-parse", "--git-path", "refs/tags"]) {
-        if std::path::Path::new(&tags_dir).exists() {
-            println!("cargo:rerun-if-changed={tags_dir}");
-        }
-    }
     if let Some(exact) = git(&["describe", "--tags", "--exact-match", "HEAD"])
         .and_then(|t| normalize_version_tag(&t))
     {
@@ -87,17 +104,6 @@ fn commit() -> String {
         if !sha.trim().is_empty() {
             return sha.trim().to_string();
         }
-    }
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    };
-    if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
-        println!("cargo:rerun-if-changed={head}");
     }
     git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".to_string())
 }
@@ -335,6 +341,7 @@ fn emit_cuda_build_metadata() {
 }
 
 fn main() {
+    watch_git_stamp();
     println!("cargo:rerun-if-env-changed=HANZO_ENGINE_VERSION");
     println!("cargo:rustc-env=HANZO_ENGINE_VERSION={}", version());
     println!("cargo:rerun-if-env-changed=HANZO_ENGINE_COMMIT");

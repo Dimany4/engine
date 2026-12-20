@@ -475,8 +475,7 @@ mod tests {
                 reasoning_tokens: 0,
                 draft_tokens: 0,
                 draft_accepted: 0,
-                loop_telemetry: None,
-                execution: None,
+                ..Default::default()
             },
             agentic_tool_calls: None,
             files: None,

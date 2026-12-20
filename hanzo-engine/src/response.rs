@@ -172,6 +172,7 @@ pub struct ExecutionUsageSummary {
     pub generation_mode: String,
     pub passes_requested: usize,
     pub passes_selected: usize,
+    /// Observed depth. Zero means a multi-pass request had no usable forward trace.
     pub passes_executed: usize,
     pub exit_reason: String,
     pub lsa_active: bool,
@@ -210,6 +211,13 @@ pub struct Usage {
     /// Generated tokens inside the think block, the close included. Counted inside
     /// `completion_tokens`.
     pub reasoning_tokens: usize,
+    /// Effective think-block limit, before any tokens used to close the block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_budget: Option<usize>,
+    /// Whether the engine supplied the first closing tag. Absent for an
+    /// unfinished think block or a response that never opened one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_forced_close: Option<bool>,
     /// Tokens the speculative proposer drafted for this request.
     pub draft_tokens: usize,
     /// Drafted tokens the target model accepted.

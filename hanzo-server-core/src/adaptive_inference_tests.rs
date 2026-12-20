@@ -46,6 +46,17 @@ fn base_config(looped_trained: Option<usize>, has_drafter: bool, has_lsa: bool) 
     }
 }
 
+fn observed_second_pass(content: &str, prompt: usize, completion: usize) -> ChatCompletionResponse {
+    let mut reply = mock_chat_response(content, prompt, completion);
+    reply.usage.loop_telemetry = Some(LoopTelemetry {
+        steps: 1,
+        total_passes_executed: 2,
+        passes_executed: 2,
+        ..Default::default()
+    });
+    reply
+}
+
 fn mock_chat_response(
     content: &str,
     prompt_tokens: usize,
@@ -206,6 +217,51 @@ fn capability_admission_fails_closed_without_silent_substitution() {
 }
 
 #[tokio::test]
+async fn selective_admission_cannot_synthesize_lap_observations() {
+    let cfg = base_config(Some(3), false, false);
+    let adaptive = AdaptiveRecurrenceRequest {
+        allow_l2_escalation: true,
+        require_json_schema_check: true,
+        ..Default::default()
+    };
+    for observed in [None, Some(1)] {
+        let resp = execute_served_adaptive_recurrence(
+            "req-missing-depth",
+            &cfg,
+            &adaptive,
+            Some(&ResponseFormat::JsonObject),
+            |passes| async move {
+                match passes {
+                    Passes::Count(1) => Ok::<_, String>(mock_chat_response("bad", 16, 4)),
+                    Passes::Count(2) => {
+                        let mut candidate = mock_chat_response(r#"{"ok":true}"#, 16, 4);
+                        if let Some(n) = observed {
+                            candidate.usage.loop_telemetry = Some(LoopTelemetry {
+                                steps: 1,
+                                passes_executed: n,
+                                total_passes_executed: n,
+                                ..Default::default()
+                            });
+                        }
+                        Ok(candidate)
+                    }
+                    other => Err(format!("unexpected {other:?}")),
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let trace = resp.usage.execution.unwrap();
+        assert_eq!(trace.passes_requested, 2);
+        assert_eq!(trace.passes_executed, observed.unwrap_or(0));
+        assert_eq!(
+            resp.usage.loop_telemetry.unwrap().passes_executed,
+            trace.passes_executed
+        );
+    }
+}
+
+#[tokio::test]
 async fn served_selective_recurrence_escalates_l1_to_l2_on_json_failure_and_accepts_improvement() {
     let cfg = base_config(Some(3), false, false);
     let adaptive = AdaptiveRecurrenceRequest {
@@ -227,7 +283,7 @@ async fn served_selective_recurrence_escalates_l1_to_l2_on_json_failure_and_acce
                 match passes {
                     Passes::Count(1) => Ok::<_, String>(mock_chat_response("{broken json", 32, 8)),
                     Passes::Count(2) => {
-                        Ok::<_, String>(mock_chat_response(r#"{"status":"ok"}"#, 32, 8))
+                        Ok::<_, String>(observed_second_pass(r#"{"status":"ok"}"#, 32, 8))
                     }
                     other => Err(format!("unexpected passes {other:?}")),
                 }
@@ -278,7 +334,7 @@ async fn served_selective_recurrence_falls_back_to_exact_l1_when_unimproved_or_o
         |passes| async move {
             match passes {
                 Passes::Count(1) => Ok::<_, String>(mock_chat_response("l1_broken", 16, 4)),
-                Passes::Count(2) => Ok::<_, String>(mock_chat_response("l2_still_broken", 16, 4)),
+                Passes::Count(2) => Ok::<_, String>(observed_second_pass("l2_still_broken", 16, 4)),
                 other => Err(format!("unexpected {other:?}")),
             }
         },

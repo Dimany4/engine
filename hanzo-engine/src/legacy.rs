@@ -16,6 +16,9 @@ const ARCHITECTURES: [&str; 2] = [
 /// GGUF `general.architecture` values read as `zen7`.
 const GGUF_ARCHITECTURES: [&str; 2] = ["qwen4exp", "qwen4moe"];
 
+/// Legacy tokenizer.ggml.pre alias used in Zen 7 GGUF files.
+pub(crate) const GGUF_PRE: &str = "qwen4";
+
 pub(crate) fn is_model_type(s: &str) -> bool {
     MODEL_TYPES.contains(&s)
 }
