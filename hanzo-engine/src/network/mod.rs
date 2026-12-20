@@ -15,7 +15,7 @@
 //! - Pillar II trusted private clusters (RDMA / NCCL / ring / pipeline-parallel private fabrics).
 //!
 //! # Core Invariants
-//! 1. **Signature != Correctness:** An Ed25519 signature over an [`ExecutionCommitment`] proves
+//! 1. **Signature != Correctness:** An ML-DSA-65 signature over an [`ExecutionCommitment`] proves
 //!    provider identity and non-repudiation for slashing, never that the claimed AI computation
 //!    was executed honestly. Correctness is verified via deterministic checkpoint Merkle openings,
 //!    randomized spot-check recomputation, and verifiable cryptographic [`FraudProof`]s.
@@ -44,6 +44,6 @@ pub use verifiable_compute::{
     CheckpointMerkleTree, CheckpointOpening, ConsensusOutcome, DeterministicProfile,
     DivergenceMetrics, EncryptionMetadata, ExecutionCommitment, FraudProof, FraudReason, JobKind,
     MerkleProof, MerkleProofStep, NumericalTolerance, PrivacyBoundaryError, ProviderSubmission,
-    PublicNetworkJobPayload, RecomputationTrace, ReplicatedExecutionConsensus,
-    VerifiableComputeError, VerificationVerdict, VerifiedWorkReceipt,
+    ProviderSigningKey, ProviderVerifyingKey, PublicNetworkJobPayload, RecomputationTrace,
+    ReplicatedExecutionConsensus, VerifiableComputeError, VerificationVerdict, VerifiedWorkReceipt,
 };

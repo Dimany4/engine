@@ -985,9 +985,9 @@ mod tests {
     use crate::network::verifiable_compute::{
         ChallengeGenerator, ChallengeVerifier, CheckpointCoord, CheckpointLeaf,
         CheckpointMerkleTree, DeterministicProfile, ExecutionCommitment, JobKind,
-        NumericalTolerance, RecomputationTrace, VerificationVerdict,
+        NumericalTolerance, ProviderSigningKey, RecomputationTrace, VerificationVerdict,
     };
-    use ed25519_dalek::SigningKey;
+    use ml_dsa::Seed;
     use sha2::{Digest, Sha256};
 
     const BASE_MODEL_SHA: &str = "zen7-35b-a3b-canonical-sha256";
@@ -1211,8 +1211,8 @@ mod tests {
     /// adapter updates from entering decentralized aggregation.
     #[test]
     fn fraud_proof_quarantines_peer_before_aggregation() {
-        let cheater_sk = SigningKey::from_bytes(&[0x55; 32]);
-        let cheater_pk = cheater_sk.verifying_key();
+        let cheater_sk = ProviderSigningKey::from_seed(&Seed::from([0x55; 32]));
+        let cheater_pk = cheater_sk.expanded_key().verifying_key();
         let profile = DeterministicProfile::zen7_bf16_default(99);
         let coord = CheckpointCoord {
             layer_idx: 12,
@@ -1237,7 +1237,7 @@ mod tests {
             timestamp_unix_secs: 1_765_000_001,
             provider_signature_hex: String::new(),
         };
-        commit.sign(&cheater_sk);
+        commit.sign(&cheater_sk).unwrap();
 
         let challenge = ChallengeGenerator::generate(&commit, b"beacon-77", &[coord], 1).unwrap();
         let opening = tree.open_by_coord(coord).unwrap();
