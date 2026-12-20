@@ -976,10 +976,10 @@ cargo clippy --workspace --tests --examples -- -D warnings
 cargo doc --workspace        # rendered under target/doc/
 ```
 
-CI (`.github/workflows/ci.yml`) runs exactly: `cargo check` all targets, `cargo
-test` on the core crates, `cargo fmt -- --check`, `cargo clippy -D warnings`,
-`cargo doc`, and `crate-ci/typos`. The docs site builds with `cd docs && npm run
-build` and deploys through `.github/workflows/docs.yml`.
+Hanzo Factory runs `hanzo.yml` for formatting, tenant isolation, pinned model
+bootstrap tests and the workspace check. Tags trigger the native release and
+CUDA candidate workflows under `.hanzo/workflows/`. The GitHub mirror does
+not rebuild mirrored tags. A release build alone supplies no evaluation evidence.
 
 Unit tests sit beside their source; integration tests live in `tests/`; `cargo test
 -p <crate>` narrows to one. Python tests need the package built and installed

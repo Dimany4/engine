@@ -8,10 +8,8 @@ name: Release Binaries
 #   with distinct C ABI symbols, dispatching once per device by `(major, minor)`.
 #   No per-GPU-card split tarballs are needed.
 
+# Hanzo Factory builds tags in .hanzo/workflows/release.yml and cuda-candidate.yml.
 on:
-  push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
     inputs:
       tag:
