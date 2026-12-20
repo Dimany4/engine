@@ -2560,6 +2560,12 @@ impl GatedFullAttention {
         self.rotary.compute_cos_sin(positions, dtype)
     }
 
+    /// Shared MRoPE embedding (exposes `inv_freq`, `rot_dim`, and `mscale` for cache-space
+    /// partial-RoPE shifting in Unlimited QSA Sliding Window mode).
+    pub(crate) fn rotary(&self) -> &Arc<Qwen3VLRotaryEmbedding> {
+        &self.rotary
+    }
+
     /// Project, attend, then gate and project out.
     pub(crate) fn forward(
         &self,

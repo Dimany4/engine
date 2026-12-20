@@ -337,36 +337,79 @@ impl Layer {
                         }
                         None => None,
                     };
-                    let (layers, sides) = step.cache.caches.split_at_mut(index.eager);
-                    let (
-                        Some(HybridLayerCache::Attention(kv)),
-                        Some(HybridLayerCache::Attention(rows)),
-                    ) = (layers.get_mut(i), sides.get_mut(ordinal))
-                    else {
-                        hanzo_ml::bail!("hybrid cache layer {i} has no attention or index cache");
-                    };
-                    let mask = step.mask.get(x.device());
-                    let (cos_sin, batch) = (step.cos_sin, index.batch);
-                    let store = qsa::Store {
-                        kv,
-                        index: rows,
-                        paged,
-                    };
                     let t_hc = zen7_prof::begin(prof, x.device())?;
                     let capture_slot = step.capture_attn_in.as_mut();
                     let mut tap_block = step.tap_block.as_mut();
-                    let out = self.attn.apply_deferred(x, pending, |u| {
-                        if let Some(slot) = capture_slot {
-                            *slot = Some(u.clone());
+                    let eager_sliding_cfg = if paged.is_none() {
+                        crate::kv_cache::QsaSlidingWindowConfig::global()
+                    } else {
+                        None
+                    };
+                    let out = if let Some(sw_cfg) = eager_sliding_cfg {
+                        let ratio = indexer.cfg().ratio();
+                        let zones = sw_cfg.aligned_zones(ratio)?;
+                        if step.cache.qsa_sliding.len() <= ordinal {
+                            step.cache.qsa_sliding.resize_with(ordinal + 1, || None);
                         }
-                        let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
-                        let t_att = zen7_prof::begin(prof, u.device())?;
-                        let r = qsa::forward_with_deltas(
-                            attn, indexer, u, &mask, cos_sin, batch, store, phys, deltas,
-                        )?;
-                        zen7_prof::end(t_att, r.device(), &zen7_prof::ATTN_NS)?;
-                        BlockTap::leave(tap_block.as_deref_mut(), r)
-                    })?;
+                        let sliding_slot = &mut step.cache.qsa_sliding[ordinal];
+                        if sliding_slot.as_ref().is_none_or(|st| st.zones != zones) {
+                            *sliding_slot =
+                                Some(crate::kv_cache::QsaSlidingLayerState::new(sw_cfg, ratio)?);
+                        }
+                        let sliding = sliding_slot.as_mut().unwrap();
+                        let (layers, sides) = step.cache.caches.split_at_mut(index.eager);
+                        let (
+                            Some(HybridLayerCache::Attention(kv)),
+                            Some(HybridLayerCache::Attention(rows)),
+                        ) = (layers.get_mut(i), sides.get_mut(ordinal))
+                        else {
+                            hanzo_ml::bail!(
+                                "hybrid cache layer {i} has no attention or index cache"
+                            );
+                        };
+                        self.attn.apply_deferred(x, pending, |u| {
+                            if let Some(slot) = capture_slot {
+                                *slot = Some(u.clone());
+                            }
+                            let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
+                            let t_att = zen7_prof::begin(prof, u.device())?;
+                            let r = qsa::forward_sliding_with_deltas(
+                                attn, indexer, u, kv, rows, sliding, phys, deltas,
+                            )?;
+                            zen7_prof::end(t_att, r.device(), &zen7_prof::ATTN_NS)?;
+                            BlockTap::leave(tap_block.as_deref_mut(), r)
+                        })?
+                    } else {
+                        let (layers, sides) = step.cache.caches.split_at_mut(index.eager);
+                        let (
+                            Some(HybridLayerCache::Attention(kv)),
+                            Some(HybridLayerCache::Attention(rows)),
+                        ) = (layers.get_mut(i), sides.get_mut(ordinal))
+                        else {
+                            hanzo_ml::bail!(
+                                "hybrid cache layer {i} has no attention or index cache"
+                            );
+                        };
+                        let mask = step.mask.get(x.device());
+                        let (cos_sin, batch) = (step.cos_sin, index.batch);
+                        let store = qsa::Store {
+                            kv,
+                            index: rows,
+                            paged,
+                        };
+                        self.attn.apply_deferred(x, pending, |u| {
+                            if let Some(slot) = capture_slot {
+                                *slot = Some(u.clone());
+                            }
+                            let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
+                            let t_att = zen7_prof::begin(prof, u.device())?;
+                            let r = qsa::forward_with_deltas(
+                                attn, indexer, u, &mask, cos_sin, batch, store, phys, deltas,
+                            )?;
+                            zen7_prof::end(t_att, r.device(), &zen7_prof::ATTN_NS)?;
+                            BlockTap::leave(tap_block.as_deref_mut(), r)
+                        })?
+                    };
                     zen7_prof::end(t_hc, out.0.device(), &zen7_prof::ATTN_BRANCH_NS)?;
                     out
                 }
@@ -3485,18 +3528,43 @@ impl ModelWeights {
             }
         };
 
+        let qsa_sliding_global = crate::kv_cache::QsaSlidingWindowConfig::global();
+        let all_attn_indexed = self
+            .layers
+            .iter()
+            .all(|l| !matches!(l.mix, LayerImpl::FullAttention(_)) || l.index.is_some());
+        let eager_qsa_sliding_active =
+            qsa_sliding_global.is_some() && metadata.is_none() && self.qsa.is_some();
+        if qsa_sliding_global.is_some() && metadata.is_some() && self.qsa.is_some() {
+            static WARNED_PAGED_QSA_SLIDING: std::sync::Once = std::sync::Once::new();
+            WARNED_PAGED_QSA_SLIDING.call_once(|| {
+                tracing::warn!(
+                    "Unlimited QSA Sliding Window is configured while PagedAttention is active; \
+                     falling back to standard paged QSA. Use `--paged-attn off` (default on Metal/CPU) \
+                     for O(1) bounded Unlimited QSA Sliding Window."
+                );
+            });
+        }
+
         let rope_positions = metadata
             .as_ref()
             .and_then(|(_, meta)| meta.rope_positions.as_ref())
             .and_then(|rp| rp.get(&self.device.location()));
-        let cos_sin = text_mrope(
-            &self.rotary,
-            &self.device,
-            seqlen_offsets,
-            seq_len,
-            e.dtype(),
-            rope_positions,
-        )?;
+        let zero_offsets = vec![0usize; b_sz];
+        let cos_sin = if eager_qsa_sliding_active && all_attn_indexed {
+            // Each QSA layer computes exact bounded logical RoPE inside `forward_sliding_with_deltas`;
+            // avoid evaluating OOD positions when `seqlen_offsets` exceeds `max_position_embeddings`.
+            text_mrope(&self.rotary, &self.device, &zero_offsets, 1, e.dtype(), None)?
+        } else {
+            text_mrope(
+                &self.rotary,
+                &self.device,
+                seqlen_offsets,
+                seq_len,
+                e.dtype(),
+                rope_positions,
+            )?
+        };
 
         let batch = self
             .qsa
@@ -3506,6 +3574,9 @@ impl ModelWeights {
                     Some(k) => cfg.with_top_k_override(k),
                     None => cfg,
                 };
+                if eager_qsa_sliding_active {
+                    return qsa::Batch::new(cfg, &zero_offsets, 1, None, &self.device);
+                }
                 let meta = metadata.as_ref().map(|(_, meta)| *meta);
                 if graph_decode && policy_top_k.is_none() {
                     if let Some((qsa_meta, block_size)) =
@@ -3571,13 +3642,12 @@ impl ModelWeights {
             })
             .transpose()?;
 
-        // When QSA handles attention in sparse mode (`batch.is_sparse()`), `qsa::forward_with_deltas`
-        // never reads `mask`, so skip materializing the O(seq * kv_len) `[4096, 16384]` causal mask.
-        let skip_causal_mask = batch.as_ref().is_some_and(qsa::Batch::is_sparse)
-            && self
-                .layers
-                .iter()
-                .all(|l| !matches!(l.mix, LayerImpl::FullAttention(_)) || l.index.is_some());
+        // When QSA handles attention in sparse mode (`batch.is_sparse()`) or via Unlimited QSA
+        // Sliding Window, attention builds its own bounded mask and never reads `mask`, so skip
+        // materializing the O(seq * kv_len) causal mask.
+        let skip_causal_mask =
+            (batch.as_ref().is_some_and(qsa::Batch::is_sparse) || eager_qsa_sliding_active)
+                && all_attn_indexed;
         let mask = if skip_causal_mask {
             crate::attention::AttentionMask::None
         } else {

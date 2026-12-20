@@ -118,6 +118,10 @@ pub mod attention;
 pub use attention::{
     EarlyBudget, LearnedProjection, LsaConfig, LsaGpuSessionCache, LsaSessionCache, RotaryLayout,
 };
+pub use kv_cache::{
+    bounded_logical_positions, map_global_pos_to_logical, rerotate_partial_rope,
+    rerotate_partial_rope_neg_delta, AlignedQsaZones, QsaSlidingLayerState, QsaSlidingWindowConfig,
+};
 pub mod bench_stats;
 pub mod cluster;
 pub mod continual_learning;

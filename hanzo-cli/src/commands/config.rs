@@ -106,6 +106,7 @@ pub(crate) async fn start_serve_config(
         .with_no_dflash(runtime.no_dflash)
         .with_lsa_optional(runtime.lsa_config())
         .with_no_lsa(runtime.no_lsa)
+        .with_qsa_sliding_window_optional(runtime.qsa_sliding_window_config())
         .with_paged_attn_cache_type(paged_cache_type);
 
     for config in model_configs {
@@ -281,6 +282,7 @@ async fn run_run_config(cfg: crate::config::RunConfig) -> Result<()> {
         .with_no_dflash(runtime.no_dflash)
         .with_lsa_optional(runtime.lsa_config())
         .with_no_lsa(runtime.no_lsa)
+        .with_qsa_sliding_window_optional(runtime.qsa_sliding_window_config())
         .with_paged_attn_cache_type(paged_cache_type);
 
     for config in model_configs {
@@ -593,5 +595,23 @@ no_lsa = true");
         assert!(runtime.no_dflash);
         assert!(runtime.no_lsa);
         assert!(runtime.lsa_config().is_none());
+    }
+
+    #[test]
+    fn qsa_unlimited_window_flags_parse_from_toml_and_default_off() {
+        let default_rt = RuntimeOptions::default();
+        assert!(!default_rt.qsa_unlimited_window);
+        assert!(default_rt.qsa_sliding_window_config().is_none());
+
+        let rt = runtime_of(
+            "qsa_unlimited_window = true\nqsa_sink_tokens = 32\nqsa_landmark_tokens = 512\nqsa_window_tokens = 8192",
+        );
+        let cfg = rt
+            .qsa_sliding_window_config()
+            .expect("qsa_unlimited_window = true must produce QsaSlidingWindowConfig");
+        assert!(cfg.enabled);
+        assert_eq!(cfg.sink_tokens, 32);
+        assert_eq!(cfg.landmark_tokens, 512);
+        assert_eq!(cfg.window_tokens, 8192);
     }
 }

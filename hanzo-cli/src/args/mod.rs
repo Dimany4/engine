@@ -1034,6 +1034,30 @@ pub struct RuntimeOptions {
     #[serde(default)]
     pub lsa_sink_size: Option<usize>,
 
+    /// Enable zero-retrain Unlimited QSA Sliding Window mode on Zen 7 / QSA eager hybrid attention
+    /// (`HANZO_QSA_SLIDING_WINDOW=1` / `ENGINE_QSA_SLIDING_WINDOW=1`; default OFF).
+    #[arg(long = "qsa-unlimited-window", default_value_t = false)]
+    #[serde(default)]
+    pub qsa_unlimited_window: bool,
+
+    /// Recent local sliding window token budget `W` for Unlimited QSA Sliding Window
+    /// (default `4096`; implies `--qsa-unlimited-window` when set).
+    #[arg(long = "qsa-window-tokens")]
+    #[serde(default)]
+    pub qsa_window_tokens: Option<usize>,
+
+    /// Permanently pinned attention sink token count `S` for Unlimited QSA Sliding Window
+    /// (default `64`; implies `--qsa-unlimited-window` when set).
+    #[arg(long = "qsa-sink-tokens")]
+    #[serde(default)]
+    pub qsa_sink_tokens: Option<usize>,
+
+    /// Bounded QSA heavy-hitter landmark token count `L` for Unlimited QSA Sliding Window
+    /// (default `1024`, `0` disables landmarks; implies `--qsa-unlimited-window` when set).
+    #[arg(long = "qsa-landmark-tokens")]
+    #[serde(default)]
+    pub qsa_landmark_tokens: Option<usize>,
+
     /// Programmable Zen 7 `.hmem` memory bank(s) to mount at startup (repeatable; merges with `HANZO_MEMORY_BANKS`).
     #[arg(long = "memory-bank", value_name = "PATH")]
     #[serde(default)]
@@ -1250,6 +1274,26 @@ pub struct BenchRuntimeOptions {
     /// Number of leading attention sink tokens permanently pinned by LSA (implies `--lsa` when set).
     #[arg(long)]
     pub lsa_sink_size: Option<usize>,
+
+    /// Enable zero-retrain Unlimited QSA Sliding Window mode on Zen 7 / QSA eager hybrid attention
+    /// (`HANZO_QSA_SLIDING_WINDOW=1` / `ENGINE_QSA_SLIDING_WINDOW=1`; default OFF).
+    #[arg(long = "qsa-unlimited-window", default_value_t = false)]
+    pub qsa_unlimited_window: bool,
+
+    /// Recent local sliding window token budget `W` for Unlimited QSA Sliding Window
+    /// (default `4096`; implies `--qsa-unlimited-window` when set).
+    #[arg(long = "qsa-window-tokens")]
+    pub qsa_window_tokens: Option<usize>,
+
+    /// Permanently pinned attention sink token count `S` for Unlimited QSA Sliding Window
+    /// (default `64`; implies `--qsa-unlimited-window` when set).
+    #[arg(long = "qsa-sink-tokens")]
+    pub qsa_sink_tokens: Option<usize>,
+
+    /// Bounded QSA heavy-hitter landmark token count `L` for Unlimited QSA Sliding Window
+    /// (default `1024`, `0` disables landmarks; implies `--qsa-unlimited-window` when set).
+    #[arg(long = "qsa-landmark-tokens")]
+    pub qsa_landmark_tokens: Option<usize>,
 }
 
 impl BenchRuntimeOptions {
@@ -1293,6 +1337,15 @@ impl BenchRuntimeOptions {
             self.lsa_top_p,
             self.lsa_window_size,
             self.lsa_sink_size,
+        )
+    }
+
+    pub fn qsa_sliding_window_config(&self) -> Option<hanzo_engine::QsaSlidingWindowConfig> {
+        build_qsa_sliding_window_config(
+            self.qsa_unlimited_window,
+            self.qsa_window_tokens,
+            self.qsa_sink_tokens,
+            self.qsa_landmark_tokens,
         )
     }
 }
@@ -1375,6 +1428,41 @@ impl RuntimeOptions {
             self.lsa_sink_size,
         )
     }
+
+    pub fn qsa_sliding_window_config(&self) -> Option<hanzo_engine::QsaSlidingWindowConfig> {
+        build_qsa_sliding_window_config(
+            self.qsa_unlimited_window,
+            self.qsa_window_tokens,
+            self.qsa_sink_tokens,
+            self.qsa_landmark_tokens,
+        )
+    }
+}
+
+fn build_qsa_sliding_window_config(
+    enabled: bool,
+    window_tokens: Option<usize>,
+    sink_tokens: Option<usize>,
+    landmark_tokens: Option<usize>,
+) -> Option<hanzo_engine::QsaSlidingWindowConfig> {
+    if !enabled
+        && window_tokens.is_none()
+        && sink_tokens.is_none()
+        && landmark_tokens.is_none()
+    {
+        return None;
+    }
+    let mut cfg = hanzo_engine::QsaSlidingWindowConfig::zen7();
+    if let Some(w) = window_tokens {
+        cfg.window_tokens = w;
+    }
+    if let Some(s) = sink_tokens {
+        cfg.sink_tokens = s;
+    }
+    if let Some(l) = landmark_tokens {
+        cfg.landmark_tokens = l;
+    }
+    Some(cfg)
 }
 
 fn build_lsa_config(
@@ -1496,6 +1584,10 @@ impl Default for RuntimeOptions {
             lsa_top_p: None,
             lsa_window_size: None,
             lsa_sink_size: None,
+            qsa_unlimited_window: false,
+            qsa_window_tokens: None,
+            qsa_sink_tokens: None,
+            qsa_landmark_tokens: None,
             memory_banks: Vec::new(),
             mcp_config: None,
             agent: false,

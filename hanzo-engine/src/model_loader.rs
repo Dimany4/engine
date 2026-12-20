@@ -27,6 +27,7 @@ pub struct LoaderBuilder {
     chat_template: Option<String>,
     jinja_explicit: Option<String>,
     lsa: Option<crate::attention::LsaConfig>,
+    qsa_sliding_window: Option<crate::kv_cache::QsaSlidingWindowConfig>,
     switch_linear_adapter_layers: Vec<std::ops::RangeInclusive<usize>>,
 }
 
@@ -38,6 +39,7 @@ impl LoaderBuilder {
             chat_template: None,
             jinja_explicit: None,
             lsa: None,
+            qsa_sliding_window: None,
             switch_linear_adapter_layers: Vec::new(),
         }
     }
@@ -63,6 +65,24 @@ impl LoaderBuilder {
     /// Optionally configure Latent Sparse Attention (D-LSA / N-LSA).
     pub fn with_lsa_optional(mut self, lsa: Option<crate::attention::LsaConfig>) -> Self {
         self.lsa = lsa;
+        self
+    }
+
+    /// Configure Unlimited QSA Sliding Window (opt-in; default OFF).
+    pub fn with_qsa_sliding_window(
+        mut self,
+        qsa_sliding_window: crate::kv_cache::QsaSlidingWindowConfig,
+    ) -> Self {
+        self.qsa_sliding_window = Some(qsa_sliding_window);
+        self
+    }
+
+    /// Optionally configure Unlimited QSA Sliding Window (opt-in; default OFF).
+    pub fn with_qsa_sliding_window_optional(
+        mut self,
+        qsa_sliding_window: Option<crate::kv_cache::QsaSlidingWindowConfig>,
+    ) -> Self {
+        self.qsa_sliding_window = qsa_sliding_window;
         self
     }
 
@@ -250,6 +270,9 @@ pub fn get_auto_device_map_params(model: &ModelSelected) -> anyhow::Result<AutoD
 fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loader>> {
     if let Some(lsa) = args.lsa {
         lsa.install();
+    }
+    if let Some(qsa_sw) = args.qsa_sliding_window {
+        qsa_sw.install();
     }
     let loader: Box<dyn Loader> = match args.model {
         ModelSelected::Toml { file } => {

@@ -160,6 +160,7 @@ pub(crate) async fn start_server(
         .with_no_dflash(runtime.no_dflash)
         .with_lsa_optional(runtime.lsa_config())
         .with_no_lsa(runtime.no_lsa)
+        .with_qsa_sliding_window_optional(runtime.qsa_sliding_window_config())
         .with_paged_attn_cache_type(paged_cache_type);
 
     let sandbox_profile = default_sandbox_profile(&runtime);

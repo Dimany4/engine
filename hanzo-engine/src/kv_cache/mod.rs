@@ -13,6 +13,7 @@ mod full_cache;
 mod hybrid_cache;
 mod hybrid_contract;
 pub mod phase_policy;
+pub mod qsa_sliding;
 mod rotating_cache;
 mod single_cache;
 pub mod sparse_tier;
@@ -38,6 +39,10 @@ pub use phase_policy::{
     RecurrentPrecisionFloor, SummaryStats, TurnReuseMetrics, DEFAULT_MIN_FP8_DECODE_CTX,
     DEFAULT_PLE_GPU_BUDGET_BYTES, ENV_ENGINE_HYBRID_PREFIX_CACHE,
     ENV_ENGINE_HYBRID_RESIDENCY_POLICY, ENV_ENGINE_KV_PHASE_POLICY,
+};
+pub use qsa_sliding::{
+    bounded_logical_positions, map_global_pos_to_logical, rerotate_partial_rope,
+    rerotate_partial_rope_neg_delta, AlignedQsaZones, QsaSlidingLayerState, QsaSlidingWindowConfig,
 };
 pub use rotating_cache::{RotatingCache, RotatingCacheSnapshot};
 pub use single_cache::{SingleCache, SingleCacheSnapshot};

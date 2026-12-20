@@ -315,6 +315,9 @@ pub struct ServerBuilder {
     /// Explicitly opt out of default-on Latent Sparse Attention (`--no-lsa`).
     no_lsa: bool,
 
+    /// Optional Unlimited QSA Sliding Window config (opt-in; default OFF).
+    qsa_sliding_window: Option<hanzo_engine::QsaSlidingWindowConfig>,
+
     /// Draft tokens proposed per target verification step.
     gamma: usize,
 
@@ -365,6 +368,7 @@ impl Default for ServerBuilder {
             no_dflash: false,
             lsa: None,
             no_lsa: false,
+            qsa_sliding_window: None,
             gamma: defaults::GAMMA,
             disable_eos_stop: false,
             code_exec_config: None,
@@ -763,6 +767,15 @@ impl ServerBuilder {
         self
     }
 
+    /// Configure Unlimited QSA Sliding Window (opt-in; default OFF).
+    pub fn with_qsa_sliding_window_optional(
+        mut self,
+        qsa_sliding_window: Option<hanzo_engine::QsaSlidingWindowConfig>,
+    ) -> Self {
+        self.qsa_sliding_window = qsa_sliding_window;
+        self
+    }
+
     /// Disable EOS token stopping (generate until max_len regardless of EOS).
     pub fn with_disable_eos_stop(mut self, disable: bool) -> Self {
         self.disable_eos_stop = disable;
@@ -952,6 +965,7 @@ impl ServerBuilder {
             .with_chat_template(self.chat_template)
             .with_jinja_explicit(self.jinja_explicit)
             .with_lsa_optional(self.lsa.clone())
+            .with_qsa_sliding_window_optional(self.qsa_sliding_window)
             .build()?;
 
         hanzo_instance_info(&*loader);
@@ -1128,6 +1142,7 @@ impl ServerBuilder {
                     .or(self.jinja_explicit.clone()),
             )
             .with_lsa_optional(self.lsa.clone())
+            .with_qsa_sliding_window_optional(self.qsa_sliding_window)
             .with_switch_linear_adapter_layers(first_adapter_layers)
             .build()?;
 
@@ -1137,6 +1152,9 @@ impl ServerBuilder {
             hanzo_engine::LsaConfig::clear();
         } else if let Some(ref lsa) = self.lsa {
             lsa.clone().install();
+        }
+        if let Some(qsa_sw) = self.qsa_sliding_window {
+            qsa_sw.install();
         }
         let mut auto_profile = crate::auto_profile::AutoHardwareProfile::detect_for_device(&device);
         let effective_cache_type = auto_profile.resolve_kv_cache_type(
@@ -1420,6 +1438,7 @@ impl ServerBuilder {
                         .or(self.jinja_explicit.clone()),
                 )
                 .with_lsa_optional(self.lsa.clone())
+                .with_qsa_sliding_window_optional(self.qsa_sliding_window)
                 .with_switch_linear_adapter_layers(adapter_layers)
                 .build()?;
 

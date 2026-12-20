@@ -9,6 +9,7 @@
 
 use hanzo_ml::{DType, Device, IndexOp, Result, Tensor};
 
+use super::qsa_sliding::{QsaSlidingLayerState, QsaSlidingWindowConfig};
 use super::KvCache;
 use crate::layers_masker::PastKvLenCache;
 
@@ -866,6 +867,9 @@ pub struct HybridCache {
     state_indices_host: Option<Vec<u32>>,
     /// Tokens per sequence in the next forward when it verifies staged drafts, anchor included.
     verify_len: Option<usize>,
+    /// Optional per-attention-layer Unlimited QSA Sliding Window state (lazily populated only
+    /// when [`QsaSlidingWindowConfig::global`] is active; empty when disabled).
+    pub qsa_sliding: Vec<Option<QsaSlidingLayerState>>,
 }
 
 impl HybridCache {
@@ -876,12 +880,27 @@ impl HybridCache {
         let mut caches = Vec::with_capacity(config.layer_types.len() + config.pools.len());
         let mut recurrent_idx = 0usize;
 
+        let (attn_max_seq, attn_init_cap) = match QsaSlidingWindowConfig::global() {
+            Some(sw_cfg) => {
+                let est_cap = sw_cfg
+                    .sink_tokens
+                    .saturating_add(sw_cfg.landmark_tokens)
+                    .saturating_add(sw_cfg.window_tokens)
+                    .max(1);
+                (
+                    config.max_seq_len.max(est_cap),
+                    est_cap.min(Self::CACHE_GROW_SIZE),
+                )
+            }
+            None => (config.max_seq_len, Self::CACHE_GROW_SIZE),
+        };
+
         for layer_type in &config.layer_types {
             let cache = match layer_type {
                 HybridLayerType::Attention => HybridLayerCache::Attention(KvCache::new_normal(
                     2,
-                    config.max_seq_len,
-                    Self::CACHE_GROW_SIZE,
+                    attn_max_seq,
+                    attn_init_cap,
                 )),
                 HybridLayerType::Recurrent => {
                     let Some(pool) = pools.next() else {
@@ -911,8 +930,8 @@ impl HybridCache {
         for _ in 0..config.side_kv {
             caches.push(HybridLayerCache::Attention(KvCache::new_normal(
                 2,
-                config.max_seq_len,
-                Self::CACHE_GROW_SIZE,
+                attn_max_seq,
+                attn_init_cap,
             )));
         }
 
@@ -922,6 +941,7 @@ impl HybridCache {
             state_indices: None,
             state_indices_host: None,
             verify_len: None,
+            qsa_sliding: Vec::new(),
         })
     }
 
@@ -1162,6 +1182,30 @@ impl HybridCache {
         for cache in &mut self.caches {
             cache.reset();
         }
+        for state in self.qsa_sliding.iter_mut().flatten() {
+            state.reset();
+        }
+    }
+
+    /// Ensure and return the mutable [`QsaSlidingLayerState`] for attention layer `ordinal`.
+    pub fn qsa_sliding_state_mut(
+        &mut self,
+        ordinal: usize,
+        cfg: QsaSlidingWindowConfig,
+        ratio: usize,
+    ) -> Result<&mut QsaSlidingLayerState> {
+        if self.qsa_sliding.len() <= ordinal {
+            self.qsa_sliding.resize_with(ordinal + 1, || None);
+        }
+        let slot = &mut self.qsa_sliding[ordinal];
+        let needs_init = match slot {
+            None => true,
+            Some(existing) => existing.zones != cfg.aligned_zones(ratio)?,
+        };
+        if needs_init {
+            *slot = Some(QsaSlidingLayerState::new(cfg, ratio)?);
+        }
+        Ok(slot.as_mut().unwrap())
     }
 
     /// Model layers. Side pools follow them in `caches`, so this is not `caches.len()`.

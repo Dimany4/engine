@@ -522,6 +522,10 @@ pub struct TomlSelector {
     /// Latent Sparse Attention (D-LSA / N-LSA) config (`[lsa]` section in TOML)
     #[serde(default)]
     lsa: Option<crate::attention::LsaConfig>,
+
+    /// Unlimited QSA Sliding Window config (`[qsa_sliding_window]` section in TOML; default OFF)
+    #[serde(default)]
+    qsa_sliding_window: Option<crate::kv_cache::QsaSlidingWindowConfig>,
 }
 
 #[derive(Clone)]
@@ -1026,6 +1030,9 @@ impl TryInto<Box<dyn Loader>> for (TomlSelector, TomlLoaderArgs) {
         }
         if let Some(lsa) = selector.lsa {
             lsa.install();
+        }
+        if let Some(qsa_sw) = selector.qsa_sliding_window {
+            qsa_sw.install();
         }
         let loader = loader_from_selected(args.clone(), selector.model)?;
         let loader = if let Some(AnyMoeTomlModelSelected {
