@@ -1,0 +1,22 @@
+[package]
+name = "hanzo-attest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Attestation of engine answers: a hash-chained log of what each answer was, a signed head of it, and the verifier."
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hanzo-attest"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+# The FIPS 204 library hanzod's node identity (`identity.key`, lux-node `pq::Identity`) signs with.
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+sha3 = "0.10"

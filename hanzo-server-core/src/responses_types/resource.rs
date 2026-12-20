@@ -190,6 +190,10 @@ pub struct ResponseResource {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub timings: Option<Value>,
+    /// The signed record of which checkpoint produced this answer (`hanzo-attest`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub attestation: Option<Value>,
     /// Error information (if status is failed)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ResponseError>,
@@ -266,6 +270,7 @@ impl ResponseResource {
             reasoning: None,
             usage: None,
             timings: None,
+            attestation: None,
             error: None,
             incomplete_details: None,
             metadata: None,

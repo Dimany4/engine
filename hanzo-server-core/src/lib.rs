@@ -231,6 +231,7 @@ pub mod adaptive_inference;
 pub mod animate;
 pub mod anthropic;
 pub mod approvals;
+pub mod attest;
 pub mod audio_transcription;
 pub mod auto_profile;
 pub mod background_tasks;

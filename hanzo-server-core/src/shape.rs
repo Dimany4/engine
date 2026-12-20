@@ -21,6 +21,8 @@ pub struct Framing {
     /// Optional JSON Schema from `response_format` (`json_schema` or `json_object`) validated
     /// against the finalized JSON content on both streaming and non-streaming responses.
     pub structured_schema: Option<Value>,
+    /// What the answer's attestation needs from before generation; `None` attests nothing.
+    pub attest: Option<crate::attest::Pending>,
 }
 
 impl Framing {
@@ -479,6 +481,7 @@ mod tests {
             single_call: false,
             structured: false,
             structured_schema: None,
+            attest: None,
         };
         let plain = chat_chunk(None, None, None);
         let (frame, tail) = chunk(&plain, None, &framing);

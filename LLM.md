@@ -1746,3 +1746,60 @@ one source shard on disk at a time). The layout is the ModelOpt one the loader a
   and reads as unverified (its digest cannot be checked against its samples).
 - **Not wired yet**: nothing serves `POST /v1/models/verify` from `emit`; the Engine does not yet hash the
   loaded weights, so a run without that identity must pass `weights: None`.
+
+## Answer attestation: hash-chained log, signed head (`hanzo-attest/`)
+
+- **What it proves.** Each `/v1/chat/completions` (and `/v1/ai/chat/completions`) and `/v1/responses` answer, streaming
+  or not, is one record: `boot_id`, `seq`, `request_id` (`boot_id:seq`, unique across restarts; the engine's own
+  response id is a per-process integer that restarts at 0), `response_id`, `t_start_ns`/`t_end_ns`, `model_id`,
+  `base_model_sha256`, `tokenizer_sha256`, `engine_build` (`version@git_rev`), `req_sha256` (canonical JSON of the body as
+  received), `msg_sha256` (the assistant message: text, reasoning, tool calls), `in_tokens`/`out_tokens`,
+  `finish_reason`, `applied` (temperature, top_p, top_k, max_tokens as `default:N` when the request set none, seed, after
+  the engine's defaults), `adapters` `{id, sha256}`, `host_contention` `{invalidated, detail}`. The field table is the
+  crate doc comment of `hanzo-attest/src/lib.rs`; that is the schema.
+- **Where it rides.** Non-streaming: top-level `attestation` (a response's too, and in `GET /v1/responses/{id}`).
+  Streaming: the last event before `[DONE]`, `event: attestation`, `data: {"attestation": {...}}`. Header
+  `x-hanzo-seq: <boot_id>:<seq>` on the answer. Errors, `/v1/completions` and `/v1/messages` carry none (a request that
+  was accepted and then failed is logged as `aborted`; those two endpoints are not logged).
+- **Chain, not a signature per answer.** Entries append in `seq` order to `attest/<boot_id>.jsonl` beside the key file:
+  `rec = SHA-256("hanzo-attest-v1\0" || prev || canonical(record))`, first `prev` =
+  `SHA-256("hanzo-attest-genesis-v1\0" || boot_id)`. `GET /v1/learning/attest/log?from=&to=` returns `{boot_id, entries}`
+  (digests only); `GET /v1/learning/attest/head` returns `{boot_id, seq, rec, ts_ns, pubkey_sha256, sig_b64}`, signed
+  ML-DSA-65 (empty FIPS 204 context) over `"hanzo-attest-head-v1\0" || canonical(head)`. One signature per head request,
+  not per answer: a signature is 3309 bytes, and the chain already binds every answer to the head and shows a missing one
+  (a verifier that has the segment from its first call to the head sees every call in the window, including other
+  clients'). `seq` is reserved when the request is accepted, so a long request holds the head behind it; a dropped one
+  logs `aborted`.
+- **Key.** hanzod's `identity.key` (the 32-byte seed `lux_node::pq::Identity` opens, `~/.hanzod/identity.key`, mode
+  0600); `key_id` is that validator's node id. The engine does not own it: it reads the file named by
+  `ENGINE_NODE_IDENTITY_KEY` (legacy `HANZO_NODE_IDENTITY_KEY`) when the router is built, refuses a file others can read,
+  and refuses to start on a path it cannot read. hanzod passes it with one `env` entry in the embedded engine's launch
+  config (it already `set_var`s that map before `serve_from_args`). No key: no attestation, no header, no log, identity
+  `boot_id` and `attest` are `null`. Identity serves `boot_id` and `attest {alg, key_id, public_key, pubkey_sha256}`; a
+  verifier takes the key from the node's enrollment, not from this answer.
+- **Checkpoint digests.** The request path reads only digests already computed (`Hanzo::served_identity`: no pipeline
+  lock, no checkpoint read). The load-time warm-up fills them; `GET /v1/learning/identity` also computes them. An answer
+  generated before that finishes records `null` digests, which a verifier holding the expected digest rejects
+  (`checkpoint_mismatch`). Read identity before a run.
+- **`git_rev`.** `build.rs` stamps `GIT_REVISION` from `git rev-parse HEAD`; identity reads that. It once read `HANZO_GIT_REV`,
+  which nothing set. A build with no git checkout (a vendored tarball) still reports `null`, and then `engine_build` is `null`.
+- **Verify.** `cargo run -p hanzo-attest -- verify RESPONSE --key KEYFILE --log FILE --head FILE [--request FILE]
+  [--base-model-sha256 HEX] [--tokenizer-sha256 HEX]`; RESPONSE is a JSON body or a captured SSE stream, KEYFILE the base64
+  public key, FILE of `--log` and `--head` what the two endpoints answered. In code: `verify_body` / `verify_stream` (the
+  response and its record agree) then `verify_log` (the record is in a log segment ending at a head the key signed).
+  Failures: `missing malformed schema id_mismatch completion_mismatch usage_mismatch checkpoint_mismatch request_mismatch
+  wrong_key bad_signature broken_chain head_mismatch not_logged log_mismatch`.
+- **Fixtures for other repos.** `hanzo-attest/fixtures/` is the conformance corpus: each case file carries the response,
+  the log segment, the signed head, what the caller expects and the answer a verifier must give; `manifest.json` lists the
+  cases and holds the canonical-JSON, message-digest and chain vectors (check hashing before ML-DSA). `cargo run -p
+  hanzo-attest --example write_corpus` rewrites it and the conformance test fails if the committed bytes differ. Vendor
+  the directory; run your verifier over it. The corpus covers a reboot (same response id, new boot, `seq` from 0) and
+  tamper cases for the response, the log entry, a re-chained log, a dropped entry, a head that is behind, and a forged or
+  edited head.
+- **Traps.** `serde_json` needs `float_roundtrip` where records are checked (the crate turns it on): without it a 17-digit
+  float parses one ulp off and the canonical text, so the digest, differs from every other implementation. `req_sha256` is
+  over canonical JSON, not bytes, so a proxy that re-serializes does not change it; a proxy that edits the body (an alias
+  rewrite) does, and the verifier sees `request_mismatch`. `msg_sha256` is `SHA-256(canonical({content, reasoning,
+  tool_calls:[{name, arguments}]}))` with `content`/`reasoning` `null` when empty and `arguments` parsed as JSON; several
+  choices digest as the array of those objects. The log is readable by anyone who can reach the engine, as the identity
+  endpoint is.

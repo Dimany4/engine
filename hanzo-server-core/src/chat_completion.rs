@@ -4,7 +4,7 @@ use std::{collections::HashMap, io::Cursor, ops::Deref, pin::Pin, sync::Arc, tas
 
 use anyhow::{Context, Result};
 use axum::{
-    extract::{rejection::JsonRejection, Json, State},
+    extract::{Json, State},
     http::{self, StatusCode},
     response::{
         sse::{Event, KeepAliveStream},
@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::{Receiver, Sender};
 
 use crate::{
+    attest::{self, Received},
     completion_core::{
         convert_stop_tokens, error_response, get_dry_sampling_params, handle_completion_error,
         handle_request_error, model_error, model_error_response, BaseCompletionResponder,
@@ -332,7 +333,11 @@ impl futures::Stream for ChatCompletionStreamer {
                     return Poll::Ready(Some(Event::default().json_data(tail)));
                 }
                 if let Some(message) = self.unstructured.take() {
+                    self.attest = None;
                     return Poll::Ready(Some(Ok(error_event(model_error(&message)))));
+                }
+                if let Some(attestation) = self.attest.take().and_then(attest::Assembly::seal) {
+                    return Poll::Ready(Some(attest::event(attestation)));
                 }
                 // https://platform.openai.com/docs/api-reference/completions/create
                 // If true, returns a stream of events that happen during the Run as server-sent events, terminating when the Run enters a terminal state with a data: [DONE] message.
@@ -386,6 +391,10 @@ impl futures::Stream for ChatCompletionStreamer {
 
                     if let Some(on_chunk) = &this.on_chunk {
                         response = on_chunk(response);
+                    }
+
+                    if let Some(assembly) = &mut this.attest {
+                        assembly.chunk(&response);
                     }
 
                     if this.store_chunks {
@@ -477,6 +486,25 @@ impl IntoResponse for ChatCompletionResponder {
 }
 
 impl ChatCompletionResponder {
+    /// A finished answer as the client reads it: framed, with its attestation, written out.
+    /// A stream carries its attestation as its last event instead.
+    pub fn attested(self, framing: &Framing) -> axum::response::Response {
+        match self.framed(framing) {
+            ChatCompletionResponder::Json(response) => {
+                let mut body = shape::body(&response, &response.usage);
+                if let Some(attestation) = framing
+                    .attest
+                    .clone()
+                    .and_then(|pending| pending.chat(&response))
+                {
+                    body["attestation"] = attestation;
+                }
+                Json(body).into_response()
+            }
+            other => other.into_response(),
+        }
+    }
+
     /// Applies the per-request framing to a finished body: the served model id and one tool call
     /// when parallel calls are off. Streams are framed chunk by chunk.
     pub fn framed(self, framing: &Framing) -> Self {
@@ -1194,7 +1222,7 @@ pub async fn chatcompletions(
     kai: Option<Extension<crate::decisions::KaiExtension>>,
     Extension(defaults): Extension<Defaults>,
     headers: http::HeaderMap,
-    body: Result<Json<ChatCompletionRequest>, JsonRejection>,
+    Received { body, seen }: Received<ChatCompletionRequest>,
 ) -> axum::response::Response {
     let mut oairequest = match body {
         Ok(Json(oairequest)) => oairequest,
@@ -1258,7 +1286,7 @@ pub async fn chatcompletions(
         Some(ResponseFormat::JsonObject) => Some(json!({"type": "object"})),
         _ => None,
     };
-    let framing = Framing {
+    let mut framing = Framing {
         model: defaults.served_name_for_request(&oairequest.model),
         include_usage: oairequest
             .stream_options
@@ -1268,6 +1296,7 @@ pub async fn chatcompletions(
         single_call: oairequest.parallel_tool_calls == Some(false),
         structured: structured_schema.is_some(),
         structured_schema,
+        attest: None,
     };
     if matches!(oairequest.agent_permission, Some(AgentPermission::Ask)) && !is_streaming {
         return ChatCompletionResponder::ValidationError(Box::new(JsonError::new(
@@ -1380,6 +1409,7 @@ pub async fn chatcompletions(
                     .map(|d| d.as_nanos())
                     .unwrap_or(0)
             );
+            let used_sampling = Arc::new(std::sync::Mutex::new(None));
             let result = crate::adaptive_inference::execute_served_adaptive_recurrence(
                 &request_id,
                 cfg,
@@ -1396,6 +1426,8 @@ pub async fn chatcompletions(
                     let model_id_c = model_id.clone();
                     let tool_url_c = agentic_defaults.tool_dispatch_url.clone();
                     let latent_edit_c = resolved_latent_edit.clone();
+                    let used_sampling_c = used_sampling.clone();
+                    let seen_c = seen.clone();
                     async move {
                         let (tx_pass, mut rx_pass) = create_response_channel(None);
                         let (mut req, _) = parse_request(
@@ -1412,6 +1444,9 @@ pub async fn chatcompletions(
                         if let Request::Normal(ref mut normal) = req {
                             normal.latent_edit = latent_edit_c;
                         }
+                        if let Ok(mut used) = used_sampling_c.lock() {
+                            *used = attest::applied(&req, &seen_c);
+                        }
                         crate::tenant::partition_for_headers(&mut req, &headers_c, salt_c);
                         crate::learning::apply_project_dispatch_to_request(&mut req, &dispatch_c);
                         send_request_with_model(&state_c, req, model_id_c.as_deref())
@@ -1426,12 +1461,19 @@ pub async fn chatcompletions(
             )
             .await;
 
+            framing.attest = attest::Pending::begin(
+                &state,
+                &seen,
+                &dispatch,
+                used_sampling.lock().ok().and_then(|used| used.clone()),
+            );
             let mut resp = match result {
-                Ok(completed) => ChatCompletionResponder::Json(completed)
-                    .framed(&framing)
-                    .into_response(),
-                Err(responder) => responder.framed(&framing).into_response(),
+                Ok(completed) => ChatCompletionResponder::Json(completed).attested(&framing),
+                Err(responder) => responder.attested(&framing),
             };
+            if let Some(record) = &framing.attest {
+                record.stamp(resp.headers_mut());
+            }
             crate::learning::attach_delta_attribution_headers(resp.headers_mut(), &dispatch);
             return resp;
         }
@@ -1460,20 +1502,25 @@ pub async fn chatcompletions(
     }
     crate::tenant::partition_for_headers(&mut request, &headers, requested_salt);
     crate::learning::apply_project_dispatch_to_request(&mut request, &dispatch);
+    framing.attest =
+        attest::Pending::begin(&state, &seen, &dispatch, attest::applied(&request, &seen));
 
     if let Err(e) = send_request_with_model(&state, request, model_id.as_deref()).await {
         return handle_error(state, e.into()).into_response();
     }
 
+    let record = framing.attest.clone();
     let mut resp = if is_streaming {
         ChatCompletionResponder::Sse(create_streamer(rx, state, None, None, framing))
             .into_response()
     } else {
         process_non_streaming_response(&mut rx, state)
             .await
-            .framed(&framing)
-            .into_response()
+            .attested(&framing)
     };
+    if let Some(record) = &record {
+        record.stamp(resp.headers_mut());
+    }
     crate::learning::attach_delta_attribution_headers(resp.headers_mut(), &dispatch);
     resp
 }

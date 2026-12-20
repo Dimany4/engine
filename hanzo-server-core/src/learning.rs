@@ -3,6 +3,8 @@
 
 //! Project-scoped continuous learning HTTP & runtime contract consumed by `hanzoai/gen`:
 //! - `GET  /v1/learning/identity`      — verified model/tokenizer SHA-256, PLE fingerprint & tenant-filtered active bindings
+//! - `GET  /v1/learning/attest/log`    — this boot's attestation log entries (digests only)
+//! - `GET  /v1/learning/attest/head`   — the log's last entry, signed by the node key
 //! - `POST /v1/learning/compile`       — async hierarchical compiler job (`202 Accepted`, Tier 1 `.hmem` / Tier 3 autograd)
 //! - `GET  /v1/learning/jobs/{job_id}` — authenticated, owner-scoped async compilation job status & `CompilerReceipt`
 //! - `POST /v1/learning/activate`      — verify mandatory compatibility hashes, checksums, qualification receipt & atomically activate
@@ -463,6 +465,12 @@ pub struct LearningIdentityResponse {
     pub ple_hash_fingerprint: Option<String>,
     pub engine_version: String,
     pub git_rev: Option<String>,
+    /// This boot's id: answers are numbered from 0 within it. `None` on a node that holds no key.
+    #[serde(default)]
+    pub boot_id: Option<String>,
+    /// The node key that signs the attestation log's head; `None` on a node that holds none.
+    #[serde(default)]
+    pub attest: Option<crate::attest::AttestKey>,
     pub active_projects: Vec<ActiveProjectSummary>,
 }
 
@@ -2526,6 +2534,8 @@ pub async fn learning_identity(
         ple_hash_fingerprint: identity.ple_hash_fingerprint,
         engine_version: identity.engine_version,
         git_rev: identity.git_rev,
+        boot_id: crate::attest::boot_id(),
+        attest: crate::attest::key(),
         active_projects,
     }))
 }

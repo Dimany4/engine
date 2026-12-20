@@ -24,6 +24,7 @@ members = [
     "hanzo-tokenizer",
     "hanzo-kv-fabric",
     "hanzo-receipt",
+    "hanzo-attest",
 ]
 resolver = "2"
 
@@ -220,6 +221,7 @@ seccompiler = "0.5.0"
 hanzo = { version = "1.7.41", path = "hanzo" }
 hanzo-engine = { version = "1.7.41", path = "hanzo-engine" }
 hanzo-server-core = { version = "1.7.41", path = "hanzo-server-core" }
+hanzo-attest = { version = "1.7.118", path = "hanzo-attest" }
 hanzo-bench = { version = "1.7.41", path = "hanzo-bench" }
 hanzo-paged-attn = { version = "1.7.41", path = "hanzo-paged-attn" }
 hanzo-quant = { version = "1.7.41", path = "hanzo-quant" }

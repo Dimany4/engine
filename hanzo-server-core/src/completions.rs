@@ -376,6 +376,7 @@ pub async fn completions(
         single_call: false,
         structured: false,
         structured_schema: None,
+        attest: None,
     };
 
     let headers = crate::tenant::sanitize_ingress_headers(&headers);

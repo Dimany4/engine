@@ -8,6 +8,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::Receiver;
 
 use crate::{
+    attest::Assembly,
     error::ApiError,
     shape::{FirstCall, Framing, Structured},
     types::SharedState,
@@ -55,6 +56,8 @@ pub struct BaseStreamer<R, C, D> {
     pub unstructured: Option<String>,
     /// The usage chunk, sent just before `[DONE]` when `include_usage` is on.
     pub tail: Option<Value>,
+    /// The attestation of what was sent, the last event before `[DONE]`.
+    pub attest: Option<Assembly>,
 }
 
 /// Generic function to create a SSE streamer with optional callbacks.
@@ -78,6 +81,7 @@ pub(crate) fn base_create_streamer<R, C, D>(
         first_call: FirstCall::new(framing.single_call),
         structured: Structured::with_schema(framing.structured, framing.structured_schema.clone()),
         unstructured: None,
+        attest: framing.attest.clone().map(|p| p.assemble(None, false)),
         framing,
         tail: None,
     }

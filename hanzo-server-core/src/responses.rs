@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::Result;
 use axum::{
-    extract::{rejection::JsonRejection, Json, Path, State},
+    extract::{Json, Path, State},
     http::{self, StatusCode},
     response::{
         sse::{Event, KeepAliveStream},
@@ -31,6 +31,7 @@ use utoipa::{
 use uuid::Uuid;
 
 use crate::{
+    attest::{self, Assembly, Received},
     background_tasks::get_background_task_manager,
     cached_responses::get_response_cache,
     chat_completion::parse_request as parse_chat_request,
@@ -881,6 +882,8 @@ pub struct OpenResponsesStreamer {
     request_context: RequestContext,
     /// Drops tool calls after the first when parallel calls are off
     first_call: FirstCall,
+    /// The attestation of what was sent, the last event before `[DONE]`
+    attest: Option<Assembly>,
 }
 
 impl OpenResponsesStreamer {
@@ -921,7 +924,15 @@ impl OpenResponsesStreamer {
             events: Vec::new(),
             first_call: FirstCall::new(request_context.parallel_tool_calls == Some(false)),
             request_context,
+            attest: None,
         }
+    }
+
+    /// Ends the stream with the attestation of its answer
+    pub(crate) fn attested(mut self, pending: Option<attest::Pending>) -> Self {
+        let id = self.streaming_state.response_id.clone();
+        self.attest = pending.map(|pending| pending.assemble(Some(id), true));
+        self
     }
 
     /// Stores the conversation history as `owner`'s
@@ -1012,6 +1023,9 @@ impl futures::Stream for OpenResponsesStreamer {
 
         match self.done_state {
             DoneState::SendingDone => {
+                if let Some(attestation) = self.attest.take().and_then(Assembly::seal) {
+                    return Poll::Ready(Some(attest::event(attestation)));
+                }
                 self.done_state = DoneState::Done;
                 return Poll::Ready(Some(Ok(Event::default().data("[DONE]"))));
             }
@@ -1116,6 +1130,9 @@ impl futures::Stream for OpenResponsesStreamer {
                 }
                 Response::Chunk(mut chat_chunk) => {
                     self.first_call.chunk(&mut chat_chunk);
+                    if let Some(assembly) = &mut self.attest {
+                        assembly.chunk(&chat_chunk);
+                    }
                     let mut events_to_emit = Vec::new();
 
                     // Emit response.in_progress if not sent
@@ -1308,6 +1325,9 @@ impl futures::Stream for OpenResponsesStreamer {
                 Response::Done(chat_resp) => {
                     // Handle non-streaming completion through chunk path
                     // This shouldn't normally happen in streaming mode
+                    if let Some(assembly) = &mut self.attest {
+                        assembly.whole(&chat_resp);
+                    }
                     let seq = self.streaming_state.next_sequence_number();
                     let response = chat_response_to_response_resource(
                         &chat_resp,
@@ -1709,7 +1729,7 @@ pub async fn create_response(
     State(state): ExtractedState,
     Extension(defaults): Extension<Defaults>,
     headers: http::HeaderMap,
-    body: Result<Json<OpenResponsesCreateRequest>, JsonRejection>,
+    Received { body, seen }: Received<OpenResponsesCreateRequest>,
 ) -> axum::response::Response {
     let headers = crate::tenant::sanitize_ingress_headers(&headers);
     let org = crate::tenant::org(&headers);
@@ -1751,6 +1771,7 @@ pub async fn create_response(
         single_call: oairequest.parallel_tool_calls == Some(false),
         structured: false,
         structured_schema: None,
+        attest: None,
     };
 
     // Handle background processing
@@ -1775,6 +1796,7 @@ pub async fn create_response(
         let metadata_clone = metadata.clone();
         let headers_clone = headers.clone();
         let dispatch_clone = dispatch.clone();
+        let seen_clone = seen.clone();
         tokio::spawn(async move {
             let (bg_tx, mut bg_rx) = create_response_channel(None);
 
@@ -1799,6 +1821,12 @@ pub async fn create_response(
                 };
             crate::tenant::partition_for_headers(&mut request, &headers_clone, None);
             crate::learning::apply_project_dispatch_to_request(&mut request, &dispatch_clone);
+            let pending = attest::Pending::begin(
+                &state_clone,
+                &seen_clone,
+                &dispatch_clone,
+                attest::applied(&request, &seen_clone),
+            );
 
             task_manager.mark_in_progress(&task_id);
 
@@ -1821,12 +1849,13 @@ pub async fn create_response(
             match response {
                 Some(Response::Done(mut chat_resp)) => {
                     framing.finish(&mut chat_resp);
-                    let response = chat_response_to_response_resource(
+                    let mut response = chat_response_to_response_resource(
                         &chat_resp,
                         task_id.clone(),
                         metadata_clone,
                         &request_context,
                     );
+                    response.attestation = pending.and_then(|p| p.response(&task_id, &chat_resp));
 
                     // Store if requested
                     if store {
@@ -1899,11 +1928,14 @@ pub async fn create_response(
         };
     crate::tenant::partition_for_headers(&mut request, &headers, None);
     crate::learning::apply_project_dispatch_to_request(&mut request, &dispatch);
+    let pending =
+        attest::Pending::begin(&state, &seen, &dispatch, attest::applied(&request, &seen));
 
     if let Err(e) = send_request_with_model(&state, request, model_id.as_deref()).await {
         return handle_error(state, e.into()).into_response();
     }
 
+    let record = pending.clone();
     let mut http_resp = if is_streaming {
         let streamer = OpenResponsesStreamer::new(
             rx,
@@ -1915,7 +1947,8 @@ pub async fn create_response(
             conversation_history,
             request_context,
         )
-        .owned_by(org);
+        .owned_by(org)
+        .attested(pending);
 
         OpenResponsesResponder::Sse(Sse::new(streamer).keep_alive(keep_alive())).into_response()
     } else {
@@ -1932,12 +1965,13 @@ pub async fn create_response(
         match response {
             Some(Response::Done(mut chat_resp)) => {
                 framing.finish(&mut chat_resp);
-                let response = chat_response_to_response_resource(
+                let mut response = chat_response_to_response_resource(
                     &chat_resp,
                     request_id.clone(),
                     metadata,
                     &request_context,
                 );
+                response.attestation = pending.and_then(|p| p.response(&request_id, &chat_resp));
 
                 // Store if requested
                 if store {
@@ -1996,6 +2030,9 @@ pub async fn create_response(
             .into_response(),
         }
     };
+    if let Some(record) = &record {
+        record.stamp(http_resp.headers_mut());
+    }
     crate::learning::attach_delta_attribution_headers(http_resp.headers_mut(), &dispatch);
     http_resp
 }
