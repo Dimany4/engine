@@ -2220,7 +2220,7 @@ impl Hanzo {
                 ids,
                 inst.measured.clone(),
                 effective_chat_template_sha256(inst.config.chat_template.as_deref()),
-                inst.lsa_min_trigger,
+                inst.config.lsa_min_trigger,
             )
         };
         let measured = measured.ok_or_else(|| {
