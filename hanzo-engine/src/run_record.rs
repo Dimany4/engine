@@ -100,21 +100,37 @@ pub struct RunBinding {
     pub unmeasured: Vec<String>,
 }
 
+/// `a` when both agree, else `a` and `b` joined in order with `+`.
+fn join(a: &Option<String>, b: &Option<String>) -> Option<String> {
+    if a == b {
+        a.clone()
+    } else {
+        Some(format!(
+            "{}+{}",
+            a.as_deref().unwrap_or("none"),
+            b.as_deref().unwrap_or("none")
+        ))
+    }
+}
+
 impl RunBinding {
+    /// This binding as the model is when the run is recorded: the identity and the mounted
+    /// adapters taken again, joined to the ones the run was admitted under when a requantization
+    /// or a mount changed them mid-run, and what is unmeasured now added to what was.
+    pub fn retaken(mut self, identity: String, mounted: Option<String>, unmeasured: Vec<String>) -> Self {
+        self.identity_sha256 = join(&self.identity_sha256, &Some(identity));
+        self.mounted_sha256 = join(&self.mounted_sha256, &mounted);
+        for label in unmeasured {
+            if !self.unmeasured.contains(&label) {
+                self.unmeasured.push(label);
+            }
+        }
+        self
+    }
+
     /// This binding after `next`, the following round: a value both rounds share stands, else the
     /// two join in round order with `+`.
     fn then(&self, next: &RunBinding) -> RunBinding {
-        let join = |a: &Option<String>, b: &Option<String>| {
-            if a == b {
-                a.clone()
-            } else {
-                Some(format!(
-                    "{}+{}",
-                    a.as_deref().unwrap_or("none"),
-                    b.as_deref().unwrap_or("none")
-                ))
-            }
-        };
         RunBinding {
             identity_sha256: join(&self.identity_sha256, &next.identity_sha256),
             mounted_sha256: join(&self.mounted_sha256, &next.mounted_sha256),
@@ -680,5 +696,21 @@ mod tests {
         assert_eq!(same.binding.adapter.as_deref(), Some("a"));
         let mixed = with(Some("a")).then(&with(None));
         assert_eq!(mixed.binding.adapter.as_deref(), Some("a+none"));
+    }
+
+    #[test]
+    fn a_model_that_changed_since_admission_is_named_beside_the_one_the_run_was_admitted_under() {
+        let admitted = RunBinding {
+            identity_sha256: Some("old".into()),
+            mounted_sha256: None,
+            unmeasured: vec!["draft".into()],
+            ..Default::default()
+        };
+        let same = admitted.clone().retaken("old".into(), None, vec!["draft".into()]);
+        assert_eq!(same, admitted, "a model that did not change leaves the binding as it was");
+        let changed = admitted.clone().retaken("new".into(), Some("mount".into()), vec!["anymoe".into()]);
+        assert_eq!(changed.identity_sha256.as_deref(), Some("old+new"));
+        assert_eq!(changed.mounted_sha256.as_deref(), Some("none+mount"));
+        assert_eq!(changed.unmeasured, ["draft", "anymoe"]);
     }
 }

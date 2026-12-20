@@ -329,7 +329,9 @@ outside the model identity and the digests: `latent_edit`, `passes` (extra recur
 `unseeded_sampling` (a sampled pick with no seed) and `unmeasured:<label>` (AnyMoE experts, a
 drafter, pickle weights or a GGUF-format imatrix the engine could not hash). The record also
 names what it ran under: `identity_sha256`, `mounted_sha256` (every adapter mounted), `adapter`,
-`delta`, `memory` and `drafter`; each is absent when the run used none. The choices of one pass fold under `hanzo/run/fold/v1`; the
+`delta`, `memory` and `drafter`; each is absent when the run used none. The identity and the
+mounted adapters are taken again when the run is recorded, and a requantization or a mount
+since admission shows as `<admitted>+<now>`. The choices of one pass fold under `hanzo/run/fold/v1`; the
 rounds of one request chain under `hanzo/run/rounds/v1`.
 
 This endpoint describes the model at lookup time. Record generation

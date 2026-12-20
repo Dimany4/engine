@@ -651,6 +651,9 @@ pub struct Sequence {
     constraint_sha256: Option<String>,
     /// What the request was admitted under, named in its run record.
     run_binding: crate::run_record::RunBinding,
+    /// The model's measurements, taken again when the run is recorded: a requantization or an
+    /// adapter mounted since admission is in the record beside what the run was admitted under.
+    measured: Option<Arc<crate::pipeline::Measured>>,
     /// Decode one token per forward, without the speculative proposer.
     serial: bool,
     thinking: Thinking,
@@ -780,6 +783,7 @@ impl Sequence {
             seed: None,
             constraint_sha256: None,
             run_binding: crate::run_record::RunBinding::default(),
+            measured: None,
             serial: false,
             thinking: Thinking::default(),
             held: Vec::new(),
@@ -1451,8 +1455,26 @@ impl Sequence {
     }
 
     /// Names what the request was admitted under in its run record.
-    pub fn set_run_binding(&mut self, binding: crate::run_record::RunBinding) {
+    pub fn set_run_binding(
+        &mut self,
+        binding: crate::run_record::RunBinding,
+        measured: Option<Arc<crate::pipeline::Measured>>,
+    ) {
         self.run_binding = binding;
+        self.measured = measured;
+    }
+
+    /// The binding the run is recorded under: the one it was admitted under, with the model's
+    /// identity taken again.
+    fn recorded_binding(&self) -> crate::run_record::RunBinding {
+        match &self.measured {
+            Some(m) => self.run_binding.clone().retaken(
+                m.identity_sha256(),
+                m.mounted_sha256(),
+                m.unmeasured(),
+            ),
+            None => self.run_binding.clone(),
+        }
     }
 
     /// Everything outside the model that decides which token this sequence picks: the sampler's
@@ -1704,7 +1726,7 @@ impl Sequence {
                 run.sampled(&self.sampling_description(), self.sampler.temperature())
                     .with_seed(self.seed)
                     .with_opaque_processors(self.sampler.has_opaque_processor())
-                    .bound(self.run_binding.clone())
+                    .bound(self.recorded_binding())
             },
         );
         get_mut_group!(self).total_prompt_toks = self.prompt_len;
@@ -2834,11 +2856,14 @@ mod tests {
     fn a_sequences_run_names_what_it_was_admitted_under_and_whether_its_pick_can_be_replayed() {
         let run_of = |seed: Option<u64>| {
             let mut seq = test_sequence(vec![1, 2, 3], Some(1.0));
-            seq.set_run_binding(crate::run_record::RunBinding {
-                identity_sha256: Some("i".repeat(64)),
-                adapter: Some("zen7-coder".into()),
-                ..Default::default()
-            });
+            seq.set_run_binding(
+                crate::run_record::RunBinding {
+                    identity_sha256: Some("i".repeat(64)),
+                    adapter: Some("zen7-coder".into()),
+                    ..Default::default()
+                },
+                None,
+            );
             if let Some(seed) = seed {
                 seq.set_seed(seed);
             }
@@ -2851,6 +2876,49 @@ mod tests {
         assert_eq!(unseeded.binding.identity_sha256, Some("i".repeat(64)));
         assert_eq!(unseeded.runtime_state, ["unseeded_sampling"]);
         assert!(run_of(Some(7)).runtime_state.is_empty());
+    }
+
+    #[test]
+    fn a_requantization_between_admission_and_the_record_is_in_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let paths = crate::pipeline::LocalModelPaths::new(
+            file("tokenizer.json", b"t"),
+            file("config.json", b"c"),
+            file("tokenizer_config.json", b"tc"),
+            vec![file("model.safetensors", b"w")],
+            crate::pipeline::AdapterPaths::None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let measured = crate::pipeline::Measured::of(&paths, &[], None, None, Default::default()).unwrap();
+        let admitted = measured.identity_sha256();
+        let run_of = |measured: &std::sync::Arc<crate::pipeline::Measured>| {
+            let mut seq = test_sequence(vec![1, 2, 3], None);
+            seq.set_run_binding(
+                crate::run_record::RunBinding {
+                    identity_sha256: Some(admitted.clone()),
+                    ..Default::default()
+                },
+                Some(measured.clone()),
+            );
+            seq.update_time_info();
+            let run = seq.get_mut_group().get_usage().run.unwrap();
+            run
+        };
+        assert_eq!(run_of(&measured).binding.identity_sha256, Some(admitted.clone()));
+        measured.requantized(hanzo_quant::IsqType::Q4K);
+        assert_eq!(
+            run_of(&measured).binding.identity_sha256,
+            Some(format!("{admitted}+{}", measured.identity_sha256())),
+            "the run was admitted under one model and recorded under another"
+        );
     }
 
     #[test]

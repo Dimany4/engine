@@ -844,7 +844,9 @@ one pass fold under `hanzo/run/fold/v1`; the rounds of one request chain left to
 digest and each `logit_bias` entry. A record names what it ran under: `identity_sha256` (the
 model's measured identity and quantization), `mounted_sha256` (every adapter mounted), `adapter`
 (the SKU), `delta` (the bundle cache tag), `memory` (snapshot and scope) and `drafter`; rounds
-that differ in one join their values with `+`. `runtime_state` names what shaped the run that no
+that differ in one join their values with `+`. The identity and the mounted adapters are taken
+again when the run is recorded: a requantization or a mount since admission is joined to what
+the run was admitted under (`old+new`). `runtime_state` names what shaped the run that no
 digest states (`latent_edit`, `passes`, `lsa`, `logits_processor` for a processor with no
 description, `unseeded_sampling` for a sampled pick with no seed, `unmeasured:<label>`); a
 record that lists any is not reproducible from the model identity and the ids alone. Chat, completions, responses and messages (streamed or not) carry it;
