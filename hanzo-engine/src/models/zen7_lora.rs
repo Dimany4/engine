@@ -1165,6 +1165,7 @@ mod tests {
                 layers: 24..=25,
                 num_experts: 4,
                 parent_base_sha256: None,
+                content_sha256: None,
             },
             &dev,
             DType::F32,

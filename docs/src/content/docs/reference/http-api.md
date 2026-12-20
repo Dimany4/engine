@@ -297,7 +297,8 @@ taken from a directory shared with another model.
 | `quantization` | The in-situ quantization the model serves with, and the layers a topology quantizes, updated by `POST /re_isq`; null when none was applied. A checkpoint quantized before loading says so in its config files |
 | `artifacts` | `{role, name, sha256}` of every file the loader opened, the adapter files of the requested SKU or stack, the loader's imatrix, calibration, matformer and LoRA settings, and the state mounted on the engine: `memory_banks`, `lsa`, and the active projects as `project_binding` and `project_delta`, one digest each over every tenant's projects |
 | `adapter_sha256` | The adapter files of the requested SKU or stack folded by name; null for a base model. `?model=` of a SKU or `a+b` stack differs from the base, and a part with no measurement is refused |
-| `binary_sha256` | SHA-256 of the running engine executable |
+| `binary_sha256` | SHA-256 of the running engine executable's own image, taken at startup |
+| `identity_sha256` | One digest over every measured artifact (files, settings, drafters, unmeasured labels) and the quantization |
 
 The response also carries the model ID, PLE fingerprint, the engine build (`engine_version`,
 `git_rev`, and `git_dirty`, whether Git reported tracked changes at build time), and the

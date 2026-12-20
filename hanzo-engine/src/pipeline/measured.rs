@@ -1,22 +1,26 @@
 //! What a loaded model is, measured from the files its loader opened.
 //!
-//! A loader names every file it reads (`ModelPaths`). Each is hashed once at load, before the
-//! pipeline is handed back, so a model that is serving has an identity. No digest is declared,
-//! configured, or taken from a directory shared with another model.
+//! A loader names every file it reads (`ModelPaths`). Each is opened once, hashed from that open
+//! file, and pinned (`hanzo_quant::pinned`): the loader's reads of the same path return the file
+//! that was hashed, and are refused if it has been modified since. A model that is serving has an
+//! identity before the pipeline is handed back. No digest is declared, configured, or taken from
+//! a directory shared with another model.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::UNIX_EPOCH;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use hanzo_quant::pinned::Pinned;
 use hanzo_quant::IsqType;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{AdapterPaths, ModelPaths};
-use crate::models::zen7_adapters::{fold_canonical, is_canonical_meta, sha256_file_streaming};
+use super::{AdapterPaths, MetadataMixin, ModelPaths, QuantizationConfigShim};
+use crate::models::zen7_adapters::{fold_canonical, is_canonical_meta, sha256_reader};
 use crate::topology::Topology;
 
 /// What a file is to the model.
@@ -31,37 +35,22 @@ pub enum Role {
     Adapter,
 }
 
-/// What a file looked like when it was hashed: a change after that means the loader may have read
-/// other bytes than the ones measured.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Stamp {
-    len: u64,
-    mtime_ns: u128,
-    inode: u64,
-}
+/// The configs a loader parses, whose measured bytes are kept so it parses what was hashed.
+const PARSED: &[&str] = &["config.json", "hf_quant_config.json"];
+const PARSED_LIMIT: u64 = 16 << 20;
 
-fn stamp(path: &Path) -> std::io::Result<Stamp> {
-    let meta = std::fs::metadata(path)?;
-    let mtime_ns = meta
-        .modified()?
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    #[cfg(unix)]
-    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
-    #[cfg(not(unix))]
-    let inode = 0;
-    Ok(Stamp { len: meta.len(), mtime_ns, inode })
-}
-
-/// One file the loader opened, or one setting it was configured with (no path, no stamp).
+/// One file the loader opened, or one setting it was configured with (no path, no pin).
 #[derive(Clone, Debug)]
 pub struct Opened {
     pub role: Role,
     path: PathBuf,
     pub name: String,
     pub sha256: String,
-    stamp: Option<Stamp>,
+    pinned: Option<Arc<Pinned>>,
+    /// The bytes of a parsed config, as hashed.
+    text: Option<Arc<Vec<u8>>>,
+    /// Measured for a model that serves beside this one (a draft model), not part of this one.
+    companion: bool,
 }
 
 impl Opened {
@@ -72,17 +61,20 @@ impl Opened {
             path: PathBuf::new(),
             name: name.into(),
             sha256: hex::encode(Sha256::digest(bytes)),
-            stamp: None,
+            pinned: None,
+            text: None,
+            companion: false,
         }
     }
 
     fn is_file(&self) -> bool {
-        self.stamp.is_some()
+        self.pinned.is_some()
     }
 }
 
-/// Hash `files` in parallel, each stamped before and after so a file that changes while it is
-/// read is refused. A file that is not there fails the call when `needed`, else is skipped.
+/// Open each of `files` once and hash it from that open file, in parallel. A file that changes
+/// while it is read is refused. A file that is not there fails the call when `needed`, else is
+/// skipped.
 fn hash_files(files: Vec<(Role, PathBuf, bool)>) -> Result<Vec<Opened>> {
     let mut seen = BTreeSet::new();
     let mut present = Vec::new();
@@ -100,22 +92,24 @@ fn hash_files(files: Vec<(Role, PathBuf, bool)>) -> Result<Vec<Opened>> {
     present
         .into_par_iter()
         .map(|(role, path)| {
-            let before = stamp(&path).with_context(|| format!("reading {}", path.display()))?;
-            let sha256 = sha256_file_streaming(&path)
-                .with_context(|| format!("hashing {}", path.display()))?;
-            if stamp(&path)? != before {
-                bail!("{} changed while it was hashed", path.display());
-            }
-            Ok(Opened {
-                name: path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                role,
-                path,
-                sha256,
-                stamp: Some(before),
-            })
+            let pinned = Pinned::open(&path).with_context(|| format!("opening {}", path.display()))?;
+            let mut file = pinned.reader().with_context(|| format!("reading {}", path.display()))?;
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let (sha256, text) = if PARSED.contains(&name.as_str()) {
+                let mut bytes = Vec::new();
+                file.by_ref().take(PARSED_LIMIT + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > PARSED_LIMIT {
+                    bail!("{} is larger than {PARSED_LIMIT} bytes", path.display());
+                }
+                (hex::encode(Sha256::digest(&bytes)), Some(Arc::new(bytes)))
+            } else {
+                (sha256_reader(&mut file).with_context(|| format!("hashing {}", path.display()))?, None)
+            };
+            pinned.check().with_context(|| format!("{} changed while it was hashed", path.display()))?;
+            Ok(Opened { role, path, name, sha256, pinned: Some(pinned), text, companion: false })
         })
         .collect()
 }
@@ -123,6 +117,7 @@ fn hash_files(files: Vec<(Role, PathBuf, bool)>) -> Result<Vec<Opened>> {
 /// Whether a measured file is part of the checkpoint digest adapter manifests pin.
 fn in_base(f: &Opened) -> bool {
     f.is_file()
+        && !f.companion
         && (f.role == Role::Weights || (f.role != Role::Adapter && is_canonical_meta(&f.name)))
 }
 
@@ -133,29 +128,78 @@ pub struct Settings<'a> {
     pub calibration_file: Option<&'a Path>,
     pub matformer_config: Option<&'a Path>,
     pub matformer_slice: Option<&'a str>,
+    /// The adapters attached at load time, as resolved to their weights files.
+    pub adapters: &'a [PathBuf],
+    /// The layers a SwitchLinear adapter is applied to, when narrowed from the adapter's own.
+    pub switch_linear_layers: &'a [RangeInclusive<usize>],
 }
 
-/// The adapter files of one registered SKU: the weights file and the manifest and config beside
-/// it. The weights file is required.
-pub fn adapter_files(weights: &Path) -> Result<Vec<Opened>> {
+/// An adapter's weights file, with the manifest and config beside it. The weights are required.
+fn adapter_wants(weights: &Path) -> Vec<(Role, PathBuf, bool)> {
     let mut want = vec![(Role::Adapter, weights.to_path_buf(), true)];
     if let Some(dir) = weights.parent() {
         for name in ["zen_adapter_manifest.json", "adapter_config.json"] {
             want.push((Role::Adapter, dir.join(name), false));
         }
     }
+    want
+}
+
+/// The adapter files of one registered SKU: the weights file and the manifest and config beside
+/// it. The weights file is required.
+pub fn adapter_files(weights: &Path) -> Result<Vec<Opened>> {
+    hash_files(adapter_wants(weights))
+}
+
+/// The digest of `weights` among measured adapter `files`.
+pub fn adapter_digest(files: &[Opened], weights: &Path) -> Option<String> {
+    files.iter().find(|f| f.path == weights).map(|f| f.sha256.clone())
+}
+
+/// The files of one directory a draft model loads: its weights, config and tokenizer.
+pub fn measure_dir(dir: &Path) -> Result<Vec<Opened>> {
+    let mut want = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let path = entry?.path();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if matches!(ext, "safetensors" | "gguf" | "uqff") {
+            want.push((Role::Weights, path, true));
+        } else if name == "tokenizer.json" {
+            want.push((Role::Tokenizer, path, true));
+        } else if matches!(name, "config.json" | "tokenizer_config.json" | "generation_config.json") {
+            want.push((Role::Config, path, true));
+        }
+    }
+    if !want.iter().any(|(role, ..)| *role == Role::Weights) {
+        bail!("{} holds no weights", dir.display());
+    }
     hash_files(want)
+}
+
+/// The weights at `path`: one file, or every weights file of a directory with its config and
+/// tokenizer.
+pub fn measure_path(path: &Path) -> Result<Vec<Opened>> {
+    if path.is_dir() {
+        measure_dir(path)
+    } else {
+        hash_files(vec![(Role::Weights, path.to_path_buf(), true)])
+    }
 }
 
 /// The files of one loaded model and the quantization it serves with.
 pub struct Measured {
-    files: Vec<Opened>,
+    files: RwLock<Vec<Opened>>,
     /// The weights were precomputed quantized shards (UQFF).
     uqff: bool,
     /// The in-situ quantization type, replaced by every requantization that succeeds.
     isq: RwLock<Option<String>>,
     /// The layers a topology file quantizes on its own.
     topology: Option<String>,
+    /// The recipe a checkpoint quantized before it was loaded carries in its config.
+    recipe: Option<String>,
+    /// Adapters mounted after load, by SKU: what changes the answer without being the model.
+    mounted: RwLock<BTreeMap<String, Vec<(String, String)>>>,
 }
 
 /// The per-layer quantization a topology sets, `None` when it sets none.
@@ -173,6 +217,28 @@ fn describe(topology: Option<&Topology>) -> Option<String> {
         }
     }
     (!parts.is_empty()).then(|| parts.join(","))
+}
+
+/// The recipe of a checkpoint quantized before it was loaded, from its config with the sibling
+/// `hf_quant_config.json` merged in: the method, the algorithm, the widths, and a digest of the
+/// whole `quantization_config` so two recipes never read alike.
+fn recipe_of(config: &str) -> Option<String> {
+    let root: serde_json::Value = serde_json::from_str(config).ok()?;
+    let q = ["quantization_config", "quantization"]
+        .iter()
+        .find_map(|k| root.get(*k).filter(|v| v.is_object()))?;
+    let field = |k: &str| {
+        q.get(k).map(|v| match v.as_str() {
+            Some(s) => s.to_string(),
+            None => v.to_string(),
+        })
+    };
+    let mut label: Vec<String> = ["quant_method", "quant_algo", "bits", "group_size"]
+        .iter()
+        .filter_map(|k| field(*k).map(|v| format!("{k}={v}")))
+        .collect();
+    label.push(format!("sha256={}", &hex::encode(Sha256::digest(q.to_string().as_bytes()))[..16]));
+    Some(label.join(","))
 }
 
 /// The LoRA and X-LoRA settings that shape the output and live in memory, not in a file: rank,
@@ -235,8 +301,9 @@ fn adapter_settings(adapters: &AdapterPaths) -> Vec<Opened> {
 }
 
 impl Measured {
-    /// Hash the files `paths` names, the UQFF shards the loader reads in place of weights, and
-    /// the `hf_quant_config.json` beside `config.json` that the loader merges into it. A file a
+    /// Hash the files `paths` names, the UQFF shards the loader reads in place of weights, the
+    /// `hf_quant_config.json` beside `config.json` that the loader merges into it, the adapters
+    /// attached at load, and the loop sidecar a Zen checkpoint loads from its directory. A file a
     /// loader needs and that is not there fails the load; an optional one that is not there was
     /// not opened and is not listed.
     pub fn of(
@@ -253,13 +320,18 @@ impl Measured {
         if want.is_empty() {
             bail!("the loader opened no weights");
         }
+        if let Some(dir) = paths.get_weight_filenames().first().and_then(|p| p.parent()) {
+            for p in crate::models::zen7_loop::sidecar_files(dir) {
+                want.push((Role::Adapter, p, false));
+            }
+        }
         let config = paths.get_config_filename().clone();
         if config.is_file() {
             if let Some(quant) = config.parent().map(|d| d.join("hf_quant_config.json")) {
                 want.push((Role::Config, quant, false));
             }
         }
-        want.push((Role::Config, config, false));
+        want.push((Role::Config, config.clone(), false));
         want.push((Role::Tokenizer, paths.get_tokenizer_filename().clone(), false));
         let optional = |role, p: Option<&PathBuf>, want: &mut Vec<(Role, PathBuf, bool)>| {
             if let Some(p) = p {
@@ -293,6 +365,9 @@ impl Measured {
             }
             AdapterPaths::None => {}
         }
+        for weights in settings.adapters {
+            want.extend(adapter_wants(weights));
+        }
 
         for p in [settings.imatrix, settings.calibration_file, settings.matformer_config]
             .into_iter()
@@ -312,32 +387,85 @@ impl Measured {
         if let Some(slice) = settings.matformer_slice {
             files.push(Opened::setting(Role::Config, "matformer_slice", slice.as_bytes()));
         }
+        if !settings.switch_linear_layers.is_empty() {
+            files.push(Opened::setting(
+                Role::Config,
+                "switch_linear_layers",
+                format!("{:?}", settings.switch_linear_layers).as_bytes(),
+            ));
+        }
         files.extend(adapter_settings(paths.get_adapter_paths()));
-        Ok(Arc::new(Self {
-            files,
+        let measured = Self {
+            files: RwLock::new(files),
             uqff: !uqff.is_empty(),
             isq: RwLock::new(isq.map(|t| format!("{t:?}"))),
             topology: describe(topology),
-        }))
+            recipe: None,
+            mounted: RwLock::new(BTreeMap::new()),
+        };
+        let recipe = match measured.config_text(&config) {
+            Ok(merged) => recipe_of(&merged),
+            Err(_) => None,
+        };
+        Ok(Arc::new(Self { recipe, ..measured }))
     }
 
-    pub fn files(&self) -> &[Opened] {
-        &self.files
+    /// Every file and setting measured, in the order they were measured.
+    pub fn files(&self) -> Vec<Opened> {
+        self.files.read().expect("files lock").clone()
+    }
+
+    /// `config` as the loader parses it: the bytes that were hashed, with the sibling
+    /// `hf_quant_config.json` recipe merged in when `config` carries none of its own.
+    pub fn config_text(&self, config: &Path) -> Result<String> {
+        let files = self.files.read().expect("files lock");
+        let text = |p: &Path| -> Result<Option<String>> {
+            files
+                .iter()
+                .find(|f| f.path == p)
+                .and_then(|f| f.text.as_ref())
+                .map(|b| String::from_utf8(b.to_vec()).map_err(|e| anyhow!("{}: {e}", p.display())))
+                .transpose()
+        };
+        let raw = text(config)?
+            .ok_or_else(|| anyhow!("{} was not measured as a parsed config", config.display()))?;
+        let hf = match config.parent() {
+            Some(dir) => text(dir.join("hf_quant_config.json").as_path())?,
+            None => None,
+        };
+        QuantizationConfigShim::merge_hf_quant_config(raw, hf.as_deref())
+    }
+
+    /// Whether `path` was measured by this load: a loader must not read a file it did not hash.
+    pub fn require(&self, path: &Path) -> Result<()> {
+        let files = self.files.read().expect("files lock");
+        files
+            .iter()
+            .any(|f| f.is_file() && f.path == path)
+            .then_some(())
+            .ok_or_else(|| anyhow!("{} was loaded and not measured", path.display()))
     }
 
     /// Whether every file is the one that was hashed. The loader reads the files after they are
-    /// hashed, so a file replaced or rewritten in between is caught here, once the load is done.
+    /// hashed, so a file modified or replaced in between is caught here, once the load is done.
     pub fn unchanged(&self) -> Result<()> {
-        for f in self.files.iter().filter(|f| f.is_file()) {
-            if Some(stamp(&f.path)?) != f.stamp {
-                bail!("{} changed after it was measured", f.path.display());
+        let files = self.files.read().expect("files lock");
+        for f in files.iter() {
+            if let Some(pinned) = &f.pinned {
+                pinned.check()?;
             }
         }
         Ok(())
     }
 
-    fn of_role(&self, role: Role) -> impl Iterator<Item = &Opened> {
-        self.files.iter().filter(move |f| f.role == role)
+    fn of_role(&self, role: Role) -> Vec<Opened> {
+        self.files
+            .read()
+            .expect("files lock")
+            .iter()
+            .filter(|f| f.role == role && !f.companion)
+            .cloned()
+            .collect()
     }
 
     /// `canonical_base_sha256` over the files the loader opened that make up the checkpoint: the
@@ -347,6 +475,8 @@ impl Measured {
     pub fn base_sha256(&self) -> String {
         let named: Vec<(String, String)> = self
             .files
+            .read()
+            .expect("files lock")
             .iter()
             .filter(|f| in_base(f))
             .map(|f| (f.name.clone(), f.sha256.clone()))
@@ -358,8 +488,8 @@ impl Measured {
     /// `"<hex>  <file name>\n"` of several, in path order. The scheme is `file` or
     /// `sharded-manifest`.
     pub fn weights_sha256(&self) -> (String, &'static str) {
-        let weights: Vec<&Opened> = self.of_role(Role::Weights).collect();
-        if let [only] = weights[..] {
+        let weights = self.of_role(Role::Weights);
+        if let [only] = &weights[..] {
             return (only.sha256.clone(), "file");
         }
         let mut manifest = String::new();
@@ -375,14 +505,14 @@ impl Measured {
     /// The digest of the tokenizer file; `None` when the loader opened none, because the tokenizer
     /// is inside the weights file.
     pub fn tokenizer_sha256(&self) -> Option<String> {
-        self.of_role(Role::Tokenizer).next().map(|f| f.sha256.clone())
+        self.of_role(Role::Tokenizer).into_iter().next().map(|f| f.sha256)
     }
 
     /// The digest of the config files (`config.json`, `hf_quant_config.json`,
-    /// `generation_config.json`) as `"<hex>  <file name>\n"` lines in name order; `None` when the
-    /// loader opened none.
+    /// `generation_config.json`) and the settings the loader applied, as `"<hex>  <file name>\n"`
+    /// lines in name order; `None` when the loader opened none.
     pub fn config_sha256(&self) -> Option<String> {
-        let mut config: Vec<&Opened> = self.of_role(Role::Config).collect();
+        let mut config = self.of_role(Role::Config);
         if config.is_empty() {
             return None;
         }
@@ -394,16 +524,135 @@ impl Measured {
         Some(hex::encode(Sha256::digest(manifest.as_bytes())))
     }
 
+    /// A setting the loader applied that no file holds (the dtype it loaded with, the scope of an
+    /// in-situ quantization), measured like a config file.
+    pub fn applied(&self, name: &str, value: &str) {
+        let mut files = self.files.write().expect("files lock");
+        files.retain(|f| f.is_file() || f.companion || f.name != name);
+        files.push(Opened::setting(Role::Config, name, value.as_bytes()));
+    }
+
+    /// Measured files of a model that serves beside this one, under `label` (a draft model).
+    pub fn attach(&self, label: &str, measured: Vec<Opened>) {
+        let mut files = self.files.write().expect("files lock");
+        for mut f in measured {
+            f.name = format!("{label}/{}", f.name);
+            f.companion = true;
+            files.retain(|e| !(e.companion && e.name == f.name));
+            files.push(f);
+        }
+    }
+
+    /// Measure what a speculative decoder drafts with, before it is loaded, and record it beside
+    /// this model: a run that used the drafter ran those weights too. A drafter that names no
+    /// file this load can hash is recorded as unmeasured.
+    pub fn attach_drafter(&self, config: &crate::speculative::SpeculativeConfig) -> Result<()> {
+        use crate::speculative::SpeculativeConfig as C;
+        match config {
+            C::Off | C::PromptLookup { .. } => {}
+            C::Dspark { path, .. } | C::Dflash { path, .. } => {
+                self.attach("draft", measure_dir(Path::new(path))?);
+            }
+            C::DraftModel { draft, .. } => {
+                let draft = draft
+                    .try_lock()
+                    .map_err(|_| anyhow!("draft pipeline is not exclusively owned"))?;
+                match draft.measured() {
+                    Some(m) => self.attach("draft", m.files()),
+                    None => self.attach_unmeasured("draft", "the draft pipeline does not measure its files"),
+                }
+            }
+            C::Mtp(mtp) if mtp.model != "self" => {
+                let path = Path::new(&mtp.model);
+                if path.exists() {
+                    self.attach("mtp", measure_path(path)?);
+                } else {
+                    self.attach_unmeasured("mtp", &mtp.model);
+                }
+            }
+            C::Mtp(_) => {}
+        }
+        Ok(())
+    }
+
+    /// A model that serves beside this one and cannot be hashed (its weights are not files),
+    /// recorded as unmeasured with what is known of it. A run that used it says so.
+    pub fn attach_unmeasured(&self, label: &str, description: &str) {
+        let mut setting = Opened::setting(Role::Config, format!("unmeasured/{label}"), description.as_bytes());
+        setting.companion = true;
+        let mut files = self.files.write().expect("files lock");
+        files.retain(|e| e.name != setting.name);
+        files.push(setting);
+    }
+
+    /// The labels of what serves beside this model and was not measured.
+    pub fn unmeasured(&self) -> Vec<String> {
+        self.files
+            .read()
+            .expect("files lock")
+            .iter()
+            .filter_map(|f| f.name.strip_prefix("unmeasured/").map(str::to_string))
+            .collect()
+    }
+
+    /// An adapter mounted after load, by SKU.
+    pub fn mount(&self, sku: &str, files: &[Opened]) {
+        let named = files.iter().map(|f| (f.name.clone(), f.sha256.clone())).collect();
+        self.mounted.write().expect("mounted lock").insert(sku.to_string(), named);
+    }
+
+    /// An adapter unmounted.
+    pub fn unmount(&self, sku: &str) {
+        self.mounted.write().expect("mounted lock").remove(sku);
+    }
+
+    /// The digest of every adapter mounted now, by SKU and file; `None` when none is.
+    pub fn mounted_sha256(&self) -> Option<String> {
+        let mounted = self.mounted.read().expect("mounted lock");
+        if mounted.is_empty() {
+            return None;
+        }
+        let mut h = Sha256::new();
+        h.update(b"hanzo/mounted/v1");
+        for (sku, files) in mounted.iter() {
+            for (name, sha) in files {
+                h.update(format!("{sku}\0{name}\0{sha}\n").as_bytes());
+            }
+        }
+        Some(hex::encode(h.finalize()))
+    }
+
+    /// One digest of everything measured about the model and the quantization it serves with: a
+    /// run record that names it names the model that ran.
+    pub fn identity_sha256(&self) -> String {
+        let mut lines: Vec<String> = self
+            .files()
+            .iter()
+            .map(|f| format!("{:?}\0{}\0{}", f.role, f.name, f.sha256))
+            .collect();
+        lines.sort();
+        let mut h = Sha256::new();
+        h.update(b"hanzo/identity/v1");
+        h.update((lines.len() as u64).to_le_bytes());
+        for l in &lines {
+            h.update((l.len() as u64).to_le_bytes());
+            h.update(l.as_bytes());
+        }
+        h.update(self.quantization().unwrap_or_default().as_bytes());
+        hex::encode(h.finalize())
+    }
+
     /// The in-situ quantization the model serves with: the type it loaded with or was last
-    /// requantized to, and the layers a topology quantizes on its own. `None` when none was
-    /// applied; `UQFF` when the weights are precomputed quantized shards. A checkpoint quantized
-    /// before it was loaded says so in its config files.
+    /// requantized to, the layers a topology quantizes on its own, and the recipe of a checkpoint
+    /// quantized before it was loaded. `None` when none was applied; `UQFF` when the weights are
+    /// precomputed quantized shards.
     pub fn quantization(&self) -> Option<String> {
         let isq = self.isq.read().expect("isq lock").clone();
         let parts: Vec<String> = [
             self.uqff.then(|| "UQFF".to_string()),
             isq,
             self.topology.as_ref().map(|t| format!("topology {t}")),
+            self.recipe.as_ref().map(|r| format!("checkpoint {r}")),
         ]
         .into_iter()
         .flatten()
@@ -461,7 +710,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "unrelated.safetensors", b"never opened");
         let m = Measured::of(checkpoint(dir.path()).as_ref(), &[], None, None, Default::default()).unwrap();
-        let names: Vec<&str> = m.files().iter().map(|f| f.name.as_str()).collect();
+        let files = m.files();
+        let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(
             names,
             [
@@ -473,7 +723,7 @@ mod tests {
                 "tokenizer_config.json"
             ]
         );
-        let w = m.files().iter().find(|f| f.name == "model-00001.safetensors").unwrap();
+        let w = files.iter().find(|f| f.name == "model-00001.safetensors").unwrap();
         assert_eq!(w.sha256, sha(b"w1"));
     }
 
@@ -762,5 +1012,187 @@ mod tests {
             m.quantization().as_deref(),
             Some("Q8_0; topology 0=Q4K,1=Q4K,2=Q6K")
         );
+    }
+
+    fn settle() {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+
+    #[test]
+    fn a_same_length_rewrite_with_the_modification_time_restored_is_caught() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let m = Measured::of(checkpoint(dir.path()).as_ref(), &[], None, None, Default::default()).unwrap();
+        m.unchanged().unwrap();
+        let weights = dir.path().join("model-00001.safetensors");
+        let mtime = std::fs::metadata(&weights).unwrap().modified().unwrap();
+        settle();
+        let mut f = std::fs::OpenOptions::new().write(true).open(&weights).unwrap();
+        f.write_all(b"XX").unwrap();
+        f.set_modified(mtime).unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&weights).unwrap().len(), 2, "same length as before");
+        let err = m.unchanged().unwrap_err().to_string();
+        assert!(err.contains("model-00001.safetensors"), "{err}");
+    }
+
+    #[test]
+    fn a_loader_that_opens_a_measured_path_is_never_handed_swapped_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Measured::of(checkpoint(dir.path()).as_ref(), &[], None, None, Default::default()).unwrap();
+        let weights = dir.path().join("model-00001.safetensors");
+        std::fs::rename(&weights, dir.path().join("aside")).unwrap();
+        std::fs::write(&weights, b"zz").unwrap();
+        // The path now names another file: the measured file is what the loader is given, or the
+        // open is refused, and the check names the swap.
+        if let Ok(bytes) = hanzo_quant::pinned::read(&weights) {
+            assert_eq!(bytes, b"w1");
+        }
+        assert!(m.unchanged().is_err());
+    }
+
+    #[test]
+    fn the_config_a_loader_parses_is_the_one_that_was_hashed() {
+        let dir = tempfile::tempdir().unwrap();
+        checkpoint(dir.path());
+        write(dir.path(), "hf_quant_config.json", b"{\"producer\":{\"name\":\"modelopt\"},\"quantization\":{\"quant_algo\":\"NVFP4\"}}");
+        let config = write(dir.path(), "config.json", b"{\"hidden_size\":8}");
+        let m = Measured::of(checkpoint_at(dir.path()).as_ref(), &[], None, None, Default::default()).unwrap();
+        // The files change after they were hashed; what the loader parses does not.
+        std::fs::write(&config, b"{\"hidden_size\":9999}").unwrap();
+        let text = m.config_text(&config).unwrap();
+        assert!(text.contains("\"hidden_size\":8"), "{text}");
+        assert!(text.contains("NVFP4") && text.contains("\"quant_method\":\"modelopt\""), "{text}");
+        assert!(m.config_text(&dir.path().join("elsewhere.json")).is_err());
+    }
+
+    #[test]
+    fn two_recipes_over_the_same_checkpoint_are_two_quantizations() {
+        let recipe = |algo: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            checkpoint(dir.path());
+            write(dir.path(), "config.json", b"{}");
+            write(
+                dir.path(),
+                "hf_quant_config.json",
+                format!("{{\"producer\":{{\"name\":\"modelopt\"}},\"quantization\":{{\"quant_algo\":\"{algo}\"}}}}").as_bytes(),
+            );
+            let m = Measured::of(checkpoint_at(dir.path()).as_ref(), &[], None, None, Default::default()).unwrap();
+            (m.base_sha256(), m.quantization())
+        };
+        let (base_a, a) = recipe("NVFP4");
+        let (base_b, b) = recipe("FP8");
+        assert_eq!(base_a, base_b, "the checkpoint digest adapter manifests pin is unchanged");
+        assert_ne!(a, b);
+        assert!(a.unwrap().contains("quant_algo=NVFP4"));
+    }
+
+    #[test]
+    fn the_adapters_attached_at_load_and_their_layers_are_measured() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter_dir = dir.path().join("adapter");
+        std::fs::create_dir_all(&adapter_dir).unwrap();
+        let weights = write(&adapter_dir, "adapters.safetensors", b"delta");
+        write(&adapter_dir, "adapter_config.json", b"{\"r\":4}");
+        let adapters = [weights.clone()];
+        let layers = [24..=31usize];
+        let of = |adapters: &[PathBuf], layers: &[RangeInclusive<usize>]| {
+            Measured::of(
+                checkpoint_at_or_new(dir.path()).as_ref(),
+                &[],
+                None,
+                None,
+                Settings { adapters, switch_linear_layers: layers, ..Default::default() },
+            )
+            .unwrap()
+        };
+        let plain = of(&[], &[]);
+        let with = of(&adapters, &layers);
+        let names: Vec<String> = with.files().iter().map(|f| f.name.clone()).collect();
+        assert!(names.contains(&"adapters.safetensors".to_string()), "{names:?}");
+        assert!(names.contains(&"adapter_config.json".to_string()), "{names:?}");
+        assert!(names.contains(&"switch_linear_layers".to_string()), "{names:?}");
+        assert_eq!(with.base_sha256(), plain.base_sha256(), "an adapter is not the checkpoint");
+        assert_ne!(with.identity_sha256(), plain.identity_sha256());
+        assert_ne!(with.config_sha256(), plain.config_sha256(), "the layers are a setting");
+        with.require(&weights).unwrap();
+        assert!(plain.require(&weights).is_err(), "loaded and not measured");
+        assert_eq!(adapter_digest(&with.files(), &weights), Some(sha(b"delta")));
+        let other = of(&adapters, &[0..=3usize]);
+        assert_ne!(other.config_sha256(), with.config_sha256());
+    }
+
+    #[test]
+    fn the_loop_sidecar_beside_the_weights_is_measured() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = Measured::of(checkpoint(dir.path()).as_ref(), &[], None, None, Default::default()).unwrap();
+        write(dir.path(), "zen7_loop_weights.safetensors", b"loop");
+        write(dir.path(), "zen7_loop.json", b"{\"weights_file\":\"custom_loop.safetensors\"}");
+        write(dir.path(), "custom_loop.safetensors", b"custom");
+        let with = Measured::of(checkpoint_at(dir.path()).as_ref(), &[], None, None, Default::default()).unwrap();
+        let names: Vec<String> = with.files().iter().map(|f| f.name.clone()).collect();
+        for n in ["zen7_loop_weights.safetensors", "zen7_loop.json", "custom_loop.safetensors"] {
+            assert!(names.contains(&n.to_string()), "{n} in {names:?}");
+        }
+        assert_eq!(with.base_sha256(), plain.base_sha256());
+        assert_ne!(with.identity_sha256(), plain.identity_sha256());
+    }
+
+    #[test]
+    fn what_serves_beside_the_model_is_in_its_identity_and_never_its_checkpoint() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let m = Measured::of(checkpoint(a.path()).as_ref(), &[], None, None, Default::default()).unwrap();
+        let (base, weights, identity) = (m.base_sha256(), m.weights_sha256(), m.identity_sha256());
+        write(b.path(), "model.safetensors", b"draft weights");
+        write(b.path(), "config.json", b"{}");
+        m.attach("draft", measure_dir(b.path()).unwrap());
+        assert_eq!(m.base_sha256(), base);
+        assert_eq!(m.weights_sha256(), weights);
+        assert_ne!(m.identity_sha256(), identity);
+        assert!(m.files().iter().any(|f| f.name == "draft/model.safetensors"));
+        assert!(m.unmeasured().is_empty());
+        m.unchanged().unwrap();
+
+        let before = m.identity_sha256();
+        m.attach_unmeasured("anymoe", "experts: a, b");
+        assert_eq!(m.unmeasured(), ["anymoe"]);
+        assert_ne!(m.identity_sha256(), before);
+        assert_eq!(m.base_sha256(), base);
+        assert!(measure_dir(a.path().join("nowhere").as_path()).is_err());
+    }
+
+    #[test]
+    fn the_dtype_a_model_loaded_with_is_part_of_its_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Measured::of(checkpoint(dir.path()).as_ref(), &[], None, None, Default::default()).unwrap();
+        let before = (m.identity_sha256(), m.config_sha256());
+        m.applied("dtype", "BF16");
+        let bf16 = (m.identity_sha256(), m.config_sha256());
+        m.applied("dtype", "F16");
+        let f16 = (m.identity_sha256(), m.config_sha256());
+        assert!(before != bf16 && bf16 != f16 && before != f16);
+        assert_eq!(m.files().iter().filter(|f| f.name == "dtype").count(), 1, "a setting is replaced, not repeated");
+    }
+
+    #[test]
+    fn the_adapters_mounted_after_load_are_a_digest_that_follows_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Measured::of(checkpoint(dir.path()).as_ref(), &[], None, None, Default::default()).unwrap();
+        assert_eq!(m.mounted_sha256(), None);
+        let a = measured_adapter_files(dir.path(), "a.safetensors", b"a");
+        let b = measured_adapter_files(dir.path(), "b.safetensors", b"b");
+        m.mount("zen7-a", &a);
+        let one = m.mounted_sha256().unwrap();
+        m.mount("zen7-b", &b);
+        let two = m.mounted_sha256().unwrap();
+        assert_ne!(one, two);
+        m.unmount("zen7-b");
+        assert_eq!(m.mounted_sha256().unwrap(), one);
+        m.unmount("zen7-a");
+        assert_eq!(m.mounted_sha256(), None);
+    }
+
+    fn measured_adapter_files(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Vec<Opened> {
+        adapter_files(&write(dir, name, bytes)).unwrap()
     }
 }

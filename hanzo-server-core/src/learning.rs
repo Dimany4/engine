@@ -469,6 +469,10 @@ pub struct LearningIdentityResponse {
     /// SHA-256 of the engine executable; `None` when it could not be read.
     #[serde(default)]
     pub binary_sha256: Option<String>,
+    /// One digest of everything measured about the model and its quantization; the run records
+    /// of this model name it as `usage.run.identity_sha256`.
+    #[serde(default)]
+    pub identity_sha256: Option<String>,
     /// The adapter files of the SKU or stack asked for, folded; `None` for a base model.
     #[serde(default)]
     pub adapter_sha256: Option<String>,
@@ -2602,6 +2606,7 @@ pub async fn learning_identity(
         git_rev: identity.git_rev,
         git_dirty: identity.git_dirty,
         binary_sha256: identity.binary_sha256,
+        identity_sha256: identity.identity_sha256,
         adapter_sha256: identity.adapter_sha256,
         weights_sha256: identity.weights_sha256,
         weights_scheme: identity.weights_scheme,

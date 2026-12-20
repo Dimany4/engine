@@ -332,7 +332,7 @@ impl MmapedSafetensors {
     /// The unsafe is inherited from [`memmap2::MmapOptions`].
     pub unsafe fn new<P: AsRef<Path>>(p: P) -> Result<Self> {
         let p = p.as_ref();
-        let file = std::fs::File::open(p).map_err(|e| Error::from(e).with_path(p))?;
+        let file = crate::pinned::open(p).map_err(|e| Error::from(e).with_path(p))?;
         let id = hanzo_ml::resident::file_id(&file);
         let file = memmap2::MmapOptions::new()
             .map(&file)
@@ -401,7 +401,7 @@ impl MmapedSafetensors {
             .collect();
         for (index, p) in paths.iter().enumerate() {
             let p = p.as_ref();
-            let file = std::fs::File::open(p).map_err(|e| Error::from(e).with_path(p))?;
+            let file = crate::pinned::open(p).map_err(|e| Error::from(e).with_path(p))?;
             identity.push(hanzo_ml::resident::file_id(&file));
             let file = memmap2::MmapOptions::new()
                 .map(&file)

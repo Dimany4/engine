@@ -788,14 +788,30 @@ opened, whatever its extension (`.bin`, `.pt`, `.pth`, `.uqff`, `.gguf`, `.safet
 safetensors or gguf checkpoint it is the directory scan (`compute_canonical_base_sha256`) adapter
 manifests pin. The quantization recipe (`hf_quant_config.json`) is in `config_sha256` and
 `artifacts`. A UQFF load reports `quantization` `UQFF`. A file replaced after it was
-hashed fails the load. The sampler-side files the loader applies (imatrix, calibration file,
-matformer config and slice, LoRA and X-LoRA configs) are `config` or `adapter` artifacts.
+hashed fails the load. Each file is opened once and hashed from that open file
+(`hanzo_quant::pinned`): the loader's opens of the same path, the safetensors mmap and the GGUF
+reader included, get that file and are refused if its change time, length or inode moved since
+it was stamped; `Measured::unchanged` checks the same once the load is done. The configs the
+loader parses (`config.json`, `hf_quant_config.json`) are parsed from the bytes that were
+hashed (`Measured::config_text`). Adapter weights and the loop sidecar are read through the same
+file, so a pool reload after eviction reads the measured bytes and refuses any other. The
+sampler-side files the loader applies (imatrix, calibration file, matformer config and slice,
+LoRA and X-LoRA configs), the adapters and bundles attached at load (`--adapters`), the
+SwitchLinear layer override, the Zen loop sidecar beside the weights (`zen7_loop.json`,
+`zen7_loop_weights.safetensors`, the file either config names), the load dtype and the ISQ
+scope are `config` or `adapter` artifacts. A speculative drafter is measured when it attaches
+(`draft/...`, `mtp/...` artifacts); AnyMoE experts cannot be hashed and are named `unmeasured/anymoe`.
+`quantization` also names the recipe a checkpoint was quantized with before loading
+(`checkpoint quant_method=...`). The GGUF adapter lineage check uses the digest of the loaded
+files, not a directory scan. `STREAM_EXPERTS` reads expert banks by path after the weights are
+measured, so a GGUF load refuses it. `identity_sha256` is one digest over every artifact and the
+quantization.
 A registered adapter SKU (`zen7-coder`, a `+` stack, a compressed-delta bundle) is measured
 when it is registered: `?model=<sku>` adds its weights and the `zen_adapter_manifest.json` and
 `adapter_config.json` beside them as `adapter` artifacts and reports `adapter_sha256`; a stack
 part with no measurement is refused. Mounted state is measured too: memory banks (`memory_banks`,
 revision and content digest), `lsa`, and the active projects as `project_binding` (bindings and
-encoders) and `project_delta`, one digest each over every tenant, so no tenant is readable. `binary_sha256` is the SHA-256 of the running executable.
+encoders) and `project_delta`, one digest each over every tenant, so no tenant is readable. A `+` stack names each file by position and part (`0/zen7-coder/...`), so order and repeats change `adapter_sha256`. `binary_sha256` is the SHA-256 of the running executable's own image (`/proc/self/exe` on Linux), taken at startup.
 A pipeline whose loader does not measure (embedding, speech, ASR, diffusion, animation)
 answers 409 `unmeasured`. The engine build is `engine_version`, `git_rev` and `git_dirty`
 (tracked files differed at build time); `build.rs` takes the revision from `git rev-parse HEAD`
