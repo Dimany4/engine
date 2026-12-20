@@ -775,11 +775,19 @@ A learned policy implements `RoutePolicy` outside this repo; its fitted heads mo
 
 ## Observability: `/health`, `/metrics`, `/cache`, the request ledger
 
-`GET /v1/learning/identity` reports per-load hash sources in `provenance`. A
-`declared` hash came from a configured digest. Only a file or checkpoint source
-records a local read. Compare like digest algorithms. `git_rev` uses the engine
-build checkout with `provenance.git_dirty` when available. Earlier responses
-without provenance leave the source unknown.
+`GET /v1/learning/identity` reports a digest measured at load, per model, from the files
+its loader opened (`pipeline/measured.rs`, `ModelPaths`): `base_model_sha256` (the canonical
+checkpoint digest adapter manifests pin), `weights_sha256` with `weights_scheme` (`file` or
+`sharded-manifest`), `tokenizer_sha256`, `config_sha256` (config, the sibling
+`hf_quant_config.json`, `generation_config.json`), `chat_template_sha256` (the template the
+loaded tokenizer renders with, an override included), `quantization` (the in-situ type, the
+layers a topology quantizes, updated by `/re_isq`) and `artifacts` (every file opened, with
+its role). Nothing is declared, read from the environment or taken from a shared directory.
+A pipeline whose loader does not measure (embedding, speech, ASR, diffusion, animation)
+answers 409 `unmeasured`. The engine build is `engine_version`, `git_rev` and `git_dirty`
+(tracked files differed at build time); `build.rs` takes the revision from `git rev-parse HEAD`
+and, with no git (image, source archive), from `HANZO_ENGINE_COMMIT`, which a no-git build
+must set; `provenance.git_rev` says which (`checkout` or `declared`). Neither known: both null.
 
 The bodies are built in `hanzo-server-core/src/observe.rs` from plain values, the handlers in
 `handlers.rs`.

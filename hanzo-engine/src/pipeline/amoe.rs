@@ -235,6 +235,9 @@ impl MetadataMixin for AnyMoePipeline {
     fn name(&self) -> String {
         get_mut_arcmutex!(self.target).name()
     }
+    fn measured(&self) -> Option<Arc<crate::pipeline::Measured>> {
+        get_mut_arcmutex!(self.target).measured()
+    }
     fn reset_non_granular_state(&self) {
         get_mut_arcmutex!(self.target).reset_non_granular_state()
     }

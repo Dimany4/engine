@@ -393,6 +393,10 @@ impl MetadataMixin for SpeculativePipeline {
             self.gamma,
         )
     }
+    /// The target decides every token; the draft only proposes, so the target is the identity.
+    fn measured(&self) -> Option<Arc<crate::pipeline::Measured>> {
+        get_mut_arcmutex!(self.target).measured()
+    }
     fn reset_non_granular_state(&self) {
         get_mut_arcmutex!(self.target).reset_non_granular_state();
         get_mut_arcmutex!(self.draft).reset_non_granular_state();

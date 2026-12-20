@@ -81,6 +81,7 @@ pub struct MultimodalPipeline {
     chat_template: Arc<ChatTemplate>,
     model_id: String,
     metadata: Arc<GeneralMetadata>,
+    measured: Arc<crate::pipeline::Measured>,
     processor: Arc<dyn Processor + Send + Sync>,
     preprocessor_config: Arc<PreProcessorConfig>,
     topology: Option<Topology>,
@@ -316,6 +317,12 @@ impl Loader for MultimodalLoader {
             paged_attn_config = None;
         }
         QuantizationConfigShim::reject_isq_for_nvfp4(&config, in_situ_quant)?;
+        let measured = crate::pipeline::Measured::of(
+            &**paths,
+            self.from_uqff.read().unwrap().as_deref().unwrap_or(&[]),
+            in_situ_quant,
+            self.config.topology.as_ref(),
+        )?;
 
         debug!("Prompt chunk size is {ATTENTION_CHUNK_SIZE}.");
 
@@ -663,7 +670,7 @@ impl Loader for MultimodalLoader {
                 self.config.from_uqff.is_some(),
                 self.config.organization,
                 &*self.inner,
-                paths.as_ref(),
+                &**paths,
             )?;
 
             // Special case for where things can be more optimially loaded.
@@ -970,6 +977,7 @@ impl Loader for MultimodalLoader {
             tokenizer: tokenizer.into(),
             chat_template: Arc::new(chat_template),
             model_id: self.model_id.clone(),
+            measured,
             metadata: Arc::new(GeneralMetadata {
                 max_seq_len,
                 llg_factory: Some(llg_factory),
@@ -1053,7 +1061,9 @@ impl IsqPipelineMixin for MultimodalPipeline {
                 },
                 Arc::new(new_multi_progress()),
             )
-            .map_err(anyhow::Error::msg)
+            .map_err(anyhow::Error::msg)?;
+        self.measured.requantized(dtype);
+        Ok(())
     }
 }
 
@@ -1120,6 +1130,9 @@ impl MetadataMixin for MultimodalPipeline {
     }
     fn name(&self) -> String {
         self.model_id.clone()
+    }
+    fn measured(&self) -> Option<Arc<crate::pipeline::Measured>> {
+        Some(self.measured.clone())
     }
     fn reset_non_granular_state(&self) {
         self.model.reset_model_specific_state();

@@ -91,6 +91,7 @@ pub struct NormalPipeline {
     non_granular_state: Option<NonGranularState>,
     model_id: String,
     metadata: Arc<GeneralMetadata>,
+    measured: Arc<crate::pipeline::Measured>,
     topology: Option<Topology>,
     silent: bool,
     organization: IsqOrganization,
@@ -436,6 +437,12 @@ impl Loader for NormalLoader {
             config,
         )?;
         QuantizationConfigShim::reject_isq_for_nvfp4(&config, in_situ_quant)?;
+        let measured = crate::pipeline::Measured::of(
+            &**paths,
+            self.from_uqff.read().unwrap().as_deref().unwrap_or(&[]),
+            in_situ_quant,
+            self.config.topology.as_ref(),
+        )?;
 
         if !self.inner.supports_paged_attention(&config)? {
             paged_attn_config = None;
@@ -776,7 +783,7 @@ impl Loader for NormalLoader {
                 self.config.from_uqff.is_some(),
                 self.config.organization,
                 &*self.inner,
-                paths.as_ref(),
+                &**paths,
             )?;
 
             // Special case for where things can be more optimially loaded.
@@ -1176,6 +1183,7 @@ impl Loader for NormalLoader {
                 }
             }),
             model_id: self.model_id.clone(),
+            measured,
             metadata: Arc::new(GeneralMetadata {
                 max_seq_len,
                 llg_factory: Some(llg_factory),
@@ -1257,6 +1265,7 @@ impl IsqPipelineMixin for NormalPipeline {
             },
             multi_progress.clone(),
         )?;
+        self.measured.requantized(dtype);
         Ok(())
     }
 }
@@ -1318,6 +1327,9 @@ impl MetadataMixin for NormalPipeline {
     }
     fn name(&self) -> String {
         self.model_id.clone()
+    }
+    fn measured(&self) -> Option<Arc<crate::pipeline::Measured>> {
+        Some(self.measured.clone())
     }
     fn reset_non_granular_state(&self) {
         if let Some(s) = self.non_granular_state.as_ref() {

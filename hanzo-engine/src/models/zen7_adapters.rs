@@ -63,7 +63,7 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn sha256_file_streaming(path: &Path) -> std::result::Result<String, AdapterLineageError> {
+pub(crate) fn sha256_file_streaming(path: &Path) -> std::result::Result<String, AdapterLineageError> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
@@ -120,10 +120,7 @@ fn hash_checkpoint(
         if name.starts_with('.') || name.contains(".bak") {
             continue;
         }
-        let include = CANONICAL_META_FILES.contains(&name)
-            || (name.ends_with(".safetensors") && name != "adapters.safetensors")
-            || name.ends_with(".gguf");
-        if include {
+        if is_canonical(name) {
             selected.insert(name.to_string(), path);
         }
     }
@@ -154,14 +151,34 @@ fn hash_checkpoint(
             .collect::<std::result::Result<Vec<_>, _>>()?
     };
 
+    let named: Vec<(String, String)> = ordered
+        .into_iter()
+        .map(|(name, _)| name)
+        .zip(hashed)
+        .collect();
+    Ok(fold_canonical(&named))
+}
+
+/// Whether a checkpoint file belongs to `canonical_base_sha256`.
+pub(crate) fn is_canonical(name: &str) -> bool {
+    CANONICAL_META_FILES.contains(&name)
+        || (name.ends_with(".safetensors") && name != "adapters.safetensors")
+        || name.ends_with(".gguf")
+}
+
+/// `canonical_base_sha256`: the canonical files' names and digests, sorted by name, folded. The
+/// one fold, whether the files were found in a directory or named by a loader.
+pub(crate) fn fold_canonical(files: &[(String, String)]) -> String {
+    let mut sorted: Vec<&(String, String)> = files.iter().filter(|(n, _)| is_canonical(n)).collect();
+    sorted.sort();
     let mut outer = Sha256::new();
-    for ((name, _), digest) in ordered.iter().zip(hashed) {
+    for (name, digest) in sorted {
         outer.update(name.as_bytes());
         outer.update(b"\0");
         outer.update(digest.as_bytes());
         outer.update(b"\n");
     }
-    Ok(hex::encode(outer.finalize()))
+    hex::encode(outer.finalize())
 }
 
 /// Reads `parent_base_sha256` from `zen_adapter_manifest.json` and/or `adapter_config.json`,

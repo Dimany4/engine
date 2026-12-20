@@ -463,6 +463,26 @@ pub struct LearningIdentityResponse {
     pub ple_hash_fingerprint: Option<String>,
     pub engine_version: String,
     pub git_rev: Option<String>,
+    /// Whether tracked files differed from `git_rev` at build time; `None` when unknown.
+    #[serde(default)]
+    pub git_dirty: Option<bool>,
+    /// The weights alone; `base_model_sha256` also covers the config and tokenizer files.
+    #[serde(default)]
+    pub weights_sha256: Option<String>,
+    /// `file` or `sharded-manifest`.
+    #[serde(default)]
+    pub weights_scheme: Option<String>,
+    #[serde(default)]
+    pub config_sha256: Option<String>,
+    /// The chat template the loaded tokenizer renders with, an override included.
+    #[serde(default)]
+    pub chat_template_sha256: Option<String>,
+    /// The in-situ quantization the model serves with, `None` when none was applied.
+    #[serde(default)]
+    pub quantization: Option<String>,
+    /// Every file the loader opened, hashed at load.
+    #[serde(default)]
+    pub artifacts: Vec<hanzo_engine::ArtifactDigest>,
     #[serde(default)]
     pub provenance: hanzo_engine::LearningIdentityProvenance,
     pub active_projects: Vec<ActiveProjectSummary>,
@@ -2503,7 +2523,13 @@ pub async fn learning_identity(
     let (identity, provenance) = state
         .learning_identity_with_provenance(query.model.as_deref())
         .await
-        .map_err(|msg| err_resp(StatusCode::NOT_FOUND, "not_found", msg))?;
+        .map_err(|msg| {
+            if msg.contains("no measured identity") {
+                err_resp(StatusCode::CONFLICT, "unmeasured", msg)
+            } else {
+                err_resp(StatusCode::NOT_FOUND, "not_found", msg)
+            }
+        })?;
 
     let all_active: Vec<ActiveProjectSummary> = runtime()
         .read()
@@ -2527,6 +2553,13 @@ pub async fn learning_identity(
         ple_hash_fingerprint: identity.ple_hash_fingerprint,
         engine_version: identity.engine_version,
         git_rev: identity.git_rev,
+        git_dirty: identity.git_dirty,
+        weights_sha256: identity.weights_sha256,
+        weights_scheme: identity.weights_scheme,
+        config_sha256: identity.config_sha256,
+        chat_template_sha256: identity.chat_template_sha256,
+        quantization: identity.quantization,
+        artifacts: identity.artifacts,
         provenance,
         active_projects,
     }))
@@ -4663,7 +4696,7 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn legacy_learning_identity_has_unknown_sources() {
+    fn legacy_learning_identity_has_no_measured_files() {
         let mut old: LearningIdentityResponse = serde_json::from_value(serde_json::json!({
             "model_id":"model", "loaded_models":["model"],
             "base_model_sha256":"1".repeat(64), "tokenizer_sha256":null,
@@ -4672,11 +4705,13 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(old.provenance, Default::default());
-        old.provenance.base_model_sha256 = Some(hanzo_engine::ArtifactHashSource::Declared);
+        assert!(old.artifacts.is_empty() && old.weights_sha256.is_none());
+        old.provenance.git_rev = Some(hanzo_engine::RevisionSource::Declared);
+        old.git_rev = Some("54067edc0".into());
+        old.git_dirty = Some(false);
         let v = serde_json::to_value(old).unwrap();
-        assert_eq!(v["provenance"]["base_model_sha256"], "declared");
-        assert!(v["provenance"]["git_rev"].is_null());
-        assert!(v["provenance"]["git_dirty"].is_null());
+        assert_eq!(v["provenance"]["git_rev"], "declared");
+        assert_eq!((v["git_rev"].as_str(), v["git_dirty"].as_bool()), (Some("54067edc0"), Some(false)));
         assert!(v["active_projects"].as_array().unwrap().is_empty());
     }
 
@@ -5492,6 +5527,7 @@ mod tests {
             ple_hash_fingerprint: Some("deadbeef01234567".into()),
             engine_version: "1.7.110".into(),
             git_rev: Some("testrev".into()),
+            ..Default::default()
         };
 
         let req = CompileProjectRequest {
@@ -6028,6 +6064,7 @@ mod tests {
             ple_hash_fingerprint: Some("deadbeef01234567".into()),
             engine_version: "1.7.110".into(),
             git_rev: Some("testrev".into()),
+            ..Default::default()
         };
 
         // 1. Serde contract: omitting hmem_path works, bank_path alias works, delta_sha256 parses.
@@ -7719,6 +7756,7 @@ mod tests {
             ple_hash_fingerprint: None,
             engine_version: "1.7.114".into(),
             git_rev: Some("test".into()),
+            ..Default::default()
         };
         let heldout = vec!["What verified rule is stored for Aurora?".to_string()];
         let controls = vec!["What is the capital of France?".to_string()];

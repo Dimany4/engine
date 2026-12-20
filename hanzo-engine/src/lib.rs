@@ -10,6 +10,7 @@ pub use engine::{
 use hanzo_ml::Device;
 use hf_hub::Cache;
 pub use lora::Ordering;
+pub use pipeline::measured::Role as ArtifactRole;
 pub use pipeline::ModelCategory;
 pub use pipeline::Pipeline;
 pub use pipeline::{
@@ -675,7 +676,8 @@ pub struct UnloadedModelState {
 struct EngineInstance {
     sender: Sender<Request>,
     engine_handler: JoinHandle<()>,
-    artifact_hashes: Arc<LoadedArtifactHashes>,
+    /// What the loader opened, hashed at load. `None` for a pipeline that does not measure.
+    measured: Option<Arc<pipeline::Measured>>,
     reboot_state: RebootState,
     config: Config,
     category: ModelCategory,
@@ -1012,14 +1014,8 @@ impl Hanzo {
         let recurrence_span_layers = pipeline_guard.recurrence_span_layers();
         let masked_diffusion_supported = pipeline_guard.is_masked_diffusion();
         let lsa_min_trigger = attention::LsaConfig::global().map(|c| c.min_trigger());
-        let artifact_hashes = Arc::new(LoadedArtifactHashes::new(pipeline_guard.name()));
+        let measured = pipeline_guard.measured();
         drop(pipeline_guard);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let hashes = Arc::clone(&artifact_hashes);
-            handle.spawn_blocking(move || {
-                hashes.resolve();
-            });
-        }
         let slots = method.max_seqs();
 
         // cuTile kernels JIT-compile into a thread-local cache, so warmup must run on the engine thread.
@@ -1131,7 +1127,7 @@ impl Hanzo {
 
         Ok(EngineInstance {
             sender: tx,
-            artifact_hashes,
+            measured,
             engine_handler,
             reboot_state,
             config: hanzo_config,
@@ -2166,13 +2162,15 @@ impl Hanzo {
             .map(|(identity, _)| identity)
     }
 
-    /// Resolve values and their sources from the same load, even during a model swap.
+    /// The identity of the loaded model and the checkout the engine was built from, read from the
+    /// same load even during a model swap. A model whose loader measured nothing has none, and
+    /// the call is refused: no digest is declared, configured or taken from another model.
     pub async fn learning_identity_with_provenance(
         &self,
         model_id: Option<&str>,
     ) -> Result<(LearningModelIdentity, LearningIdentityProvenance), String> {
         let resolved = self.resolve_memory_target(model_id)?;
-        let (maybe_handle, loaded_models, hashes) = {
+        let (maybe_handle, loaded_models, measured, template) = {
             let engines = self
                 .engines
                 .read()
@@ -2185,40 +2183,49 @@ impl Hanzo {
             (
                 inst.memory_overlay.clone(),
                 ids,
-                Arc::clone(&inst.artifact_hashes),
+                inst.measured.clone(),
+                effective_chat_template_sha256(inst.config.chat_template.as_deref()),
             )
         };
-        let (base, tokenizer) =
-            tokio::task::spawn_blocking(move || hashes.resolve())
-                .await
-                .map_err(|e| format!("failed to compute verified artifact hashes: {e}"))?;
+        let measured = measured.ok_or_else(|| {
+            format!("Model '{resolved}' has no measured identity: its loader does not hash the files it opens")
+        })?;
         let (ple_supported, ple_head_width, ple_hash_fingerprint) = match maybe_handle {
             Some(h) => (true, h.head_width, Some(h.ple_hash_fingerprint)),
             None => (false, 0, None),
         };
 
-        let (base_model_sha256, base_source) = base.unzip();
-        let (tokenizer_sha256, tokenizer_source) = tokenizer.unzip();
-        let (git_rev, git_source) = artifact_revision(
+        let (git_rev, git_source) = build_revision(
             GIT_REVISION,
-            option_env!("HANZO_GIT_REV").or(option_env!("HANZO_ENGINE_COMMIT")),
+            option_env!("HANZO_ENGINE_BUILD_GIT_SOURCE").unwrap_or("unknown"),
         );
-        let provenance = LearningIdentityProvenance {
-            base_model_sha256: base_source,
-            tokenizer_sha256: tokenizer_source,
-            git_rev: git_source,
-            git_dirty: bench_stats::BUILD_GIT_DIRTY.parse().ok(),
-        };
+        let provenance = LearningIdentityProvenance { git_rev: git_source };
+        let (weights_sha256, weights_scheme) = measured.weights_sha256();
         let identity = LearningModelIdentity {
             model_id: resolved,
             loaded_models,
-            base_model_sha256,
-            tokenizer_sha256,
+            base_model_sha256: Some(measured.base_sha256()),
+            tokenizer_sha256: measured.tokenizer_sha256(),
             ple_supported,
             ple_head_width,
             ple_hash_fingerprint,
             engine_version: env!("CARGO_PKG_VERSION").to_string(),
             git_rev,
+            git_dirty: bench_stats::BUILD_GIT_DIRTY.parse().ok(),
+            weights_sha256: Some(weights_sha256),
+            weights_scheme: Some(weights_scheme.to_string()),
+            config_sha256: measured.config_sha256(),
+            chat_template_sha256: template,
+            quantization: measured.quantization(),
+            artifacts: measured
+                .files()
+                .iter()
+                .map(|f| ArtifactDigest {
+                    role: f.role,
+                    name: f.name.clone(),
+                    sha256: f.sha256.clone(),
+                })
+                .collect(),
         };
         Ok((identity, provenance))
     }
@@ -3083,8 +3090,11 @@ impl Hanzo {
     }
 }
 
-/// Compatibility values for the loaded model. Use the accompanying provenance when qualifying a run.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// Compatibility values for the loaded model, each measured from the files its loader opened.
+/// `base_model_sha256` is the canonical checkpoint digest adapter manifests pin (weights, config,
+/// tokenizer files); `weights_sha256` is the weights alone. `tokenizer_sha256` is `None` only when
+/// the loader opened no tokenizer file, because the tokenizer is inside the weights.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LearningModelIdentity {
     pub model_id: String,
     pub loaded_models: Vec<String>,
@@ -3093,41 +3103,60 @@ pub struct LearningModelIdentity {
     pub ple_supported: bool,
     pub ple_head_width: usize,
     pub ple_hash_fingerprint: Option<String>,
+    /// The engine build: its version, the revision it was built from, and whether tracked files
+    /// differed from that revision. `git_rev` and `git_dirty` are `None` when the build knew
+    /// neither a checkout nor a declared `HANZO_ENGINE_COMMIT`.
     pub engine_version: String,
     pub git_rev: Option<String>,
+    #[serde(default)]
+    pub git_dirty: Option<bool>,
+    /// The weights alone: the bytes of one file, or the digest of the `"<hex>  <name>\n"` manifest
+    /// of several.
+    #[serde(default)]
+    pub weights_sha256: Option<String>,
+    /// `file` or `sharded-manifest`: how `weights_sha256` was formed.
+    #[serde(default)]
+    pub weights_scheme: Option<String>,
+    /// The config files the loader read: `config.json`, the sibling `hf_quant_config.json`,
+    /// `generation_config.json`.
+    #[serde(default)]
+    pub config_sha256: Option<String>,
+    /// The chat template the loaded tokenizer renders prompts with, an override included. `None`
+    /// when the model has none.
+    #[serde(default)]
+    pub chat_template_sha256: Option<String>,
+    /// The in-situ quantization the model serves with, `None` when none was applied. A checkpoint
+    /// quantized before loading says so in its config files.
+    #[serde(default)]
+    pub quantization: Option<String>,
+    /// Every file the loader opened.
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactDigest>,
 }
 
-fn sha256_file_verified(path: &std::path::Path) -> Option<String> {
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ArtifactDigest {
+    pub role: ArtifactRole,
+    pub name: String,
+    pub sha256: String,
+}
+
+/// SHA-256 of the chat template the loaded tokenizer renders prompts with, read from the loaded
+/// tokenizer and not from disk, so a template override is the one measured.
+fn effective_chat_template_sha256(template: Option<&ChatTemplate>) -> Option<String> {
     use sha2::{Digest, Sha256};
-    use std::io::Read;
-    if !path.is_file() {
-        return None;
-    }
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
-    loop {
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Some(hex::encode(hasher.finalize()))
-}
-
-fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ArtifactHashSource {
-    PipelineCheckpoint,
-    PipelineFile,
-    ConfiguredCheckpoint,
-    ConfiguredFile,
-    Declared,
+    let value = template?.chat_template.as_ref()?;
+    let canonical = match &value.0 {
+        either::Either::Left(text) => text.clone(),
+        either::Either::Right(named) => serde_json::to_string(
+            &named
+                .iter()
+                .map(|m| m.iter().collect::<std::collections::BTreeMap<_, _>>())
+                .collect::<Vec<_>>(),
+        )
+        .ok()?,
+    };
+    Some(hex::encode(Sha256::digest(canonical.as_bytes())))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -3137,216 +3166,76 @@ pub enum RevisionSource {
     Declared,
 }
 
+/// Where the engine's `git_rev` came from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LearningIdentityProvenance {
-    pub base_model_sha256: Option<ArtifactHashSource>,
-    pub tokenizer_sha256: Option<ArtifactHashSource>,
     pub git_rev: Option<RevisionSource>,
-    pub git_dirty: Option<bool>,
 }
 
-fn artifact_revision(
-    sha: &str,
-    declared: Option<&str>,
-) -> (Option<String>, Option<RevisionSource>) {
-    if matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return (Some(sha.into()), Some(RevisionSource::Checkout));
-    }
-    declared
-        .map(str::trim)
-        .filter(|rev| !rev.is_empty() && *rev != "unknown")
-        .map(|rev| (rev.to_owned(), RevisionSource::Declared))
-        .unzip()
-}
-
-type SourcedHash = (String, ArtifactHashSource);
-type ArtifactPair = (Option<SourcedHash>, Option<SourcedHash>);
-
-/// Coalesce simultaneous discovery and learning requests. A reload at the
-/// same path needs a new identity, even if the process has stayed alive.
-struct LoadedArtifactHashes {
-    name: String,
-    pair: std::sync::OnceLock<ArtifactPair>,
-}
-
-impl LoadedArtifactHashes {
-    fn new(name: String) -> Self {
-        Self {
-            name,
-            pair: std::sync::OnceLock::new(),
-        }
-    }
-
-    fn resolve(&self) -> ArtifactPair {
-        self.read(|| resolve_artifact_hashes(&self.name))
-    }
-
-    fn read(&self, load: impl FnOnce() -> ArtifactPair) -> ArtifactPair {
-        self.pair.get_or_init(load).clone()
-    }
-}
-
-fn resolve_artifact_hashes(pipeline_name: &str) -> ArtifactPair {
-    resolve_hashes(pipeline_name, |name, legacy| {
-        engine_env_var(name, legacy).ok()
-    })
-}
-
-fn resolve_hashes(pipeline_name: &str, env: impl Fn(&str, &str) -> Option<String>) -> ArtifactPair {
-    use std::path::Path;
-    use ArtifactHashSource::*;
-
-    let path = |name, legacy| {
-        env(name, legacy)
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+/// The revision the build recorded and where it came from (`checkout` or `declared`). A value
+/// that is not a hex revision of 7 to 64 digits is no revision.
+fn build_revision(sha: &str, source: &str) -> (Option<String>, Option<RevisionSource>) {
+    let source = match source {
+        "checkout" => RevisionSource::Checkout,
+        "declared" => RevisionSource::Declared,
+        _ => return (None, None),
     };
-    let declared = |name, legacy| {
-        env(name, legacy)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| is_valid_sha256_hex(s))
-            .map(|s| (s, Declared))
-    };
-    let dir = path("ENGINE_MODEL_DIR", "HANZO_BASE_MODEL_DIR");
-    let candidate = Path::new(dir.as_deref().unwrap_or(pipeline_name));
-    let (checkpoint, file) = if dir.is_some() {
-        (ConfiguredCheckpoint, ConfiguredFile)
+    let hex = (7..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    if hex {
+        (Some(sha.to_owned()), Some(source))
     } else {
-        (PipelineCheckpoint, PipelineFile)
-    };
-    let base = declared("ENGINE_BASE_MODEL_SHA256", "HANZO_BASE_MODEL_SHA256").or_else(|| {
-        if candidate.is_dir() {
-            models::zen7_adapters::compute_background_base_sha256(candidate)
-                .ok()
-                .map(|sha| (sha, checkpoint))
-        } else {
-            sha256_file_verified(candidate).map(|sha| (sha, file))
-        }
-    });
-    let tokenizer = declared("ENGINE_TOKENIZER_SHA256", "HANZO_TOKENIZER_SHA256").or_else(|| {
-        if let Some(p) = path("ENGINE_TOKENIZER_PATH", "HANZO_TOKENIZER_PATH") {
-            if let Some(sha) = sha256_file_verified(Path::new(&p)) {
-                return Some((sha, ConfiguredFile));
-            }
-        }
-        let parent = if candidate.is_dir() {
-            candidate
-        } else if candidate.is_file() {
-            candidate.parent()?
-        } else {
-            return None;
-        };
-        sha256_file_verified(&parent.join("tokenizer.json")).map(|sha| (sha, file))
-    });
-    (base, tokenizer)
+        (None, None)
+    }
 }
 
 #[cfg(test)]
 mod loaded_identity_tests {
-    use super::{
-        artifact_revision, resolve_hashes, ArtifactHashSource::*, LoadedArtifactHashes,
-        RevisionSource,
-    };
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier};
+    use super::{build_revision, RevisionSource};
 
     #[test]
-    fn cold_and_live_reads_share_one_scan_but_a_reload_does_not() {
-        let barrier = Arc::new(Barrier::new(5));
-        let hashes = Arc::new(LoadedArtifactHashes::new("test".into()));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let readers: Vec<_> = (0..4)
-            .map(|_| {
-                let start = barrier.clone();
-                let identity = hashes.clone();
-                let n = calls.clone();
-                std::thread::spawn(move || {
-                    start.wait();
-                    identity.read(|| {
-                        n.fetch_add(1, Ordering::Relaxed);
-                        (Some(("first".into(), PipelineFile)), None)
-                    })
-                })
-            })
-            .collect();
-        barrier.wait();
-        for reader in readers {
-            assert_eq!(
-                reader.join().unwrap(),
-                (Some(("first".into(), PipelineFile)), None)
-            );
-        }
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-        let next = LoadedArtifactHashes::new("test".into());
+    fn the_effective_template_is_hashed_from_memory() {
+        use sha2::Digest;
+        let t: super::ChatTemplate =
+            serde_json::from_str(r#"{"chat_template":"{{ messages }}"}"#).unwrap();
+        let named: super::ChatTemplate = serde_json::from_str(
+            r#"{"chat_template":[{"name":"default","template":"a"},{"name":"tool_use","template":"b"}]}"#,
+        )
+        .unwrap();
+        let none: super::ChatTemplate = serde_json::from_str("{}").unwrap();
+        let sha = |t: &super::ChatTemplate| super::effective_chat_template_sha256(Some(t));
         assert_eq!(
-            next.read(|| (None, Some(("new".into(), ConfiguredFile)))),
-            (None, Some(("new".into(), ConfiguredFile)))
+            sha(&t).unwrap(),
+            hex::encode(sha2::Sha256::digest(b"{{ messages }}"))
         );
+        assert_ne!(sha(&named), sha(&t));
+        assert_eq!(sha(&none), None);
+        assert_eq!(super::effective_chat_template_sha256(None), None);
     }
 
     #[test]
-    fn digest_overrides_are_declarations_even_when_the_file_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let gguf = dir.path().join("model.gguf");
-        std::fs::write(&gguf, b"abc").unwrap();
-        std::fs::write(dir.path().join("tokenizer.json"), b"abc").unwrap();
-        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let path = gguf.to_str().unwrap();
-        let all_disk = resolve_hashes(path, |_, _| None);
-        assert_eq!(all_disk.0, Some((abc.to_owned(), PipelineFile)));
-        assert_eq!(all_disk.0, all_disk.1);
-        let mixed = resolve_hashes(path, |name, _| match name {
-            "ENGINE_BASE_MODEL_SHA256" => Some("A".repeat(64)),
-            "ENGINE_TOKENIZER_SHA256" => Some("invalid".into()),
-            "ENGINE_TOKENIZER_PATH" => Some(dir.path().join("absent").display().to_string()),
-            _ => None,
-        });
-        assert_eq!(mixed.0, Some(("a".repeat(64), Declared)));
-        assert_eq!(mixed.1, all_disk.1);
-        let empty = dir.path().join("absent").display().to_string();
-        let missing = resolve_hashes(&empty, |name, _| {
-            (name == "ENGINE_TOKENIZER_SHA256").then(|| "0".repeat(64))
-        });
-        assert_eq!(missing, (None, Some(("0".repeat(64), Declared))));
+    fn the_build_revision_is_reported_with_its_source_or_not_at_all() {
+        let full = "4".repeat(40);
+        assert_eq!(
+            build_revision(&full, "checkout"),
+            (Some(full.clone()), Some(RevisionSource::Checkout))
+        );
+        assert_eq!(
+            build_revision("54067edc0", "declared"),
+            (Some("54067edc0".into()), Some(RevisionSource::Declared))
+        );
+        assert_eq!(build_revision("unknown", "unknown"), (None, None));
+        assert_eq!(build_revision("unknown", "declared"), (None, None));
+        assert_eq!(build_revision("abc", "declared"), (None, None));
+        assert_eq!(build_revision(&"a".repeat(65), "checkout"), (None, None));
+        assert_eq!(build_revision(&full, "other"), (None, None));
     }
 
     #[test]
-    fn checkpoint_digest_and_explicit_tokenizer_keep_distinct_origins() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().to_str().unwrap();
-        std::fs::write(dir.path().join("sample.safetensors"), b"abc").unwrap();
-        let tok = dir.path().join("other.json");
-        std::fs::write(&tok, b"abc").unwrap();
-        let (native, absent) = resolve_hashes(p, |_, _| None);
-        let (sha, origin) = native.unwrap();
-        assert_eq!(origin, PipelineCheckpoint);
-        assert_eq!(absent, None);
-        let configured = resolve_hashes("no-engine-path", |name, _| match name {
-            "ENGINE_MODEL_DIR" => Some(p.into()),
-            "ENGINE_TOKENIZER_PATH" => Some(tok.to_str().unwrap().into()),
-            _ => None,
-        });
-        assert_eq!(configured.0, Some((sha, ConfiguredCheckpoint)));
-        assert_eq!(configured.1.unwrap().1, ConfiguredFile);
-        assert_eq!(
-            serde_json::to_string(&ConfiguredFile).unwrap(),
-            "\"configured_file\""
-        );
-    }
-
-    #[test]
-    fn revision_prefers_the_build_checkout_and_marks_declared_fallbacks() {
-        let rev = "4".repeat(40);
-        assert_eq!(
-            artifact_revision(&rev, Some("declared")),
-            (Some(rev), Some(RevisionSource::Checkout))
-        );
-        assert_eq!(
-            artifact_revision("unknown", Some("1234abc")),
-            (Some("1234abc".into()), Some(RevisionSource::Declared))
-        );
-        assert_eq!(artifact_revision("unknown", None), (None, None));
-        assert_eq!(artifact_revision("unknown", Some("unknown")), (None, None));
+    fn whatever_this_build_baked_is_reported_or_unknown() {
+        let source = option_env!("HANZO_ENGINE_BUILD_GIT_SOURCE").unwrap_or("unknown");
+        let (rev, from) = build_revision(super::GIT_REVISION, source);
+        assert_eq!(rev.is_some(), from.is_some());
+        assert_eq!(rev.is_none(), source == "unknown" || super::GIT_REVISION == "unknown");
     }
 }
 

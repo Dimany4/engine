@@ -291,6 +291,7 @@ pub struct GGUFPipeline {
     no_kv_cache: bool,
     chat_template: Arc<ChatTemplate>,
     model_id: String,
+    measured: Arc<crate::pipeline::Measured>,
     non_granular_state: Option<NonGranularState>,
     metadata: Arc<GeneralMetadata>,
     generation_defaults: Option<crate::ModelGenerationDefaults>,
@@ -906,6 +907,7 @@ impl Loader for GGUFLoader {
         }
 
         debug!("Prompt chunk size is {ATTENTION_CHUNK_SIZE}.");
+        let measured = crate::pipeline::Measured::of(&**paths, &[], None, None)?;
 
         let mut files = Vec::new();
         let weight_filenames: Vec<std::path::PathBuf> = paths.get_weight_filenames().to_vec();
@@ -1344,6 +1346,7 @@ impl Loader for GGUFLoader {
             tokenizer: tokenizer.into(),
             no_kv_cache: self.no_kv_cache,
             chat_template: Arc::new(chat_template),
+            measured,
             model_id: self
                 .model_id
                 .clone()
@@ -1527,6 +1530,9 @@ impl MetadataMixin for GGUFPipeline {
     }
     fn name(&self) -> String {
         self.model_id.clone()
+    }
+    fn measured(&self) -> Option<Arc<crate::pipeline::Measured>> {
+        Some(self.measured.clone())
     }
     fn reset_non_granular_state(&self) {
         if let Some(s) = self.non_granular_state.as_ref() {

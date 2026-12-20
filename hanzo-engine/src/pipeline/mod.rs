@@ -17,6 +17,7 @@ mod jepa_encoder;
 pub(crate) mod llg;
 mod loaders;
 mod macros;
+pub mod measured;
 #[cfg(feature = "metal")]
 pub(crate) mod metal_graph;
 mod multimodal;
@@ -108,6 +109,7 @@ use hanzo_quant::IsqType;
 pub use multimodal::{MultimodalLoader, MultimodalLoaderBuilder, MultimodalSpecificConfig};
 pub use normal::{NormalLoader, NormalLoaderBuilder, NormalSpecificConfig};
 pub(crate) use paths::{get_chat_template, get_model_paths, get_xlora_paths};
+pub use measured::Measured;
 pub use paths::{AdapterPaths, LoraAdapterPaths};
 pub(crate) use processing::{
     apply_chat_template, BasicProcessor, MessagesAction, Processor, ProcessorCreator,
@@ -994,6 +996,11 @@ pub trait MetadataMixin {
     /// Only None if it doesnt make sense for the model
     fn tokenizer(&self) -> Option<Arc<Tokenizer>>;
     fn name(&self) -> String;
+    /// The files this model's loader opened, hashed at load. `None` for a pipeline whose loader
+    /// does not measure them, which has no identity to report.
+    fn measured(&self) -> Option<Arc<Measured>> {
+        None
+    }
     fn reset_non_granular_state(&self);
     /// Destroy decode graphs at teardown, while the engine thread's cuTile modules are still loaded.
     fn cleanup_cuda_graphs(&self) {}

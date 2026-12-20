@@ -428,7 +428,20 @@ fn set_git_revision() {
             .filter(|s| !s.is_empty())
     };
 
-    let commit = run_git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
+    // The checkout when there is one; a build without git (image, source archive) declares its
+    // revision in `HANZO_ENGINE_COMMIT`, the variable the CLI build reads too.
+    println!("cargo:rerun-if-env-changed=HANZO_ENGINE_COMMIT");
+    let (commit, commit_source) = match run_git(&["rev-parse", "HEAD"]) {
+        Some(sha) => (sha, "checkout"),
+        None => match std::env::var("HANZO_ENGINE_COMMIT")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            Some(sha) => (sha, "declared"),
+            None => ("unknown".to_string(), "unknown"),
+        },
+    };
 
     // Check tracked working-tree modifications without letting untracked scratch files pollute provenance.
     let git_dirty = match Command::new("git")
@@ -451,6 +464,7 @@ fn set_git_revision() {
 
     println!("cargo:rustc-env=GIT_REVISION={commit}");
     println!("cargo:rustc-env=HANZO_ENGINE_BUILD_GIT_SHA={commit}");
+    println!("cargo:rustc-env=HANZO_ENGINE_BUILD_GIT_SOURCE={commit_source}");
     println!("cargo:rustc-env=HANZO_ENGINE_BUILD_GIT_DIRTY={git_dirty}");
     println!("cargo:rustc-env=HANZO_ENGINE_BUILD_PROFILE={build_profile}");
     println!("cargo:rustc-env=HANZO_ML_DEP_REV={hanzo_ml_dep_rev}");

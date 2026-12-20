@@ -283,33 +283,36 @@ Returns 200 when the server is up. Does not verify model load status.
 
 ### `GET /v1/learning/identity`
 
-Select the loaded model with `?model=<id>`. The response includes the model ID,
-checkpoint and tokenizer digests, PLE fingerprint, engine version, revision,
-and project bindings visible to the caller. Digest values and their sources
-share a per-load cache. The first read can wait for a checkpoint scan.
+Select the loaded model with `?model=<id>`. The response is measured at load, per model,
+from the files the model's loader opened. Nothing is declared, read from the environment, or
+taken from a directory shared with another model.
+
+| Field | Value |
+| --- | --- |
+| `base_model_sha256` | The canonical checkpoint digest: weights, `config.json`, `tokenizer.json`, `tokenizer_config.json`, folded by name |
+| `weights_sha256`, `weights_scheme` | The weights alone: the bytes of one file (`file`), or the digest of the `<hex>  <name>` manifest of several in path order (`sharded-manifest`) |
+| `tokenizer_sha256` | SHA-256 of the tokenizer file; null only when the loader opened none because the tokenizer is inside the weights |
+| `config_sha256` | The config files: `config.json`, the sibling `hf_quant_config.json`, `generation_config.json` |
+| `chat_template_sha256` | SHA-256 of the template the loaded tokenizer renders with, a template override included; null when there is none |
+| `quantization` | The in-situ quantization the model serves with, and the layers a topology quantizes, updated by `POST /re_isq`; null when none was applied. A checkpoint quantized before loading says so in its config files |
+| `artifacts` | `{role, name, sha256}` of every file the loader opened |
+
+The response also carries the model ID, PLE fingerprint, the engine build (`engine_version`,
+`git_rev`, and `git_dirty`, whether Git reported tracked changes at build time), and the
+project bindings visible to the caller. `git_rev` is `git rev-parse HEAD` of the build
+checkout, or the `HANZO_ENGINE_COMMIT` a build without git declared; `provenance.git_rev`
+says which (`checkout` or `declared`). `git_rev` and `git_dirty` are null when the build
+knew neither.
 
 ```sh
 curl -fsSG "$HANZO_ENGINE_URL/v1/learning/identity" \
-  --data-urlencode "model=$MODEL" | jq '{model_id, base_model_sha256, tokenizer_sha256, engine_version, git_rev, provenance}'
+  --data-urlencode "model=$MODEL" | jq '{model_id, base_model_sha256, weights_sha256, quantization, chat_template_sha256}'
 ```
 
-Look up each value's source in `provenance` before comparing runs.
-
-| Source | How the value was obtained |
-| --- | --- |
-| `pipeline_checkpoint` | Canonical digest over the files selected in the pipeline checkpoint directory |
-| `pipeline_file` | SHA-256 of one pipeline file, including a sibling tokenizer when applicable |
-| `configured_checkpoint` | Canonical digest over a directory selected by configuration |
-| `configured_file` | SHA-256 of a file selected by configuration |
-| `declared` | Digest from an environment override, or revision supplied at build time |
-| `checkout` | Git revision captured from the checkout at build time |
-
-`provenance.git_dirty` records whether Git reported tracked changes at build
-time. A missing or null source means unknown. To reproduce a run, check each
-digest against an independent manifest using the same algorithm. A declared
-digest alone cannot establish which bytes the engine loaded. This endpoint
-describes the model at lookup time. Record generation settings, per-request
-execution counters and the executable hash separately.
+A model whose loader does not measure (embedding, speech, ASR, diffusion, animation)
+answers 409 with code `unmeasured`. To reproduce a run, hash the listed files with SHA-256
+and fold them as above. This endpoint describes the model at lookup time. Record generation
+settings, per-request execution counters and the executable hash separately.
 
 ### `GET /v1/system/info`
 
