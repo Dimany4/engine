@@ -1108,6 +1108,7 @@ impl AnthropicMessagesRequest {
             latent_edit: None,
             adaptive_recovery: None,
             inference_policy: None,
+            memory_banks: None,
         })
     }
 }

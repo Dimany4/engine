@@ -1675,6 +1675,7 @@ async fn parse_openresponses_request(
         latent_edit: None,
         adaptive_recovery: None,
         inference_policy: None,
+        memory_banks: None,
         reasoning_effort: None,
         preserve_thinking: None,
         max_thinking_tokens: oairequest.max_thinking_tokens,
@@ -1753,6 +1754,7 @@ pub async fn create_response(
         single_call: oairequest.parallel_tool_calls == Some(false),
         structured: false,
         structured_schema: None,
+        memory_metering: None,
     };
 
     // Handle background processing

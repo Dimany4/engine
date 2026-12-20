@@ -998,6 +998,19 @@ impl Sequence {
     }
 
     pub fn set_memory_snapshot(&mut self, snapshot: Option<Arc<crate::memory::OverlaySnapshot>>) {
+        if let Some(ref snap) = snapshot {
+            let active_banks: Vec<String> = snap
+                .banks
+                .iter()
+                .filter(|b| self.memory_scope.allows_bank(&b.namespace, &b.bank_id))
+                .map(|b| b.bank_id.clone())
+                .collect();
+            if !active_banks.is_empty() || self.memory_scope.authorized_bank_ids().is_some() {
+                let mut group = self.get_mut_group();
+                group.memory_overlay_rev = Some(snap.rev);
+                group.memory_active_banks = active_banks;
+            }
+        }
         self.memory_snapshot = snapshot;
     }
 
@@ -2070,6 +2083,8 @@ pub struct SequenceGroup {
     pub loop_telemetry: Option<crate::recurrence::LoopTelemetry>,
     pub execution_trace: RequestExecutionTrace,
     pub latent_edit_recorder: Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>,
+    pub memory_overlay_rev: Option<u32>,
+    pub memory_active_banks: Vec<String>,
     choices: Vec<Choice>,
     image_choices: Vec<ImageChoice>,
     speech_pcms: Vec<(Arc<Vec<f32>>, usize, usize)>, // (pcm, rate, channels)
@@ -2121,6 +2136,8 @@ impl SequenceGroup {
             loop_telemetry: None,
             execution_trace: RequestExecutionTrace::default(),
             latent_edit_recorder: None,
+            memory_overlay_rev: None,
+            memory_active_banks: Vec::new(),
             chat_streaming_chunks: Vec::new(),
             completion_streaming_chunks: Vec::new(),
             is_streaming,
@@ -2247,6 +2264,8 @@ impl SequenceGroup {
                 }
             }),
             latent_edit: self.latent_edit_recorder.as_ref().map(|r| r.snapshot(true)),
+            memory_overlay_rev: self.memory_overlay_rev,
+            memory_active_banks: self.memory_active_banks.clone(),
         }
     }
 
