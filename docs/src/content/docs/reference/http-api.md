@@ -315,9 +315,9 @@ curl -fsSG "$HANZO_ENGINE_URL/v1/learning/identity" \
 
 Every file is opened once, hashed from that open file, and read by the loader through it; one
 that changes after it was measured is refused, and weights shared between co-loaded models on a
-device are keyed by the measured digest. A file on a network or FUSE filesystem (NFS, SMB,
-9p, virtiofs) is read into memory once; a weights file there, or any file over 1 GiB, fails the
-load. A model whose loader does not measure (embedding, speech, ASR, diffusion, animation)
+device are keyed by the measured digest. A file on a filesystem that is not a listed local one
+(ext4, xfs, btrfs, zfs, f2fs, tmpfs, overlayfs, and the like; so not NFS, SMB, 9p, virtiofs or
+FUSE) is read into memory once; a weights file there, or any file over 1 GiB, fails the load. A model whose loader does not measure (embedding, speech, ASR, diffusion, animation)
 answers 409 with code `unmeasured`. To reproduce a run, hash the listed files with SHA-256
 and fold them as above. Every text generation also returns `run` inside `usage` and `timings`: `input_ids_sha256` over
 the token ids the engine prefilled (after templating and any context it added),

@@ -923,6 +923,7 @@ impl Loader for GGUFLoader {
                 ..Default::default()
             },
         )?;
+        let _scope = measured.enter();
 
         let mut files = Vec::new();
         let weight_filenames: Vec<std::path::PathBuf> = paths.get_weight_filenames().to_vec();

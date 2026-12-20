@@ -804,11 +804,23 @@ and `tokenizer.json` beside a `.jinja` template are measured. Adapter weights an
 sidecar are read through the same file, so a pool reload after eviction reads the measured
 bytes and refuses any other. A weight shared between co-loaded models on a device is keyed by
 the file's measured SHA-256 and length, and a shard that has changed since is never read.
-A file on a network or FUSE filesystem (NFS, SMB, 9p, virtiofs, sshfs), where a second read can
-return other bytes with the same attributes, is read once into memory and every reader gets
-that buffer; one over 1 GiB, or a weights file that a loader maps, fails the load: copy it to
-a local disk. What a library reads by path and cannot be given an open file for (pickle weights,
-a GGUF-format imatrix) is named `unmeasured/<label>`, and a run lists `unmeasured:<label>`. The
+A file on a filesystem that is not a listed local one (`local` in `hanzo-quant/src/pinned.rs`:
+ext2/3/4, xfs, btrfs, zfs, f2fs, bcachefs, jfs, tmpfs, ramfs, overlayfs, squashfs, erofs, vfat,
+exfat, ntfs3, iso9660, udf; on macOS and BSD `apfs`, `hfs`, `ufs`, `zfs`, `msdos`, `exfat`,
+`tmpfs` that are `MNT_LOCAL`; on Windows a drive-letter volume), where a second read can return
+other bytes with the same attributes, is read once into memory and every reader gets that
+buffer; one over 1 GiB, or a weights file that a loader maps, fails the load: copy it to a local
+disk. An unlisted filesystem is refused the same way, so NFS, SMB, 9p, virtiofs and FUSE are not
+trusted by being unlisted. A pin belongs to one load (`pinned::Load`, entered with
+`Measured::enter`): a reader finds the pins of the load it has entered, and a reader that has
+entered none finds the pin of a path only when every live load that pinned it pinned the same
+file, so a second load of the same path never takes the first one's file. A thread a loader starts enters the load it was
+started from (`pinned::current`). The files of one load are opened from directories opened
+once (`pinned::Dir`: the path with its links resolved, walked from the root with `O_NOFOLLOW`),
+the check looks a file up in that directory as well as by its path, and an absent file is looked
+for in it. A pickle checkpoint, and any library that opens a path again, is given the pin's
+descriptor path (`pinned::reopenable`: `/proc/self/fd/N`); a GGUF-format imatrix is parsed from
+the pinned file (`hanzo_quant::load_gguf_imatrix`); neither is read by path. The
 sampler-side files the loader applies (imatrix, calibration file, matformer config and slice,
 LoRA and X-LoRA configs), the adapters and bundles attached at load (`--adapters`), the
 SwitchLinear layer override, the Zen loop sidecar beside the weights (`zen7_loop.json`,

@@ -322,6 +322,7 @@ impl Loader for MultimodalLoader {
                 ..Default::default()
             },
         )?;
+        let _scope = measured.enter();
         let config = measured.config_text(paths.get_config_filename())?;
 
         if !self.inner.supports_paged_attention(&config) {

@@ -51,7 +51,7 @@ impl safetensors::tensor::View for CowBytesView<'_> {
 }
 
 use anyhow::Result;
-use hanzo_ml::{quantized, Context, Device, Tensor};
+use hanzo_ml::{Context, Device, Tensor};
 use hanzo_quant::{
     AfqLayer, CollectedImatrixData, ColumnParallelLayer, DistributedKind, F8Q8Linear, FP8Linear,
     GgufMatMul, HqqLayer, IsqBits, IsqType, MXFP4Layer, QuantMethod, QuantizeOntoGuard,
@@ -502,8 +502,7 @@ pub trait IsqModel {
                                     "Loading GGUF-format imatrix source file: `{}`",
                                     imatrix.display()
                                 );
-                                let mut imatrix_data =
-                                    quantized::imatrix_file::load_imatrix(imatrix.clone())?;
+                                let mut imatrix_data = hanzo_quant::load_gguf_imatrix(imatrix)?;
                                 let imatrix_mapping = self
                                     .imatrix_names()?
                                     .into_iter()

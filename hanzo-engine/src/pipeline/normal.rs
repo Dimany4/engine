@@ -451,6 +451,7 @@ impl Loader for NormalLoader {
                 chat_template: self.chat_template.as_deref(),
             },
         )?;
+        let _scope = measured.enter();
         let config = measured.config_text(paths.get_config_filename())?;
         QuantizationConfigShim::reject_isq_for_nvfp4(&config, in_situ_quant)?;
 
