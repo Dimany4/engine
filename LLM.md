@@ -819,7 +819,7 @@ and a run that used them lists `unmeasured:anymoe` in `runtime_state`. `quantiza
 the recipe a checkpoint was quantized with before loading (`checkpoint quant_method=...`). The
 GGUF adapter lineage check uses the digest of the loaded files, not a directory scan.
 `STREAM_EXPERTS` reads expert banks by path after the weights are measured, so a GGUF load
-refuses it. `identity_sha256` is one digest over every artifact and the quantization.
+refuses it. `identity_sha256` is one digest over every artifact and the quantization; `runtime_state` lists what serves beside the model unmeasured (`unmeasured:<label>`).
 A registered adapter SKU (`zen7-coder`, a `+` stack, a compressed-delta bundle) is measured
 when it is registered: `?model=<sku>` adds its weights and the `zen_adapter_manifest.json` and
 `adapter_config.json` beside them as `adapter` artifacts and reports `adapter_sha256`; a stack

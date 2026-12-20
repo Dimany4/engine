@@ -72,6 +72,11 @@ pub struct ChoiceRun {
     binding: RunBinding,
 }
 
+/// How a run record and an identity name what serves beside the model and was not measured.
+pub(crate) fn unmeasured_state(label: &str) -> String {
+    format!("unmeasured:{label}")
+}
+
 /// What a run was admitted under, none of it in the ids: the measured identity of the model, the
 /// adapters mounted on it, and the adapter, delta bundle, memory snapshot and drafter the request
 /// used. A field is absent when the run used none.
@@ -311,7 +316,7 @@ impl RunRecord {
             runtime_state.push("unseeded_sampling".to_string());
         }
         let mut binding = sorted[0].binding.clone();
-        runtime_state.extend(binding.unmeasured.drain(..).map(|label| format!("unmeasured:{label}")));
+        runtime_state.extend(binding.unmeasured.drain(..).map(|label| unmeasured_state(&label)));
         runtime_state.sort();
         Some(Self {
             input_ids_sha256: hex::encode(fold(&prompts)),

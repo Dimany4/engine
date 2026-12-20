@@ -2335,6 +2335,7 @@ impl Hanzo {
             git_dirty: bench_stats::BUILD_GIT_DIRTY.parse().ok(),
             binary_sha256: binary_sha256().await,
             identity_sha256: Some(measured.identity_sha256()),
+            runtime_state: measured.runtime_state(),
             weights_sha256: Some(weights_sha256),
             weights_scheme: Some(weights_scheme.to_string()),
             config_sha256: measured.config_sha256(),
@@ -3296,6 +3297,10 @@ pub struct LearningModelIdentity {
     /// record names (`usage.run.identity_sha256`) so the run is bound to the model that ran.
     #[serde(default)]
     pub identity_sha256: Option<String>,
+    /// What serves beside the model and the digests do not cover (`unmeasured:<label>`), named as
+    /// a run record's `runtime_state` names it; empty when everything is measured.
+    #[serde(default)]
+    pub runtime_state: Vec<String>,
     /// The weights alone: the bytes of one file, or the digest of the `"<hex>  <name>\n"` manifest
     /// of several.
     #[serde(default)]

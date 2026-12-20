@@ -669,6 +669,14 @@ impl Measured {
             .collect()
     }
 
+    /// What serves beside this model and was not measured, named as a run record's
+    /// `runtime_state` names it (`unmeasured:<label>`), sorted.
+    pub fn runtime_state(&self) -> Vec<String> {
+        let mut state: Vec<String> = self.unmeasured().iter().map(|l| crate::run_record::unmeasured_state(l)).collect();
+        state.sort();
+        state
+    }
+
     /// An adapter mounted after load, by SKU.
     pub fn mount(&self, sku: &str, files: &[Opened]) {
         let named = files.iter().map(|f| (f.name.clone(), f.sha256.clone())).collect();
@@ -1300,6 +1308,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pickle = Measured::of(pickle(dir.path(), "model.bin", b"w").as_ref(), &[], None, None, Default::default()).unwrap();
         assert_eq!(pickle.unmeasured(), ["pickle/model.bin"]);
+        assert_eq!(pickle.runtime_state(), ["unmeasured:pickle/model.bin"], "an identity names it as a run record does");
         let safe = tempfile::tempdir().unwrap();
         let imatrix = write(safe.path(), "data.imatrix", b"i");
         let collected = write(safe.path(), "data.cimatrix", b"c");
@@ -1315,6 +1324,7 @@ mod tests {
         };
         assert_eq!(of(&imatrix).unmeasured(), ["imatrix"]);
         assert!(of(&collected).unmeasured().is_empty(), "a collected imatrix is read through the pinned file");
+        assert!(of(&collected).runtime_state().is_empty());
         assert!(Measured::of(checkpoint(dir.path()).as_ref(), &[], None, None, Default::default()).unwrap().unmeasured().is_empty());
     }
 

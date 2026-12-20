@@ -473,6 +473,9 @@ pub struct LearningIdentityResponse {
     /// of this model name it as `usage.run.identity_sha256`.
     #[serde(default)]
     pub identity_sha256: Option<String>,
+    /// What serves beside the model and the digests do not cover (`unmeasured:<label>`).
+    #[serde(default)]
+    pub runtime_state: Vec<String>,
     /// The adapter files of the SKU or stack asked for, folded; `None` for a base model.
     #[serde(default)]
     pub adapter_sha256: Option<String>,
@@ -2607,6 +2610,7 @@ pub async fn learning_identity(
         git_dirty: identity.git_dirty,
         binary_sha256: identity.binary_sha256,
         identity_sha256: identity.identity_sha256,
+        runtime_state: identity.runtime_state,
         adapter_sha256: identity.adapter_sha256,
         weights_sha256: identity.weights_sha256,
         weights_scheme: identity.weights_scheme,

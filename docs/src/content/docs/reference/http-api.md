@@ -299,6 +299,7 @@ taken from a directory shared with another model.
 | `adapter_sha256` | The adapter files of the requested SKU or stack folded by name; null for a base model. `?model=` of a SKU or `a+b` stack differs from the base, and a part with no measurement is refused |
 | `binary_sha256` | SHA-256 of the running engine executable's own image, taken at startup |
 | `identity_sha256` | One digest over every measured artifact (files, settings, drafters, unmeasured labels) and the quantization; the run records of this model name it |
+| `runtime_state` | What serves beside the model and no digest covers, one `unmeasured:<label>` each (a run record's `runtime_state` names it the same way); empty when all is measured |
 
 The response also carries the model ID, PLE fingerprint, the engine build (`engine_version`,
 `git_rev`, and `git_dirty`, whether Git reported tracked changes at build time), and the
