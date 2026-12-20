@@ -1751,6 +1751,7 @@ pub async fn create_response(
         single_call: oairequest.parallel_tool_calls == Some(false),
         structured: false,
         structured_schema: None,
+        served: None,
     };
 
     // Handle background processing

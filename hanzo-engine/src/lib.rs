@@ -2223,9 +2223,7 @@ impl Hanzo {
                 inst.config.lsa_min_trigger,
             )
         };
-        let measured = measured.ok_or_else(|| {
-            format!("Model '{resolved}' has no measured identity: its loader does not hash the files it opens")
-        })?;
+        let measured = measured.ok_or_else(|| unmeasured(&resolved))?;
         let adapters = self.adapters_of(&requested, &resolved)?;
         let (ple_supported, ple_head_width, ple_hash_fingerprint) = match &maybe_handle {
             Some(h) => (true, h.head_width, Some(h.ple_hash_fingerprint.clone())),
@@ -2260,13 +2258,7 @@ impl Hanzo {
         if let Some(trigger) = lsa {
             artifacts.push(runtime_artifact("lsa", &format!("min_trigger={trigger}")));
         }
-        let adapter_sha256 = (!adapters.is_empty()).then(|| {
-            let named: Vec<(String, String)> = adapters
-                .iter()
-                .map(|f| (f.name.clone(), f.sha256.clone()))
-                .collect();
-            models::zen7_adapters::fold_canonical(&named)
-        });
+        let adapter_sha256 = fold_adapters(&adapters);
         let identity = LearningModelIdentity {
             model_id: if adapters.is_empty() { resolved } else { requested },
             loaded_models,
@@ -2288,6 +2280,32 @@ impl Hanzo {
             artifacts,
         };
         Ok((identity, provenance))
+    }
+
+    /// Who serves `model_id`, as `learning_identity` reports it: `base_model_sha256`, the
+    /// `adapter_sha256` of a registered SKU or `+` stack, and `binary_sha256`, from the same
+    /// measured load. Refused as it is when the model or an adapter has no measured identity.
+    pub async fn served_digests(&self, model_id: Option<&str>) -> Result<ServedDigests, String> {
+        let resolved = self.resolve_memory_target(model_id)?;
+        let requested = model_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&resolved);
+        let measured = self
+            .engines
+            .read()
+            .map_err(|_| "Failed to acquire read lock on engines")?
+            .get(&resolved)
+            .ok_or_else(|| format!("Model '{resolved}' not found"))?
+            .measured
+            .clone()
+            .ok_or_else(|| unmeasured(&resolved))?;
+        let adapters = self.adapters_of(requested, &resolved)?;
+        Ok(ServedDigests {
+            checkpoint_sha256: measured.base_sha256(),
+            adapter_sha256: fold_adapters(&adapters),
+            binary_sha256: binary_sha256().await,
+        })
     }
 
     /// The measured files of every adapter SKU in `requested` (a SKU, or a `+` stack of them).
@@ -3239,6 +3257,17 @@ pub struct LearningModelIdentity {
     pub artifacts: Vec<ArtifactDigest>,
 }
 
+/// What a response says served it: the `base_model_sha256`, `adapter_sha256` and `binary_sha256`
+/// of the model's `LearningModelIdentity`. A digest the identity does not have is left out.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ServedDigests {
+    pub checkpoint_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_sha256: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ArtifactDigest {
     pub role: ArtifactRole,
@@ -3270,6 +3299,21 @@ fn stack_adapters(
         }
     }
     Ok(out)
+}
+
+fn unmeasured(model: &str) -> String {
+    format!("Model '{model}' has no measured identity: its loader does not hash the files it opens")
+}
+
+/// The digest of the adapter files of a SKU or stack; `None` for a base model.
+fn fold_adapters(adapters: &[pipeline::measured::Opened]) -> Option<String> {
+    (!adapters.is_empty()).then(|| {
+        let named: Vec<(String, String)> = adapters
+            .iter()
+            .map(|f| (f.name.clone(), f.sha256.clone()))
+            .collect();
+        models::zen7_adapters::fold_canonical(&named)
+    })
 }
 
 /// A piece of mounted state, named and measured as the bytes that describe it.
@@ -3407,6 +3451,23 @@ mod loaded_identity_tests {
         let reversed = of("zen7-x+zen7-coder").unwrap();
         assert_eq!(reversed[0].name, "x.safetensors", "stack order is kept");
         assert_eq!(of("zen7+zen7-coder").unwrap().len(), 1, "the base may be named in a stack");
+    }
+
+    #[test]
+    fn the_adapter_digest_folds_the_files_of_the_stack_and_the_base_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(super::fold_adapters(&[]), None);
+        let coder = measured_adapter(dir.path(), "coder.safetensors", b"coder");
+        let x = measured_adapter(dir.path(), "x.safetensors", b"x");
+        let one = super::fold_adapters(&coder).unwrap();
+        let both = super::fold_adapters(&[coder.clone(), x.clone()].concat()).unwrap();
+        assert_eq!(one.len(), 64);
+        assert_ne!(one, both, "a stack is not its first adapter");
+        assert_eq!(
+            both,
+            super::fold_adapters(&[x, coder].concat()).unwrap(),
+            "the fold sorts, as the directory scan does"
+        );
     }
 
     #[test]

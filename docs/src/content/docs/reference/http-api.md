@@ -325,6 +325,15 @@ outside the model identity and the digests: `latent_edit`, `passes` (extra recur
 This endpoint describes the model at lookup time. Record generation
 settings and per-request execution counters separately; the executable is `binary_sha256`.
 
+`POST /v1/chat/completions` states who served the request in a top-level `served_identity`:
+`{"engine":{"checkpoint_sha256":"<64 hex>","adapter_sha256":"<64 hex>","binary_sha256":"<64 hex>"}}`.
+Each key is the field of `GET /v1/learning/identity?model=<id>` it is named for, for the model that
+answered: `base_model_sha256`, `adapter_sha256` (only when a registered adapter SKU or `+` stack
+served it) and `binary_sha256` (only when the executable could be read). A model the engine cannot
+measure (409 `unmeasured` above) has no checkpoint, and the response has no `served_identity`. A
+finished body carries the key at the top level; a stream carries it on the chunk that carries the
+usage and, with `stream_options.include_usage`, on the usage chunk after it.
+
 ### `GET /v1/system/info`
 
 Returns system information (OS, memory, GPUs, hanzo version).

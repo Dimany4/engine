@@ -460,9 +460,16 @@ impl IntoResponse for ChatCompletionResponder {
     /// Converts the chat completion responder into an HTTP response. Errors are OpenAI's
     /// envelope; a finished body carries usage details and `timings`.
     fn into_response(self) -> axum::response::Response {
+        self.render(&Framing::default())
+    }
+}
+
+impl ChatCompletionResponder {
+    /// The HTTP response, a finished body written by `framing`.
+    fn render(self, framing: &Framing) -> axum::response::Response {
         match self {
             ChatCompletionResponder::Sse(s) => s.into_response(),
-            ChatCompletionResponder::Json(s) => Json(shape::body(&s, &s.usage)).into_response(),
+            ChatCompletionResponder::Json(s) => Json(framing.body(&s, &s.usage)).into_response(),
             ChatCompletionResponder::InternalError(e) => {
                 error_response(e.as_ref(), http::StatusCode::INTERNAL_SERVER_ERROR)
             }
@@ -470,21 +477,20 @@ impl IntoResponse for ChatCompletionResponder {
                 error_response(e.as_ref(), http::StatusCode::BAD_REQUEST)
             }
             ChatCompletionResponder::ModelError(msg, response) => {
-                model_error_response(&msg, shape::body(&response, &response.usage))
+                model_error_response(&msg, framing.body(&response, &response.usage))
             }
         }
     }
-}
 
-impl ChatCompletionResponder {
-    /// Applies the per-request framing to a finished body: the served model id and one tool call
-    /// when parallel calls are off. Streams are framed chunk by chunk.
-    pub fn framed(self, framing: &Framing) -> Self {
+    /// The HTTP response with the per-request framing applied to a finished body: the served
+    /// model id, one tool call when parallel calls are off, and who served it. Streams are framed
+    /// chunk by chunk.
+    pub fn framed(self, framing: &Framing) -> axum::response::Response {
         let frame = |mut response: ChatCompletionResponse| {
             framing.finish(&mut response);
             response
         };
-        match self {
+        let framed = match self {
             Self::Json(response) => {
                 let response = frame(response);
                 match framing.unstructured(&response) {
@@ -494,7 +500,8 @@ impl ChatCompletionResponder {
             }
             Self::ModelError(msg, response) => Self::ModelError(msg, frame(response)),
             other => other,
-        }
+        };
+        framed.render(framing)
     }
 }
 
@@ -1258,7 +1265,7 @@ pub async fn chatcompletions(
         Some(ResponseFormat::JsonObject) => Some(json!({"type": "object"})),
         _ => None,
     };
-    let framing = Framing {
+    let mut framing = Framing {
         model: defaults.served_name_for_request(&oairequest.model),
         include_usage: oairequest
             .stream_options
@@ -1268,6 +1275,7 @@ pub async fn chatcompletions(
         single_call: oairequest.parallel_tool_calls == Some(false),
         structured: structured_schema.is_some(),
         structured_schema,
+        served: None,
     };
     if matches!(oairequest.agent_permission, Some(AgentPermission::Ask)) && !is_streaming {
         return ChatCompletionResponder::ValidationError(Box::new(JsonError::new(
@@ -1372,6 +1380,9 @@ pub async fn chatcompletions(
     // does not improve or budget is exceeded.
     if !is_streaming {
         if let (Some(adapt), Some(cfg)) = (adaptive_req.as_ref(), model_cfg.as_ref()) {
+            // The model is loaded (it has a config). Read before the passes: `result` holds a
+            // responder, which is not `Send`, so nothing may be awaited while it is live.
+            framing.served = served(&state, model_id.as_deref()).await;
             let base_req = oairequest;
             let request_id = format!(
                 "chatcmpl-adaptive-{}",
@@ -1427,10 +1438,8 @@ pub async fn chatcompletions(
             .await;
 
             let mut resp = match result {
-                Ok(completed) => ChatCompletionResponder::Json(completed)
-                    .framed(&framing)
-                    .into_response(),
-                Err(responder) => responder.framed(&framing).into_response(),
+                Ok(completed) => ChatCompletionResponder::Json(completed).framed(&framing),
+                Err(responder) => responder.framed(&framing),
             };
             crate::learning::attach_delta_attribution_headers(resp.headers_mut(), &dispatch);
             return resp;
@@ -1464,6 +1473,7 @@ pub async fn chatcompletions(
     if let Err(e) = send_request_with_model(&state, request, model_id.as_deref()).await {
         return handle_error(state, e.into()).into_response();
     }
+    framing.served = served(&state, model_id.as_deref()).await;
 
     let mut resp = if is_streaming {
         ChatCompletionResponder::Sse(create_streamer(rx, state, None, None, framing))
@@ -1472,10 +1482,16 @@ pub async fn chatcompletions(
         process_non_streaming_response(&mut rx, state)
             .await
             .framed(&framing)
-            .into_response()
     };
     crate::learning::attach_delta_attribution_headers(resp.headers_mut(), &dispatch);
     resp
+}
+
+/// `served_identity` of the model that answers `model_id`, once the request has reached it: the
+/// digests it measured at load. Absent when it measured none.
+async fn served(state: &Hanzo, model_id: Option<&str>) -> Option<Value> {
+    let digests = state.served_digests(model_id).await.ok()?;
+    Some(shape::served_identity(&digests))
 }
 
 /// Handle route / generation errors and logging them.
@@ -1594,6 +1610,84 @@ pub fn match_responses(state: SharedState, response: Response) -> ChatCompletion
         Response::AgenticToolCallProgress { .. } => unreachable!(),
         Response::AgenticToolApprovalRequired { .. } => unreachable!(),
         Response::File(_) => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod served_identity_tests {
+    use super::*;
+
+    fn finished(content: &str) -> ChatCompletionResponse {
+        ChatCompletionResponse {
+            id: "1".into(),
+            choices: vec![hanzo_engine::Choice {
+                finish_reason: "stop".into(),
+                index: 0,
+                message: hanzo_engine::ResponseMessage {
+                    content: Some(content.into()),
+                    role: "assistant".into(),
+                    tool_calls: None,
+                    reasoning_content: None,
+                },
+                logprobs: None,
+            }],
+            created: 1,
+            model: "engine-id".into(),
+            system_fingerprint: "local".into(),
+            object: "chat.completion".into(),
+            usage: hanzo_engine::Usage::default(),
+            agentic_tool_calls: None,
+            files: None,
+            session_id: None,
+        }
+    }
+
+    async fn read(response: axum::response::Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_finished_chat_body_states_who_served_it_at_the_top_level() {
+        let served = shape::served_identity(&hanzo_engine::ServedDigests {
+            checkpoint_sha256: "ab".repeat(32),
+            adapter_sha256: Some("cd".repeat(32)),
+            binary_sha256: Some("ef".repeat(32)),
+        });
+        let framing = Framing {
+            served: Some(served.clone()),
+            ..Framing::default()
+        };
+        let body = read(ChatCompletionResponder::Json(finished("hi")).framed(&framing)).await;
+        assert_eq!(body["served_identity"], served);
+        assert_eq!(body["choices"][0]["message"]["content"], "hi");
+        assert_eq!(body["usage"]["completion_tokens"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_chat_body_the_engine_did_not_measure_has_no_served_identity() {
+        let framed = ChatCompletionResponder::Json(finished("hi")).framed(&Framing::default());
+        assert!(read(framed).await.get("served_identity").is_none());
+        let plain = ChatCompletionResponder::Json(finished("hi")).into_response();
+        assert!(read(plain).await.get("served_identity").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_the_json_asked_for_still_states_who_served_it() {
+        let served = shape::served_identity(&hanzo_engine::ServedDigests {
+            checkpoint_sha256: "ab".repeat(32),
+            adapter_sha256: None,
+            binary_sha256: None,
+        });
+        let framing = Framing {
+            structured: true,
+            served: Some(served.clone()),
+            ..Framing::default()
+        };
+        let body = read(ChatCompletionResponder::Json(finished("not json")).framed(&framing)).await;
+        assert_eq!(body["partial_response"]["served_identity"], served);
     }
 }
 

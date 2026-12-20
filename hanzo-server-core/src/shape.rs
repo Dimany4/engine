@@ -1,5 +1,6 @@
-//! What the client reads back: usage details, the `timings` object, the served model id,
-//! `stream_options.include_usage` framing, and one tool call when parallel calls are off.
+//! What the client reads back: usage details, the `timings` object, the served model id, who
+//! served it, `stream_options.include_usage` framing, and one tool call when parallel calls are
+//! off.
 
 use std::collections::{HashMap, HashSet};
 
@@ -21,9 +22,25 @@ pub struct Framing {
     /// Optional JSON Schema from `response_format` (`json_schema` or `json_object`) validated
     /// against the finalized JSON content on both streaming and non-streaming responses.
     pub structured_schema: Option<Value>,
+    /// `served_identity`: who served the request, stamped on the response that ends it; `None`
+    /// leaves the key out.
+    pub served: Option<Value>,
 }
 
 impl Framing {
+    /// A finished chat body as the client reads it: usage details, `timings`, `served_identity`.
+    pub fn body<T: Serialize>(&self, response: &T, u: &Usage) -> Value {
+        let mut out = body(response, u);
+        self.stamp(&mut out);
+        out
+    }
+
+    fn stamp(&self, out: &mut Value) {
+        if let Some(served) = &self.served {
+            out["served_identity"] = served.clone();
+        }
+    }
+
     /// A finished chat response: the served model id, and one tool call when parallel calls
     /// are off.
     pub fn finish(&self, response: &mut ChatCompletionResponse) {
@@ -161,6 +178,12 @@ impl Structured {
     }
 }
 
+/// `served_identity` for a response the engine served: its checkpoint, the adapter when a
+/// registered SKU or `+` stack served it, and the executable.
+pub fn served_identity(digests: &hanzo_engine::ServedDigests) -> Value {
+    json!({ "engine": digests })
+}
+
 /// Chat and completions usage: the engine's counters, plus
 /// `completion_tokens_details.reasoning_tokens` always and `prompt_tokens_details.cached_tokens`
 /// when the prompt cache covered some of the prompt.
@@ -227,9 +250,9 @@ pub fn body<T: Serialize>(response: &T, u: &Usage) -> Value {
 }
 
 /// Frames one streamed chunk. The chunk that carries the usage gets
-/// `timings`. Without `include_usage` no chunk carries `usage`; with it every chunk carries
-/// `"usage": null`, and the usage goes in a chunk of its own with no choices, returned second,
-/// to be sent just before `[DONE]`.
+/// `timings` and `served_identity`. Without `include_usage` no chunk carries `usage`; with it
+/// every chunk carries `"usage": null`, and the usage goes in a chunk of its own with no
+/// choices, returned second, to be sent just before `[DONE]`; it carries `served_identity` too.
 pub fn chunk<T: Serialize>(
     chunk: &T,
     u: Option<&Usage>,
@@ -244,13 +267,14 @@ pub fn chunk<T: Serialize>(
     }
     if let Some(u) = u {
         out["timings"] = timings(u);
+        framing.stamp(&mut out);
     }
     if !framing.include_usage {
         return (out, None);
     }
     out["usage"] = Value::Null;
     let tail = u.map(|u| {
-        json!({
+        let mut tail = json!({
             "id": out["id"],
             "object": out["object"],
             "created": out["created"],
@@ -259,7 +283,9 @@ pub fn chunk<T: Serialize>(
             "choices": [],
             "usage": usage(u),
             "timings": timings(u),
-        })
+        });
+        framing.stamp(&mut tail);
+        tail
     });
     (out, tail)
 }
@@ -497,6 +523,7 @@ mod tests {
             single_call: false,
             structured: false,
             structured_schema: None,
+            served: None,
         };
         let plain = chat_chunk(None, None, None);
         let (frame, tail) = chunk(&plain, None, &framing);
@@ -520,6 +547,93 @@ mod tests {
         assert_eq!(tail["model"], "served");
         assert_eq!(tail["object"], "chat.completion.chunk");
         assert_eq!(tail["id"], "1");
+    }
+
+    fn digests(adapter: bool, binary: bool) -> hanzo_engine::ServedDigests {
+        hanzo_engine::ServedDigests {
+            checkpoint_sha256: "ab".repeat(32),
+            adapter_sha256: adapter.then(|| "cd".repeat(32)),
+            binary_sha256: binary.then(|| "ef".repeat(32)),
+        }
+    }
+
+    #[test]
+    fn the_engine_states_the_digests_the_identity_has_and_no_others() {
+        let (ab, cd, ef) = ("ab".repeat(32), "cd".repeat(32), "ef".repeat(32));
+        for (adapter, binary, want) in [
+            (
+                false,
+                false,
+                format!(r#"{{"engine":{{"checkpoint_sha256":"{ab}"}}}}"#),
+            ),
+            (
+                false,
+                true,
+                format!(r#"{{"engine":{{"checkpoint_sha256":"{ab}","binary_sha256":"{ef}"}}}}"#),
+            ),
+            (
+                true,
+                true,
+                format!(
+                    r#"{{"engine":{{"checkpoint_sha256":"{ab}","adapter_sha256":"{cd}","binary_sha256":"{ef}"}}}}"#
+                ),
+            ),
+        ] {
+            assert_eq!(served_identity(&digests(adapter, binary)).to_string(), want);
+        }
+    }
+
+    #[test]
+    fn the_response_that_ends_the_request_states_who_served_it() {
+        let served = served_identity(&digests(false, true));
+        let framing = Framing {
+            served: Some(served.clone()),
+            ..Framing::default()
+        };
+        let finished = usage_of(10, 0, 3);
+        assert_eq!(
+            framing.body(&json!({"id": "1"}), &finished)["served_identity"],
+            served
+        );
+
+        // A stream states it on the chunk that carries the usage, and on no other.
+        let plain = chat_chunk(None, None, None);
+        let (frame, tail) = chunk(&plain, None, &framing);
+        assert!(frame.get("served_identity").is_none());
+        assert!(tail.is_none());
+        let last = chat_chunk(None, Some("stop"), Some(finished.clone()));
+        let (frame, tail) = chunk(&last, last.usage.as_ref(), &framing);
+        assert_eq!(frame["served_identity"], served);
+        assert!(tail.is_none());
+
+        // With `include_usage` the usage chunk after it states it too.
+        let framing = Framing {
+            include_usage: true,
+            ..framing
+        };
+        let (frame, tail) = chunk(&last, last.usage.as_ref(), &framing);
+        assert_eq!(frame["served_identity"], served);
+        assert_eq!(tail.expect("a usage chunk")["served_identity"], served);
+    }
+
+    #[test]
+    fn a_response_nobody_measured_has_no_served_identity_key() {
+        let framing = Framing {
+            include_usage: true,
+            ..Framing::default()
+        };
+        let finished = usage_of(10, 0, 3);
+        assert!(framing
+            .body(&json!({"id": "1"}), &finished)
+            .get("served_identity")
+            .is_none());
+        let last = chat_chunk(None, Some("stop"), Some(finished));
+        let (frame, tail) = chunk(&last, last.usage.as_ref(), &framing);
+        assert!(frame.get("served_identity").is_none());
+        assert!(tail
+            .expect("a usage chunk")
+            .get("served_identity")
+            .is_none());
     }
 
     #[test]
