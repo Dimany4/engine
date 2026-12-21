@@ -1068,7 +1068,7 @@ impl futures::Stream for OpenResponsesStreamer {
         }
 
         match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(resp)) => match resp {
+            Poll::Ready(Some(resp)) => match shape::from_engine(&self.state, resp) {
                 Response::ModelError(msg, _) => {
                     Hanzo::maybe_log_error(self.state.clone(), &ModelErrorMessage(msg.to_string()));
 
@@ -1820,7 +1820,7 @@ pub async fn create_response(
                 match bg_rx.recv().await {
                     Some(Response::AgenticToolCallProgress { .. }) => continue,
                     Some(Response::File(_)) => continue,
-                    other => break other,
+                    other => break other.map(|r| shape::from_engine(&state_clone, r)),
                 }
             };
 
@@ -1931,7 +1931,7 @@ pub async fn create_response(
             match rx.recv().await {
                 Some(Response::AgenticToolCallProgress { .. }) => continue,
                 Some(Response::File(_)) => continue,
-                other => break other,
+                other => break other.map(|r| shape::from_engine(&state, r)),
             }
         };
 
