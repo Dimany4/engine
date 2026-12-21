@@ -1,7 +1,7 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! HMEM 2.0 Scoped Persistent Memory Store (HIP-1476 / HIP-1488).
+//! Hierarchical Memory (HMEM) Scoped Persistent Memory Store (HIP-1476 / HIP-1488).
 //!
 //! Provides the native four-scope, tenant-isolated, provenance-tracked persistent memory and
 //! verified semantic skill substrate for Hanzo Engine:
@@ -143,7 +143,7 @@ fn write_canonical_json(value: &Value, out: &mut Vec<u8>) {
     }
 }
 
-/// Errors produced by HMEM 2.0, Kai governance, and `.hmempkg` checkpoint operations.
+/// Errors produced by Hierarchical Memory (HMEM), Kai governance, and `.hmempkg` checkpoint operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum HmemError {
     #[error("continuous learning is disabled or lacks explicit user consent: {0}")]
@@ -172,7 +172,7 @@ pub enum HmemError {
     Io(String),
 }
 
-/// The four closed HMEM 2.0 scopes (HIP-1476 §2.1).
+/// The four closed Hierarchical Memory (HMEM) scopes (HIP-1476 §2.1).
 ///
 /// Retrieval precedence strictly resolves most-specific to least-specific:
 /// `Project` > `User` > `Organization` > `Semantic`.
@@ -233,7 +233,7 @@ impl HmemScope {
     }
 }
 
-/// Lifecycle state of a stored HMEM 2.0 record or Semantic Skill.
+/// Lifecycle state of a stored HMEM record or Semantic Skill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HmemStatus {
@@ -497,7 +497,7 @@ impl VerificationEvidence {
     }
 }
 
-/// Source provenance attached to every HMEM 2.0 record.
+/// Source provenance attached to every HMEM record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HmemProvenance {
     pub source: String,
@@ -660,7 +660,7 @@ impl ContinuousLearningConfig {
     }
 }
 
-/// Level 2 Persistent HMEM 2.0 Memory Record.
+/// Level 2 Persistent Hierarchical Memory (HMEM) Record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HmemRecord {
     pub entry_id: String,
@@ -850,7 +850,7 @@ struct StoreState {
     audit_log: Vec<AuditEntry>,
 }
 
-/// Thread-safe native HMEM 2.0 Scoped Memory Store.
+/// Thread-safe native Hierarchical Memory (HMEM) Scoped Memory Store.
 pub struct Hmem2Store {
     boundary: ImmutableSafetyBoundary,
     inner: RwLock<StoreState>,
@@ -863,7 +863,7 @@ impl Default for Hmem2Store {
 }
 
 impl Hmem2Store {
-    /// Create a new HMEM 2.0 store with the given default policy (use `Default` for default-off).
+    /// Create a new HMEM store with the given default policy (use `Default` for default-off).
     pub fn new(default_policy: ContinuousLearningConfig) -> Self {
         let boundary = ImmutableSafetyBoundary::default();
         let state = StoreState {
@@ -876,7 +876,7 @@ impl Hmem2Store {
         }
     }
 
-    /// Create a new HMEM 2.0 store initialized from environment flags (default OFF).
+    /// Create a new HMEM store initialized from environment flags (default OFF).
     pub fn from_env() -> Self {
         Self::new(ContinuousLearningConfig::from_env())
     }
@@ -1597,7 +1597,7 @@ impl Hmem2Store {
         push_audit(&mut guard.audit_log, org_id, actor, action, allowed, detail);
     }
 
-    /// Bridge active, non-expired HMEM 2.0 records and skills for `tenant` into a native Zen 7
+    /// Bridge active, non-expired HMEM records and skills for `tenant` into a native Zen 7
     /// [`MemoryBank`] symbol index (strictly scoped to `org:<o>:project:<p>`).
     pub fn export_to_memory_bank(
         &self,
@@ -1661,7 +1661,7 @@ impl Hmem2Store {
         Ok(bank)
     }
 
-    /// Atomically persist the full HMEM 2.0 store state to disk (local-private JSON file).
+    /// Atomically persist the full HMEM store state to disk (local-private JSON file).
     pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<(), HmemError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -1678,7 +1678,7 @@ impl Hmem2Store {
         })
     }
 
-    /// Load an HMEM 2.0 store from disk.
+    /// Load an HMEM store from disk.
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, HmemError> {
         let raw = fs::read(path.as_ref())
             .map_err(|e| HmemError::Io(format!("read store file failed: {e}")))?;

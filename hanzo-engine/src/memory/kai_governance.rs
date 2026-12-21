@@ -3,7 +3,7 @@
 
 //! Kai Selective Governance & Immutable Safety Boundary (HIP-1476 / HIP-1488).
 //!
-//! Governs HMEM 2.0 memory & semantic skill lifecycle:
+//! Governs Hierarchical Memory (HMEM) & semantic skill lifecycle:
 //! 1. **Immutable Safety Boundary ([`ImmutableSafetyBoundary`])**: hard-coded, non-relaxable
 //!    ceilings/floors and actor enforcement preventing experimental models, autonomous agents,
 //!    RSI workers, bots, or learned memories/skills from ever modifying consent, tenant isolation,

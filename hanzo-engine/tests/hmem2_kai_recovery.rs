@@ -1,7 +1,7 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Native integration tests for HMEM 2.0, Kai Selective Governance, Immutable Safety Boundary,
+//! Native integration tests for Hierarchical Memory (HMEM), Kai Selective Governance, Immutable Safety Boundary,
 //! Encrypted `.hmempkg` AES-256-GCM Checkpoints, and Deterministic Adaptive Recovery.
 
 use std::collections::BTreeMap;

@@ -1,7 +1,7 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
-//! Programmable sparse N-gram memory overlays, EngramEdit, and MoDE (Mixture of Diverse Experts)
-//! runtime for Zen7.
+//! Hierarchical Memory (HMEM): programmable sparse N-gram memory overlays, EngramEdit, and
+//! MoDE (Mixture of Diverse Experts) runtime for Zen7.
 //!
 //! Preserves the immutable pretrained Zen 7 PLE table `E_0` and composes independently
 //! mountable, versioned, MVCC-isolated memory banks:
@@ -468,7 +468,7 @@ pub struct BankProvenance {
     pub project_id: Option<String>,
 }
 
-/// One independently mountable, versioned programmable memory bank (`.hmem`).
+/// One independently mountable, versioned Hierarchical Memory (HMEM) bank (`.hmem`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MemoryBank {
     pub bank_id: String,

@@ -1,7 +1,7 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Native HTTP control plane & inference hooks for HMEM 2.0, Kai Selective Governance,
+//! Native HTTP control plane & inference hooks for Hierarchical Memory (HMEM), Kai Selective Governance,
 //! Portable Encrypted `.hmempkg` Checkpoints, and Deterministic Adaptive Recovery
 //! (HIP-1476 / HIP-1488).
 //!
@@ -63,7 +63,7 @@ pub const IMPERSONATED_BY_HEADER: &str = "x-impersonated-by";
 
 static GLOBAL_HMEM2_STORE: OnceLock<Arc<Hmem2Store>> = OnceLock::new();
 
-/// Process-wide native HMEM 2.0 store (initialized local-private & default-OFF from env).
+/// Process-wide native Hierarchical Memory (HMEM) store (initialized local-private & default-OFF from env).
 pub fn global_hmem2_store() -> &'static Arc<Hmem2Store> {
     GLOBAL_HMEM2_STORE.get_or_init(|| Arc::new(Hmem2Store::from_env()))
 }
@@ -181,7 +181,7 @@ pub fn build_stream_recovery_callback(
     }))
 }
 
-/// Attach Kai-governed selective HMEM 2.0 reference memory strictly as an **untrusted `user`
+/// Attach Kai-governed selective HMEM reference memory strictly as an **untrusted `user`
 /// reference message** (NEVER `role: "system"`!) if and only if continuous learning is enabled
 /// AND consented for the caller's verified tenant, and the task passes Kai's selective gate
 /// (skipping trivial/Grid tasks cleanly).

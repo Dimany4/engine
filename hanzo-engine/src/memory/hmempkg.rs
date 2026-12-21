@@ -260,7 +260,7 @@ fn build_manifest(
     }
 }
 
-/// Encode a tenant's HMEM 2.0 state into an authenticated AES-256-GCM `.hmempkg` (`HMEMPKG2`) byte buffer.
+/// Encode a tenant's Hierarchical Memory (HMEM) state into an authenticated AES-256-GCM `.hmempkg` (`HMEMPKG2`) byte buffer.
 pub fn encode_hmempkg_bytes(
     store: &Hmem2Store,
     tenant: &TenantIdentity,
