@@ -102,7 +102,11 @@ impl Attention {
             Some(m) => scores.broadcast_add(m)?,
             None => scores,
         };
-        let probs = hanzo_nn::ops::softmax(&scores, D::Minus1)?;
+        let probs = if scores.dtype() != DType::F32 {
+            hanzo_nn::ops::softmax(&scores.to_dtype(DType::F32)?, D::Minus1)?.to_dtype(v.dtype())?
+        } else {
+            hanzo_nn::ops::softmax(&scores, D::Minus1)?
+        };
         let out = probs.matmul(&v)?; // (b, heads, l, hd)
 
         let out = out.transpose(1, 2)?.reshape((b, l, self.hidden_size))?;
@@ -403,6 +407,8 @@ fn make_linear(
         return Ok(LoraLinear::frozen(base));
     }
 
+    // Keep trainable LoRA factors in F32 so AdamW uses full-precision moments + fused
+    // `adamw_f32` GPU kernels and works uniformly across CUDA, Metal, ROCm, and CPU.
     let a = varmap.get(
         (lora.rank, in_dim),
         &format!("{prefix}.lora_A.weight"),
@@ -410,14 +416,14 @@ fn make_linear(
             mean: 0.0,
             stdev: 1.0 / lora.rank as f64,
         },
-        weights.dtype,
+        DType::F32,
         &weights.device,
     )?;
     let b = varmap.get(
         (out_dim, lora.rank),
         &format!("{prefix}.lora_B.weight"),
         Init::Const(0.0),
-        weights.dtype,
+        DType::F32,
         &weights.device,
     )?;
     let delta = LoraDelta {
@@ -452,7 +458,7 @@ mod tests {
         }
     }
 
-    fn tiny_weights(cfg: &ModelConfig, device: &Device) -> Weights {
+    fn tiny_weights(cfg: &ModelConfig, dtype: DType, device: &Device) -> Weights {
         let hd = cfg.head_dim();
         let mut m: HashMap<String, Tensor> = HashMap::new();
         // Embedding is tied to lm_head here; give it a realistic scale so logits can
@@ -460,12 +466,18 @@ mod tests {
         // of how well the adapters fit).
         m.insert(
             "model.embed_tokens.weight".to_string(),
-            Tensor::randn(0f32, 0.5f32, (cfg.vocab_size, cfg.hidden_size), device).unwrap(),
+            Tensor::randn(0f32, 0.5f32, (cfg.vocab_size, cfg.hidden_size), device)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap(),
         );
         let mut put = |name: &str, out: usize, inp: usize| {
             m.insert(
                 name.to_string(),
-                Tensor::randn(0f32, 0.05f32, (out, inp), device).unwrap(),
+                Tensor::randn(0f32, 0.05f32, (out, inp), device)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap(),
             );
         };
         for l in 0..cfg.num_hidden_layers {
@@ -512,15 +524,110 @@ mod tests {
             for norm in ["input_layernorm", "post_attention_layernorm"] {
                 m.insert(
                     format!("{p}.{norm}.weight"),
-                    Tensor::ones((cfg.hidden_size,), DType::F32, device).unwrap(),
+                    Tensor::ones((cfg.hidden_size,), dtype, device).unwrap(),
                 );
             }
         }
         m.insert(
             "model.norm.weight".to_string(),
-            Tensor::ones((cfg.hidden_size,), DType::F32, device).unwrap(),
+            Tensor::ones((cfg.hidden_size,), dtype, device).unwrap(),
         );
-        Weights::new(m, DType::F32, device.clone())
+        Weights::new(m, dtype, device.clone())
+    }
+
+    fn tiny_tokenizer() -> tokenizers::Tokenizer {
+        let json = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<unk>": 0, "<bos>": 1, "<eos>": 2,
+                    "a": 3, "b": 4, "c": 5, "d": 6, "e": 7, "f": 8, "g": 9, "h": 10
+                },
+                "unk_token": "<unk>"
+            }
+        }"#;
+        json.parse().unwrap()
+    }
+
+    fn assert_lora_converges(device: &Device, dtype: DType) {
+        let cfg = tiny_config();
+        let weights = tiny_weights(&cfg, dtype, device);
+        let lora = LoraConfig {
+            rank: 8,
+            alpha: 16.0,
+            target_modules: LoraConfig::default_target_modules(),
+        };
+        let varmap = VarMap::new();
+        let model = LoraModel::new(&cfg, &weights, &lora, &varmap).unwrap();
+
+        // Only LoRA factors are trainable: 7 projections x 2 factors x 2 layers = 28 vars.
+        assert_eq!(varmap.all_vars().len(), 28);
+
+        let mut opt = AdamW::new(
+            varmap.all_vars(),
+            ParamsAdamW {
+                lr: 2e-2,
+                beta1: 0.9,
+                beta2: 0.95,
+                eps: 1e-8,
+                weight_decay: 0.0,
+            },
+        )
+        .unwrap();
+
+        // Memorize a fixed next-token mapping: [1,2,3,4] -> [2,3,4,5].
+        let n = 4;
+        let input = Tensor::from_slice(&[1u32, 2, 3, 4], (1, n), device).unwrap();
+        let targets = Tensor::from_slice(&[2u32, 3, 4, 5], (n,), device).unwrap();
+        let mask = Tensor::from_slice(&[1f32; 4], (n,), device).unwrap();
+        let total_w = 4.0f64;
+
+        let mut first = f32::NAN;
+        let mut last = f32::NAN;
+        for step in 0..150 {
+            let logits = model.forward(&input).unwrap();
+            let vocab = logits.dim(D::Minus1).unwrap();
+            let logits = logits.reshape((n, vocab)).unwrap();
+            let loss =
+                (masked_nll_sum(&logits, &targets, &mask).unwrap() * (1.0 / total_w)).unwrap();
+            let lv = loss
+                .to_dtype(DType::F32)
+                .unwrap()
+                .to_scalar::<f32>()
+                .unwrap();
+            let grads = loss.backward().unwrap();
+            if step == 0 {
+                // Every LoRA factor must receive a gradient — otherwise the graph is
+                // severed by a fused inference kernel and nothing trains.
+                let with_grad = varmap
+                    .all_vars()
+                    .iter()
+                    .filter(|v| grads.get(v.as_tensor()).is_some())
+                    .count();
+                assert_eq!(with_grad, 28, "all LoRA factors must receive gradients");
+                first = lv;
+            }
+            opt.step(&grads).unwrap();
+            last = lv;
+        }
+
+        // The adapters memorize the toy mapping: loss collapses from ~ln(vocab) toward 0.
+        assert!(
+            first.is_finite() && last.is_finite(),
+            "non-finite loss on {device:?}/{dtype:?}: first={first}, last={last}"
+        );
+        assert!(
+            last < first * 0.1 && last < 0.5,
+            "LoRA training should drive the loss down on {device:?}/{dtype:?}: first={first}, last={last}"
+        );
     }
 
     #[test]
@@ -551,72 +658,125 @@ mod tests {
 
     #[test]
     fn lora_training_reduces_loss_on_a_toy_sequence() {
-        let device = Device::Cpu;
+        assert_lora_converges(&Device::Cpu, DType::F32);
+    }
+
+    fn assert_client_sft_end_to_end(
+        device: Device,
+        dtype: DType,
+        expected_device: &str,
+        expected_dtype: &str,
+    ) {
+        use crate::client::create_lora_training_client_from_engine;
+        use crate::device::{TrainDType, TrainDevice};
+        use crate::loader::BaseModel;
+        use crate::run::{run_sft_with_client, SftConfig};
+
         let cfg = tiny_config();
-        let weights = tiny_weights(&cfg, &device);
+        let weights = tiny_weights(&cfg, dtype, &device);
+        let base = BaseModel {
+            config: cfg,
+            tokenizer: tiny_tokenizer(),
+            weights,
+            bos_token_id: Some(1),
+            eos_token_id: Some(2),
+        };
         let lora = LoraConfig {
             rank: 8,
             alpha: 16.0,
             target_modules: LoraConfig::default_target_modules(),
         };
-        let varmap = VarMap::new();
-        let model = LoraModel::new(&cfg, &weights, &lora, &varmap).unwrap();
+        let client =
+            create_lora_training_client_from_engine(base, lora.clone(), device, dtype).unwrap();
 
-        // Only LoRA factors are trainable: 7 projections x 2 factors x 2 layers = 28 vars.
-        assert_eq!(varmap.all_vars().len(), 28);
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("train.jsonl");
+        std::fs::write(
+            &data_path,
+            "{\"prompt\": \"a b\", \"completion\": \"c d e\"}\n\
+             {\"prompt\": \"a c\", \"completion\": \"d e f\"}\n",
+        )
+        .unwrap();
 
-        let mut opt = AdamW::new(
-            varmap.all_vars(),
-            ParamsAdamW {
+        let out_dir = dir.path().join("adapter");
+        let report = run_sft_with_client(
+            client,
+            &SftConfig {
+                model: "in-memory".into(),
+                data: data_path,
+                lora,
                 lr: 2e-2,
-                beta1: 0.9,
-                beta2: 0.95,
-                eps: 1e-8,
-                weight_decay: 0.0,
+                steps: 30,
+                batch_size: 2,
+                out: out_dir.clone(),
+                seed: 42,
+                sample_prompt: None,
+                device: TrainDevice::Cpu,
+                dtype: TrainDType::Auto,
             },
         )
         .unwrap();
 
-        // Memorize a fixed next-token mapping: [1,2,3,4] -> [2,3,4,5].
-        let n = 4;
-        let input = Tensor::from_slice(&[1u32, 2, 3, 4], (1, n), &device).unwrap();
-        let targets = Tensor::from_slice(&[2u32, 3, 4, 5], (n,), &device).unwrap();
-        let mask = Tensor::from_slice(&[1f32; 4], (n,), &device).unwrap();
-        let total_w = 4.0f64;
-
-        let mut first = f32::NAN;
-        let mut last = f32::NAN;
-        for step in 0..150 {
-            let logits = model.forward(&input).unwrap();
-            let vocab = logits.dim(D::Minus1).unwrap();
-            let logits = logits.reshape((n, vocab)).unwrap();
-            let loss =
-                (masked_nll_sum(&logits, &targets, &mask).unwrap() * (1.0 / total_w)).unwrap();
-            let lv = loss.to_scalar::<f32>().unwrap();
-            if step == 0 {
-                // Every LoRA factor must receive a gradient — otherwise the graph is
-                // severed by a fused inference kernel and nothing trains.
-                let grads = loss.backward().unwrap();
-                let with_grad = varmap
-                    .all_vars()
-                    .iter()
-                    .filter(|v| grads.get(v.as_tensor()).is_some())
-                    .count();
-                assert_eq!(with_grad, 28, "all LoRA factors must receive gradients");
-                opt.step(&grads).unwrap();
-                first = lv;
-            } else {
-                let grads = loss.backward().unwrap();
-                opt.step(&grads).unwrap();
-            }
-            last = lv;
-        }
-
-        // The adapters memorize the toy mapping: loss collapses from ~ln(vocab) toward 0.
-        assert!(first.is_finite() && last.is_finite());
+        assert_eq!(report.steps, 30);
+        assert_eq!(report.loss_history.len(), 30);
+        assert_eq!(report.device, expected_device);
+        assert_eq!(report.dtype, expected_dtype);
+        assert!(report.tokens_processed > 0);
+        assert!(report.elapsed_secs > 0.0);
+        assert!(report.steps_per_sec > 0.0);
+        assert!(report.tokens_per_sec > 0.0);
+        let init = report.initial_loss.unwrap();
         assert!(
-            last < first * 0.1 && last < 0.5,
-            "LoRA training should drive the loss down: first={first}, last={last}"
+            report.final_loss < init * 0.5,
+            "expected loss to drop significantly: init={init}, final={}",
+            report.final_loss
         );
+        assert!(out_dir.join("adapter_model.safetensors").exists());
+        assert!(out_dir.join("adapter_config.json").exists());
+    }
+
+    #[test]
+    fn training_client_end_to_end_sft_cpu_f32() {
+        assert_client_sft_end_to_end(Device::Cpu, DType::F32, "cpu", "f32");
+    }
+
+    #[cfg(feature = "cuda")]
+    fn shared_cuda_device() -> Option<Device> {
+        use std::sync::OnceLock;
+        static DEV: OnceLock<Option<Device>> = OnceLock::new();
+        DEV.get_or_init(|| Device::new_cuda(0).ok()).clone()
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        use std::sync::{Mutex, OnceLock};
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn cuda_lora_training_reduces_loss_f32_bf16_f16() {
+        let _guard = cuda_test_guard();
+        let Some(device) = shared_cuda_device() else {
+            eprintln!("skipping CUDA test: no CUDA device 0 available");
+            return;
+        };
+        assert_lora_converges(&device, DType::F32);
+        assert_lora_converges(&device, DType::BF16);
+        assert_lora_converges(&device, DType::F16);
+    }
+
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn training_client_end_to_end_sft_cuda_bf16() {
+        let _guard = cuda_test_guard();
+        let Some(device) = shared_cuda_device() else {
+            eprintln!("skipping CUDA test: no CUDA device 0 available");
+            return;
+        };
+        assert_client_sft_end_to_end(device, DType::BF16, "cuda:0", "bf16");
     }
 }

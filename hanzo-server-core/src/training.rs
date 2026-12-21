@@ -22,11 +22,11 @@ use std::sync::{Arc, Mutex};
 use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::{Extension, Json};
-use hanzo_ml::{DType, Device};
 use hanzo_train::data::{tokenize_example, Example};
 use hanzo_train::{
-    create_lora_training_client, AdamParams, Datum, ForwardBackwardOutput, LoraConfig, ModelInput,
-    SamplingParams, TrainingClient,
+    create_lora_training_client, select_training_device_and_dtype, AdamParams, Datum,
+    ForwardBackwardOutput, LoraConfig, ModelInput, SamplingParams, TrainDType, TrainDevice,
+    TrainingClient,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -262,12 +262,11 @@ impl Session {
 
     /// Blocking: load the base model + inject LoRA, then flip status.
     fn load(&self) {
-        match create_lora_training_client(
-            &self.base_model,
-            self.lora.clone(),
-            Device::Cpu,
-            DType::F32,
-        ) {
+        let loaded = select_training_device_and_dtype(TrainDevice::Auto, TrainDType::Auto)
+            .and_then(|(device, dtype)| {
+                create_lora_training_client(&self.base_model, self.lora.clone(), device, dtype)
+            });
+        match loaded {
             Ok(client) => {
                 let trainable_params = client.num_trainable_params();
                 *self.client.blocking_lock() = Some(client);

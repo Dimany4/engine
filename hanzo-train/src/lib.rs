@@ -13,6 +13,7 @@
 pub mod client;
 pub mod config;
 pub mod data;
+pub mod device;
 pub mod distill;
 pub mod loader;
 pub mod lora;
@@ -25,6 +26,10 @@ pub mod types;
 
 pub use client::{
     create_lora_training_client, create_lora_training_client_from_engine, TrainingClient,
+};
+pub use device::{
+    format_device, format_dtype, resolve_training_dtype, select_training_device,
+    select_training_device_and_dtype, TrainDType, TrainDevice,
 };
 pub use distill::{run_distill, DistillConfig, DistillReport};
 pub use loader::BaseModel;

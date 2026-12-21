@@ -431,10 +431,12 @@ fn declared(config: &Value, modules: &BTreeMap<String, Factors>) -> Result<()> {
     Ok(())
 }
 
+type LoadedAdapter = (BTreeMap<String, Factors>, usize, f64, Value, String);
+
 /// Factors by module (`layers.24.self_attn.q_proj`), expected rank, scale, parsed config, and
 /// SHA-256 adapter digest, from a PEFT directory (`lora_A` is `[r, in]`) or an MLX one
 /// (`lora_a` is `[in, r]`).
-fn adapter(dir: &Path) -> Result<(BTreeMap<String, Factors>, usize, f64, Value, String)> {
+fn adapter(dir: &Path) -> Result<LoadedAdapter> {
     let config_path = dir.join("adapter_config.json");
     let config_bytes = fs::read(&config_path).with_context(|| config_path.display().to_string())?;
     let config: Value = serde_json::from_slice(&config_bytes)?;

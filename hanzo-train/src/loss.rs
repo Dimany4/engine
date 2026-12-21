@@ -1,6 +1,6 @@
 //! Supervised next-token loss with a per-position mask.
 
-use hanzo_ml::{Result, Tensor, D};
+use hanzo_ml::{DType, Result, Tensor, D};
 
 /// Sum of mask-weighted next-token negative log-likelihood.
 ///
@@ -8,10 +8,20 @@ use hanzo_ml::{Result, Tensor, D};
 /// - `targets`: `(n,)` `u32` target token ids
 /// - `weights`: `(n,)` loss mask (0 = ignore, 1 = train)
 ///
-/// Returns the scalar `Σ_i weights[i] · -log p(targets[i])`. Divide by the total
+/// Returns the scalar `Σ_i weights[i] · -log p(targets[i])` in `F32`. Divide by the total
 /// weight to get the mean. Gradients flow to whatever produced `logits`.
 pub fn masked_nll_sum(logits: &Tensor, targets: &Tensor, weights: &Tensor) -> Result<Tensor> {
-    let logp = hanzo_nn::ops::log_softmax(logits, D::Minus1)?;
+    let logits = if logits.dtype() != DType::F32 {
+        logits.to_dtype(DType::F32)?
+    } else {
+        logits.clone()
+    };
+    let weights = if weights.dtype() != DType::F32 {
+        weights.to_dtype(DType::F32)?
+    } else {
+        weights.clone()
+    };
+    let logp = hanzo_nn::ops::log_softmax(&logits, D::Minus1)?;
     let picked = logp.gather(&targets.unsqueeze(1)?, 1)?.squeeze(1)?; // (n,)
     let nll = picked.neg()?;
     (nll * weights)?.sum_all()

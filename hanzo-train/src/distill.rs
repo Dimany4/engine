@@ -12,11 +12,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use hanzo_ml::{DType, Device};
 use serde::Deserialize;
 
 use crate::client::create_lora_training_client;
 use crate::data::Example;
+use crate::device::{select_training_device_and_dtype, TrainDType, TrainDevice};
 use crate::run::{run_sft, SftConfig, SftReport};
 use crate::types::{LoraConfig, ModelInput, SamplingParams};
 
@@ -97,6 +97,7 @@ pub fn write_examples(path: impl AsRef<Path>, examples: &[Example]) -> anyhow::R
 pub fn run_distill(cfg: &DistillConfig) -> anyhow::Result<DistillReport> {
     let prompts = load_prompts(&cfg.prompts)?;
 
+    let (device, dtype) = select_training_device_and_dtype(TrainDevice::Auto, TrainDType::Auto)?;
     // The teacher is the pure base model: no target modules => no adapters.
     tracing::info!(teacher = %cfg.teacher, "loading teacher");
     let teacher = create_lora_training_client(
@@ -106,8 +107,8 @@ pub fn run_distill(cfg: &DistillConfig) -> anyhow::Result<DistillReport> {
             alpha: 1.0,
             target_modules: Vec::new(),
         },
-        Device::Cpu,
-        DType::F32,
+        device,
+        dtype,
     )?;
 
     let mut examples = Vec::with_capacity(prompts.len());
@@ -160,6 +161,8 @@ pub fn run_distill(cfg: &DistillConfig) -> anyhow::Result<DistillReport> {
         out: cfg.out.join("adapter"),
         seed: cfg.seed,
         sample_prompt: cfg.sample_prompt.clone(),
+        device: TrainDevice::Auto,
+        dtype: TrainDType::Auto,
     })?;
 
     Ok(DistillReport {

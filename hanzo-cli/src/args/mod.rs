@@ -270,6 +270,27 @@ pub enum Command {
         /// After training, greedy-sample a completion for this prompt (smoke check).
         #[arg(long)]
         sample_prompt: Option<String>,
+
+        /// Force CPU-only execution (disables GPU auto-selection).
+        #[arg(long, conflicts_with = "device")]
+        cpu: bool,
+
+        /// Execution device: auto, cpu, cuda[:N], metal[:N], or rocm[:N].
+        #[arg(long, value_name = "DEVICE")]
+        device: Option<hanzo_train::TrainDevice>,
+
+        /// Working dtype for frozen base weights: auto, f32, bf16, or f16.
+        #[arg(long, default_value = "auto", value_name = "DTYPE")]
+        dtype: hanzo_train::TrainDType,
+
+        /// Emit structured training telemetry as JSON (stdout if no path given, or write to PATH).
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "-",
+            value_name = "PATH"
+        )]
+        json: Option<PathBuf>,
     },
 
     /// Distill: teacher samples completions for a prompt set, student LoRA-trains on them

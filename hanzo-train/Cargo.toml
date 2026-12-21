@@ -38,4 +38,5 @@ utoipa = { workspace = true, optional = true }
 [features]
 cuda = ["hanzo-ml/cuda", "hanzo-nn/cuda"]
 metal = ["hanzo-ml/metal", "hanzo-nn/metal"]
+rocm = ["hanzo-ml/rocm", "hanzo-nn/rocm"]
 utoipa = ["dep:utoipa"]

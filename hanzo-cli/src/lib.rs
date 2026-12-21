@@ -239,6 +239,10 @@ pub async fn run_main() -> Result<()> {
             out,
             seed,
             sample_prompt,
+            cpu,
+            device,
+            dtype,
+            json,
         } => {
             args::refuse_zen(&model, "train")?;
             run_train(TrainRunConfig {
@@ -252,6 +256,10 @@ pub async fn run_main() -> Result<()> {
                 out,
                 seed,
                 sample_prompt,
+                cpu,
+                device,
+                dtype,
+                json,
             })?;
         }
 
@@ -376,5 +384,87 @@ mod cuda_device_order_tests {
             resolve_cuda_device_order_default(Some(OsStr::new("PCI_BUS_ID"))),
             None
         );
+    }
+
+    #[test]
+    fn train_cli_parses_device_dtype_cpu_and_json_flags() {
+        use super::{Cli, Command};
+        use clap::Parser;
+        use hanzo_train::{TrainDType, TrainDevice};
+        use std::path::PathBuf;
+
+        let cli = Cli::try_parse_from([
+            "hanzo-engine",
+            "train",
+            "--model",
+            "org/model",
+            "--data",
+            "train.jsonl",
+            "--device",
+            "cuda:1",
+            "--dtype",
+            "bf16",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Train {
+                cpu,
+                device,
+                dtype,
+                json,
+                ..
+            } => {
+                assert!(!cpu);
+                assert_eq!(device, Some(TrainDevice::Cuda(1)));
+                assert_eq!(dtype, TrainDType::BF16);
+                assert_eq!(json, Some(PathBuf::from("-")));
+            }
+            _ => panic!("expected Command::Train"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "hanzo-engine",
+            "train",
+            "--model",
+            "org/model",
+            "--data",
+            "train.jsonl",
+            "--cpu",
+            "--dtype",
+            "f32",
+            "--json",
+            "report.json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Train {
+                cpu,
+                device,
+                dtype,
+                json,
+                ..
+            } => {
+                assert!(cpu);
+                assert_eq!(device, None);
+                assert_eq!(dtype, TrainDType::F32);
+                assert_eq!(json, Some(PathBuf::from("report.json")));
+            }
+            _ => panic!("expected Command::Train"),
+        }
+
+        // Contradictory --cpu and --device must be rejected.
+        assert!(Cli::try_parse_from([
+            "hanzo-engine",
+            "train",
+            "--model",
+            "org/model",
+            "--data",
+            "train.jsonl",
+            "--cpu",
+            "--device",
+            "cuda:0",
+        ])
+        .is_err());
     }
 }

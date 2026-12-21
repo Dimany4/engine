@@ -102,6 +102,12 @@ impl TrainingClient {
     pub fn bos_token_id(&self) -> Option<u32> {
         self.bos_token_id
     }
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
     pub fn num_trainable_params(&self) -> usize {
         self.varmap
             .all_vars()
@@ -150,8 +156,7 @@ impl TrainingClient {
             let n = datum.model_input.len();
             let input = Tensor::from_slice(datum.model_input.to_ints(), (1, n), &self.device)?;
             let targets = Tensor::from_slice(datum.target_tokens.as_slice(), (n,), &self.device)?;
-            let weights = Tensor::from_slice(datum.weights.as_slice(), (n,), &self.device)?
-                .to_dtype(self.dtype)?;
+            let weights = Tensor::from_slice(datum.weights.as_slice(), (n,), &self.device)?;
 
             // (1, n, vocab) -> (n, vocab)
             let logits = self.model.forward(&input)?;

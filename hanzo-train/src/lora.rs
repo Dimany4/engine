@@ -24,10 +24,24 @@ pub struct LoraDelta {
 
 impl LoraDelta {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        // Compute the low-rank delta in the adapter's dtype (F32 for optimizer stability
+        // and fused GPU AdamW) and cast back to the activation dtype only when mixed-precision.
+        let x_dtype = x.dtype();
+        let a_dtype = self.a.dtype();
+        let x_in = if x_dtype != a_dtype {
+            x.to_dtype(a_dtype)?
+        } else {
+            x.clone()
+        };
         // Reuse Linear's batched matmul (handles 2D/3D/4D inputs) for both factors.
-        let down = Linear::new(self.a.clone(), None).forward(x)?; // (.., rank)
+        let down = Linear::new(self.a.clone(), None).forward(&x_in)?; // (.., rank)
         let up = Linear::new(self.b.clone(), None).forward(&down)?; // (.., out)
-        up * self.scale
+        let scaled = (up * self.scale)?;
+        if x_dtype != scaled.dtype() {
+            scaled.to_dtype(x_dtype)
+        } else {
+            Ok(scaled)
+        }
     }
 }
 
