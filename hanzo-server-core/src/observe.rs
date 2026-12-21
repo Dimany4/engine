@@ -176,6 +176,7 @@ pub enum ToolFormat {
 
 /// What `/health` reports about the served engine.
 pub struct Snapshot {
+    pub auto_profile: crate::auto_profile::AutoHardwareProfile,
     /// The model id responses carry.
     pub model: String,
     /// The `/v1` routes this server registers, sorted.
@@ -333,9 +334,9 @@ pub fn health(s: &Snapshot, d: &Defaults) -> (bool, Value) {
     );
     put("drafters_available", json!(drafters));
     put("drafter_default", json!(drafter.unwrap_or("serial")));
-    let auto_profile = crate::auto_profile::AutoHardwareProfile::detect_host();
+    let auto_profile = &s.auto_profile;
     let speculative_encoding =
-        crate::auto_profile::speculative_encoding_summary(&s.prefix, &auto_profile);
+        crate::auto_profile::speculative_encoding_summary(&s.prefix, auto_profile);
     put("prompt_lookup", prompt_lookup);
     put("prompt_cache", prompt_cache);
     put("speculative_encoding", json!(speculative_encoding));
@@ -720,6 +721,7 @@ mod tests {
 
     fn snapshot() -> Snapshot {
         Snapshot {
+            auto_profile: crate::auto_profile::AutoHardwareProfile::for_backend("cpu", None, false),
             model: "zen".to_string(),
             endpoints: vec!["/v1/chat/completions", "/v1/models"],
             alive: true,
@@ -1084,12 +1086,14 @@ hanzo:kv_pool_positions 8000
     fn health_exposes_auto_profile_and_speculative_encoding() {
         let mut snap = snapshot();
         snap.prefix.mode = PrefixMode::Blocks(16);
+        snap.auto_profile =
+            crate::auto_profile::AutoHardwareProfile::for_backend("vulkan", None, false);
         snap.prefix.hits = 96;
         snap.prefix.misses = 4;
         let (ok, body) = health(&snap, &Defaults::default());
         assert!(ok);
-        assert!(body["auto_profile"]["profile_name"].is_string());
-        assert!(body["auto_profile"]["backend"].is_string());
+        assert_eq!(body["auto_profile"]["profile_name"], "vulkan-generic");
+        assert_eq!(body["auto_profile"]["backend"], "vulkan");
         assert!(body["auto_profile"]["kv_cache_dtype"].is_string());
         assert!(body["speculative_encoding"]["lsa"]["min_seq_len"].is_u64());
         assert_eq!(body["speculative_encoding"]["prefix_cache_enabled"], true);

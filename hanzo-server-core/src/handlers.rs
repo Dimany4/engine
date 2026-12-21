@@ -212,6 +212,7 @@ fn snapshot(state: &Hanzo, model: String) -> Result<Snapshot, String> {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     Ok(Snapshot {
+        auto_profile: crate::auto_profile::AutoHardwareProfile::for_health(&config.device),
         model,
         endpoints: v1_paths(),
         alive,

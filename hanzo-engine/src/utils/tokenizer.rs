@@ -188,23 +188,38 @@ pub(crate) fn get_tokenizer<P: AsRef<Path> + Clone>(
 
     let mut tokenizer = {
         let raw = hanzo_quant::pinned::read(p.as_ref()).map_err(anyhow::Error::msg)?;
-        let mut tokenizer: Value = serde_json::from_slice(&raw).unwrap();
-        let added_tokens: Vec<AddedToken> =
-            serde_json::from_value(tokenizer["added_tokens"].clone()).unwrap();
-        let vocab: HashMap<String, usize> =
-            serde_json::from_value(tokenizer["model"]["vocab"].clone()).unwrap();
-        for token in added_tokens {
-            if !vocab.contains_key(&token.content) {
-                tokenizer["model"]["vocab"]
-                    .as_object_mut()
-                    .unwrap()
-                    .insert(token.content, token.id.into())
-                    .ok_or(())
-                    .unwrap_err();
+        let mut tokenizer: Value = serde_json::from_slice(&raw).map_err(anyhow::Error::msg)?;
+        let mut modified = false;
+        // Only BPE/WordPiece/WordLevel tokenizers store `model.vocab` as a JSON object map
+        // (`{token: id}`). SentencePiece Unigram tokenizers store `model.vocab` as a positional
+        // array of `[token, score]` pairs and must not be coerced into a HashMap.
+        if tokenizer
+            .get("model")
+            .and_then(|m| m.get("vocab"))
+            .is_some_and(Value::is_object)
+        {
+            let added_tokens: Vec<AddedToken> = tokenizer
+                .get("added_tokens")
+                .filter(|v| !v.is_null())
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .map_err(anyhow::Error::msg)?
+                .unwrap_or_default();
+            if let Some(vocab_obj) = tokenizer["model"]["vocab"].as_object_mut() {
+                for token in added_tokens {
+                    if !vocab_obj.contains_key(&token.content) {
+                        vocab_obj.insert(token.content, token.id.into());
+                        modified = true;
+                    }
+                }
             }
         }
-        let raw_fixed = serde_json::to_vec_pretty(&tokenizer).unwrap();
-        Tokenizer::from_bytes(&raw_fixed).map_err(anyhow::Error::msg)?
+        if modified {
+            let raw_fixed = serde_json::to_vec_pretty(&tokenizer).map_err(anyhow::Error::msg)?;
+            Tokenizer::from_bytes(&raw_fixed).map_err(anyhow::Error::msg)?
+        } else {
+            Tokenizer::from_bytes(&raw).map_err(anyhow::Error::msg)?
+        }
     };
     tokenizer.with_padding(None);
     let _ = tokenizer.with_truncation(None);
@@ -217,4 +232,132 @@ pub(crate) fn get_tokenizer<P: AsRef<Path> + Clone>(
         );
     }
     Ok(tokenizer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_tokenizer_loads_unigram_array_vocab_and_clears_padding_truncation() {
+        let unigram_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": {
+                "direction": "Right",
+                "max_length": 4,
+                "strategy": "LongestFirst",
+                "stride": 0
+            },
+            "padding": {
+                "strategy": { "Fixed": 8 },
+                "direction": "Right",
+                "pad_to_multiple_of": null,
+                "pad_id": 0,
+                "pad_type_id": 0,
+                "pad_token": "<pad>"
+            },
+            "added_tokens": [
+                {
+                    "id": 0,
+                    "content": "<pad>",
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true
+                },
+                {
+                    "id": 1,
+                    "content": "<unk>",
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true
+                },
+                {
+                    "id": 5,
+                    "content": "<eos>",
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true
+                }
+            ],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "Unigram",
+                "unk_id": 1,
+                "vocab": [
+                    ["<pad>", 0.0],
+                    ["<unk>", 0.0],
+                    ["hello", -1.0],
+                    [" ", -1.5],
+                    ["world", -1.0]
+                ]
+            }
+        });
+
+        let path = std::env::temp_dir().join(format!(
+            "hanzo_test_unigram_tok_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, serde_json::to_vec(&unigram_json).unwrap()).unwrap();
+        let res = get_tokenizer(&path, None);
+        let _ = std::fs::remove_file(&path);
+
+        let tok = res.expect("Unigram tokenizer.json with array vocab must load without panic");
+        assert!(tok.get_padding().is_none(), "baked padding must be cleared");
+        assert!(
+            tok.get_truncation().is_none(),
+            "baked truncation must be cleared"
+        );
+        let enc = tok.encode("hello world hello world", false).unwrap();
+        assert_eq!(enc.get_ids(), &[2, 3, 4, 3, 2, 3, 4]);
+    }
+
+    #[test]
+    fn get_tokenizer_injects_missing_added_tokens_for_bpe_object_vocab() {
+        let bpe_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {
+                    "id": 2,
+                    "content": "<|special|>",
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true
+                }
+            ],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "a": 0,
+                    "b": 1
+                },
+                "merges": []
+            }
+        });
+
+        let path =
+            std::env::temp_dir().join(format!("hanzo_test_bpe_tok_{}.json", std::process::id()));
+        std::fs::write(&path, serde_json::to_vec(&bpe_json).unwrap()).unwrap();
+        let res = get_tokenizer(&path, None);
+        let _ = std::fs::remove_file(&path);
+
+        let tok = res.expect("BPE tokenizer.json must load cleanly");
+        assert_eq!(tok.token_to_id("<|special|>"), Some(2));
+    }
 }

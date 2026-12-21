@@ -424,7 +424,39 @@ pub fn speculative_encoding_summary(
     }
 }
 
+// Cached active hardware profile per initialized device location so `/health`
+// reports the actual probed adapter (e.g. Mali-G720, Adreno, Radeon 780M, Intel Arc)
+// without recreating a Vulkan instance on every health poll.
+static ACTIVE_PROFILES: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<hanzo_ml::DeviceLocation, AutoHardwareProfile>>,
+> = std::sync::LazyLock::new(Default::default);
+
 impl AutoHardwareProfile {
+    /// Return the cached probed hardware profile for `device` (populated at startup by
+    /// [`Self::apply_runtime_defaults`]), falling back to a vendor-neutral backend profile.
+    pub(crate) fn for_health(device: &Device) -> Self {
+        let profiles = ACTIVE_PROFILES.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(profile) = profiles.get(&device.location()) {
+            return profile.clone();
+        }
+        drop(profiles);
+        Self::for_backend(Self::backend_name(device), None, cfg!(target_os = "ios"))
+    }
+
+    fn backend_name(device: &Device) -> &'static str {
+        if device.is_cuda() {
+            "cuda"
+        } else if device.is_metal() {
+            "metal"
+        } else if device.is_rocm() {
+            "rocm"
+        } else if device.is_vulkan() {
+            "vulkan"
+        } else {
+            "cpu"
+        }
+    }
+
     /// Detect the optimal hardware profile for a concrete runtime [`Device`].
     pub fn detect_for_device(device: &Device) -> Self {
         if device.is_rocm() {
@@ -437,17 +469,7 @@ impl AutoHardwareProfile {
                 return Self::for_vulkan_device(&info);
             }
         }
-        let backend = if device.is_cuda() {
-            "cuda"
-        } else if device.is_metal() {
-            "metal"
-        } else if device.is_rocm() {
-            "rocm"
-        } else if device.is_vulkan() {
-            "vulkan"
-        } else {
-            "cpu"
-        };
+        let backend = Self::backend_name(device);
         let sm_cap = hanzo_engine::cuda_device_compute_cap(device).or_else(|| {
             std::env::var("CUDA_COMPUTE_CAP")
                 .ok()
@@ -616,7 +638,10 @@ impl AutoHardwareProfile {
                 rocm: None,
             },
             "vulkan" => Self {
-                profile_name: "intel-arc-xe2-vulkan".to_string(),
+                // Without a probed Vulkan adapter (e.g. fallback or compile-time host check),
+                // never mislabel arbitrary Vulkan GPUs (ARM Mali, Qualcomm Adreno, AMD, etc.)
+                // as Intel Arc Xe2.
+                profile_name: "vulkan-generic".to_string(),
                 backend: "vulkan".to_string(),
                 kv_cache_dtype: "Auto".to_string(),
                 paged_attn_default: true,
@@ -718,6 +743,10 @@ impl AutoHardwareProfile {
         });
         let cfg = SparseKvTierConfig::for_backend(&self.backend, sm_cap, cfg!(target_os = "ios"));
         SparseKvTierConfig::set_global(cfg);
+        ACTIVE_PROFILES
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(device.location(), self.clone());
     }
 
     /// Log a concise one-line startup banner summarizing all active zero-env-var optimizations.
@@ -839,7 +868,8 @@ mod tests {
         assert!(rocm.decode_graphs);
 
         let vulkan = AutoHardwareProfile::for_backend("vulkan", None, false);
-        assert_eq!(vulkan.profile_name, "intel-arc-xe2-vulkan");
+        assert_eq!(vulkan.profile_name, "vulkan-generic");
+        assert!(vulkan.vulkan.is_none());
         assert!(vulkan.qsa_sparse_prefill);
 
         let cpu = AutoHardwareProfile::for_backend("cpu", None, false);
@@ -936,6 +966,7 @@ mod tests {
 
         let cpu_profile = AutoHardwareProfile::for_backend("cpu", None, false);
         cpu_profile.apply_runtime_defaults(&Device::Cpu);
+        assert_eq!(AutoHardwareProfile::for_health(&Device::Cpu), cpu_profile);
         let global = SparseKvTierConfig::global().expect("global sparse kv tier config set");
         assert!(global.enabled);
         assert_eq!(global.page_size, 64);
@@ -1043,7 +1074,7 @@ mod tests {
     fn vulkan_auto_profile_distinguishes_intel_battlemage_core_ultra_and_amd() {
         use hanzo_engine::{
             classify_intel_arch, VulkanCoopMatCaps, VulkanDeviceType, VulkanVendor, VENDOR_ID_AMD,
-            VENDOR_ID_INTEL,
+            VENDOR_ID_APPLE, VENDOR_ID_ARM, VENDOR_ID_INTEL, VENDOR_ID_NVIDIA, VENDOR_ID_QUALCOMM,
         };
         const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -1191,6 +1222,113 @@ mod tests {
         assert_eq!(amd_apu.profile_name, "amd-radeon-apu-vulkan");
         assert!(!amd_apu.paged_attn_default);
         assert_eq!(amd_apu.recommended_max_seqs, 8);
+
+        // AMD Radeon 780M (RDNA3 APU)
+        let radeon_780m = AutoHardwareProfile::for_vulkan_device(&mk_info(
+            "AMD Radeon 780M (RADV PHOENIX)",
+            VENDOR_ID_AMD,
+            0x15bf,
+            VulkanDeviceType::IntegratedGpu,
+            16,
+            64,
+            64,
+            None,
+            VulkanCoopMatCaps {
+                f16_16x16x16: true,
+                i8_16x16x16: true,
+                active_f16_tile: Some((16, 16, 16)),
+                shader_float16: true,
+                int_dot8: true,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(radeon_780m.profile_name, "amd-radeon-apu-vulkan");
+        assert!(!radeon_780m.paged_attn_default);
+        assert_eq!(radeon_780m.recommended_max_seqs, 4);
+        let r780m_vk = radeon_780m.vulkan.as_ref().expect("radeon 780m summary");
+        assert_eq!(r780m_vk.vendor, "amd");
+        assert_eq!(r780m_vk.architecture, "amd-rdna-w64");
+        assert!(r780m_vk.unified_memory);
+
+        // ARM Mali-G720 (0x13B5), Qualcomm Adreno (0x5143), Apple (0x106B), NVIDIA (0x10DE),
+        // and unknown vendor fallback (0xFFFF) must NEVER fall through to intel-arc-xe2-vulkan.
+        for (name, vendor_id, dev_type, sg, expected_profile, expected_vendor, expected_arch) in [
+            (
+                "Mali-G720-Immortalis MC12",
+                VENDOR_ID_ARM,
+                VulkanDeviceType::IntegratedGpu,
+                16,
+                "arm-mali-vulkan",
+                "arm",
+                "arm-mali",
+            ),
+            (
+                "Immortalis-G925",
+                VENDOR_ID_ARM,
+                VulkanDeviceType::IntegratedGpu,
+                16,
+                "arm-vulkan",
+                "arm",
+                "arm-vulkan",
+            ),
+            (
+                "Adreno (TM) 750",
+                VENDOR_ID_QUALCOMM,
+                VulkanDeviceType::IntegratedGpu,
+                64,
+                "qualcomm-adreno-vulkan",
+                "qualcomm",
+                "qualcomm-adreno",
+            ),
+            (
+                "Apple M4 Max",
+                VENDOR_ID_APPLE,
+                VulkanDeviceType::IntegratedGpu,
+                32,
+                "apple-silicon-vulkan",
+                "apple",
+                "apple-w32",
+            ),
+            (
+                "NVIDIA GeForce RTX 4090",
+                VENDOR_ID_NVIDIA,
+                VulkanDeviceType::DiscreteGpu,
+                32,
+                "nvidia-vulkan",
+                "nvidia",
+                "nvidia-w32",
+            ),
+            (
+                "Unknown Vendor GPU",
+                0xffff,
+                VulkanDeviceType::IntegratedGpu,
+                32,
+                "vulkan-generic",
+                "other",
+                "vulkan-generic",
+            ),
+        ] {
+            let detected = AutoHardwareProfile::for_vulkan_device(&mk_info(
+                name,
+                vendor_id,
+                0,
+                dev_type,
+                12,
+                sg,
+                sg,
+                None,
+                VulkanCoopMatCaps::default(),
+            ));
+            assert_eq!(detected.profile_name, expected_profile, "adapter={name}");
+            assert_ne!(
+                detected.profile_name, "intel-arc-xe2-vulkan",
+                "non-Intel adapter {name} must never be labeled intel-arc-xe2-vulkan"
+            );
+            let vk = detected.vulkan.as_ref().expect("vulkan summary");
+            assert_eq!(vk.vendor, expected_vendor, "adapter={name}");
+            assert_eq!(vk.architecture, expected_arch, "adapter={name}");
+            assert_eq!(vk.device_name, name);
+        }
     }
 
     #[test]

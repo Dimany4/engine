@@ -11,11 +11,13 @@ use serde::{Deserialize, Serialize};
 
 use hanzo_quant::log::once_log_info;
 
-/// PCI vendor IDs for common Vulkan GPU vendors.
+/// PCI/Khronos vendor IDs for common Vulkan GPU vendors.
 pub const VENDOR_ID_INTEL: u32 = 0x8086;
 pub const VENDOR_ID_AMD: u32 = 0x1002;
 pub const VENDOR_ID_NVIDIA: u32 = 0x10de;
 pub const VENDOR_ID_APPLE: u32 = 0x106b;
+pub const VENDOR_ID_ARM: u32 = 0x13b5;
+pub const VENDOR_ID_QUALCOMM: u32 = 0x5143;
 
 /// Khronos `VK_COMPONENT_TYPE_BFLOAT16_KHR` (`VK_KHR_shader_bfloat16`, extension #142).
 #[cfg(feature = "vulkan")]
@@ -34,6 +36,8 @@ pub enum VulkanVendor {
     Amd,
     Nvidia,
     Apple,
+    Arm,
+    Qualcomm,
     Other(u32),
 }
 
@@ -44,6 +48,8 @@ impl VulkanVendor {
             VENDOR_ID_AMD => Self::Amd,
             VENDOR_ID_NVIDIA => Self::Nvidia,
             VENDOR_ID_APPLE => Self::Apple,
+            VENDOR_ID_ARM => Self::Arm,
+            VENDOR_ID_QUALCOMM => Self::Qualcomm,
             other => Self::Other(other),
         }
     }
@@ -54,6 +60,8 @@ impl VulkanVendor {
             Self::Amd => "amd",
             Self::Nvidia => "nvidia",
             Self::Apple => "apple",
+            Self::Arm => "arm",
+            Self::Qualcomm => "qualcomm",
             Self::Other(_) => "other",
         }
     }
@@ -251,9 +259,13 @@ impl VulkanDeviceInfo {
         match self.device_type {
             VulkanDeviceType::IntegratedGpu => true,
             VulkanDeviceType::DiscreteGpu => false,
-            // Apple Silicon over MoltenVK is unified even if reported as Other/Virtual.
+            // Apple Silicon over MoltenVK and ARM/Qualcomm SoC GPUs share unified RAM
+            // even if a driver reports Other/VirtualGpu.
             VulkanDeviceType::VirtualGpu | VulkanDeviceType::Other => {
-                matches!(self.vendor, VulkanVendor::Apple)
+                matches!(
+                    self.vendor,
+                    VulkanVendor::Apple | VulkanVendor::Arm | VulkanVendor::Qualcomm
+                )
             }
             VulkanDeviceType::Cpu => true,
         }
@@ -311,6 +323,20 @@ impl VulkanDeviceInfo {
             }
             VulkanVendor::Nvidia => "nvidia-vulkan",
             VulkanVendor::Apple => "apple-silicon-vulkan",
+            VulkanVendor::Arm => {
+                if self.name.to_ascii_lowercase().contains("mali") {
+                    "arm-mali-vulkan"
+                } else {
+                    "arm-vulkan"
+                }
+            }
+            VulkanVendor::Qualcomm => {
+                if self.name.to_ascii_lowercase().contains("adreno") {
+                    "qualcomm-adreno-vulkan"
+                } else {
+                    "qualcomm-vulkan"
+                }
+            }
             VulkanVendor::Other(_) => "vulkan-generic",
         }
     }
@@ -330,6 +356,20 @@ impl VulkanDeviceInfo {
             }
             VulkanVendor::Nvidia => "nvidia-w32",
             VulkanVendor::Apple => "apple-w32",
+            VulkanVendor::Arm => {
+                if self.name.to_ascii_lowercase().contains("mali") {
+                    "arm-mali"
+                } else {
+                    "arm-vulkan"
+                }
+            }
+            VulkanVendor::Qualcomm => {
+                if self.name.to_ascii_lowercase().contains("adreno") {
+                    "qualcomm-adreno"
+                } else {
+                    "qualcomm-vulkan"
+                }
+            }
             VulkanVendor::Intel => "intel-xe",
             VulkanVendor::Other(_) => "vulkan-generic",
         }
@@ -337,6 +377,13 @@ impl VulkanDeviceInfo {
 
     /// Driver capability tag for [`crate::models::compiled_graph::detect_hw_profile`].
     pub fn compiled_graph_driver_tag(&self) -> &'static str {
+        match self.subgroup_size {
+            8 => return "vulkan-spirv-w8",
+            16 => return "vulkan-spirv-w16",
+            32 => {}
+            64 => return "vulkan-spirv-w64",
+            _ => return "vulkan-spirv-generic",
+        }
         match (
             self.vendor,
             self.intel_arch,
@@ -352,7 +399,6 @@ impl VulkanDeviceInfo {
             }
             (VulkanVendor::Intel, _, true) => "vulkan-intel-xmx-w32",
             (VulkanVendor::Intel, _, false) => "vulkan-intel-w32",
-            _ if self.subgroup_size == 64 => "vulkan-spirv-w64",
             _ => "vulkan-spirv-w32",
         }
     }
@@ -907,5 +953,109 @@ mod tests {
         assert_eq!(rtx.recommended_max_seqs(), 16);
         assert!(rtx.paged_attn_default());
         assert!(!rtx.supports_mmq_q4k_wave64);
+
+        // ARM Mali-G720 (vendor 0x13B5) — mobile/edge unified-memory GPU, subgroup=16
+        let mali_g720 = sample_device(
+            "Mali-G720-Immortalis MC12",
+            VENDOR_ID_ARM,
+            0xc801,
+            VulkanDeviceType::IntegratedGpu,
+            16,
+            16,
+            16,
+            None,
+            VulkanCoopMatCaps {
+                shader_float16: true,
+                int_dot8: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(mali_g720.vendor, VulkanVendor::Arm);
+        assert_eq!(mali_g720.vendor.as_str(), "arm");
+        assert_eq!(mali_g720.intel_arch, None);
+        assert!(mali_g720.is_unified_memory());
+        assert_eq!(mali_g720.recommended_profile_name(), "arm-mali-vulkan");
+        assert_eq!(mali_g720.architecture_tag(), "arm-mali");
+        assert_eq!(mali_g720.compiled_graph_driver_tag(), "vulkan-spirv-w16");
+        assert!(!mali_g720.paged_attn_default());
+
+        // Qualcomm Adreno (vendor 0x5143) — Snapdragon / Adreno unified-memory GPU
+        let adreno = sample_device(
+            "Adreno (TM) 750",
+            VENDOR_ID_QUALCOMM,
+            0x43050a01,
+            VulkanDeviceType::IntegratedGpu,
+            12,
+            64,
+            64,
+            None,
+            VulkanCoopMatCaps {
+                shader_float16: true,
+                int_dot8: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(adreno.vendor, VulkanVendor::Qualcomm);
+        assert_eq!(adreno.vendor.as_str(), "qualcomm");
+        assert_eq!(adreno.intel_arch, None);
+        assert!(adreno.is_unified_memory());
+        assert_eq!(adreno.recommended_profile_name(), "qualcomm-adreno-vulkan");
+        assert_eq!(adreno.architecture_tag(), "qualcomm-adreno");
+        assert_eq!(adreno.compiled_graph_driver_tag(), "vulkan-spirv-w64");
+        assert!(!adreno.paged_attn_default());
+
+        // AMD Radeon 780M (vendor 0x1002) — Phoenix RDNA3 APU
+        let radeon_780m = sample_device(
+            "AMD Radeon 780M (RADV PHOENIX)",
+            VENDOR_ID_AMD,
+            0x15bf,
+            VulkanDeviceType::IntegratedGpu,
+            16,
+            64,
+            64,
+            None,
+            amd_caps,
+        );
+        assert_eq!(radeon_780m.vendor, VulkanVendor::Amd);
+        assert_eq!(radeon_780m.intel_arch, None);
+        assert!(radeon_780m.is_unified_memory());
+        assert_eq!(
+            radeon_780m.recommended_profile_name(),
+            "amd-radeon-apu-vulkan"
+        );
+        assert_eq!(radeon_780m.architecture_tag(), "amd-rdna-w64");
+        assert!(!radeon_780m.paged_attn_default());
+
+        // Apple Silicon over MoltenVK (vendor 0x106B)
+        let apple = sample_device(
+            "Apple M4 Max",
+            VENDOR_ID_APPLE,
+            0x0000,
+            VulkanDeviceType::Other,
+            64,
+            32,
+            32,
+            None,
+            VulkanCoopMatCaps::default(),
+        );
+        assert_eq!(apple.vendor, VulkanVendor::Apple);
+        assert!(apple.is_unified_memory());
+        assert_eq!(apple.recommended_profile_name(), "apple-silicon-vulkan");
+
+        // Unknown vendor must fall back to vulkan-generic, NEVER intel-arc-xe2-vulkan
+        let unknown = sample_device(
+            "Mystery Edge GPU",
+            0xffff,
+            0x0001,
+            VulkanDeviceType::IntegratedGpu,
+            8,
+            32,
+            32,
+            None,
+            VulkanCoopMatCaps::default(),
+        );
+        assert_eq!(unknown.vendor, VulkanVendor::Other(0xffff));
+        assert_eq!(unknown.recommended_profile_name(), "vulkan-generic");
+        assert_eq!(unknown.architecture_tag(), "vulkan-generic");
     }
 }
