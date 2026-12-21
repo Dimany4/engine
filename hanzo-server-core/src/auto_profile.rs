@@ -433,14 +433,21 @@ static ACTIVE_PROFILES: std::sync::LazyLock<
 
 impl AutoHardwareProfile {
     /// Return the cached probed hardware profile for `device` (populated at startup by
-    /// [`Self::apply_runtime_defaults`]), falling back to a vendor-neutral backend profile.
+    /// [`Self::apply_runtime_defaults`]), probing once and caching for GPU devices on a cache miss.
     pub(crate) fn for_health(device: &Device) -> Self {
         let profiles = ACTIVE_PROFILES.read().unwrap_or_else(|e| e.into_inner());
         if let Some(profile) = profiles.get(&device.location()) {
             return profile.clone();
         }
         drop(profiles);
-        Self::for_backend(Self::backend_name(device), None, cfg!(target_os = "ios"))
+        let detected = Self::detect_for_device(device);
+        if !device.is_cpu() {
+            ACTIVE_PROFILES
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(device.location(), detected.clone());
+        }
+        detected
     }
 
     fn backend_name(device: &Device) -> &'static str {
@@ -1102,7 +1109,7 @@ mod tests {
             name: name.to_string(),
             vendor_id,
             device_id,
-            vendor: VulkanVendor::from_vendor_id(vendor_id),
+            vendor: VulkanVendor::from_vendor_id_and_name(vendor_id, name),
             device_type,
             intel_arch: classify_intel_arch(vendor_id, device_id, name, device_type),
             api_version_major: 1,
@@ -1254,6 +1261,15 @@ mod tests {
         // and unknown vendor fallback (0xFFFF) must NEVER fall through to intel-arc-xe2-vulkan.
         for (name, vendor_id, dev_type, sg, expected_profile, expected_vendor, expected_arch) in [
             (
+                "Mali-G720 (PanVK)",
+                VENDOR_ID_ARM,
+                VulkanDeviceType::IntegratedGpu,
+                16,
+                "arm-mali-vulkan",
+                "arm",
+                "arm-mali",
+            ),
+            (
                 "Mali-G720-Immortalis MC12",
                 VENDOR_ID_ARM,
                 VulkanDeviceType::IntegratedGpu,
@@ -1267,9 +1283,36 @@ mod tests {
                 VENDOR_ID_ARM,
                 VulkanDeviceType::IntegratedGpu,
                 16,
+                "arm-mali-vulkan",
+                "arm",
+                "arm-mali",
+            ),
+            (
+                "Panfrost G720",
+                0,
+                VulkanDeviceType::IntegratedGpu,
+                16,
+                "arm-mali-vulkan",
+                "arm",
+                "arm-mali",
+            ),
+            (
+                "ARM Generic GPU",
+                VENDOR_ID_ARM,
+                VulkanDeviceType::IntegratedGpu,
+                16,
                 "arm-vulkan",
                 "arm",
                 "arm-vulkan",
+            ),
+            (
+                "Turnip Adreno (TM) 740",
+                VENDOR_ID_QUALCOMM,
+                VulkanDeviceType::IntegratedGpu,
+                64,
+                "qualcomm-adreno-vulkan",
+                "qualcomm",
+                "qualcomm-adreno",
             ),
             (
                 "Adreno (TM) 750",
@@ -1279,6 +1322,24 @@ mod tests {
                 "qualcomm-adreno-vulkan",
                 "qualcomm",
                 "qualcomm-adreno",
+            ),
+            (
+                "Freedreno Turnip A750",
+                0,
+                VulkanDeviceType::IntegratedGpu,
+                64,
+                "qualcomm-adreno-vulkan",
+                "qualcomm",
+                "qualcomm-adreno",
+            ),
+            (
+                "Qualcomm Generic GPU",
+                VENDOR_ID_QUALCOMM,
+                VulkanDeviceType::IntegratedGpu,
+                64,
+                "qualcomm-vulkan",
+                "qualcomm",
+                "qualcomm-vulkan",
             ),
             (
                 "Apple M4 Max",

@@ -54,6 +54,40 @@ impl VulkanVendor {
         }
     }
 
+    /// Classify a Vulkan adapter vendor using `VkPhysicalDeviceProperties::vendorID` first,
+    /// falling back to `deviceName` driver/family tokens when a wrapper or Mesa ICD reports a
+    /// non-standard/zero vendor ID.
+    pub fn from_vendor_id_and_name(vendor_id: u32, name: &str) -> Self {
+        match Self::from_vendor_id(vendor_id) {
+            Self::Other(_) => {
+                let lower = name.to_ascii_lowercase();
+                if is_arm_mali_name(&lower) {
+                    Self::Arm
+                } else if is_qualcomm_adreno_name(&lower) || lower.contains("qualcomm") {
+                    Self::Qualcomm
+                } else if lower.contains("radeon")
+                    || lower.contains("radv")
+                    || lower.contains("amd")
+                {
+                    Self::Amd
+                } else if lower.contains("nvidia")
+                    || lower.contains("geforce")
+                    || lower.contains("quadro")
+                    || lower.contains("rtx")
+                {
+                    Self::Nvidia
+                } else if lower.contains("apple") {
+                    Self::Apple
+                } else if lower.contains("intel") || lower.contains("(anv") {
+                    Self::Intel
+                } else {
+                    Self::Other(vendor_id)
+                }
+            }
+            known => known,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Intel => "intel",
@@ -65,6 +99,19 @@ impl VulkanVendor {
             Self::Other(_) => "other",
         }
     }
+}
+
+/// Returns `true` when an adapter name identifies an ARM Mali / Immortalis GPU or Mesa PanVK / Panfrost driver.
+fn is_arm_mali_name(lower: &str) -> bool {
+    lower.contains("mali")
+        || lower.contains("immortalis")
+        || lower.contains("panvk")
+        || lower.contains("panfrost")
+}
+
+/// Returns `true` when an adapter name identifies a Qualcomm Adreno GPU or Mesa Turnip / Freedreno driver.
+fn is_qualcomm_adreno_name(lower: &str) -> bool {
+    lower.contains("adreno") || lower.contains("turnip") || lower.contains("freedreno")
 }
 
 /// Physical device class parsed from `VkPhysicalDeviceProperties::deviceType`.
@@ -324,14 +371,14 @@ impl VulkanDeviceInfo {
             VulkanVendor::Nvidia => "nvidia-vulkan",
             VulkanVendor::Apple => "apple-silicon-vulkan",
             VulkanVendor::Arm => {
-                if self.name.to_ascii_lowercase().contains("mali") {
+                if is_arm_mali_name(&self.name.to_ascii_lowercase()) {
                     "arm-mali-vulkan"
                 } else {
                     "arm-vulkan"
                 }
             }
             VulkanVendor::Qualcomm => {
-                if self.name.to_ascii_lowercase().contains("adreno") {
+                if is_qualcomm_adreno_name(&self.name.to_ascii_lowercase()) {
                     "qualcomm-adreno-vulkan"
                 } else {
                     "qualcomm-vulkan"
@@ -357,14 +404,14 @@ impl VulkanDeviceInfo {
             VulkanVendor::Nvidia => "nvidia-w32",
             VulkanVendor::Apple => "apple-w32",
             VulkanVendor::Arm => {
-                if self.name.to_ascii_lowercase().contains("mali") {
+                if is_arm_mali_name(&self.name.to_ascii_lowercase()) {
                     "arm-mali"
                 } else {
                     "arm-vulkan"
                 }
             }
             VulkanVendor::Qualcomm => {
-                if self.name.to_ascii_lowercase().contains("adreno") {
+                if is_qualcomm_adreno_name(&self.name.to_ascii_lowercase()) {
                     "qualcomm-adreno"
                 } else {
                     "qualcomm-vulkan"
@@ -544,7 +591,7 @@ pub fn query_vulkan_device_info(
                 vk::PhysicalDeviceType::CPU => VulkanDeviceType::Cpu,
                 _ => VulkanDeviceType::Other,
             };
-            let vendor = VulkanVendor::from_vendor_id(props.vendor_id);
+            let vendor = VulkanVendor::from_vendor_id_and_name(props.vendor_id, &name);
             let intel_arch =
                 classify_intel_arch(props.vendor_id, props.device_id, &name, device_type);
 
@@ -756,7 +803,7 @@ mod tests {
             name: name.to_string(),
             vendor_id,
             device_id,
-            vendor: VulkanVendor::from_vendor_id(vendor_id),
+            vendor: VulkanVendor::from_vendor_id_and_name(vendor_id, name),
             device_type,
             intel_arch: classify_intel_arch(vendor_id, device_id, name, device_type),
             api_version_major: 1,
@@ -1057,5 +1104,109 @@ mod tests {
         assert_eq!(unknown.vendor, VulkanVendor::Other(0xffff));
         assert_eq!(unknown.recommended_profile_name(), "vulkan-generic");
         assert_eq!(unknown.architecture_tag(), "vulkan-generic");
+
+        // Mesa PanVK / Panfrost / Immortalis & Turnip / Freedreno name-based classification
+        // works with both standard vendor IDs and unknown/zero wrapper vendor IDs.
+        let panvk_mali = sample_device(
+            "Mali-G720 (PanVK)",
+            VENDOR_ID_ARM,
+            0xc801,
+            VulkanDeviceType::IntegratedGpu,
+            16,
+            16,
+            16,
+            None,
+            VulkanCoopMatCaps::default(),
+        );
+        assert_eq!(panvk_mali.vendor, VulkanVendor::Arm);
+        assert_eq!(panvk_mali.recommended_profile_name(), "arm-mali-vulkan");
+        assert_eq!(panvk_mali.architecture_tag(), "arm-mali");
+
+        let immortalis = sample_device(
+            "Immortalis-G720 (PanVK)",
+            0,
+            0,
+            VulkanDeviceType::IntegratedGpu,
+            16,
+            16,
+            16,
+            None,
+            VulkanCoopMatCaps::default(),
+        );
+        assert_eq!(immortalis.vendor, VulkanVendor::Arm);
+        assert_eq!(immortalis.recommended_profile_name(), "arm-mali-vulkan");
+        assert_eq!(immortalis.architecture_tag(), "arm-mali");
+
+        let panfrost_fallback = sample_device(
+            "Panfrost G720",
+            0,
+            0,
+            VulkanDeviceType::VirtualGpu,
+            8,
+            16,
+            16,
+            None,
+            VulkanCoopMatCaps::default(),
+        );
+        assert_eq!(panfrost_fallback.vendor, VulkanVendor::Arm);
+        assert!(panfrost_fallback.is_unified_memory());
+        assert_eq!(
+            panfrost_fallback.recommended_profile_name(),
+            "arm-mali-vulkan"
+        );
+
+        let turnip_adreno = sample_device(
+            "Turnip Adreno (TM) 740",
+            VENDOR_ID_QUALCOMM,
+            0x43050a01,
+            VulkanDeviceType::IntegratedGpu,
+            12,
+            64,
+            64,
+            None,
+            VulkanCoopMatCaps::default(),
+        );
+        assert_eq!(turnip_adreno.vendor, VulkanVendor::Qualcomm);
+        assert_eq!(
+            turnip_adreno.recommended_profile_name(),
+            "qualcomm-adreno-vulkan"
+        );
+        assert_eq!(turnip_adreno.architecture_tag(), "qualcomm-adreno");
+
+        let freedreno_fallback = sample_device(
+            "Freedreno X1-85",
+            0,
+            0,
+            VulkanDeviceType::Other,
+            16,
+            64,
+            64,
+            None,
+            VulkanCoopMatCaps::default(),
+        );
+        assert_eq!(freedreno_fallback.vendor, VulkanVendor::Qualcomm);
+        assert!(freedreno_fallback.is_unified_memory());
+        assert_eq!(
+            freedreno_fallback.recommended_profile_name(),
+            "qualcomm-adreno-vulkan"
+        );
+        assert_eq!(freedreno_fallback.architecture_tag(), "qualcomm-adreno");
+
+        let radv_fallback = sample_device(
+            "AMD Radeon 780M (RADV PHOENIX)",
+            0,
+            0,
+            VulkanDeviceType::IntegratedGpu,
+            16,
+            64,
+            64,
+            None,
+            amd_caps,
+        );
+        assert_eq!(radv_fallback.vendor, VulkanVendor::Amd);
+        assert_eq!(
+            radv_fallback.recommended_profile_name(),
+            "amd-radeon-apu-vulkan"
+        );
     }
 }

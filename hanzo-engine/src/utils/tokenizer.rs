@@ -360,4 +360,104 @@ mod tests {
         let tok = res.expect("BPE tokenizer.json must load cleanly");
         assert_eq!(tok.token_to_id("<|special|>"), Some(2));
     }
+
+    #[test]
+    fn get_tokenizer_loads_bge_m3_xlm_roberta_unigram_vocab_and_added_tokens() {
+        let bge_m3_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {
+                    "id": 0,
+                    "content": "<s>",
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true
+                },
+                {
+                    "id": 1,
+                    "content": "<pad>",
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true
+                },
+                {
+                    "id": 2,
+                    "content": "</s>",
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true
+                },
+                {
+                    "id": 3,
+                    "content": "<unk>",
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true
+                },
+                {
+                    "id": 7,
+                    "content": "<mask>",
+                    "single_word": false,
+                    "lstrip": true,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true
+                }
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "Metaspace",
+                "replacement": "▁",
+                "prepend_scheme": "always"
+            },
+            "post_processor": null,
+            "decoder": {
+                "type": "Metaspace",
+                "replacement": "▁",
+                "prepend_scheme": "always"
+            },
+            "model": {
+                "type": "Unigram",
+                "unk_id": 3,
+                "byte_fallback": false,
+                "vocab": [
+                    ["<s>", 0.0],
+                    ["<pad>", 0.0],
+                    ["</s>", 0.0],
+                    ["<unk>", 0.0],
+                    ["▁hello", -1.0],
+                    ["▁world", -1.0],
+                    ["▁", -2.0]
+                ]
+            }
+        });
+
+        let path = std::env::temp_dir().join(format!(
+            "hanzo_test_bge_m3_unigram_tok_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, serde_json::to_vec(&bge_m3_json).unwrap()).unwrap();
+        let res = get_tokenizer(&path, Some(&["<extra>"]));
+        let _ = std::fs::remove_file(&path);
+
+        let tok = res.expect("bge-m3 Unigram tokenizer.json must load cleanly");
+        assert_eq!(tok.token_to_id("<s>"), Some(0));
+        assert_eq!(tok.token_to_id("</s>"), Some(2));
+        assert_eq!(tok.token_to_id("<unk>"), Some(3));
+        assert_eq!(tok.token_to_id("<mask>"), Some(7));
+        assert!(tok.token_to_id("<extra>").is_some());
+        let enc = tok.encode("hello world", false).unwrap();
+        assert_eq!(enc.get_ids(), &[4, 5]);
+        assert_eq!(tok.decode(enc.get_ids(), true).unwrap(), "hello world");
+    }
 }

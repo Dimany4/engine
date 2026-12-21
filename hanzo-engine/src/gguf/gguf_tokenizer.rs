@@ -109,7 +109,7 @@ pub fn convert_gguf_to_hf_tokenizer<R: std::io::Seek + std::io::Read>(
     let props = PropsGGUF::try_from(metadata)?;
 
     let (mut tokenizer, kind) = match props.model.as_str() {
-        "llama" | "replit" => unigram_tokenizer(&props)?,
+        "llama" | "replit" | "t5" => unigram_tokenizer(&props)?,
         "gpt2" => bpe_tokenizer(&props)?,
         other => {
             anyhow::bail!("Tokenizer model `{other}` not supported.");
@@ -199,12 +199,20 @@ fn unigram_tokenizer(p: &PropsGGUF) -> Result<(Tokenizer, TokenizerKind)> {
         let vocab: Vec<(String, f64)> = {
             let Some(s) = p.scores.as_ref() else {
                 anyhow::bail!(
-                    "`llama` unigram tokenizer is missing required metadata `tokenizer.ggml.scores`"
+                    "`{}` unigram tokenizer is missing required metadata `tokenizer.ggml.scores`",
+                    p.model
                 );
             };
-            let scores = s.iter().cloned().map(|f_32| f_32 as f64);
-
-            p.tokens.iter().cloned().zip(scores).collect()
+            // Preserve the full `tokens` table even if trailing special/added tokens omit scores
+            // in `tokenizer.ggml.scores` (SentencePiece assigns 0.0 to control/added tokens).
+            p.tokens
+                .iter()
+                .enumerate()
+                .map(|(i, tok)| {
+                    let score = s.get(i).copied().unwrap_or(0.0) as f64;
+                    (tok.clone(), score)
+                })
+                .collect()
         };
 
         Unigram::from(vocab, Some(unk as usize), true).map_err(anyhow::Error::msg)?
@@ -903,5 +911,65 @@ mod tests {
             err.to_string().contains("not supported"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_encode_decode_t5_unigram_and_trailing_score_padding() -> Result<()> {
+        let arch = Value::String("llama".to_string());
+        let model = Value::String("t5".to_string());
+        let tokens = Value::Array(vec![
+            Value::String("<s>".to_string()),
+            Value::String("<pad>".to_string()),
+            Value::String("</s>".to_string()),
+            Value::String("<unk>".to_string()),
+            Value::String("▁hello".to_string()),
+            Value::String("▁world".to_string()),
+            Value::String("<mask>".to_string()),
+        ]);
+        // Deliberately omit the trailing added-token score for `<mask>` to ensure vocab is not truncated.
+        let scores = Value::Array(vec![
+            Value::F32(0.0),
+            Value::F32(0.0),
+            Value::F32(0.0),
+            Value::F32(0.0),
+            Value::F32(-1.0),
+            Value::F32(-1.0),
+        ]);
+        let types = Value::Array(vec![
+            Value::I32(3),
+            Value::I32(3),
+            Value::I32(3),
+            Value::I32(2),
+            Value::I32(1),
+            Value::I32(1),
+            Value::I32(3),
+        ]);
+        let bos_id = Value::U32(0);
+        let eos_id = Value::U32(2);
+        let unk_id = Value::U32(3);
+
+        let conv = build_gguf_tokenizer(&[
+            ("general.architecture", &arch),
+            ("tokenizer.ggml.model", &model),
+            ("tokenizer.ggml.tokens", &tokens),
+            ("tokenizer.ggml.scores", &scores),
+            ("tokenizer.ggml.token_type", &types),
+            ("tokenizer.ggml.bos_token_id", &bos_id),
+            ("tokenizer.ggml.eos_token_id", &eos_id),
+            ("tokenizer.ggml.unknown_token_id", &unk_id),
+        ])?;
+
+        assert_eq!(conv.bos.as_deref(), Some("<s>"));
+        assert_eq!(conv.eos.as_deref(), Some("</s>"));
+        assert_eq!(conv.unk.as_deref(), Some("<unk>"));
+        assert_eq!(conv.tokenizer.token_to_id("<mask>"), Some(6));
+
+        let enc = conv
+            .tokenizer
+            .encode("hello world", false)
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(enc.get_tokens(), &["▁hello", "▁world"]);
+        assert_eq!(decode(&conv.tokenizer, enc.get_ids(), true)?, "hello world");
+        Ok(())
     }
 }
