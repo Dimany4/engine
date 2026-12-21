@@ -1006,6 +1006,7 @@ impl Loader for MultimodalLoader {
                 cache_engine,
                 model_metadata: Some(model_metadata),
                 modalities: self.inner.modalities(&config)?,
+                qsa_sliding_capable: false,
             }),
             processor,
             prefixer: self.inner.prefixer(&config),

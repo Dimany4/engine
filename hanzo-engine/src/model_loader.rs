@@ -27,6 +27,8 @@ pub struct LoaderBuilder {
     chat_template: Option<String>,
     jinja_explicit: Option<String>,
     lsa: Option<crate::attention::LsaConfig>,
+    qsa_sliding_window: Option<crate::kv_cache::QsaSlidingWindowConfig>,
+    zen8_ttt: Option<crate::kv_cache::Zen8TttConfig>,
     switch_linear_adapter_layers: Vec<std::ops::RangeInclusive<usize>>,
 }
 
@@ -38,6 +40,8 @@ impl LoaderBuilder {
             chat_template: None,
             jinja_explicit: None,
             lsa: None,
+            qsa_sliding_window: None,
+            zen8_ttt: None,
             switch_linear_adapter_layers: Vec::new(),
         }
     }
@@ -63,6 +67,39 @@ impl LoaderBuilder {
     /// Optionally configure Latent Sparse Attention (D-LSA / N-LSA).
     pub fn with_lsa_optional(mut self, lsa: Option<crate::attention::LsaConfig>) -> Self {
         self.lsa = lsa;
+        self
+    }
+
+    /// Configure Unlimited QSA Sliding Window (opt-in; default OFF).
+    pub fn with_qsa_sliding_window(
+        mut self,
+        qsa_sliding_window: crate::kv_cache::QsaSlidingWindowConfig,
+    ) -> Self {
+        self.qsa_sliding_window = Some(qsa_sliding_window);
+        self
+    }
+
+    /// Optionally configure Unlimited QSA Sliding Window (opt-in; default OFF).
+    pub fn with_qsa_sliding_window_optional(
+        mut self,
+        qsa_sliding_window: Option<crate::kv_cache::QsaSlidingWindowConfig>,
+    ) -> Self {
+        self.qsa_sliding_window = qsa_sliding_window;
+        self
+    }
+
+    /// Configure Zen 8 Kai-Gated Eviction-to-TTT-MLP fast-weight absorption (opt-in; default OFF).
+    pub fn with_zen8_ttt(mut self, zen8_ttt: crate::kv_cache::Zen8TttConfig) -> Self {
+        self.zen8_ttt = Some(zen8_ttt);
+        self
+    }
+
+    /// Optionally configure Zen 8 Kai-Gated Eviction-to-TTT-MLP (opt-in; default OFF).
+    pub fn with_zen8_ttt_optional(
+        mut self,
+        zen8_ttt: Option<crate::kv_cache::Zen8TttConfig>,
+    ) -> Self {
+        self.zen8_ttt = zen8_ttt;
         self
     }
 
@@ -250,6 +287,16 @@ pub fn get_auto_device_map_params(model: &ModelSelected) -> anyhow::Result<AutoD
 fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loader>> {
     if let Some(lsa) = args.lsa {
         lsa.install();
+    }
+    if let Some(qsa_sw) = args.qsa_sliding_window {
+        qsa_sw.install();
+    }
+    if let Some(zen8_ttt) = args.zen8_ttt {
+        let active = zen8_ttt.enabled;
+        zen8_ttt.install();
+        if active && crate::kv_cache::QsaSlidingWindowConfig::global().is_none() {
+            crate::kv_cache::QsaSlidingWindowConfig::zen7().install();
+        }
     }
     let loader: Box<dyn Loader> = match args.model {
         ModelSelected::Toml { file } => {

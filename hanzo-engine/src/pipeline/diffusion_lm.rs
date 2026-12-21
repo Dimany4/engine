@@ -263,6 +263,7 @@ impl Loader for DiffusionLmLoader {
                     input: vec![SupportedModality::Text],
                     output: vec![SupportedModality::Text],
                 },
+                qsa_sliding_capable: false,
             }),
         })))
     }

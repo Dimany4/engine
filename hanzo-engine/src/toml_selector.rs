@@ -522,6 +522,14 @@ pub struct TomlSelector {
     /// Latent Sparse Attention (D-LSA / N-LSA) config (`[lsa]` section in TOML)
     #[serde(default)]
     lsa: Option<crate::attention::LsaConfig>,
+
+    /// Unlimited QSA Sliding Window config (`[qsa_sliding_window]` section in TOML; default OFF)
+    #[serde(default)]
+    qsa_sliding_window: Option<crate::kv_cache::QsaSlidingWindowConfig>,
+
+    /// Zen 8 Kai-Gated Eviction-to-TTT-MLP config (`[zen8_ttt]` section in TOML; default OFF)
+    #[serde(default)]
+    zen8_ttt: Option<crate::kv_cache::Zen8TttConfig>,
 }
 
 #[derive(Clone)]
@@ -1026,6 +1034,19 @@ impl TryInto<Box<dyn Loader>> for (TomlSelector, TomlLoaderArgs) {
         }
         if let Some(lsa) = selector.lsa {
             lsa.install();
+        }
+        if let Some(qsa_sw) = selector.qsa_sliding_window {
+            qsa_sw.install();
+        }
+        if let Some(mut zen8_ttt) = selector.zen8_ttt {
+            if zen8_ttt.overlay_path.is_some() {
+                zen8_ttt.enabled = true;
+            }
+            let active = zen8_ttt.enabled;
+            zen8_ttt.install();
+            if active && crate::kv_cache::QsaSlidingWindowConfig::global().is_none() {
+                crate::kv_cache::QsaSlidingWindowConfig::zen7().install();
+            }
         }
         let loader = loader_from_selected(args.clone(), selector.model)?;
         let loader = if let Some(AnyMoeTomlModelSelected {

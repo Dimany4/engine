@@ -349,11 +349,13 @@ impl Engine {
         session_store: Arc<std::sync::Mutex<agentic_session::AgenticSessionStore>>,
         file_store: crate::files::FileStore,
     ) -> anyhow::Result<Self> {
-        no_kv_cache |= get_mut_arcmutex!(pipeline).get_metadata().no_kv_cache;
+        let pipeline_meta = get_mut_arcmutex!(pipeline).get_metadata();
+        no_kv_cache |= pipeline_meta.no_kv_cache;
 
         no_prefix_cache = no_prefix_cache
             || no_kv_cache
-            || get_mut_arcmutex!(pipeline).get_metadata().no_prefix_cache
+            || pipeline_meta.no_prefix_cache
+            || pipeline_meta.qsa_unlimited_window_active()
             || prefix_cache_n == 0
             // PP workers are stateless across requests; a reused prefix on the head would leave
             // the workers without the corresponding KV, desyncing offsets from cache lengths.

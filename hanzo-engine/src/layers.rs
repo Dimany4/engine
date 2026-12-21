@@ -1734,6 +1734,21 @@ impl Qwen3VLRotaryEmbedding {
         })
     }
 
+    /// Inverse frequencies `[rot_dim / 2]` in F32.
+    pub fn inv_freq(&self) -> &Tensor {
+        &self.inv_freq
+    }
+
+    /// Number of leading rotated dimensions (`2 * inv_freq.len()`).
+    pub fn rot_dim(&self) -> usize {
+        self.inv_freq.dim(0).unwrap_or(0) * 2
+    }
+
+    /// YaRN attention scaling factor (`1.0` when YaRN is inactive).
+    pub fn mscale(&self) -> f64 {
+        self.mscale
+    }
+
     /// Compute (cos, sin) from 3D position_ids of shape (3, batch, seq_len).
     /// Applies interleaved MRoPE: starts with temporal freqs, then overwrites
     /// H positions (slice 1::3) and W positions (slice 2::3) within their sections.

@@ -129,8 +129,13 @@ pub(crate) async fn finish_or_add_toks_to_seq(
         }
     }
 
-    let mut is_done = seq.is_done(logprobs.token, eos_tok, this.get_metadata().max_seq_len);
     let metadata = this.get_metadata();
+    let max_model_len = if metadata.qsa_unlimited_window_active() {
+        usize::MAX
+    } else {
+        metadata.max_seq_len
+    };
+    let mut is_done = seq.is_done(logprobs.token, eos_tok, max_model_len);
     let tok_env = metadata.tok_env().ok_or(hanzo_ml::Error::Msg(
         "`finish_or_add_toks_to_seq` requires the pipeline to have a token trie".to_string(),
     ))?;

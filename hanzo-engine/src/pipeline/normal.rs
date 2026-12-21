@@ -1173,6 +1173,10 @@ impl Loader for NormalLoader {
         };
 
         let max_seq_len = model.max_seq_len();
+        let qsa_sliding_capable = model.supports_qsa_sliding_window();
+        let qsa_unlimited_active = qsa_sliding_capable
+            && cache_config.is_none()
+            && crate::kv_cache::QsaSlidingWindowConfig::global().is_some();
         let num_hidden_layers = match model.cache() {
             EitherCache::Full(full) => full.lock().len(),
             EitherCache::Normal(normal) => normal.lock().unwrap().0.len(),
@@ -1210,7 +1214,7 @@ impl Loader for NormalLoader {
                 max_seq_len,
                 llg_factory: Some(llg_factory),
                 no_kv_cache: self.no_kv_cache,
-                no_prefix_cache: is_xlora,
+                no_prefix_cache: is_xlora || qsa_unlimited_active,
                 num_hidden_layers,
                 eos_tok: eos,
                 kind: self.kind.clone(),
@@ -1224,6 +1228,7 @@ impl Loader for NormalLoader {
                     input: vec![SupportedModality::Text],
                     output: vec![SupportedModality::Text],
                 },
+                qsa_sliding_capable,
             }),
             topology: self.config.topology.clone(),
             silent,

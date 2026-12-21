@@ -155,6 +155,12 @@ struct Step<'a> {
     /// continuous batch mixes different pass depths (e.g. `rows = [1, 3]`). Inactive rows
     /// (`false`) must never mutate or advance their higher-pass recurrent pool slots.
     active_rows: Option<Vec<bool>>,
+    /// Optional Zen 8 Eviction-to-TTT-MLP config & loaded overlay (active on eager QSA sliding
+    /// window when [`crate::kv_cache::Zen8TttConfig::global`] is enabled).
+    zen8_ttt: Option<(
+        &'a crate::kv_cache::Zen8TttConfig,
+        &'a crate::kv_cache::Zen8TttOverlay,
+    )>,
 }
 
 /// A QSA forward: its sequences, the eager index caches from `eager` on in the hybrid cache, and
@@ -337,36 +343,103 @@ impl Layer {
                         }
                         None => None,
                     };
-                    let (layers, sides) = step.cache.caches.split_at_mut(index.eager);
-                    let (
-                        Some(HybridLayerCache::Attention(kv)),
-                        Some(HybridLayerCache::Attention(rows)),
-                    ) = (layers.get_mut(i), sides.get_mut(ordinal))
-                    else {
-                        hanzo_ml::bail!("hybrid cache layer {i} has no attention or index cache");
-                    };
-                    let mask = step.mask.get(x.device());
-                    let (cos_sin, batch) = (step.cos_sin, index.batch);
-                    let store = qsa::Store {
-                        kv,
-                        index: rows,
-                        paged,
-                    };
                     let t_hc = zen7_prof::begin(prof, x.device())?;
                     let capture_slot = step.capture_attn_in.as_mut();
                     let mut tap_block = step.tap_block.as_mut();
-                    let out = self.attn.apply_deferred(x, pending, |u| {
-                        if let Some(slot) = capture_slot {
-                            *slot = Some(u.clone());
+                    let eager_sliding_cfg = if paged.is_none() {
+                        crate::kv_cache::QsaSlidingWindowConfig::global()
+                    } else {
+                        None
+                    };
+                    let out = if let Some(sw_cfg) = eager_sliding_cfg {
+                        let ratio = indexer.cfg().ratio();
+                        let zones = sw_cfg.aligned_zones(ratio)?;
+                        if step.cache.qsa_sliding.len() <= ordinal {
+                            step.cache.qsa_sliding.resize_with(ordinal + 1, || None);
                         }
-                        let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
-                        let t_att = zen7_prof::begin(prof, u.device())?;
-                        let r = qsa::forward_with_deltas(
-                            attn, indexer, u, &mask, cos_sin, batch, store, phys, deltas,
-                        )?;
-                        zen7_prof::end(t_att, r.device(), &zen7_prof::ATTN_NS)?;
-                        BlockTap::leave(tap_block.as_deref_mut(), r)
-                    })?;
+                        let sliding_slot = &mut step.cache.qsa_sliding[ordinal];
+                        if sliding_slot.as_ref().is_none_or(|st| st.zones != zones) {
+                            *sliding_slot =
+                                Some(crate::kv_cache::QsaSlidingLayerState::new(sw_cfg, ratio)?);
+                        }
+                        let sliding = sliding_slot.as_mut().unwrap();
+                        let b_sz = x.dim(0)?;
+                        let ttt_pair = if let Some((ttt_cfg, ttt_ov)) = step.zen8_ttt {
+                            if let Some(ttt_w) = ttt_ov.layer(phys, ordinal) {
+                                if step.cache.zen8_ttt.len() <= ordinal {
+                                    step.cache.zen8_ttt.resize_with(ordinal + 1, || None);
+                                }
+                                let ttt_slot = &mut step.cache.zen8_ttt[ordinal];
+                                if ttt_slot
+                                    .as_ref()
+                                    .is_none_or(|st| !st.matches_shape(ttt_w, b_sz))
+                                {
+                                    *ttt_slot = Some(crate::kv_cache::Zen8TttLayerState::new(
+                                        ttt_w,
+                                        ttt_cfg.clone(),
+                                        b_sz,
+                                    )?);
+                                }
+                                Some((ttt_w, ttt_slot.as_mut().unwrap()))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let (layers, sides) = step.cache.caches.split_at_mut(index.eager);
+                        let (
+                            Some(HybridLayerCache::Attention(kv)),
+                            Some(HybridLayerCache::Attention(rows)),
+                        ) = (layers.get_mut(i), sides.get_mut(ordinal))
+                        else {
+                            hanzo_ml::bail!(
+                                "hybrid cache layer {i} has no attention or index cache"
+                            );
+                        };
+                        self.attn.apply_deferred(x, pending, |u| {
+                            if let Some(slot) = capture_slot {
+                                *slot = Some(u.clone());
+                            }
+                            let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
+                            let t_att = zen7_prof::begin(prof, u.device())?;
+                            let r = qsa::forward_sliding_with_deltas(
+                                attn, indexer, u, kv, rows, sliding, phys, deltas, ttt_pair,
+                            )?;
+                            zen7_prof::end(t_att, r.device(), &zen7_prof::ATTN_NS)?;
+                            BlockTap::leave(tap_block.as_deref_mut(), r)
+                        })?
+                    } else {
+                        let (layers, sides) = step.cache.caches.split_at_mut(index.eager);
+                        let (
+                            Some(HybridLayerCache::Attention(kv)),
+                            Some(HybridLayerCache::Attention(rows)),
+                        ) = (layers.get_mut(i), sides.get_mut(ordinal))
+                        else {
+                            hanzo_ml::bail!(
+                                "hybrid cache layer {i} has no attention or index cache"
+                            );
+                        };
+                        let mask = step.mask.get(x.device());
+                        let (cos_sin, batch) = (step.cos_sin, index.batch);
+                        let store = qsa::Store {
+                            kv,
+                            index: rows,
+                            paged,
+                        };
+                        self.attn.apply_deferred(x, pending, |u| {
+                            if let Some(slot) = capture_slot {
+                                *slot = Some(u.clone());
+                            }
+                            let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
+                            let t_att = zen7_prof::begin(prof, u.device())?;
+                            let r = qsa::forward_with_deltas(
+                                attn, indexer, u, &mask, cos_sin, batch, store, phys, deltas,
+                            )?;
+                            zen7_prof::end(t_att, r.device(), &zen7_prof::ATTN_NS)?;
+                            BlockTap::leave(tap_block.as_deref_mut(), r)
+                        })?
+                    };
                     zen7_prof::end(t_hc, out.0.device(), &zen7_prof::ATTN_BRANCH_NS)?;
                     out
                 }
@@ -565,6 +638,9 @@ pub struct ModelWeights {
     /// Monotonic generation bumped on every adapter/delta mount, unmount, default change, or
     /// rollback so captured CUDA/ROCm decode graphs holding older pins are evicted immediately.
     personalization_gen: std::sync::atomic::AtomicU64,
+    /// Optional loaded Zen 8 Eviction-to-TTT-MLP overlay (`zen8_overlay.safetensors` or
+    /// deterministic orthogonal zero-init fallback when `--zen8-ttt-eviction` is enabled).
+    zen8_ttt_overlay: std::sync::Mutex<Option<Arc<crate::kv_cache::Zen8TttOverlay>>>,
 }
 
 /// The loop of a loaded model: its weights, the cache layout of its passes, and the pass counts a
@@ -950,6 +1026,11 @@ impl ModelWeights {
             dtype,
             &device,
         )?;
+        let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(
+            &layers,
+            text.hidden_size,
+            &device,
+        )?;
         Ok(Self {
             tok_embeddings: Embedding::new(tok_embeddings, text.hidden_size),
             streams,
@@ -1008,6 +1089,7 @@ impl ModelWeights {
             default_adapter_sku: None,
             default_delta_sku: None,
             personalization_gen: std::sync::atomic::AtomicU64::new(0),
+            zen8_ttt_overlay: std::sync::Mutex::new(zen8_ttt_overlay),
         })
     }
 }
@@ -1174,6 +1256,11 @@ impl ModelConfig::FromGGUF for ModelWeights {
             total_ms,
         );
 
+        let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(
+            &layers,
+            props.embedding_length,
+            device,
+        )?;
         Ok(Self {
             tok_embeddings: Embedding::new(tok_embeddings, props.embedding_length),
             streams,
@@ -1206,7 +1293,58 @@ impl ModelConfig::FromGGUF for ModelWeights {
             default_adapter_sku: None,
             default_delta_sku: None,
             personalization_gen: std::sync::atomic::AtomicU64::new(0),
+            zen8_ttt_overlay: std::sync::Mutex::new(zen8_ttt_overlay),
         })
+    }
+}
+
+fn load_zen8_ttt_overlay_if_active(
+    layers: &[Layer],
+    hidden_size: usize,
+    device: &Device,
+) -> Result<Option<Arc<crate::kv_cache::Zen8TttOverlay>>> {
+    let Some(cfg) = crate::kv_cache::Zen8TttConfig::global() else {
+        return Ok(None);
+    };
+    let overlay = build_zen8_ttt_overlay(layers, hidden_size, &cfg, device)?;
+    Ok(Some(Arc::new(overlay)))
+}
+
+fn build_zen8_ttt_overlay(
+    layers: &[Layer],
+    hidden_size: usize,
+    cfg: &crate::kv_cache::Zen8TttConfig,
+    device: &Device,
+) -> Result<crate::kv_cache::Zen8TttOverlay> {
+    if let Some(ref path) = cfg.overlay_path {
+        let ov = crate::kv_cache::Zen8TttOverlay::from_safetensors(path, device)?;
+        tracing::info!(
+            path = %path.display(),
+            schema = %ov.schema,
+            layers = ?ov.layer_ids(),
+            params = ov.total_params(),
+            "Loaded Zen 8 TTT-MLP sidecar overlay"
+        );
+        Ok(ov)
+    } else {
+        let qsa_layer_ids: Vec<usize> = layers
+            .iter()
+            .filter(|l| l.index.is_some())
+            .map(|l| l.phys_layer)
+            .collect();
+        let ov = crate::kv_cache::Zen8TttOverlay::new_orthogonal_for_layers(
+            &qsa_layer_ids,
+            hidden_size,
+            cfg,
+            device,
+        )?;
+        tracing::info!(
+            layers = ?qsa_layer_ids,
+            mem_ff_dim = cfg.mem_ff_dim,
+            kai_tau_gen = cfg.kai_tau_gen,
+            "Initialized zero-overlay orthogonal Zen 8 TTT-MLP (Step-0 gamma_ttt = 0.0)"
+        );
+        Ok(ov)
     }
 }
 
@@ -1379,6 +1517,37 @@ impl ModelWeights {
 
     pub fn set_base_dir(&mut self, dir: std::path::PathBuf) {
         self.base_dir = Some(dir);
+    }
+
+    /// Attach or replace the loaded Zen 8 Eviction-to-TTT-MLP sidecar overlay.
+    pub fn attach_zen8_ttt_overlay(&self, overlay: Arc<crate::kv_cache::Zen8TttOverlay>) {
+        if let Ok(mut guard) = self.zen8_ttt_overlay.lock() {
+            *guard = Some(overlay);
+        }
+    }
+
+    fn resolve_zen8_ttt_overlay(
+        &self,
+        cfg: &crate::kv_cache::Zen8TttConfig,
+    ) -> Result<Arc<crate::kv_cache::Zen8TttOverlay>> {
+        let mut guard = self
+            .zen8_ttt_overlay
+            .lock()
+            .map_err(|_| hanzo_ml::Error::msg("zen8_ttt_overlay mutex poisoned"))?;
+        if let Some(ref existing) = *guard {
+            if cfg.overlay_path.is_none() || existing.source_path == cfg.overlay_path {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let hidden_size = self.tok_embeddings.embeddings().dim(1)?;
+        let overlay = Arc::new(build_zen8_ttt_overlay(
+            &self.layers,
+            hidden_size,
+            cfg,
+            &self.device,
+        )?);
+        *guard = Some(Arc::clone(&overlay));
+        Ok(overlay)
     }
 
     /// Registers a per-expert SwitchLinear MoE LoRA adapter (e.g. `zen7-coder`, `zen7-cyber`) in
@@ -1980,6 +2149,11 @@ impl ModelWeights {
         if seqlen_offsets.is_empty() {
             return Some(DecodeGraphFallbackReason::Other);
         }
+        // Unlimited QSA Sliding Window performs dynamic cache compaction and inverse partial-RoPE
+        // rotation inside eager `forward_sliding_with_deltas`, which is not graph-captureable.
+        if self.qsa.is_some() && crate::kv_cache::QsaSlidingWindowConfig::global().is_some() {
+            return Some(DecodeGraphFallbackReason::Other);
+        }
         if seqlen_offsets.iter().any(|&o| o == 0) {
             return Some(DecodeGraphFallbackReason::OffsetZero);
         }
@@ -2408,6 +2582,7 @@ impl ModelWeights {
             adapters: &[],
             deltas: &[],
             active_rows: None,
+            zen8_ttt: None,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
@@ -2865,6 +3040,7 @@ impl ModelWeights {
             adapters: &[],
             deltas: &[],
             active_rows: None,
+            zen8_ttt: None,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
@@ -3338,6 +3514,241 @@ impl ModelWeights {
         latent_edit_recorders: &[Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
     ) -> Result<Tensor> {
         let (b_sz, seq_len) = input_ids.dims2()?;
+        // Bounded-memory chunked eager prefill for Unlimited QSA Sliding Window:
+        // when eager prompt length exceeds `prefill_chunk`, stream contiguous chunks through all
+        // layers (advancing GDN/PLE recurrent states monotonically and updating QSA sliding KV
+        // caches in-place), discarding intermediate activations and skipping `lm_head` on chunks
+        // that produce no requested logits. This keeps BOTH persistent KV VRAM AND peak temporary
+        // prefill activation VRAM strictly O(1) across arbitrarily long single-turn prompts.
+        if let Some(sw_cfg) = crate::kv_cache::QsaSlidingWindowConfig::global() {
+            let prefill_chunk = sw_cfg.effective_prefill_chunk_tokens();
+            if metadata.is_none()
+                && self.qsa.is_some()
+                && !graph_decode
+                && precomputed_ngram.is_none()
+                && seq_len > prefill_chunk
+                && context_lens.len() == b_sz
+                && self.ckpt.lock().expect("ckpt").is_none()
+                && self.taps.lock().expect("taps").is_none()
+                && self
+                    .capture_layer_mids
+                    .lock()
+                    .expect("capture_layer_mids")
+                    .is_none()
+                && self.mtp.lock().is_ok_and(|slot| slot.is_none())
+                && self.spec_capture.layers_for(b_sz).is_empty()
+                && !self.cache.hybrid().records_trail(seq_len)
+                && scopes.iter().all(|s| s.session.is_none())
+            {
+                return self.forward_chunked_qsa_eager_prefill(
+                    input_ids,
+                    prior,
+                    seqlen_offsets,
+                    context_lens,
+                    prefill_chunk,
+                    scopes,
+                    pinned_snapshots,
+                    passes,
+                    adapter_skus,
+                    latent_edits,
+                    latent_edit_recorders,
+                );
+            }
+        }
+        match self.forward_single_chunk(
+            input_ids,
+            prior,
+            precomputed_ngram,
+            None,
+            seqlen_offsets,
+            metadata,
+            graph_decode,
+            scopes,
+            pinned_snapshots,
+            passes,
+            adapter_skus,
+            latent_edits,
+            latent_edit_recorders,
+            ChunkLogitRequest::Full(context_lens),
+        )? {
+            ChunkLogitOutput::Full(logits) => Ok(logits),
+            ChunkLogitOutput::Skipped | ChunkLogitOutput::PerBatch(_) => {
+                hanzo_ml::bail!("unexpected chunk logit mode in unchunked forward_inner")
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_chunked_qsa_eager_prefill(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        seqlen_offsets: &[usize],
+        context_lens: Vec<(usize, usize)>,
+        prefill_chunk: usize,
+        scopes: &[crate::memory::RequestMemoryScope],
+        pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+        latent_edits: &[Option<Arc<crate::latent_edit::LatentEditPlan>>],
+        latent_edit_recorders: &[Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
+    ) -> Result<Tensor> {
+        let (b_sz, seq_len) = input_ids.dims2()?;
+        let full_host_ids: Vec<Vec<u32>> = input_ids.to_vec2::<u32>()?;
+        let prior_span = self.layers[self.ngram_layer]
+            .ngram
+            .as_ref()
+            .map_or(0, |n| n.prior_len());
+
+        let mut per_batch_logits: Vec<Vec<Tensor>> = vec![Vec::new(); b_sz];
+        let mut full_result: Option<Tensor> = None;
+
+        let mut chunk_start = 0usize;
+        while chunk_start < seq_len {
+            let chunk_end = (chunk_start + prefill_chunk).min(seq_len);
+            let chunk_len = chunk_end - chunk_start;
+            let chunk_ids = input_ids.narrow(1, chunk_start, chunk_len)?.contiguous()?;
+            let chunk_host_ids: Vec<Vec<u32>> = (0..b_sz)
+                .map(|b| full_host_ids[b][chunk_start..chunk_end].to_vec())
+                .collect();
+            let chunk_prior: Vec<Vec<u32>> = if chunk_start == 0 {
+                prior.to_vec()
+            } else {
+                (0..b_sz)
+                    .map(|b| {
+                        if prior_span == 0 {
+                            return Vec::new();
+                        }
+                        if chunk_start >= prior_span {
+                            full_host_ids[b][chunk_start - prior_span..chunk_start].to_vec()
+                        } else {
+                            let need_from_prior = prior_span - chunk_start;
+                            let p = prior.get(b).map(Vec::as_slice).unwrap_or(&[]);
+                            let take_from = p.len().saturating_sub(need_from_prior);
+                            let mut v = Vec::with_capacity((p.len() - take_from) + chunk_start);
+                            v.extend_from_slice(&p[take_from..]);
+                            v.extend_from_slice(&full_host_ids[b][..chunk_start]);
+                            v
+                        }
+                    })
+                    .collect()
+            };
+            let chunk_offsets: Vec<usize> =
+                seqlen_offsets.iter().map(|&o| o + chunk_start).collect();
+
+            let mut chunk_slices: Vec<Option<(usize, usize)>> = Vec::with_capacity(b_sz);
+            let mut any_logits_needed = false;
+            let mut all_full_match = true;
+            for &(req_start, req_len) in &context_lens {
+                let req_end = req_start.saturating_add(req_len);
+                let ov_start = req_start.max(chunk_start);
+                let ov_end = req_end.min(chunk_end);
+                if ov_end > ov_start {
+                    any_logits_needed = true;
+                    chunk_slices.push(Some((ov_start - chunk_start, ov_end - ov_start)));
+                    if ov_start != req_start || ov_end != req_end {
+                        all_full_match = false;
+                    }
+                } else {
+                    chunk_slices.push(None);
+                    all_full_match = false;
+                }
+            }
+
+            let logit_req = if !any_logits_needed {
+                ChunkLogitRequest::Skip
+            } else if all_full_match
+                && full_result.is_none()
+                && per_batch_logits.iter().all(Vec::is_empty)
+            {
+                ChunkLogitRequest::Full(
+                    chunk_slices
+                        .into_iter()
+                        .map(|opt| opt.expect("all_full_match guarantees Some"))
+                        .collect(),
+                )
+            } else {
+                ChunkLogitRequest::PerBatch(chunk_slices)
+            };
+
+            let out = self.forward_single_chunk(
+                &chunk_ids,
+                &chunk_prior,
+                None,
+                Some(&chunk_host_ids),
+                &chunk_offsets,
+                None,
+                false,
+                scopes,
+                pinned_snapshots,
+                passes,
+                adapter_skus,
+                latent_edits,
+                latent_edit_recorders,
+                logit_req,
+            )?;
+
+            match out {
+                ChunkLogitOutput::Full(logits) => {
+                    full_result = Some(logits);
+                }
+                ChunkLogitOutput::Skipped => {}
+                ChunkLogitOutput::PerBatch(parts) => {
+                    for (b, part) in parts.into_iter().enumerate() {
+                        if let Some(t) = part {
+                            per_batch_logits[b].push(t);
+                        }
+                    }
+                }
+            }
+
+            drop(chunk_ids);
+            if chunk_end < seq_len {
+                // Drain completed chunk work on GPU/Metal before the next chunk allocates so
+                // temporary prefill activations are deterministically reclaimed and peak VRAM
+                // remains strictly O(prefill_chunk).
+                self.device.synchronize()?;
+            }
+            chunk_start = chunk_end;
+        }
+
+        if let Some(logits) = full_result {
+            return Ok(logits);
+        }
+
+        let mut rows = Vec::with_capacity(b_sz);
+        for parts in per_batch_logits {
+            if parts.is_empty() {
+                hanzo_ml::bail!("chunked QSA eager prefill produced no logits for a batch row");
+            }
+            if parts.len() == 1 {
+                rows.push(parts.into_iter().next().unwrap());
+            } else {
+                rows.push(Tensor::cat(&parts, 1)?);
+            }
+        }
+        Tensor::cat(&rows, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_single_chunk(
+        &self,
+        input_ids: &Tensor,
+        prior: &[Vec<u32>],
+        precomputed_ngram: Option<&Tensor>,
+        host_ids_override: Option<&[Vec<u32>]>,
+        seqlen_offsets: &[usize],
+        metadata: Option<(Vec<(Tensor, Tensor)>, &PagedAttentionInputMetadata)>,
+        graph_decode: bool,
+        scopes: &[crate::memory::RequestMemoryScope],
+        pinned_snapshots: &[Option<Arc<crate::memory::OverlaySnapshot>>],
+        passes: &[usize],
+        adapter_skus: &[Option<String>],
+        latent_edits: &[Option<Arc<crate::latent_edit::LatentEditPlan>>],
+        latent_edit_recorders: &[Option<Arc<crate::latent_edit::LatentEditReceiptBuilder>>],
+        logit_req: ChunkLogitRequest,
+    ) -> Result<ChunkLogitOutput> {
+        let (b_sz, seq_len) = input_ids.dims2()?;
         // Pin any SwitchLinear MoE LoRA adapters for the full forward pass (RAII AdapterPin
         // protects resident adapters from LRU eviction while in-flight).
         let mut _adapter_pins: Vec<crate::models::zen7_adapters::AdapterPin> = Vec::new();
@@ -3454,18 +3865,24 @@ impl ModelWeights {
                 let Some(ngram) = self.layers[self.ngram_layer].ngram.as_ref() else {
                     hanzo_ml::bail!("layer {} has no n-gram block", self.ngram_layer);
                 };
-                let host_ids: Vec<Vec<u32>> = match metadata
-                    .as_ref()
-                    .and_then(|(_, meta)| meta.decode_tokens_cpu.as_deref())
-                {
-                    Some(toks) if seq_len == 1 && toks.len() == b_sz => {
-                        toks.iter().map(|&t| vec![t]).collect()
-                    }
-                    _ => input_ids.to_vec2::<u32>()?,
+                let owned_host_ids;
+                let host_ids: &[Vec<u32>] = if let Some(pre) = host_ids_override {
+                    pre
+                } else {
+                    owned_host_ids = match metadata
+                        .as_ref()
+                        .and_then(|(_, meta)| meta.decode_tokens_cpu.as_deref())
+                    {
+                        Some(toks) if seq_len == 1 && toks.len() == b_sz => {
+                            toks.iter().map(|&t| vec![t]).collect()
+                        }
+                        _ => input_ids.to_vec2::<u32>()?,
+                    };
+                    &owned_host_ids
                 };
                 owned_g = ngram.embed_selected(
                     prior,
-                    &host_ids,
+                    host_ids,
                     e.device(),
                     overlay_selection.as_ref(),
                 )?;
@@ -3513,18 +3930,43 @@ impl ModelWeights {
             }
         };
 
+        let qsa_sliding_global = crate::kv_cache::QsaSlidingWindowConfig::global();
+        let all_attn_indexed = self
+            .layers
+            .iter()
+            .all(|l| !matches!(l.mix, LayerImpl::FullAttention(_)) || l.index.is_some());
+        let eager_qsa_sliding_active =
+            qsa_sliding_global.is_some() && metadata.is_none() && self.qsa.is_some();
+        if qsa_sliding_global.is_some() && metadata.is_some() && self.qsa.is_some() {
+            static WARNED_PAGED_QSA_SLIDING: std::sync::Once = std::sync::Once::new();
+            WARNED_PAGED_QSA_SLIDING.call_once(|| {
+                tracing::warn!(
+                    "Unlimited QSA Sliding Window is configured while PagedAttention is active; \
+                     falling back to standard paged QSA. Use `--paged-attn off` (default on Metal/CPU) \
+                     for O(1) bounded Unlimited QSA Sliding Window."
+                );
+            });
+        }
+
         let rope_positions = metadata
             .as_ref()
             .and_then(|(_, meta)| meta.rope_positions.as_ref())
             .and_then(|rp| rp.get(&self.device.location()));
-        let cos_sin = text_mrope(
-            &self.rotary,
-            &self.device,
-            seqlen_offsets,
-            seq_len,
-            e.dtype(),
-            rope_positions,
-        )?;
+        let zero_offsets = vec![0usize; b_sz];
+        let cos_sin = if eager_qsa_sliding_active && all_attn_indexed {
+            // Each QSA layer computes exact bounded logical RoPE inside `forward_sliding_with_deltas`;
+            // avoid evaluating OOD positions when `seqlen_offsets` exceeds `max_position_embeddings`.
+            text_mrope(&self.rotary, &self.device, &zero_offsets, 1, e.dtype(), None)?
+        } else {
+            text_mrope(
+                &self.rotary,
+                &self.device,
+                seqlen_offsets,
+                seq_len,
+                e.dtype(),
+                rope_positions,
+            )?
+        };
 
         let batch = self
             .qsa
@@ -3534,6 +3976,9 @@ impl ModelWeights {
                     Some(k) => cfg.with_top_k_override(k),
                     None => cfg,
                 };
+                if eager_qsa_sliding_active {
+                    return qsa::Batch::new(cfg, &zero_offsets, 1, None, &self.device);
+                }
                 let meta = metadata.as_ref().map(|(_, meta)| *meta);
                 if graph_decode && policy_top_k.is_none() {
                     if let Some((qsa_meta, block_size)) =
@@ -3599,13 +4044,12 @@ impl ModelWeights {
             })
             .transpose()?;
 
-        // When QSA handles attention in sparse mode (`batch.is_sparse()`), `qsa::forward_with_deltas`
-        // never reads `mask`, so skip materializing the O(seq * kv_len) `[4096, 16384]` causal mask.
-        let skip_causal_mask = batch.as_ref().is_some_and(qsa::Batch::is_sparse)
-            && self
-                .layers
-                .iter()
-                .all(|l| !matches!(l.mix, LayerImpl::FullAttention(_)) || l.index.is_some());
+        // When QSA handles attention in sparse mode (`batch.is_sparse()`) or via Unlimited QSA
+        // Sliding Window, attention builds its own bounded mask and never reads `mask`, so skip
+        // materializing the O(seq * kv_len) causal mask.
+        let skip_causal_mask =
+            (batch.as_ref().is_some_and(qsa::Batch::is_sparse) || eager_qsa_sliding_active)
+                && all_attn_indexed;
         let mask = if skip_causal_mask {
             crate::attention::AttentionMask::None
         } else {
@@ -3637,6 +4081,17 @@ impl ModelWeights {
             eager: side + 1,
             paged: self.indexed_layers(),
         });
+        let zen8_ttt_active = if eager_qsa_sliding_active {
+            match crate::kv_cache::Zen8TttConfig::global() {
+                Some(cfg) => {
+                    let ov = self.resolve_zen8_ttt_overlay(&cfg)?;
+                    Some((cfg, ov))
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let mut step = Step {
             cache: &mut *hybrid_cache,
             slots: &slots,
@@ -3656,6 +4111,9 @@ impl ModelWeights {
             adapters: &row_adapters,
             deltas: &row_deltas,
             active_rows: None,
+            zen8_ttt: zen8_ttt_active
+                .as_ref()
+                .map(|(cfg, ov)| (cfg, ov.as_ref())),
         };
         // Hidden-state capture for DFlash/DSpark drafts is single-pass only; looped forwards
         // (`passes > 1`) bypass speculative drafting (`add_request` marks the sequence serial)
@@ -3719,7 +4177,11 @@ impl ModelWeights {
                     .clone();
             }
             *self.ckpt.lock().expect("ckpt") = ckpt;
-            return Tensor::zeros(1, DType::F32, &self.device);
+            return Ok(ChunkLogitOutput::Full(Tensor::zeros(
+                1,
+                DType::F32,
+                &self.device,
+            )?));
         }
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         let mut stock_span_t0: Option<std::time::Instant> = None;
@@ -3902,6 +4364,13 @@ impl ModelWeights {
             }
         }
 
+        if matches!(logit_req, ChunkLogitRequest::Skip) {
+            drop(x);
+            drop(pending);
+            zen7_prof::end(t_total, &self.device, &zen7_prof::TOTAL_NS)?;
+            return Ok(ChunkLogitOutput::Skipped);
+        }
+
         let mut x = x.to_device(&self.device)?;
         let mut pending = match pending {
             Some(p) if !p.y.device().same_device(&self.device) => {
@@ -3935,7 +4404,9 @@ impl ModelWeights {
         } else {
             self.head.mix_from_x_deferred(x, pending)?
         };
-        self.observe(input_ids, &x_final, seqlen_offsets, &context_lens)?;
+        if let ChunkLogitRequest::Full(ref context_lens) = logit_req {
+            self.observe(input_ids, &x_final, seqlen_offsets, context_lens)?;
+        }
         if !capture_layers.is_empty() {
             let last_layer = self.layers.len().saturating_sub(1);
             for (slot_idx, &lid) in capture_layers.iter().enumerate() {
@@ -3978,15 +4449,34 @@ impl ModelWeights {
         } else {
             h
         };
-        if let Some(memory) = session {
-            memory.advance(&h, seqlen_offsets[0], &context_lens)?;
-        }
-        let h = extract_logits(&h, context_lens)?;
-        let h = match session {
-            Some(memory) => memory.read(h)?,
-            None => h,
+        let out = match logit_req {
+            ChunkLogitRequest::Full(context_lens) => {
+                if let Some(memory) = session {
+                    memory.advance(&h, seqlen_offsets[0], &context_lens)?;
+                }
+                let h = extract_logits(&h, context_lens)?;
+                let h = match session {
+                    Some(memory) => memory.read(h)?,
+                    None => h,
+                };
+                let logits = self.output.forward(&h.contiguous()?)?;
+                trace("logits", 0, &logits)?;
+                ChunkLogitOutput::Full(logits)
+            }
+            ChunkLogitRequest::PerBatch(slices) => {
+                let mut parts = Vec::with_capacity(slices.len());
+                for (b, slice) in slices.into_iter().enumerate() {
+                    if let Some((start, len)) = slice {
+                        let hb = h.narrow(0, b, 1)?.narrow(1, start, len)?.contiguous()?;
+                        parts.push(Some(self.output.forward(&hb)?));
+                    } else {
+                        parts.push(None);
+                    }
+                }
+                ChunkLogitOutput::PerBatch(parts)
+            }
+            ChunkLogitRequest::Skip => unreachable!("Skip handled before head"),
         };
-        let logits = self.output.forward(&h.contiguous()?)?;
         zen7_prof::end(t_qprof_head, &self.device, &zen7_prof::HEAD_NS)?;
         zen7_prof::end(t_total, &self.device, &zen7_prof::TOTAL_NS)?;
         if qprof {
@@ -4003,9 +4493,20 @@ impl ModelWeights {
                 t_ngram as f64 / 1e6,
             );
         }
-        trace("logits", 0, &logits)?;
-        Ok(logits)
+        Ok(out)
     }
+}
+
+enum ChunkLogitRequest {
+    Full(Vec<(usize, usize)>),
+    Skip,
+    PerBatch(Vec<Option<(usize, usize)>>),
+}
+
+enum ChunkLogitOutput {
+    Full(Tensor),
+    Skipped,
+    PerBatch(Vec<Option<Tensor>>),
 }
 
 impl crate::pipeline::IsqModel for ModelWeights {
@@ -4209,6 +4710,9 @@ impl crate::pipeline::NormalModel for ModelWeights {
     }
     fn config(&self) -> &crate::paged_attention::ModelConfigMetadata {
         self.meta.as_ref().expect("a safetensors zen6").inner()
+    }
+    fn supports_qsa_sliding_window(&self) -> bool {
+        self.has_qsa()
     }
     #[cfg(any(feature = "cuda", feature = "metal"))]
     fn supports_cuda_decode_graphs(&self) -> bool {
@@ -7412,6 +7916,7 @@ pub(crate) mod tests {
                     adapters: &[],
                     deltas: &[],
                     active_rows: None,
+                    zen8_ttt: None,
                 };
                 let (xi_out, pend) = layer.forward(i, xi, None, &mut step)?;
                 outs.push(crate::models::hyper::flush_pending(xi_out, pend)?);
@@ -13282,6 +13787,557 @@ pub(crate) mod tests {
         assert!(
             row1_diff_from_base < 1e-4,
             "mixed batch unedited row 1 leaked edit from row 0 (diff={row1_diff_from_base:e})"
+        );
+        Ok(())
+    }
+
+    /// End-to-end proof for the native Safetensors / MLX / BF16 / NVFP4 Zen 7 door
+    /// (`Zen6Loader` -> `ModelWeights::new` -> `NormalModel`): streams `T = 1,024` tokens
+    /// (`16x` past `max_seq_len = 64`) through full Zen 7 hybrid layers (`3 GDN + 1 QSA` +
+    /// PLE n-gram + hyper-connections + MoE) with strictly O(1) bounded KV & QSA index caches,
+    /// exact monotonic GDN recurrent state continuity, landmark promotions, and zero NaN/Inf/OOB.
+    #[test]
+    fn safetensors_zen7_qsa_sliding_streams_16x_past_max_seq_len() -> Result<()> {
+        use crate::kv_cache::QsaSlidingWindowConfig;
+        use crate::pipeline::NormalModel;
+
+        let dev = Device::Cpu;
+        let dtype = DType::BF16;
+
+        // Enable Unlimited QSA Sliding Window scoped to this test thread:
+        // S = 8 sinks, L = 8 landmarks, W = 32 recent window -> total cap = 48 (< max_seq_len = 64).
+        let sw_cfg = QsaSlidingWindowConfig::zen7()
+            .with_sink_tokens(8)
+            .with_landmark_tokens(8)
+            .with_window_tokens(32);
+        let _guard = QsaSlidingWindowConfig::scoped_test_override(Some(sw_cfg));
+
+        // Build a real native Safetensors Zen 7 checkpoint (NVFP4 + FP8 + BF16 + PLE + QSA)
+        // with a deliberately small `max_position_embeddings = 64` and 3 GDN + 1 QSA layers.
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let files = tiny_checkpoint(dir.path())?;
+        let mut cfg = tiny_config();
+        cfg.text_config.max_position_embeddings = 64;
+        assert_eq!(
+            cfg.text_config.layer_types,
+            vec![
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "full_attention"
+            ]
+        );
+
+        let (vb, _) = Recorder::over(&files, dtype, &dev)?;
+        let model = ModelWeights::new(
+            &cfg,
+            vb,
+            &files,
+            Box::new(DummyDeviceMapper {
+                nm_device: dev.clone(),
+            }),
+            AttentionImplementation::Eager,
+            dtype,
+        )?;
+        assert_eq!(model.max_seq_len, 64);
+        assert!(model.has_qsa());
+        assert!(NormalModel::supports_qsa_sliding_window(&model));
+        assert!(
+            !model.can_use_decode_graph(&[1]),
+            "CUDA/ROCm decode graphs must stay disabled while Unlimited QSA Sliding Window is active"
+        );
+
+        {
+            let mut cache = model.cache.hybrid();
+            let slot = cache.allocate_seq().expect("a free recurrent slot") as u32;
+            cache.set_state_indices(Some(Tensor::new(&[slot], &dev)?));
+            cache.set_state_indices_host(Some(vec![slot]));
+        }
+
+        // Stream T = 1,024 tokens (16x past max_seq_len = 64):
+        // chunked prefill (2x32) + streaming multi-token chunks (14x64 + 32) + 32 single-token decode steps.
+        const TOTAL_TOKENS: usize = 1024;
+        let vocab = cfg.text_config.vocab_size as u32;
+        let toks: Vec<u32> = (0..TOTAL_TOKENS)
+            .map(|i| ((i * 37 + 13) as u32) % vocab)
+            .collect();
+        let mut chunks: Vec<usize> = vec![32, 32];
+        chunks.extend(std::iter::repeat_n(64, 14));
+        chunks.push(32);
+        chunks.extend(std::iter::repeat_n(1, 32));
+        assert_eq!(chunks.iter().sum::<usize>(), TOTAL_TOKENS);
+
+        let mut at = 0usize;
+        for &len in &chunks {
+            let ids = Tensor::new(&toks[at..at + len], &dev)?.unsqueeze(0)?;
+            let prior = vec![toks[at.saturating_sub(2)..at].to_vec()];
+            let logits = model
+                .forward(&ids, &prior, &[at], vec![(len - 1, 1)], None)?
+                .to_dtype(DType::F32)?;
+            assert_eq!(logits.dims(), &[1, 1, cfg.text_config.vocab_size]);
+            let vals = logits.flatten_all()?.to_vec1::<f32>()?;
+            assert!(
+                vals.iter().all(|v| v.is_finite()),
+                "non-finite logits at global offset {at} (len={len})"
+            );
+            at += len;
+        }
+        assert_eq!(at, TOTAL_TOKENS);
+
+        // Verify strictly O(1) bounded KV & QSA index cache, exact monotonic GDN continuity across
+        // all 3 GDN layers to 1,024, and active sliding evictions + landmark promotions.
+        {
+            let cache = model.cache.hybrid();
+            assert_eq!(cache.caches.len(), 6); // 3 GDN + 1 QSA + 1 PLE side + 1 QSA index side
+
+            for gdn_layer in 0..3 {
+                match &cache.caches[gdn_layer] {
+                    HybridLayerCache::Recurrent(pool) => {
+                        assert_eq!(
+                            pool.get_seqlen_offset(0),
+                            TOTAL_TOKENS,
+                            "GDN layer {gdn_layer} must advance monotonically to {TOTAL_TOKENS}"
+                        );
+                        let slot0 = Tensor::new(&[0u32], &dev)?;
+                        let state_vals = pool
+                            .gather_recurrent_state(&slot0)?
+                            .to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?;
+                        assert!(
+                            state_vals.iter().all(|v| v.is_finite()),
+                            "GDN layer {gdn_layer} recurrent state must remain finite at T={TOTAL_TOKENS}"
+                        );
+                    }
+                    other => panic!("expected GDN recurrent layer at {gdn_layer}, got {other:?}"),
+                }
+            }
+
+            let kv_len = match &cache.caches[3] {
+                HybridLayerCache::Attention(kv) => kv.current_seq_len(),
+                other => panic!("expected QSA attention layer at 3, got {other:?}"),
+            };
+            let idx_len = match &cache.caches[5] {
+                HybridLayerCache::Attention(idx) => idx.current_seq_len(),
+                other => panic!("expected QSA index side cache at 5, got {other:?}"),
+            };
+            assert!(
+                kv_len <= 48 && kv_len > 0,
+                "QSA KV cache must stay strictly O(1) bounded <= 48 at T={TOTAL_TOKENS}, got {kv_len}"
+            );
+            assert_eq!(
+                idx_len, kv_len,
+                "QSA compressed index cache length must stay synchronized with KV cache"
+            );
+
+            let sliding = cache
+                .qsa_sliding
+                .first()
+                .and_then(|s| s.as_ref())
+                .expect("QSA sliding state must be populated for attention ordinal 0");
+            assert_eq!(sliding.global_tokens_seen, TOTAL_TOKENS as u64);
+            assert!(
+                sliding.evictions > 0,
+                "streaming 16x past max_seq_len must trigger sliding evictions"
+            );
+            assert!(
+                sliding.landmark_promotions > 0,
+                "QSA heavy-hitter landmark promotion must engage across 16x streaming"
+            );
+        }
+
+        // Verify clean reset for a subsequent request with zero state contamination.
+        {
+            let mut cache = model.cache.hybrid();
+            cache.reset();
+            let slot = cache.allocate_seq().expect("re-allocated slot") as u32;
+            cache.set_state_indices(Some(Tensor::new(&[slot], &dev)?));
+            cache.set_state_indices_host(Some(vec![slot]));
+        }
+        let ids2 = Tensor::new(&toks[..16], &dev)?.unsqueeze(0)?;
+        let logits2 = model
+            .forward(&ids2, &[Vec::new()], &[0], vec![(15, 1)], None)?
+            .to_dtype(DType::F32)?;
+        assert!(logits2.flatten_all()?.to_vec1::<f32>()?.iter().all(|v| v.is_finite()));
+        {
+            let cache = model.cache.hybrid();
+            let sliding = cache.qsa_sliding[0].as_ref().unwrap();
+            assert_eq!(sliding.global_tokens_seen, 16);
+            assert_eq!(sliding.evictions, 0);
+        }
+
+        Ok(())
+    }
+
+    /// Proves bounded-memory chunked eager prefill (`prefill_chunk = 128`) produces bit/near-identical
+    /// logits (`< 1e-4`), identical GDN recurrent states, and identical QSA sliding-window states
+    /// (`global_tokens_seen`, `evictions`, `landmark_promotions`, bounded KV length) vs unchunked
+    /// prefill while streaming a single giant `1,024`-token prompt (`16x` past `max_seq_len = 64`),
+    /// and continues cleanly into single-token decode at offset `1,024` as well as full-sequence
+    /// multi-chunk logit extraction.
+    #[test]
+    fn safetensors_zen7_chunked_eager_prefill_matches_unchunked_16x_past_max_seq_len() -> Result<()>
+    {
+        use crate::kv_cache::QsaSlidingWindowConfig;
+
+        let dev = Device::Cpu;
+        let dtype = DType::F32;
+
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let files = tiny_checkpoint(dir.path())?;
+        let mut cfg = tiny_config();
+        cfg.text_config.max_position_embeddings = 64;
+
+        let load_model = || -> Result<ModelWeights> {
+            let (vb, _) = Recorder::over(&files, dtype, &dev)?;
+            let model = ModelWeights::new(
+                &cfg,
+                vb,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                AttentionImplementation::Eager,
+                dtype,
+            )?;
+            {
+                let mut cache = model.cache.hybrid();
+                let slot = cache.allocate_seq().expect("free recurrent slot") as u32;
+                cache.set_state_indices(Some(Tensor::new(&[slot], &dev)?));
+                cache.set_state_indices_host(Some(vec![slot]));
+            }
+            Ok(model)
+        };
+
+        const TOTAL_TOKENS: usize = 1024;
+        let vocab = cfg.text_config.vocab_size as u32;
+        let toks: Vec<u32> = (0..TOTAL_TOKENS)
+            .map(|i| ((i * 37 + 13) as u32) % vocab)
+            .collect();
+        let next_tok = ((TOTAL_TOKENS * 37 + 13) as u32) % vocab;
+        let prompt_ids = Tensor::new(toks.as_slice(), &dev)?.unsqueeze(0)?;
+        let decode_ids = Tensor::new(&[next_tok], &dev)?.unsqueeze(0)?;
+        let decode_prior = vec![toks[TOTAL_TOKENS - 2..TOTAL_TOKENS].to_vec()];
+
+        // 1. Reference unchunked single-shot prefill (`prefill_chunk = 2048 > 1024`).
+        let sw_unchunked = QsaSlidingWindowConfig::zen7()
+            .with_sink_tokens(8)
+            .with_landmark_tokens(8)
+            .with_window_tokens(32)
+            .with_prefill_chunk_tokens(Some(2048));
+        let (ref_logits, ref_decode_logits, ref_gdn_states, ref_sliding_stats, ref_kv_len) = {
+            let _guard = QsaSlidingWindowConfig::scoped_test_override(Some(sw_unchunked));
+            let model = load_model()?;
+            let logits = model
+                .forward(
+                    &prompt_ids,
+                    &[Vec::new()],
+                    &[0],
+                    vec![(TOTAL_TOKENS - 1, 1)],
+                    None,
+                )?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            assert!(logits.iter().all(|v| v.is_finite()));
+
+            let (gdn_states, stats, kv_len) = {
+                let cache = model.cache.hybrid();
+                let slot0 = Tensor::new(&[0u32], &dev)?;
+                let mut gdn = Vec::new();
+                for l in 0..3 {
+                    let HybridLayerCache::Recurrent(pool) = &cache.caches[l] else {
+                        panic!("expected GDN layer {l}");
+                    };
+                    assert_eq!(pool.get_seqlen_offset(0), TOTAL_TOKENS);
+                    gdn.push(
+                        pool.gather_recurrent_state(&slot0)?
+                            .to_dtype(DType::F32)?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?,
+                    );
+                }
+                let HybridLayerCache::Attention(kv) = &cache.caches[3] else {
+                    panic!("expected QSA attention layer");
+                };
+                let st = cache.qsa_sliding[0].as_ref().unwrap();
+                (
+                    gdn,
+                    (
+                        st.global_tokens_seen,
+                        st.evictions,
+                        st.evicted_tokens,
+                        st.landmark_promotions,
+                    ),
+                    kv.current_seq_len(),
+                )
+            };
+
+            let dec = model
+                .forward(
+                    &decode_ids,
+                    &decode_prior,
+                    &[TOTAL_TOKENS],
+                    vec![(0, 1)],
+                    None,
+                )?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            (logits, dec, gdn_states, stats, kv_len)
+        };
+
+        // 2. Chunked eager prefill (`prefill_chunk = 128` -> 8 sequential 128-token chunks inside ONE forward).
+        let sw_chunked = QsaSlidingWindowConfig::zen7()
+            .with_sink_tokens(8)
+            .with_landmark_tokens(8)
+            .with_window_tokens(32)
+            .with_prefill_chunk_tokens(Some(128));
+        {
+            let _guard = QsaSlidingWindowConfig::scoped_test_override(Some(sw_chunked));
+            let model = load_model()?;
+            let chunked_logits = model
+                .forward(
+                    &prompt_ids,
+                    &[Vec::new()],
+                    &[0],
+                    vec![(TOTAL_TOKENS - 1, 1)],
+                    None,
+                )?
+                .to_dtype(DType::F32)?;
+            assert_eq!(chunked_logits.dims(), &[1, 1, cfg.text_config.vocab_size]);
+            let chunked_vals = chunked_logits.flatten_all()?.to_vec1::<f32>()?;
+            assert!(chunked_vals.iter().all(|v| v.is_finite()));
+
+            let max_logit_diff = ref_logits
+                .iter()
+                .zip(&chunked_vals)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_logit_diff < 1e-4,
+                "chunked vs unchunked prefill logits diverged: max_abs_diff={max_logit_diff}"
+            );
+
+            {
+                let cache = model.cache.hybrid();
+                let slot0 = Tensor::new(&[0u32], &dev)?;
+                for l in 0..3 {
+                    let HybridLayerCache::Recurrent(pool) = &cache.caches[l] else {
+                        panic!("expected GDN layer {l}");
+                    };
+                    assert_eq!(pool.get_seqlen_offset(0), TOTAL_TOKENS);
+                    let state = pool
+                        .gather_recurrent_state(&slot0)?
+                        .to_dtype(DType::F32)?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let max_state_diff = ref_gdn_states[l]
+                        .iter()
+                        .zip(&state)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_state_diff < 1e-4,
+                        "GDN layer {l} state diverged: max_abs_diff={max_state_diff}"
+                    );
+                }
+                let HybridLayerCache::Attention(kv) = &cache.caches[3] else {
+                    panic!("expected QSA attention layer");
+                };
+                assert_eq!(kv.current_seq_len(), ref_kv_len);
+                assert!(kv.current_seq_len() <= 48);
+                let st = cache.qsa_sliding[0].as_ref().unwrap();
+                assert_eq!(st.global_tokens_seen, TOTAL_TOKENS as u64);
+                assert_eq!(
+                    (
+                        st.global_tokens_seen,
+                        st.evictions,
+                        st.evicted_tokens,
+                        st.landmark_promotions,
+                    ),
+                    ref_sliding_stats
+                );
+                assert!(st.evictions > 0);
+                assert!(st.landmark_promotions > 0);
+            }
+
+            // Follow-up single-token decode step at offset 1,024 must match unchunked identically.
+            let chunked_dec = model
+                .forward(
+                    &decode_ids,
+                    &decode_prior,
+                    &[TOTAL_TOKENS],
+                    vec![(0, 1)],
+                    None,
+                )?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let max_dec_diff = ref_decode_logits
+                .iter()
+                .zip(&chunked_dec)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_dec_diff < 1e-4,
+                "post-prefill decode logits diverged: max_abs_diff={max_dec_diff}"
+            );
+            {
+                let cache = model.cache.hybrid();
+                for l in 0..3 {
+                    let HybridLayerCache::Recurrent(pool) = &cache.caches[l] else {
+                        panic!("expected GDN layer {l}");
+                    };
+                    assert_eq!(pool.get_seqlen_offset(0), TOTAL_TOKENS + 1);
+                }
+                let st = cache.qsa_sliding[0].as_ref().unwrap();
+                assert_eq!(st.global_tokens_seen, (TOTAL_TOKENS + 1) as u64);
+            }
+        }
+
+        // 3. Multi-chunk full-sequence logit extraction (`context_lens = [(0, 1024)]` -> PerBatch path).
+        let ref_all = {
+            let _guard = QsaSlidingWindowConfig::scoped_test_override(Some(sw_unchunked));
+            let model = load_model()?;
+            model
+                .forward(
+                    &prompt_ids,
+                    &[Vec::new()],
+                    &[0],
+                    vec![(0, TOTAL_TOKENS)],
+                    None,
+                )?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+        };
+        let chunked_all = {
+            let _guard = QsaSlidingWindowConfig::scoped_test_override(Some(sw_chunked));
+            let model = load_model()?;
+            let t = model
+                .forward(
+                    &prompt_ids,
+                    &[Vec::new()],
+                    &[0],
+                    vec![(0, TOTAL_TOKENS)],
+                    None,
+                )?
+                .to_dtype(DType::F32)?;
+            assert_eq!(t.dims(), &[1, TOTAL_TOKENS, cfg.text_config.vocab_size]);
+            t.flatten_all()?.to_vec1::<f32>()?
+        };
+        let max_all_diff = ref_all
+            .iter()
+            .zip(&chunked_all)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_all_diff < 1e-4,
+            "full-sequence chunked vs unchunked logits diverged: max_abs_diff={max_all_diff}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn safetensors_zen7_model_weights_zen8_ttt_overlay_step0_and_eviction() -> Result<()> {
+        use crate::kv_cache::{QsaSlidingWindowConfig, Zen8TttConfig, Zen8TttOverlay};
+
+        let dev = Device::Cpu;
+        let dtype = DType::F32;
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let files = tiny_checkpoint(dir.path())?;
+        let mut cfg = tiny_config();
+        cfg.text_config.max_position_embeddings = 64;
+
+        let hidden = cfg.text_config.hidden_size;
+        let ttt_cfg_build = Zen8TttConfig::zen8()
+            .with_num_heads(2)
+            .with_mem_head_dim(8)
+            .with_mem_ff_dim(32);
+        let overlay = Zen8TttOverlay::new_orthogonal_for_layers(&[3], hidden, &ttt_cfg_build, &dev)?;
+        let overlay_path = dir.path().join("zen8_overlay.safetensors");
+        overlay.save_safetensors(&overlay_path, false)?;
+
+        let sw_cfg = QsaSlidingWindowConfig::zen7()
+            .with_sink_tokens(8)
+            .with_landmark_tokens(0)
+            .with_window_tokens(32)
+            .with_prefill_chunk_tokens(Some(64)); // cap = 40
+
+        let toks: Vec<u32> = (0..128)
+            .map(|i| ((i % 4) + 1) as u32 % cfg.text_config.vocab_size as u32)
+            .collect();
+        let prompt_ids = Tensor::new(toks.as_slice(), &dev)?.unsqueeze(0)?;
+
+        let load_model = || -> Result<ModelWeights> {
+            let (vb, _) = Recorder::over(&files, dtype, &dev)?;
+            let model = ModelWeights::new(
+                &cfg,
+                vb,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                AttentionImplementation::Eager,
+                dtype,
+            )?;
+            {
+                let mut cache = model.cache.hybrid();
+                let slot = cache.allocate_seq().expect("free recurrent slot") as u32;
+                cache.set_state_indices(Some(Tensor::new(&[slot], &dev)?));
+                cache.set_state_indices_host(Some(vec![slot]));
+            }
+            Ok(model)
+        };
+
+        // 1. Plain Unlimited QSA baseline (Zen 8 TTT OFF)
+        let plain_logits = {
+            let _sw = QsaSlidingWindowConfig::scoped_test_override(Some(sw_cfg));
+            let _z8 = Zen8TttConfig::scoped_test_override(None);
+            let model = load_model()?;
+            model
+                .forward(&prompt_ids, &[Vec::new()], &[0], vec![(127, 1)], None)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+        };
+
+        // 2. Unlimited QSA + Zen 8 TTT loaded from safetensors overlay (Step-0 gamma_ttt = 0.0)
+        let z8_logits = {
+            let _sw = QsaSlidingWindowConfig::scoped_test_override(Some(sw_cfg));
+            let z8_cfg = ttt_cfg_build.clone().with_overlay_path(Some(overlay_path));
+            let _z8 = Zen8TttConfig::scoped_test_override(Some(z8_cfg));
+            let model = load_model()?;
+            let out = model
+                .forward(&prompt_ids, &[Vec::new()], &[0], vec![(127, 1)], None)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            {
+                let mut cache = model.cache.hybrid();
+                let ttt = cache.zen8_ttt[0]
+                    .as_ref()
+                    .expect("zen8_ttt layer 0 state must be populated on QSA sliding forward");
+                assert!(ttt.evictions_seen > 0, "must have processed eviction boundaries");
+                cache.reset();
+                let ttt_after_reset = cache.zen8_ttt[0].as_ref().unwrap();
+                assert_eq!(ttt_after_reset.evictions_seen, 0);
+                assert_eq!(ttt_after_reset.tokens_absorbed, 0);
+            }
+            out
+        };
+
+        let max_diff = plain_logits
+            .iter()
+            .zip(&z8_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("[Zen8 E2E ModelWeights Step-0] max_abs_diff={max_diff:.3e}");
+        assert_eq!(
+            max_diff, 0.0,
+            "Full ModelWeights Zen 8 TTT Step-0 must be bit-exact 0.0 vs plain Unlimited QSA"
         );
         Ok(())
     }

@@ -609,6 +609,9 @@ pub struct Sequence {
     xlora_cache: Option<LayerCaches>,
     /// For hybrid models: index into the recurrent state pool
     recurrent_state_idx: Option<usize>,
+    /// Per-attention-layer Unlimited QSA Sliding Window state (empty when disabled).
+    qsa_sliding: Vec<Option<crate::kv_cache::QsaSlidingLayerState>>,
+    zen8_ttt: Vec<Option<crate::kv_cache::Zen8TttLayerState>>,
 
     // Preallocated KV cache templates, keyed by layer.
     seq_preallocated_cache: Option<SeqPreallocatedCache>,
@@ -727,6 +730,8 @@ impl Sequence {
                 None
             },
             recurrent_state_idx: None,
+            qsa_sliding: Vec::new(),
+            zen8_ttt: Vec::new(),
             seq_preallocated_cache,
             responder,
             sampler: sampler.into(),
@@ -1267,6 +1272,22 @@ impl Sequence {
 
     pub fn set_recurrent_state_idx(&mut self, idx: Option<usize>) {
         self.recurrent_state_idx = idx;
+    }
+
+    pub fn qsa_sliding(&self) -> &[Option<crate::kv_cache::QsaSlidingLayerState>] {
+        &self.qsa_sliding
+    }
+
+    pub fn qsa_sliding_mut(&mut self) -> &mut Vec<Option<crate::kv_cache::QsaSlidingLayerState>> {
+        &mut self.qsa_sliding
+    }
+
+    pub fn zen8_ttt(&self) -> &[Option<crate::kv_cache::Zen8TttLayerState>] {
+        &self.zen8_ttt
+    }
+
+    pub fn zen8_ttt_mut(&mut self) -> &mut Vec<Option<crate::kv_cache::Zen8TttLayerState>> {
+        &mut self.zen8_ttt
     }
 
     pub fn is_xlora(&self) -> bool {

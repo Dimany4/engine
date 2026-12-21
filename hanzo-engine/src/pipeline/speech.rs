@@ -554,6 +554,7 @@ impl Loader for SpeechLoader {
                     input: vec![SupportedModality::Text],
                     output: vec![SupportedModality::Audio],
                 },
+                qsa_sliding_capable: false,
             }),
             dummy_cache: EitherCache::Full(Cache::new(0, false)),
             cfg: self
