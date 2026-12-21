@@ -155,6 +155,12 @@ struct Step<'a> {
     /// continuous batch mixes different pass depths (e.g. `rows = [1, 3]`). Inactive rows
     /// (`false`) must never mutate or advance their higher-pass recurrent pool slots.
     active_rows: Option<Vec<bool>>,
+    /// Optional Zen 8 Eviction-to-TTT-MLP config & loaded overlay (active on eager QSA sliding
+    /// window when [`crate::kv_cache::Zen8TttConfig::global`] is enabled).
+    zen8_ttt: Option<(
+        &'a crate::kv_cache::Zen8TttConfig,
+        &'a crate::kv_cache::Zen8TttOverlay,
+    )>,
 }
 
 /// A QSA forward: its sequences, the eager index caches from `eager` on in the hybrid cache, and
@@ -357,6 +363,30 @@ impl Layer {
                                 Some(crate::kv_cache::QsaSlidingLayerState::new(sw_cfg, ratio)?);
                         }
                         let sliding = sliding_slot.as_mut().unwrap();
+                        let b_sz = x.dim(0)?;
+                        let ttt_pair = if let Some((ttt_cfg, ttt_ov)) = step.zen8_ttt {
+                            if let Some(ttt_w) = ttt_ov.layer(phys, ordinal) {
+                                if step.cache.zen8_ttt.len() <= ordinal {
+                                    step.cache.zen8_ttt.resize_with(ordinal + 1, || None);
+                                }
+                                let ttt_slot = &mut step.cache.zen8_ttt[ordinal];
+                                if ttt_slot
+                                    .as_ref()
+                                    .is_none_or(|st| !st.matches_shape(ttt_w, b_sz))
+                                {
+                                    *ttt_slot = Some(crate::kv_cache::Zen8TttLayerState::new(
+                                        ttt_w,
+                                        ttt_cfg.clone(),
+                                        b_sz,
+                                    )?);
+                                }
+                                Some((ttt_w, ttt_slot.as_mut().unwrap()))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         let (layers, sides) = step.cache.caches.split_at_mut(index.eager);
                         let (
                             Some(HybridLayerCache::Attention(kv)),
@@ -374,7 +404,7 @@ impl Layer {
                             let u = &BlockTap::enter(tap_block.as_deref_mut(), u)?;
                             let t_att = zen7_prof::begin(prof, u.device())?;
                             let r = qsa::forward_sliding_with_deltas(
-                                attn, indexer, u, kv, rows, sliding, phys, deltas,
+                                attn, indexer, u, kv, rows, sliding, phys, deltas, ttt_pair,
                             )?;
                             zen7_prof::end(t_att, r.device(), &zen7_prof::ATTN_NS)?;
                             BlockTap::leave(tap_block.as_deref_mut(), r)
@@ -606,6 +636,9 @@ pub struct ModelWeights {
     /// Monotonic generation bumped on every adapter/delta mount, unmount, default change, or
     /// rollback so captured CUDA/ROCm decode graphs holding older pins are evicted immediately.
     personalization_gen: std::sync::atomic::AtomicU64,
+    /// Optional loaded Zen 8 Eviction-to-TTT-MLP overlay (`zen8_overlay.safetensors` or
+    /// deterministic orthogonal zero-init fallback when `--zen8-ttt-eviction` is enabled).
+    zen8_ttt_overlay: std::sync::Mutex<Option<Arc<crate::kv_cache::Zen8TttOverlay>>>,
 }
 
 /// The loop of a loaded model: its weights, the cache layout of its passes, and the pass counts a
@@ -991,6 +1024,11 @@ impl ModelWeights {
             dtype,
             &device,
         )?;
+        let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(
+            &layers,
+            text.hidden_size,
+            &device,
+        )?;
         Ok(Self {
             tok_embeddings: Embedding::new(tok_embeddings, text.hidden_size),
             streams,
@@ -1048,6 +1086,7 @@ impl ModelWeights {
             default_adapter_sku: None,
             default_delta_sku: None,
             personalization_gen: std::sync::atomic::AtomicU64::new(0),
+            zen8_ttt_overlay: std::sync::Mutex::new(zen8_ttt_overlay),
         })
     }
 }
@@ -1214,6 +1253,11 @@ impl ModelConfig::FromGGUF for ModelWeights {
             total_ms,
         );
 
+        let zen8_ttt_overlay = load_zen8_ttt_overlay_if_active(
+            &layers,
+            props.embedding_length,
+            device,
+        )?;
         Ok(Self {
             tok_embeddings: Embedding::new(tok_embeddings, props.embedding_length),
             streams,
@@ -1245,7 +1289,58 @@ impl ModelConfig::FromGGUF for ModelWeights {
             default_adapter_sku: None,
             default_delta_sku: None,
             personalization_gen: std::sync::atomic::AtomicU64::new(0),
+            zen8_ttt_overlay: std::sync::Mutex::new(zen8_ttt_overlay),
         })
+    }
+}
+
+fn load_zen8_ttt_overlay_if_active(
+    layers: &[Layer],
+    hidden_size: usize,
+    device: &Device,
+) -> Result<Option<Arc<crate::kv_cache::Zen8TttOverlay>>> {
+    let Some(cfg) = crate::kv_cache::Zen8TttConfig::global() else {
+        return Ok(None);
+    };
+    let overlay = build_zen8_ttt_overlay(layers, hidden_size, &cfg, device)?;
+    Ok(Some(Arc::new(overlay)))
+}
+
+fn build_zen8_ttt_overlay(
+    layers: &[Layer],
+    hidden_size: usize,
+    cfg: &crate::kv_cache::Zen8TttConfig,
+    device: &Device,
+) -> Result<crate::kv_cache::Zen8TttOverlay> {
+    if let Some(ref path) = cfg.overlay_path {
+        let ov = crate::kv_cache::Zen8TttOverlay::from_safetensors(path, device)?;
+        tracing::info!(
+            path = %path.display(),
+            schema = %ov.schema,
+            layers = ?ov.layer_ids(),
+            params = ov.total_params(),
+            "Loaded Zen 8 TTT-MLP sidecar overlay"
+        );
+        Ok(ov)
+    } else {
+        let qsa_layer_ids: Vec<usize> = layers
+            .iter()
+            .filter(|l| l.index.is_some())
+            .map(|l| l.phys_layer)
+            .collect();
+        let ov = crate::kv_cache::Zen8TttOverlay::new_orthogonal_for_layers(
+            &qsa_layer_ids,
+            hidden_size,
+            cfg,
+            device,
+        )?;
+        tracing::info!(
+            layers = ?qsa_layer_ids,
+            mem_ff_dim = cfg.mem_ff_dim,
+            kai_tau_gen = cfg.kai_tau_gen,
+            "Initialized zero-overlay orthogonal Zen 8 TTT-MLP (Step-0 gamma_ttt = 0.0)"
+        );
+        Ok(ov)
     }
 }
 
@@ -1412,6 +1507,37 @@ impl ModelWeights {
 
     pub fn set_base_dir(&mut self, dir: std::path::PathBuf) {
         self.base_dir = Some(dir);
+    }
+
+    /// Attach or replace the loaded Zen 8 Eviction-to-TTT-MLP sidecar overlay.
+    pub fn attach_zen8_ttt_overlay(&self, overlay: Arc<crate::kv_cache::Zen8TttOverlay>) {
+        if let Ok(mut guard) = self.zen8_ttt_overlay.lock() {
+            *guard = Some(overlay);
+        }
+    }
+
+    fn resolve_zen8_ttt_overlay(
+        &self,
+        cfg: &crate::kv_cache::Zen8TttConfig,
+    ) -> Result<Arc<crate::kv_cache::Zen8TttOverlay>> {
+        let mut guard = self
+            .zen8_ttt_overlay
+            .lock()
+            .map_err(|_| hanzo_ml::Error::msg("zen8_ttt_overlay mutex poisoned"))?;
+        if let Some(ref existing) = *guard {
+            if cfg.overlay_path.is_none() || existing.source_path == cfg.overlay_path {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let hidden_size = self.tok_embeddings.embeddings().dim(1)?;
+        let overlay = Arc::new(build_zen8_ttt_overlay(
+            &self.layers,
+            hidden_size,
+            cfg,
+            &self.device,
+        )?);
+        *guard = Some(Arc::clone(&overlay));
+        Ok(overlay)
     }
 
     /// Registers a per-expert SwitchLinear MoE LoRA adapter (e.g. `zen7-coder`, `zen7-cyber`) in
@@ -2440,6 +2566,7 @@ impl ModelWeights {
             adapters: &[],
             deltas: &[],
             active_rows: None,
+            zen8_ttt: None,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
@@ -2897,6 +3024,7 @@ impl ModelWeights {
             adapters: &[],
             deltas: &[],
             active_rows: None,
+            zen8_ttt: None,
         };
         let mut pending: Option<crate::models::hyper::PendingWrite> = None;
         for (i, layer) in self.layers.iter().enumerate().take(self.ngram_layer) {
@@ -3924,6 +4052,17 @@ impl ModelWeights {
             eager: side + 1,
             paged: self.indexed_layers(),
         });
+        let zen8_ttt_active = if eager_qsa_sliding_active {
+            match crate::kv_cache::Zen8TttConfig::global() {
+                Some(cfg) => {
+                    let ov = self.resolve_zen8_ttt_overlay(&cfg)?;
+                    Some((cfg, ov))
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let mut step = Step {
             cache: &mut *hybrid_cache,
             slots: &slots,
@@ -3943,6 +4082,9 @@ impl ModelWeights {
             adapters: &row_adapters,
             deltas: &row_deltas,
             active_rows: None,
+            zen8_ttt: zen8_ttt_active
+                .as_ref()
+                .map(|(cfg, ov)| (cfg, ov.as_ref())),
         };
         // Hidden-state capture for DFlash/DSpark drafts is single-pass only; looped forwards
         // (`passes > 1`) bypass speculative drafting (`add_request` marks the sequence serial)
@@ -7735,6 +7877,7 @@ pub(crate) mod tests {
                     adapters: &[],
                     deltas: &[],
                     active_rows: None,
+                    zen8_ttt: None,
                 };
                 let (xi_out, pend) = layer.forward(i, xi, None, &mut step)?;
                 outs.push(crate::models::hyper::flush_pending(xi_out, pend)?);
@@ -14055,6 +14198,108 @@ pub(crate) mod tests {
             "full-sequence chunked vs unchunked logits diverged: max_abs_diff={max_all_diff}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn safetensors_zen7_model_weights_zen8_ttt_overlay_step0_and_eviction() -> Result<()> {
+        use crate::kv_cache::{QsaSlidingWindowConfig, Zen8TttConfig, Zen8TttOverlay};
+
+        let dev = Device::Cpu;
+        let dtype = DType::F32;
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let files = tiny_checkpoint(dir.path())?;
+        let mut cfg = tiny_config();
+        cfg.text_config.max_position_embeddings = 64;
+
+        let hidden = cfg.text_config.hidden_size;
+        let ttt_cfg_build = Zen8TttConfig::zen8()
+            .with_num_heads(2)
+            .with_mem_head_dim(8)
+            .with_mem_ff_dim(32);
+        let overlay = Zen8TttOverlay::new_orthogonal_for_layers(&[3], hidden, &ttt_cfg_build, &dev)?;
+        let overlay_path = dir.path().join("zen8_overlay.safetensors");
+        overlay.save_safetensors(&overlay_path, false)?;
+
+        let sw_cfg = QsaSlidingWindowConfig::zen7()
+            .with_sink_tokens(8)
+            .with_landmark_tokens(0)
+            .with_window_tokens(32)
+            .with_prefill_chunk_tokens(Some(64)); // cap = 40
+
+        let toks: Vec<u32> = (0..128)
+            .map(|i| ((i % 4) + 1) as u32 % cfg.text_config.vocab_size as u32)
+            .collect();
+        let prompt_ids = Tensor::new(toks.as_slice(), &dev)?.unsqueeze(0)?;
+
+        let load_model = || -> Result<ModelWeights> {
+            let (vb, _) = Recorder::over(&files, dtype, &dev)?;
+            let model = ModelWeights::new(
+                &cfg,
+                vb,
+                &files,
+                Box::new(DummyDeviceMapper {
+                    nm_device: dev.clone(),
+                }),
+                AttentionImplementation::Eager,
+                dtype,
+            )?;
+            {
+                let mut cache = model.cache.hybrid();
+                let slot = cache.allocate_seq().expect("free recurrent slot") as u32;
+                cache.set_state_indices(Some(Tensor::new(&[slot], &dev)?));
+                cache.set_state_indices_host(Some(vec![slot]));
+            }
+            Ok(model)
+        };
+
+        // 1. Plain Unlimited QSA baseline (Zen 8 TTT OFF)
+        let plain_logits = {
+            let _sw = QsaSlidingWindowConfig::scoped_test_override(Some(sw_cfg));
+            let _z8 = Zen8TttConfig::scoped_test_override(None);
+            let model = load_model()?;
+            model
+                .forward(&prompt_ids, &[Vec::new()], &[0], vec![(127, 1)], None)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?
+        };
+
+        // 2. Unlimited QSA + Zen 8 TTT loaded from safetensors overlay (Step-0 gamma_ttt = 0.0)
+        let z8_logits = {
+            let _sw = QsaSlidingWindowConfig::scoped_test_override(Some(sw_cfg));
+            let z8_cfg = ttt_cfg_build.clone().with_overlay_path(Some(overlay_path));
+            let _z8 = Zen8TttConfig::scoped_test_override(Some(z8_cfg));
+            let model = load_model()?;
+            let out = model
+                .forward(&prompt_ids, &[Vec::new()], &[0], vec![(127, 1)], None)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            {
+                let mut cache = model.cache.hybrid();
+                let ttt = cache.zen8_ttt[0]
+                    .as_ref()
+                    .expect("zen8_ttt layer 0 state must be populated on QSA sliding forward");
+                assert!(ttt.evictions_seen > 0, "must have processed eviction boundaries");
+                cache.reset();
+                let ttt_after_reset = cache.zen8_ttt[0].as_ref().unwrap();
+                assert_eq!(ttt_after_reset.evictions_seen, 0);
+                assert_eq!(ttt_after_reset.tokens_absorbed, 0);
+            }
+            out
+        };
+
+        let max_diff = plain_logits
+            .iter()
+            .zip(&z8_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("[Zen8 E2E ModelWeights Step-0] max_abs_diff={max_diff:.3e}");
+        assert_eq!(
+            max_diff, 0.0,
+            "Full ModelWeights Zen 8 TTT Step-0 must be bit-exact 0.0 vs plain Unlimited QSA"
+        );
         Ok(())
     }
 }

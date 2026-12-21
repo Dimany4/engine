@@ -10,6 +10,7 @@
 use hanzo_ml::{DType, Device, IndexOp, Result, Tensor};
 
 use super::qsa_sliding::{QsaSlidingLayerState, QsaSlidingWindowConfig};
+use super::zen8_ttt::Zen8TttLayerState;
 use super::KvCache;
 use crate::layers_masker::PastKvLenCache;
 
@@ -870,6 +871,10 @@ pub struct HybridCache {
     /// Optional per-attention-layer Unlimited QSA Sliding Window state (lazily populated only
     /// when [`QsaSlidingWindowConfig::global`] is active; empty when disabled).
     pub qsa_sliding: Vec<Option<QsaSlidingLayerState>>,
+    /// Optional per-attention-layer Zen 8 Eviction-to-TTT-MLP transactional fast-weight state
+    /// (lazily populated only when [`super::zen8_ttt::Zen8TttConfig::global`] is active; empty
+    /// when disabled).
+    pub zen8_ttt: Vec<Option<Zen8TttLayerState>>,
 }
 
 impl HybridCache {
@@ -940,6 +945,7 @@ impl HybridCache {
             state_indices_host: None,
             verify_len: None,
             qsa_sliding: Vec::new(),
+            zen8_ttt: Vec::new(),
         })
     }
 
@@ -1181,12 +1187,21 @@ impl HybridCache {
             cache.reset();
         }
         self.reset_qsa_sliding();
+        self.reset_zen8_ttt();
     }
 
     /// Reset all per-layer Unlimited QSA Sliding Window metadata without touching recurrent pools.
     pub fn reset_qsa_sliding(&mut self) {
         for state in self.qsa_sliding.iter_mut().flatten() {
             state.reset();
+        }
+    }
+
+    /// Reset all per-layer Zen 8 TTT-MLP fast weights to their initial anchors without touching
+    /// recurrent pools.
+    pub fn reset_zen8_ttt(&mut self) {
+        for state in self.zen8_ttt.iter_mut().flatten() {
+            let _ = state.reset();
         }
     }
 

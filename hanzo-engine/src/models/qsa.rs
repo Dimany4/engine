@@ -3351,7 +3351,33 @@ pub(crate) fn forward_sliding(
     index: &mut KvCache,
     sliding: &mut crate::kv_cache::QsaSlidingLayerState,
 ) -> Result<Tensor> {
-    forward_sliding_with_deltas(attn, indexer, u, kv, index, sliding, 0, &[])
+    forward_sliding_with_deltas(attn, indexer, u, kv, index, sliding, 0, &[], None)
+}
+
+/// [`forward_sliding`] with Zen 8 Kai-Gated Eviction-to-TTT-MLP Fast-Weight Absorption & Readout.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_sliding_with_ttt(
+    attn: &GatedFullAttention,
+    indexer: &Indexer,
+    u: &Tensor,
+    kv: &mut KvCache,
+    index: &mut KvCache,
+    sliding: &mut crate::kv_cache::QsaSlidingLayerState,
+    ttt_weights: &crate::kv_cache::Zen8TttLayerWeights,
+    ttt_state: &mut crate::kv_cache::Zen8TttLayerState,
+) -> Result<Tensor> {
+    forward_sliding_with_deltas(
+        attn,
+        indexer,
+        u,
+        kv,
+        index,
+        sliding,
+        0,
+        &[],
+        Some((ttt_weights, ttt_state)),
+    )
 }
 
 /// Ensures an eager [`KvCache::Normal`] can hold up to `cap` tokens in O(1) bounded memory
@@ -3373,7 +3399,8 @@ fn ensure_sliding_cache_capacity(cache: &mut KvCache, cap: usize) {
 }
 
 /// [`forward_sliding`] with optional per-batch-row [`hanzo_quant::CompressedDeltaBundle`]
-/// residuals on `self_attn.{q_proj, k_proj, v_proj, o_proj}`.
+/// residuals on `self_attn.{q_proj, k_proj, v_proj, o_proj}` and optional Zen 8 Kai-Gated
+/// Eviction-to-TTT-MLP fast-weight absorption + query-conditioned readout.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_sliding_with_deltas(
     attn: &GatedFullAttention,
@@ -3384,6 +3411,10 @@ pub(crate) fn forward_sliding_with_deltas(
     sliding: &mut crate::kv_cache::QsaSlidingLayerState,
     layer_idx: usize,
     deltas: &[crate::models::zen7_adapters::RowDeltaStack],
+    mut zen8_ttt: Option<(
+        &crate::kv_cache::Zen8TttLayerWeights,
+        &mut crate::kv_cache::Zen8TttLayerState,
+    )>,
 ) -> Result<Tensor> {
     let (b_sz, seq, hidden) = u.dims3()?;
     if seq == 0 {
@@ -3418,10 +3449,18 @@ pub(crate) fn forward_sliding_with_deltas(
         let u_sub = u.narrow(1, consumed, sub_n)?;
 
         // 1. Compact Zone 2 (promote landmarks + exact partial-RoPE R(-delta)) before appending.
-        sliding.evict_if_needed(kv, index, sub_n, attn.rotary())?;
+        let evict_report = sliding.evict_if_needed_with_report(kv, index, sub_n, attn.rotary())?;
+        if evict_report.delta > 0 {
+            if let Some((ttt_w, ttt_st)) = zen8_ttt.as_mut() {
+                ttt_st.on_zone2_eviction(ttt_w, &evict_report, sliding.zones.ratio)?;
+            }
+        }
 
         // 2. Compute strictly bounded logical RoPE positions [a .. a + sub_n) <= cap.
         let a = kv.current_seq_len();
+        if let Some((_, ttt_st)) = zen8_ttt.as_mut() {
+            ttt_st.append_zone2_hidden(&u_sub, a, sliding.zones.window_start())?;
+        }
         let logical_pos =
             crate::kv_cache::bounded_logical_positions(a, sub_n, sliding.zones.capacity)?;
         let pos_vec: Vec<u32> = (0..b_sz).flat_map(|_| logical_pos.iter().copied()).collect();
@@ -3603,8 +3642,14 @@ pub(crate) fn forward_sliding_with_deltas(
             Tensor::stack(&ys, 0)?
         };
 
-        // 8. Output gate + projection and advance unbounded global position counter.
-        chunk_outputs.push(attn.output_with_deltas(&y_sub, &gate, u.dtype(), layer_idx, deltas)?);
+        // 8. Output gate + projection, optional Zen 8 query-conditioned TTT-MLP residual readout,
+        // and advance unbounded global position counter.
+        let mut y_out = attn.output_with_deltas(&y_sub, &gate, u.dtype(), layer_idx, deltas)?;
+        if let Some((ttt_w, ttt_st)) = zen8_ttt.as_ref() {
+            let (delta_ttt, _mean_gate) = ttt_st.readout(ttt_w, &u_sub)?;
+            y_out = y_out.add(&delta_ttt)?;
+        }
+        chunk_outputs.push(y_out);
         sliding.global_tokens_seen = sliding.global_tokens_seen.saturating_add(sub_n as u64);
         consumed += sub_n;
     }
@@ -8148,6 +8193,272 @@ mod tests {
         assert!(
             (ent_sink - ent_oracle).abs() < (ent_nosink - ent_oracle).abs(),
             "S=16 entropy ({ent_sink:.4}) must stay closer to oracle ({ent_oracle:.4}) than S=0 ({ent_nosink:.4})"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zen8_ttt_step0_identity_is_bit_exact() -> Result<()> {
+        use crate::kv_cache::{
+            QsaSlidingLayerState, QsaSlidingWindowConfig, Zen8TttConfig, Zen8TttLayerState,
+            Zen8TttLayerWeights,
+        };
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let qsa_cfg = Config::new(2, 16, 4, 32)?;
+        let (attn, indexer, _rotary) = build_sliding_layer(dir.path(), 256, qsa_cfg, false)?;
+        let dev = Device::Cpu;
+        let mut rng = StdRng::seed_from_u64(0x5a65_6e38);
+
+        let sw_cfg = QsaSlidingWindowConfig::zen7()
+            .with_sink_tokens(8)
+            .with_landmark_tokens(8)
+            .with_window_tokens(32); // cap = 48
+
+        let ttt_cfg = Zen8TttConfig::zen8()
+            .with_num_heads(2)
+            .with_mem_head_dim(16)
+            .with_mem_ff_dim(128);
+        // Zero-initialized gamma_ttt = 0.0 -> Step-0 exact Zen 7 identity!
+        let ttt_weights = Zen8TttLayerWeights::new_orthogonal(HIDDEN, &ttt_cfg, &dev, 202603)?;
+
+        // Stream 96 tokens (2x cap=48) including a repeated structured early motif so evictions
+        // AND Kai-accepted fast-weight mutations actually happen while gamma_ttt == 0.0!
+        let motif: Vec<f32> = (0..4 * HIDDEN)
+            .map(|_| rng.random_range(-0.8f32..0.8))
+            .collect();
+        let mut stream_data = Vec::with_capacity(96 * HIDDEN);
+        for _ in 0..8 {
+            stream_data.extend_from_slice(&motif); // 32 structured tokens (evicted!)
+        }
+        for _ in 0..64 * HIDDEN {
+            stream_data.push(rng.random_range(-0.8f32..0.8));
+        }
+        let u_stream = Tensor::from_vec(stream_data, (1, 96, HIDDEN), &dev)?;
+
+        // Arm A: Plain Unlimited QSA (Zen 8 TTT OFF)
+        let mut st_plain = QsaSlidingLayerState::new(sw_cfg, qsa_cfg.ratio)?;
+        let (mut kv_plain, mut idx_plain) = st_plain.new_bounded_caches();
+        let y_plain = forward_sliding(
+            &attn,
+            &indexer,
+            &u_stream,
+            &mut kv_plain,
+            &mut idx_plain,
+            &mut st_plain,
+        )?;
+
+        // Arm B: Unlimited QSA + Zen 8 TTT with gamma_ttt = 0.0
+        let mut st_z8 = QsaSlidingLayerState::new(sw_cfg, qsa_cfg.ratio)?;
+        let (mut kv_z8, mut idx_z8) = st_z8.new_bounded_caches();
+        let mut ttt_state = Zen8TttLayerState::new(&ttt_weights, ttt_cfg, 1)?;
+        let y_z8 = forward_sliding_with_ttt(
+            &attn,
+            &indexer,
+            &u_stream,
+            &mut kv_z8,
+            &mut idx_z8,
+            &mut st_z8,
+            &ttt_weights,
+            &mut ttt_state,
+        )?;
+
+        let diff_vec = y_z8
+            .to_dtype(DType::F32)?
+            .sub(&y_plain.to_dtype(DType::F32)?)?
+            .abs()?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let max_diff = diff_vec.into_iter().fold(0.0f32, f32::max);
+        println!(
+            "[Zen8 Step-0 Identity] evictions={} ttt_absorbed_tokens={} max_abs_diff={max_diff:.3e}",
+            st_z8.evictions, ttt_state.tokens_absorbed
+        );
+        assert!(st_z8.evictions > 0, "must have crossed eviction boundary");
+        assert!(
+            ttt_state.evictions_accepted > 0,
+            "structured evicted chunks must have mutated fast weights even at Step-0"
+        );
+        assert_eq!(
+            max_diff, 0.0,
+            "gamma_ttt = 0.0 must be bit-exact 0.0 vs plain Unlimited QSA, got {max_diff:.3e}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zen8_ttt_eviction_recall_beats_plain_sliding_window_beyond_cap() -> Result<()> {
+        use crate::kv_cache::{
+            QsaSlidingLayerState, QsaSlidingWindowConfig, Zen8TttConfig, Zen8TttLayerState,
+            Zen8TttLayerWeights,
+        };
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::msg)?;
+        let qsa_cfg = Config::new(2, 16, 4, 32)?;
+        let (attn, indexer, _rotary) = build_sliding_layer(dir.path(), 256, qsa_cfg, false)?;
+        let dev = Device::Cpu;
+        let mut rng = StdRng::seed_from_u64(0x7a38_0042);
+
+        // S = 8 sinks, L = 0 landmarks (so evicted Zone 2 tokens are genuinely lost by plain QSA),
+        // W = 32 window -> cap = 40.
+        let sw_cfg = QsaSlidingWindowConfig::zen7()
+            .with_sink_tokens(8)
+            .with_landmark_tokens(0)
+            .with_window_tokens(32);
+
+        let ttt_cfg = Zen8TttConfig::zen8()
+            .with_num_heads(4)
+            .with_mem_head_dim(8)
+            .with_mem_ff_dim(128)
+            .with_evict_chunk_tokens(16)
+            .with_inner_lr(1.0)
+            .with_inner_steps(4)
+            .with_max_gate(2.5);
+        // Activate Zen 8 readout gate (`gamma_ttt = 1.0`, open on retrieval hits).
+        let mut ttt_weights = Zen8TttLayerWeights::new_orthogonal(HIDDEN, &ttt_cfg, &dev, 202607)?
+            .with_gamma_ttt(1.0)?;
+        ttt_weights.gate_b = Tensor::from_vec(vec![0.5f32], (1,), &dev)?;
+        ttt_weights.gate_r_weight = Tensor::from_vec(vec![2.0f32], (1,), &dev)?;
+
+        // Construct stream of length 88 (> 2x cap = 40):
+        //   [0..8)   : Sink tokens
+        //   [8..24)  : Early structured associative episode: 4x repeated (k_needle, v_needle, k_aux, v_aux)
+        //              -> lands in Zone 2, then gets EVICTED once stream passes token 40!
+        //   [24..88) : 64 random filler tokens -> completely flushes [8..24) out of Zone 2!
+        let make_unit = |rng: &mut StdRng| -> Vec<f32> {
+            let mut v: Vec<f32> = (0..HIDDEN)
+                .map(|_| rng.random_range(-1.0f32..1.0))
+                .collect();
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-8);
+            for x in &mut v {
+                *x /= norm;
+            }
+            v
+        };
+        let k_needle = make_unit(&mut rng);
+        let v_needle = make_unit(&mut rng);
+        let k_aux = make_unit(&mut rng);
+        let v_aux = make_unit(&mut rng);
+
+        let mut stream_data = Vec::with_capacity(88 * HIDDEN);
+        for _ in 0..8 {
+            stream_data.extend_from_slice(&make_unit(&mut rng));
+        }
+        for _ in 0..4 {
+            stream_data.extend_from_slice(&k_needle);
+            stream_data.extend_from_slice(&v_needle);
+            stream_data.extend_from_slice(&k_aux);
+            stream_data.extend_from_slice(&v_aux);
+        }
+        for _ in 0..64 {
+            stream_data.extend_from_slice(&make_unit(&mut rng));
+        }
+        let u_stream = Tensor::from_vec(stream_data, (1, 88, HIDDEN), &dev)?;
+        let u_query = Tensor::from_vec(k_needle.clone(), (1, 1, HIDDEN), &dev)?;
+
+        // Stream through Plain Unlimited QSA (no TTT)
+        let mut st_plain = QsaSlidingLayerState::new(sw_cfg, qsa_cfg.ratio)?;
+        let (mut kv_plain, mut idx_plain) = st_plain.new_bounded_caches();
+        let _ = forward_sliding(
+            &attn,
+            &indexer,
+            &u_stream,
+            &mut kv_plain,
+            &mut idx_plain,
+            &mut st_plain,
+        )?;
+        let y_plain_q = forward_sliding(
+            &attn,
+            &indexer,
+            &u_query,
+            &mut kv_plain,
+            &mut idx_plain,
+            &mut st_plain,
+        )?;
+
+        // Stream through Unlimited QSA + Zen 8 Kai-Gated Eviction-to-TTT-MLP
+        let mut st_z8 = QsaSlidingLayerState::new(sw_cfg, qsa_cfg.ratio)?;
+        let (mut kv_z8, mut idx_z8) = st_z8.new_bounded_caches();
+        let mut ttt_state = Zen8TttLayerState::new(&ttt_weights, ttt_cfg, 1)?;
+        let _ = forward_sliding_with_ttt(
+            &attn,
+            &indexer,
+            &u_stream,
+            &mut kv_z8,
+            &mut idx_z8,
+            &mut st_z8,
+            &ttt_weights,
+            &mut ttt_state,
+        )?;
+        let y_z8_q = forward_sliding_with_ttt(
+            &attn,
+            &indexer,
+            &u_query,
+            &mut kv_z8,
+            &mut idx_z8,
+            &mut st_z8,
+            &ttt_weights,
+            &mut ttt_state,
+        )?;
+
+        // Compare cosine similarity & unit-normalized MSE against the evicted target `v_needle`!
+        let v_target = Tensor::from_vec(v_needle, (1, 1, HIDDEN), &dev)?;
+        let cos = |a: &Tensor, b: &Tensor| -> Result<f32> {
+            let av = a.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let bv = b.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let dot: f64 = av.iter().zip(&bv).map(|(&x, &y)| (x as f64) * (y as f64)).sum();
+            let na = av.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt().max(1e-12);
+            let nb = bv.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt().max(1e-12);
+            Ok((dot / (na * nb)) as f32)
+        };
+        let norm_mse = |a: &Tensor, b: &Tensor| -> Result<f32> {
+            let av = a.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let bv = b.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let na = av.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt().max(1e-12);
+            let nb = bv.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt().max(1e-12);
+            let mse = av
+                .iter()
+                .zip(&bv)
+                .map(|(&x, &y)| ((x as f64) / na - (y as f64) / nb).powi(2))
+                .sum::<f64>()
+                / (av.len() as f64);
+            Ok(mse as f32)
+        };
+
+        // Check BOTH the direct TTT fast-weight recall AND the combined QSA+TTT layer output!
+        let ttt_delta_q = y_z8_q.sub(&y_plain_q)?;
+        let cos_plain = cos(&y_plain_q, &v_target)?;
+        let cos_z8_out = cos(&y_z8_q, &v_target)?;
+        let cos_z8_delta = cos(&ttt_delta_q, &v_target)?;
+        let mse_plain = norm_mse(&y_plain_q, &v_target)?;
+        let mse_z8_out = norm_mse(&y_z8_q, &v_target)?;
+
+        println!(
+            "[Zen8 Beyond-Cap Eviction Recall @ T=88 (cap=40)] \
+             accepted={} rejected_kai={} absorbed_toks={} | \
+             plain_QSA: cos={cos_plain:.4} norm_mse={mse_plain:.6} | \
+             Zen8_TTT_out: cos={cos_z8_out:.4} norm_mse={mse_z8_out:.6} (ttt_delta_cos={cos_z8_delta:.4})",
+            ttt_state.evictions_accepted,
+            ttt_state.evictions_rejected_kai,
+            ttt_state.tokens_absorbed,
+        );
+        assert!(
+            ttt_state.evictions_accepted >= 1,
+            "structured evicted episode must be accepted by Kai gate"
+        );
+        assert!(
+            ttt_state.evictions_rejected_kai >= 1,
+            "random filler evictions must be rejected by Kai gate without overwriting memory"
+        );
+        assert!(
+            cos_z8_delta > 0.85,
+            "Zen 8 TTT fast-weight readout must recover evicted v_needle (cos={cos_z8_delta:.4})"
+        );
+        assert!(
+            cos_z8_out > cos_plain + 0.35,
+            "Zen 8 QSA+TTT output must strongly beat plain Unlimited QSA on evicted recall ({cos_z8_out:.4} vs {cos_plain:.4})"
+        );
+        assert!(
+            mse_z8_out < mse_plain * 0.65,
+            "Zen 8 QSA+TTT normalized MSE ({mse_z8_out:.6}) must be much lower than plain QSA ({mse_plain:.6})"
         );
         Ok(())
     }

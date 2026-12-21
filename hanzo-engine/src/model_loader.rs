@@ -28,6 +28,7 @@ pub struct LoaderBuilder {
     jinja_explicit: Option<String>,
     lsa: Option<crate::attention::LsaConfig>,
     qsa_sliding_window: Option<crate::kv_cache::QsaSlidingWindowConfig>,
+    zen8_ttt: Option<crate::kv_cache::Zen8TttConfig>,
     switch_linear_adapter_layers: Vec<std::ops::RangeInclusive<usize>>,
 }
 
@@ -40,6 +41,7 @@ impl LoaderBuilder {
             jinja_explicit: None,
             lsa: None,
             qsa_sliding_window: None,
+            zen8_ttt: None,
             switch_linear_adapter_layers: Vec::new(),
         }
     }
@@ -83,6 +85,21 @@ impl LoaderBuilder {
         qsa_sliding_window: Option<crate::kv_cache::QsaSlidingWindowConfig>,
     ) -> Self {
         self.qsa_sliding_window = qsa_sliding_window;
+        self
+    }
+
+    /// Configure Zen 8 Kai-Gated Eviction-to-TTT-MLP fast-weight absorption (opt-in; default OFF).
+    pub fn with_zen8_ttt(mut self, zen8_ttt: crate::kv_cache::Zen8TttConfig) -> Self {
+        self.zen8_ttt = Some(zen8_ttt);
+        self
+    }
+
+    /// Optionally configure Zen 8 Kai-Gated Eviction-to-TTT-MLP (opt-in; default OFF).
+    pub fn with_zen8_ttt_optional(
+        mut self,
+        zen8_ttt: Option<crate::kv_cache::Zen8TttConfig>,
+    ) -> Self {
+        self.zen8_ttt = zen8_ttt;
         self
     }
 
@@ -273,6 +290,13 @@ fn loader_from_model_selected(args: LoaderBuilder) -> anyhow::Result<Box<dyn Loa
     }
     if let Some(qsa_sw) = args.qsa_sliding_window {
         qsa_sw.install();
+    }
+    if let Some(zen8_ttt) = args.zen8_ttt {
+        let active = zen8_ttt.enabled;
+        zen8_ttt.install();
+        if active && crate::kv_cache::QsaSlidingWindowConfig::global().is_none() {
+            crate::kv_cache::QsaSlidingWindowConfig::zen7().install();
+        }
     }
     let loader: Box<dyn Loader> = match args.model {
         ModelSelected::Toml { file } => {

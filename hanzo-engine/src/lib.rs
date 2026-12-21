@@ -120,7 +120,9 @@ pub use attention::{
 };
 pub use kv_cache::{
     bounded_logical_positions, map_global_pos_to_logical, rerotate_partial_rope,
-    rerotate_partial_rope_neg_delta, AlignedQsaZones, QsaSlidingLayerState, QsaSlidingWindowConfig,
+    rerotate_partial_rope_neg_delta, AlignedQsaZones, KaiConsolidationDecision, QsaEvictionReport,
+    QsaSlidingLayerState, QsaSlidingWindowConfig, Zen8TttConfig, Zen8TttLayerState,
+    Zen8TttLayerWeights, Zen8TttOverlay, Zen8TttSnapshot,
 };
 pub mod bench_stats;
 pub mod cluster;
