@@ -344,6 +344,108 @@ pub struct AdmissionSnapshot {
     pub active_leases: Vec<MemoryLeaseRecord>,
 }
 
+/// Unified-memory headroom available for optional add-ons (such as auto-discovered DFlash 2)
+/// computed under the exact same physical-RAM, `infra_reserve`, peer-lease, and ancestor-job
+/// accounting enforced by [`AdmissionController::acquire`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnifiedMemoryHeadroom {
+    pub physical_total_bytes: usize,
+    pub physical_available_bytes: usize,
+    pub infra_reserve_bytes: usize,
+    pub host_budget_bytes: usize,
+    pub peer_reserved_bytes: usize,
+    pub peer_unmaterialized_bytes: usize,
+    pub primary_estimated_bytes: usize,
+    /// Bytes available above `infra_reserve`, peer leases, and the primary model estimate
+    /// without breaching either `host_budget_bytes` or `infra_reserve_bytes`.
+    pub available_headroom_bytes: usize,
+}
+
+struct PeerLeaseSummary<'a> {
+    other_leases: Vec<&'a MemoryLeaseRecord>,
+    reserved_bytes: usize,
+    unmaterialized_bytes: usize,
+    peer_dev_inos: std::collections::HashSet<(u64, u64)>,
+    peer_inos_only: std::collections::HashSet<u64>,
+    excluded_self_job_bytes: usize,
+}
+
+fn summarize_peer_leases<'a, FRss, FSharedInos, FAncestor>(
+    leases: &'a [MemoryLeaseRecord],
+    exclude_lease_id: Option<&str>,
+    active_job_id: Option<&str>,
+    rss_fn: &mut FRss,
+    peer_shared_inos_fn: &mut FSharedInos,
+    is_ancestor_hanzod_fn: &mut FAncestor,
+) -> PeerLeaseSummary<'a>
+where
+    FRss: FnMut(u32) -> usize,
+    FSharedInos: FnMut(u32) -> Vec<u64>,
+    FAncestor: FnMut(u32) -> bool,
+{
+    let mut other_leases: Vec<&MemoryLeaseRecord> = Vec::with_capacity(leases.len());
+    let mut excluded_self_job_bytes = 0usize;
+    for l in leases {
+        if exclude_lease_id.is_some_and(|id| l.lease_id == id) {
+            continue;
+        }
+        if is_own_parent_job_lease(l, active_job_id, is_ancestor_hanzod_fn) {
+            excluded_self_job_bytes = excluded_self_job_bytes.saturating_add(l.total_bytes);
+            continue;
+        }
+        other_leases.push(l);
+    }
+
+    let mut peer_dev_inos: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    let mut peer_inos_only: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut reserved_bytes = 0usize;
+    let mut reserved_by_pid: HashMap<u32, usize> = HashMap::new();
+    for peer in &other_leases {
+        reserved_bytes = reserved_bytes.saturating_add(peer.total_bytes);
+        let entry = reserved_by_pid.entry(peer.pid).or_insert(0);
+        *entry = entry.saturating_add(peer.total_bytes);
+        for s in &peer.shared_inodes {
+            peer_dev_inos.insert((s.dev, s.ino));
+            peer_inos_only.insert(s.ino);
+        }
+        for ino in peer_shared_inos_fn(peer.pid) {
+            peer_inos_only.insert(ino);
+        }
+    }
+    let unmaterialized_bytes = reserved_by_pid
+        .into_iter()
+        .map(|(p, total)| total.saturating_sub(rss_fn(p)))
+        .fold(0usize, usize::saturating_add);
+
+    PeerLeaseSummary {
+        other_leases,
+        reserved_bytes,
+        unmaterialized_bytes,
+        peer_dev_inos,
+        peer_inos_only,
+        excluded_self_job_bytes,
+    }
+}
+
+fn dedup_shared_inodes_bytes(
+    shared_inodes: &[SharedWeightInode],
+    peer_dev_inos: &std::collections::HashSet<(u64, u64)>,
+    peer_inos_only: &std::collections::HashSet<u64>,
+) -> (usize, usize) {
+    let mut deduped_shared_bytes = 0usize;
+    let mut newly_charged_shared_bytes = 0usize;
+    for s in shared_inodes {
+        let already_resident =
+            peer_dev_inos.contains(&(s.dev, s.ino)) || peer_inos_only.contains(&s.ino);
+        if already_resident {
+            deduped_shared_bytes = deduped_shared_bytes.saturating_add(s.bytes);
+        } else {
+            newly_charged_shared_bytes = newly_charged_shared_bytes.saturating_add(s.bytes);
+        }
+    }
+    (deduped_shared_bytes, newly_charged_shared_bytes)
+}
+
 /// Returns `true` when `device` shares host physical RAM (unified memory).
 /// Note: `is_integrated_gpu` distinguishes unified ROCm APUs (MI300A, Strix Halo gfx1151) from
 /// discrete Instinct HBM cards (MI210/MI250X/MI300X/MI325X/MI350X/MI355X), and distinguishes
@@ -993,57 +1095,31 @@ impl AdmissionController {
             .find(|l| l.lease_id == lease_id)
             .cloned();
 
-        let mut other_leases: Vec<&MemoryLeaseRecord> = Vec::with_capacity(ledger.leases.len());
-        let mut excluded_self_job_bytes = 0usize;
-        for l in &ledger.leases {
-            if l.lease_id == lease_id {
-                continue;
-            }
-            if is_own_parent_job_lease(l, active_job_id, &mut is_ancestor_hanzod_fn) {
-                excluded_self_job_bytes = excluded_self_job_bytes.saturating_add(l.total_bytes);
-                continue;
-            }
-            other_leases.push(l);
-        }
-        if excluded_self_job_bytes > 0 {
+        let peer_summary = summarize_peer_leases(
+            &ledger.leases,
+            Some(&lease_id),
+            active_job_id,
+            &mut rss_fn,
+            &mut peer_shared_inos_fn,
+            &mut is_ancestor_hanzod_fn,
+        );
+        if peer_summary.excluded_self_job_bytes > 0 {
             info!(
                 "Unified-memory admission excluded {:.2} GiB own parent job lease (job={}) from peer accounting for model '{}'",
-                to_gib(excluded_self_job_bytes),
+                to_gib(peer_summary.excluded_self_job_bytes),
                 active_job_id.unwrap_or_default(),
                 model_id,
             );
         }
 
-        // Collect all `MAP_SHARED` weight inodes already held by live peer leases (either recorded
-        // explicitly in the ledger or discovered in `/proc/<peer_pid>/maps` for backward
-        // compatibility with older binaries).
-        let mut peer_dev_inos: std::collections::HashSet<(u64, u64)> =
-            std::collections::HashSet::new();
-        let mut peer_inos_only: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        for peer in &other_leases {
-            for s in &peer.shared_inodes {
-                peer_dev_inos.insert((s.dev, s.ino));
-                peer_inos_only.insert(s.ino);
-            }
-            for ino in peer_shared_inos_fn(peer.pid) {
-                peer_inos_only.insert(ino);
-            }
-        }
-
         // Only charge physical RAM for `MAP_SHARED` inodes that are NOT already resident in a
         // live peer lease. When e.g. `zen7-mini` opens the exact same `Zen7-35B-A3B-PLE-Q8_0.gguf`
         // inode as `zen7`, Linux page cache stores only one physical copy (0 duplicate PLE RAM).
-        let mut deduped_shared_bytes = 0usize;
-        let mut newly_charged_shared_bytes = 0usize;
-        for s in &shared_inodes {
-            let already_resident =
-                peer_dev_inos.contains(&(s.dev, s.ino)) || peer_inos_only.contains(&s.ino);
-            if already_resident {
-                deduped_shared_bytes = deduped_shared_bytes.saturating_add(s.bytes);
-            } else {
-                newly_charged_shared_bytes = newly_charged_shared_bytes.saturating_add(s.bytes);
-            }
-        }
+        let (deduped_shared_bytes, newly_charged_shared_bytes) = dedup_shared_inodes_bytes(
+            &shared_inodes,
+            &peer_summary.peer_dev_inos,
+            &peer_summary.peer_inos_only,
+        );
 
         let weights_bytes = private_weights_bytes.saturating_add(newly_charged_shared_bytes);
         if deduped_shared_bytes > 0 {
@@ -1057,6 +1133,7 @@ impl AdmissionController {
         let requested_total = weights_bytes
             .saturating_add(kv_bytes)
             .saturating_add(overhead_bytes);
+        let other_leases = &peer_summary.other_leases;
 
         // Invariant 0: By default, at most `max_concurrent_large_models` (1) distinct peer
         // processes may hold large (>= 8 GiB) inference footprints concurrently on a
@@ -1065,7 +1142,7 @@ impl AdmissionController {
         // by Invariants 1 & 2 (aggregate incremental physical budget and live MemAvailable).
         if weights_bytes >= LARGE_MODEL_THRESHOLD_BYTES {
             let mut peer_large_weights: HashMap<u32, usize> = HashMap::new();
-            for l in &other_leases {
+            for l in other_leases {
                 if l.pid != pid {
                     let entry = peer_large_weights.entry(l.pid).or_insert(0);
                     *entry = entry.saturating_add(l.weights_bytes);
@@ -1096,17 +1173,14 @@ impl AdmissionController {
             }
         }
 
-        let other_reserved: usize = other_leases
-            .iter()
-            .map(|l| l.total_bytes)
-            .fold(0usize, usize::saturating_add);
+        let other_reserved = peer_summary.reserved_bytes;
 
         // Invariant 1: Aggregate active leases MUST fit inside the host unified-memory budget
         // (prevents concurrent TOCTOU races before either process touches GPU memory).
         let projected_total = other_reserved.saturating_add(requested_total);
         if projected_total > policy.host_budget_bytes {
             let shortfall = projected_total - policy.host_budget_bytes;
-            let holders = format_holders(&other_leases);
+            let holders = format_holders(other_leases);
             anyhow::bail!(
                 "ERR_UNIFIED_MEMORY_ADMISSION_DENIED: model '{}' requires {:.2} GiB (weights {:.2} + kv {:.2} + overhead {:.2}), \
                  which with active reservations ({:.2} GiB{}) reaches {:.2} GiB and exceeds host physical inference budget {:.2} GiB \
@@ -1133,17 +1207,7 @@ impl AdmissionController {
         // On Linux AMD APUs (e.g. Strix Halo gfx1151), also cap live headroom by DRM GTT+VRAM free
         // space when kernel TTM GTT limits are tighter than physical RAM so KV admission never
         // triggers AMDGPU page faults under multi-user (c=10) load.
-        // Aggregate reservations per PID before subtracting live RSS so multiple same-PID leases
-        // never double-subtract the process's RSS.
-        let mut reserved_by_pid: HashMap<u32, usize> = HashMap::new();
-        for l in &other_leases {
-            let entry = reserved_by_pid.entry(l.pid).or_insert(0);
-            *entry = entry.saturating_add(l.total_bytes);
-        }
-        let other_unmaterialized: usize = reserved_by_pid
-            .into_iter()
-            .map(|(p, total)| total.saturating_sub(rss_fn(p)))
-            .fold(0usize, usize::saturating_add);
+        let other_unmaterialized = peer_summary.unmaterialized_bytes;
 
         let incremental_need = match &prior_self {
             Some(prev) => requested_total.saturating_sub(prev.total_bytes),
@@ -1153,7 +1217,7 @@ impl AdmissionController {
         let required_avail = incremental_need.saturating_add(policy.infra_reserve_bytes);
         if effective_avail < required_avail {
             let shortfall = required_avail - effective_avail;
-            let holders = format_holders(&other_leases);
+            let holders = format_holders(other_leases);
             anyhow::bail!(
                 "ERR_UNIFIED_MEMORY_ADMISSION_DENIED: model '{}' needs {:.2} GiB additional physical RAM plus {:.2} GiB infra reserve \
                  ({:.2} GiB total), but only {:.2} GiB effective physical RAM is available \
@@ -1216,6 +1280,98 @@ impl AdmissionController {
             self.write_ledger_unlocked(&ledger)?;
         }
         Ok(())
+    }
+
+    /// Computes read-only unified-memory headroom remaining after accounting for `infra_reserve`,
+    /// live peer leases (excluding own ancestor `hanzod` `JOB_ID` lease), and `primary_footprint`
+    /// + `primary_overhead_bytes`.
+    pub fn unified_memory_headroom(
+        &self,
+        primary_footprint: &WeightFootprint,
+        primary_overhead_bytes: usize,
+    ) -> anyhow::Result<UnifiedMemoryHeadroom> {
+        let phys = PhysicalMemory::read_host()?;
+        let policy = AdmissionPolicy::for_host(phys);
+        let pid = std::process::id();
+        let job_id = current_job_id();
+        self.unified_memory_headroom_with_probes(
+            primary_footprint,
+            primary_overhead_bytes,
+            phys,
+            policy,
+            is_pid_alive,
+            live_pid_rss_bytes,
+            live_pid_shared_inodes,
+            job_id.as_deref(),
+            |cand_pid| is_ancestor_hanzod_pid(pid, cand_pid),
+        )
+    }
+
+    /// Testable read-only unified-memory headroom probe using the exact same budget, peer-lease,
+    /// `MAP_SHARED` inode dedup, and own-ancestor-job exclusion rules as
+    /// [`Self::acquire_with_full_probes`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn unified_memory_headroom_with_probes<FAlive, FRss, FSharedInos, FAncestor>(
+        &self,
+        primary_footprint: &WeightFootprint,
+        primary_overhead_bytes: usize,
+        phys: PhysicalMemory,
+        policy: AdmissionPolicy,
+        alive_fn: FAlive,
+        mut rss_fn: FRss,
+        mut peer_shared_inos_fn: FSharedInos,
+        active_job_id: Option<&str>,
+        mut is_ancestor_hanzod_fn: FAncestor,
+    ) -> anyhow::Result<UnifiedMemoryHeadroom>
+    where
+        FAlive: FnMut(u32, Option<u64>) -> bool,
+        FRss: FnMut(u32) -> usize,
+        FSharedInos: FnMut(u32) -> Vec<u64>,
+        FAncestor: FnMut(u32) -> bool,
+    {
+        let _guard = FlockGuard::lock(&self.ledger_path)?;
+        let mut ledger = self.read_ledger_unlocked();
+        Self::reap_dead_leases(&mut ledger.leases, alive_fn);
+
+        let peer_summary = summarize_peer_leases(
+            &ledger.leases,
+            None,
+            active_job_id,
+            &mut rss_fn,
+            &mut peer_shared_inos_fn,
+            &mut is_ancestor_hanzod_fn,
+        );
+        let (_, newly_charged_shared_bytes) = dedup_shared_inodes_bytes(
+            &primary_footprint.shared_inodes,
+            &peer_summary.peer_dev_inos,
+            &peer_summary.peer_inos_only,
+        );
+        let primary_weights_bytes = primary_footprint
+            .private_bytes
+            .saturating_add(newly_charged_shared_bytes);
+        let primary_estimated_bytes = primary_weights_bytes.saturating_add(primary_overhead_bytes);
+
+        let budget_headroom = policy
+            .host_budget_bytes
+            .saturating_sub(peer_summary.reserved_bytes);
+        let effective_avail = phys
+            .available_bytes
+            .saturating_sub(peer_summary.unmaterialized_bytes);
+        let phys_headroom = effective_avail.saturating_sub(policy.infra_reserve_bytes);
+        let available_headroom_bytes = budget_headroom
+            .min(phys_headroom)
+            .saturating_sub(primary_estimated_bytes);
+
+        Ok(UnifiedMemoryHeadroom {
+            physical_total_bytes: phys.total_bytes,
+            physical_available_bytes: phys.available_bytes,
+            infra_reserve_bytes: policy.infra_reserve_bytes,
+            host_budget_bytes: policy.host_budget_bytes,
+            peer_reserved_bytes: peer_summary.reserved_bytes,
+            peer_unmaterialized_bytes: peer_summary.unmaterialized_bytes,
+            primary_estimated_bytes,
+            available_headroom_bytes,
+        })
     }
 
     /// Returns a live snapshot of physical memory, policy, and active reservations.
@@ -1444,6 +1600,57 @@ pub fn classify_weight_files_with_isq(
 fn next_lease_seq() -> u64 {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Collects local weight files (`.safetensors`, `.gguf`, `.uqff`) from a single model file or
+/// checkpoint directory. Returns an empty `Vec` for non-local Hugging Face repo IDs.
+pub fn collect_local_weight_paths(path: &Path) -> Vec<PathBuf> {
+    if path.is_file() {
+        return vec![path.to_path_buf()];
+    }
+    if !path.is_dir() {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let is_weight = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("safetensors")
+                    || e.eq_ignore_ascii_case("gguf")
+                    || e.eq_ignore_ascii_case("uqff")
+            });
+            if is_weight {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Probes available unified-memory headroom remaining after accounting for `infra_reserve`,
+/// live peer leases (excluding own ancestor `hanzod` `JOB_ID` lease), and the primary model's
+/// ISQ-scaled weight + runtime overhead estimate.
+///
+/// Returns `Ok(None)` on non-unified-memory devices (discrete VRAM GPUs, CPU).
+pub fn probe_unified_memory_headroom(
+    device: &Device,
+    primary_weight_paths: &[PathBuf],
+    in_situ_quant: Option<hanzo_quant::IsqType>,
+) -> anyhow::Result<Option<UnifiedMemoryHeadroom>> {
+    if !is_unified_memory_device(device) {
+        return Ok(None);
+    }
+    let footprint = classify_weight_files_with_isq(primary_weight_paths, in_situ_quant);
+    let controller = AdmissionController::default_host();
+    Ok(Some(controller.unified_memory_headroom(
+        &footprint,
+        DEFAULT_RUNTIME_OVERHEAD_BYTES,
+    )?))
 }
 
 /// Acquires an atomic unified-memory admission lease BEFORE GPU weight allocation starts.
@@ -2697,5 +2904,84 @@ drm-memory-gtt:\t29410208 KiB
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unified_memory_headroom_respects_infra_reserve_isq_peers_and_excludes_own_job_lease() {
+        let path = temp_ledger("headroom-probe");
+        let hanzod_pid = 2_987_693u32;
+        let own_job = "own-serve-job";
+        seed_job_lease(&path, hanzod_pid, own_job, 24 * GIB);
+
+        let ctrl = AdmissionController::with_path(path.clone());
+        let policy = AdmissionPolicy {
+            infra_reserve_bytes: 24 * GIB,
+            host_budget_bytes: 96 * GIB,
+            max_concurrent_large_models: 1,
+        };
+
+        // Primary model: 20 GiB weights + 2 GiB overhead = 22 GiB.
+        let primary = WeightFootprint {
+            private_bytes: 20 * GIB,
+            shared_inodes: Vec::new(),
+        };
+
+        // 1. Ample headroom (MemAvailable = 86 GiB): own parent job lease is excluded, leaving
+        //    86 - 24 (infra_reserve) - 22 (primary) = 40 GiB available for optional DFlash.
+        let ample = ctrl
+            .unified_memory_headroom_with_probes(
+                &primary,
+                DEFAULT_RUNTIME_OVERHEAD_BYTES,
+                dgx_gb10_phys(86, 0),
+                policy,
+                |_, _| true,
+                |_| 0,
+                |_| Vec::new(),
+                Some(own_job),
+                |cand| cand == hanzod_pid,
+            )
+            .unwrap();
+        assert_eq!(ample.peer_reserved_bytes, 0);
+        assert_eq!(ample.primary_estimated_bytes, 22 * GIB);
+        assert_eq!(ample.available_headroom_bytes, 40 * GIB);
+
+        // 2. Tight headroom (MemAvailable = 49 GiB): 49 - 24 (infra) - 22 (primary) = 3 GiB
+        //    (< drafter + 4 GiB margin -> auto-skip optional DFlash without crashing primary load).
+        let tight = ctrl
+            .unified_memory_headroom_with_probes(
+                &primary,
+                DEFAULT_RUNTIME_OVERHEAD_BYTES,
+                dgx_gb10_phys(49, 0),
+                policy,
+                |_, _| true,
+                |_| 0,
+                |_| Vec::new(),
+                Some(own_job),
+                |cand| cand == hanzod_pid,
+            )
+            .unwrap();
+        assert_eq!(tight.available_headroom_bytes, 3 * GIB);
+
+        // 3. Sibling peer job lease (different job_id) IS subtracted fail-closed.
+        seed_job_lease(&path, hanzod_pid, "peer-job", 30 * GIB);
+        let with_peer = ctrl
+            .unified_memory_headroom_with_probes(
+                &primary,
+                DEFAULT_RUNTIME_OVERHEAD_BYTES,
+                dgx_gb10_phys(86, 0),
+                policy,
+                |_, _| true,
+                |_| 0,
+                |_| Vec::new(),
+                Some(own_job),
+                |cand| cand == hanzod_pid,
+            )
+            .unwrap();
+        assert_eq!(with_peer.peer_reserved_bytes, 30 * GIB);
+        assert_eq!(with_peer.peer_unmaterialized_bytes, 30 * GIB);
+        // effective_avail = 86 - 30 = 56; phys_headroom = 56 - 24 = 32; minus 22 primary = 10 GiB.
+        assert_eq!(with_peer.available_headroom_bytes, 10 * GIB);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }
