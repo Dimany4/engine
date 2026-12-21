@@ -3,8 +3,10 @@
 //! `from-config` loader, `[kai]` in-process decision runtime, and `axum` router.
 
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Result};
 use axum::Router;
@@ -141,27 +143,185 @@ impl EmbeddedServerHandle {
 
     /// Awaits either server exit or an OS shutdown signal (`SIGINT` / `SIGTERM`),
     /// then drains gracefully. Used by the standalone `hanzo-engine` binary.
+    ///
+    /// The drain is bounded by `HANZO_SHUTDOWN_DEADLINE_MS` (default 30000). When it
+    /// passes, or a second signal arrives, the engines are asked to cancel their sequences
+    /// and given `HANZO_SHUTDOWN_GRACE_MS` (default 5000) to finish; the process then exits
+    /// with status 1 if the server still has not stopped.
     pub async fn wait_for_signal(mut self) -> Result<()> {
         let Some(mut task) = self.task.take() else {
             return Ok(());
         };
         tokio::select! {
-            res = &mut task => {
-                match res {
-                    Ok(inner) => inner,
-                    Err(join_err) if join_err.is_cancelled() => Ok(()),
-                    Err(join_err) => Err(join_err.into()),
-                }
-            }
+            res = &mut task => join_result(res),
             _ = shutdown_signal() => {
                 self.trigger_shutdown();
-                match task.await {
-                    Ok(inner) => inner,
-                    Err(join_err) if join_err.is_cancelled() => Ok(()),
-                    Err(join_err) => Err(join_err.into()),
+                let hanzo = self.hanzo.clone();
+                let outcome = drain(
+                    &mut task,
+                    shutdown_signal(),
+                    env_millis("HANZO_SHUTDOWN_DEADLINE_MS", DEFAULT_DRAIN_DEADLINE),
+                    env_millis("HANZO_SHUTDOWN_GRACE_MS", DEFAULT_ENGINE_GRACE),
+                    move || hanzo.cancel_all_sequences(),
+                )
+                .await;
+                match outcome {
+                    Drain::Clean(res) => res,
+                    Drain::Cancelled(res) => {
+                        tracing::warn!("shutdown drain did not finish in time; engine sequences were cancelled");
+                        res
+                    }
+                    Drain::Abandoned => {
+                        tracing::error!("shutdown drain did not finish after cancelling engine sequences; exiting");
+                        std::process::exit(1);
+                    }
                 }
             }
         }
+    }
+}
+
+const DEFAULT_DRAIN_DEADLINE: Duration = Duration::from_secs(30);
+const DEFAULT_ENGINE_GRACE: Duration = Duration::from_secs(5);
+
+fn env_millis(name: &str, default: Duration) -> Duration {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(default, Duration::from_millis)
+}
+
+fn join_result(res: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
+    match res {
+        Ok(inner) => inner,
+        Err(join_err) if join_err.is_cancelled() => Ok(()),
+        Err(join_err) => Err(join_err.into()),
+    }
+}
+
+/// How a bounded drain ended.
+enum Drain {
+    /// The server stopped within the deadline.
+    Clean(Result<()>),
+    /// The server stopped only after the engines were told to cancel their sequences.
+    Cancelled(Result<()>),
+    /// The server was still running after the engines were told to cancel.
+    Abandoned,
+}
+
+/// Wait for `task` to finish. If it has not by `deadline`, or `second_signal` resolves first,
+/// call `cancel` once and wait up to `grace` more.
+async fn drain<S, C>(
+    task: &mut JoinHandle<Result<()>>,
+    second_signal: S,
+    deadline: Duration,
+    grace: Duration,
+    cancel: C,
+) -> Drain
+where
+    S: Future<Output = ()>,
+    C: FnOnce(),
+{
+    tokio::select! {
+        res = &mut *task => return Drain::Clean(join_result(res)),
+        _ = tokio::time::sleep(deadline) => {}
+        _ = second_signal => {}
+    }
+    cancel();
+    tokio::select! {
+        res = &mut *task => Drain::Cancelled(join_result(res)),
+        _ = tokio::time::sleep(grace) => Drain::Abandoned,
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    const LONG: Duration = Duration::from_secs(600);
+
+    fn never() -> JoinHandle<Result<()>> {
+        tokio::spawn(std::future::pending())
+    }
+
+    #[tokio::test]
+    async fn drain_returns_promptly_with_nothing_in_flight() {
+        let mut task = tokio::spawn(async { Ok(()) });
+        let start = Instant::now();
+        let out = drain(&mut task, std::future::pending(), LONG, LONG, || {
+            panic!("nothing to cancel")
+        })
+        .await;
+        assert!(matches!(out, Drain::Clean(Ok(()))));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn stuck_request_is_forced_within_deadline_plus_grace() {
+        let mut task = never();
+        let cancelled = AtomicBool::new(false);
+        let start = Instant::now();
+        let out = drain(
+            &mut task,
+            std::future::pending(),
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            || cancelled.store(true, Ordering::SeqCst),
+        )
+        .await;
+        let took = start.elapsed();
+        assert!(matches!(out, Drain::Abandoned));
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "engines were asked to cancel"
+        );
+        assert!(
+            took >= Duration::from_millis(200),
+            "waited the full bounds: {took:?}"
+        );
+        assert!(took < Duration::from_secs(2), "bounded: {took:?}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn second_signal_skips_the_deadline() {
+        let mut task = never();
+        let cancelled = AtomicBool::new(false);
+        let start = Instant::now();
+        let out = drain(
+            &mut task,
+            std::future::ready(()),
+            LONG,
+            Duration::from_millis(50),
+            || cancelled.store(true, Ordering::SeqCst),
+        )
+        .await;
+        assert!(matches!(out, Drain::Abandoned));
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn drain_finishing_after_cancel_is_reported_as_cancelled() {
+        let (tx, rx) = oneshot::channel::<()>();
+        let mut task = tokio::spawn(async move {
+            let _ = rx.await;
+            Ok(())
+        });
+        let out = drain(
+            &mut task,
+            std::future::pending(),
+            Duration::from_millis(50),
+            LONG,
+            move || {
+                let _ = tx.send(());
+            },
+        )
+        .await;
+        assert!(matches!(out, Drain::Cancelled(Ok(()))));
     }
 }
 

@@ -3,7 +3,10 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -162,6 +165,9 @@ pub struct PagedAttentionScheduler {
     /// Optional per-scheduler override for the prefill chunk threshold (`None` uses
     /// `crate::pipeline::resolve_paged_prefill_chunk_size()`).
     prefill_chunk_size_override: Option<usize>,
+    /// Raised to cancel every sequence on the next step: the process-wide flag, unless a test
+    /// supplies its own.
+    terminate_flag: &'static AtomicBool,
 }
 
 impl PagedAttentionScheduler {
@@ -191,6 +197,7 @@ impl PagedAttentionScheduler {
             preempted_recurrent_indices: Vec::new(),
             short_prefill_tokens_since_long: 0,
             prefill_chunk_size_override: None,
+            terminate_flag: &TERMINATE_ALL_NEXT_STEP,
         }
     }
 
@@ -216,6 +223,11 @@ impl PagedAttentionScheduler {
 
     pub fn set_max_recurrent_slots(&mut self, max_slots: Option<usize>) {
         self.max_recurrent_slots = max_slots.map(|n| n.max(1));
+    }
+
+    #[cfg(test)]
+    fn set_terminate_flag(&mut self, flag: &'static AtomicBool) {
+        self.terminate_flag = flag;
     }
 
     pub fn take_preempted_recurrent_indices(&mut self) -> Vec<usize> {
@@ -392,6 +404,27 @@ impl PagedAttentionScheduler {
             }
         }
         self.waiting = kept;
+    }
+
+    /// Answer every waiting prompt with an error and drop it. Used when the engine is asked to
+    /// stop its sequences: a prompt that never started has no partial output to finish, so it
+    /// must not be admitted afterwards.
+    fn cancel_waiting(&mut self) {
+        while let Some(seq) = self.waiting.pop_front() {
+            let seq_id = {
+                let g = get_mut_arcmutex!(seq);
+                let _ = g
+                    .responder()
+                    .try_send(crate::response::Response::InternalError(
+                        "engine is shutting down; request was not started".into(),
+                    ));
+                g.set_state(SequenceState::FinishedIgnored);
+                *g.id()
+            };
+            self.waiting_counts.remove(&seq_id);
+            self.seq_block_hashes.remove(&seq_id);
+            get_mut_arcmutex!(self.kv_cache_manager).free(seq_id);
+        }
     }
 
     /// Promote sequences whose prefill completed from `self.prefilling` to `self.running`,
@@ -762,9 +795,10 @@ impl PagedAttentionScheduler {
         // Cancel in-progress prefills immediately on global terminate when no decode batch
         // will run to observe `TERMINATE_ALL_NEXT_STEP`.
         if self.running.is_empty()
-            && !self.prefilling.is_empty()
-            && TERMINATE_ALL_NEXT_STEP.load(Ordering::SeqCst)
+            && (!self.prefilling.is_empty() || !self.waiting.is_empty())
+            && self.terminate_flag.load(Ordering::SeqCst)
         {
+            self.cancel_waiting();
             self.prefilling.iter().for_each(|seq| {
                 let mut seq_guard = get_mut_arcmutex!(seq);
                 if let Some(slot) = seq_guard.recurrent_state_idx() {
@@ -773,7 +807,7 @@ impl PagedAttentionScheduler {
                 }
                 seq_guard.set_state(SequenceState::Done(StopReason::Canceled));
             });
-            TERMINATE_ALL_NEXT_STEP.store(false, Ordering::SeqCst);
+            self.terminate_flag.store(false, Ordering::SeqCst);
             self.free_finished_sequence_groups();
         }
 
@@ -950,14 +984,15 @@ impl PagedAttentionScheduler {
             .iter()
             .for_each(|seq| get_mut_arcmutex!(seq).set_state(SequenceState::RunningCompletion));
 
-        if TERMINATE_ALL_NEXT_STEP.load(Ordering::SeqCst) {
+        if self.terminate_flag.load(Ordering::SeqCst) {
+            self.cancel_waiting();
             self.running.iter().for_each(|seq| {
                 get_mut_arcmutex!(seq).set_state(SequenceState::Done(StopReason::Canceled))
             });
             self.prefilling.iter().for_each(|seq| {
                 get_mut_arcmutex!(seq).set_state(SequenceState::Done(StopReason::Canceled))
             });
-            TERMINATE_ALL_NEXT_STEP.store(false, Ordering::SeqCst);
+            self.terminate_flag.store(false, Ordering::SeqCst);
         }
 
         // Eagerly cache any newly-full blocks so other requests can hit the prefix cache
@@ -2071,6 +2106,72 @@ mod continuous_batching_tests {
         assert_eq!(scheduled_ids(&sched.schedule(&log)), vec![1]);
         assert_eq!(sched.waiting_len(), 1);
         assert!(!sched.waiting_counts.contains_key(&2));
+    }
+
+    fn private_flag() -> &'static AtomicBool {
+        Box::leak(Box::new(AtomicBool::new(false)))
+    }
+
+    /// A terminate request answers every queued prompt with an error and drops it, so none is
+    /// admitted afterwards. The test owns its flag, so it cannot race the process-wide one.
+    #[test]
+    fn terminate_answers_and_drops_waiting_prompts_with_a_running_sequence() {
+        let mut sched = scheduler(1, 4096);
+        let flag = private_flag();
+        sched.set_terminate_flag(flag);
+        let log = logger();
+        let (tx, _rx) = channel::<Response>(1);
+        let (wait_tx, mut wait_rx) = channel::<Response>(4);
+
+        sched.add_seq(waiting_seq(0, 2 * BLOCK_SIZE, &tx));
+        let first = sched.schedule(&log);
+        assert!(get_mut_arcmutex!(first.scheduled[0]).is_prompt());
+        assert_eq!(sched.running_len(), 1);
+        for id in 1..=3usize {
+            sched.add_seq(waiting_seq(id, 2 * BLOCK_SIZE, &wait_tx));
+        }
+        assert_eq!(sched.waiting_len(), 3);
+
+        flag.store(true, Ordering::SeqCst);
+        let out = sched.schedule(&log);
+
+        assert_eq!(sched.waiting_len(), 0, "queued prompts must not survive");
+        assert!(!flag.load(Ordering::SeqCst), "the request is consumed");
+        assert!(
+            out.scheduled.iter().all(|s| matches!(
+                get_mut_arcmutex!(s).getstate(),
+                SequenceState::Done(StopReason::Canceled)
+            )),
+            "running sequences are cancelled"
+        );
+        let mut errors = 0;
+        while let Ok(resp) = wait_rx.try_recv() {
+            assert!(matches!(resp, Response::InternalError(_)));
+            errors += 1;
+        }
+        assert_eq!(errors, 3, "each queued prompt gets an error response");
+        assert!(sched.schedule(&log).scheduled.is_empty());
+    }
+
+    /// With nothing running or prefilling, a terminate request still clears the queue and is
+    /// consumed rather than staying armed for the next request.
+    #[test]
+    fn terminate_with_only_waiting_prompts_clears_queue_and_flag() {
+        let mut sched = scheduler(4, 4096);
+        let flag = private_flag();
+        sched.set_terminate_flag(flag);
+        let log = logger();
+        let (tx, mut rx) = channel::<Response>(4);
+        sched.add_seq(waiting_seq(0, 2 * BLOCK_SIZE, &tx));
+        sched.add_seq(waiting_seq(1, 2 * BLOCK_SIZE, &tx));
+
+        flag.store(true, Ordering::SeqCst);
+        assert!(sched.schedule(&log).scheduled.is_empty());
+
+        assert_eq!(sched.waiting_len(), 0);
+        assert!(!flag.load(Ordering::SeqCst));
+        assert!(matches!(rx.try_recv(), Ok(Response::InternalError(_))));
+        assert!(matches!(rx.try_recv(), Ok(Response::InternalError(_))));
     }
 
     #[test]
