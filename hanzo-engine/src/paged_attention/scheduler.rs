@@ -4,7 +4,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{atomic::Ordering, Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tracing::{info, warn};
@@ -47,6 +47,19 @@ const DEFAULT_DECODE_SHARE: f64 = 0.5;
 /// calling `record_step_duration()` (e.g. scheduler unit tests). With `DEFAULT_DECODE_SHARE = 0.5`
 /// this yields exact 1:1 decode/prefill alternation under contention.
 const UNREPORTED_STEP_NS: f64 = 1_000_000.0;
+
+/// Upper bound on how long admission stays closed after the recurrent-state pool refused a
+/// prompt. Admission reopens earlier as soon as an active sequence leaves; the bound covers
+/// capacity that frees outside the scheduler's view.
+const ADMISSION_HOLD: Duration = Duration::from_millis(50);
+
+/// Admission closed after the recurrent-state pool refused a prompt.
+#[derive(Clone, Copy, Debug)]
+struct AdmissionHold {
+    /// Active (running + prefilling) sequences when the pool refused.
+    active: usize,
+    until: Instant,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScheduledPhase {
@@ -162,6 +175,9 @@ pub struct PagedAttentionScheduler {
     /// Optional per-scheduler override for the prefill chunk threshold (`None` uses
     /// `crate::pipeline::resolve_paged_prefill_chunk_size()`).
     prefill_chunk_size_override: Option<usize>,
+    /// Set when the recurrent-state pool refused a prompt: waiting prompts are not re-admitted
+    /// until an active sequence leaves or `ADMISSION_HOLD` elapses.
+    admission_hold: Option<AdmissionHold>,
 }
 
 impl PagedAttentionScheduler {
@@ -191,6 +207,7 @@ impl PagedAttentionScheduler {
             preempted_recurrent_indices: Vec::new(),
             short_prefill_tokens_since_long: 0,
             prefill_chunk_size_override: None,
+            admission_hold: None,
         }
     }
 
@@ -241,6 +258,22 @@ impl PagedAttentionScheduler {
         for seq in to_requeue.into_iter().rev() {
             self._preempt(seq, true);
         }
+        self.admission_hold = Some(AdmissionHold {
+            active: self.running.len() + self.prefilling.len(),
+            until: Instant::now() + ADMISSION_HOLD,
+        });
+    }
+
+    /// Whether waiting prompts may be admitted. Closed after the recurrent-state pool refused a
+    /// prompt, until an active sequence leaves (a slot can free) or the hold expires.
+    fn admission_open(&mut self) -> bool {
+        if let Some(hold) = self.admission_hold {
+            let active = self.running.len() + self.prefilling.len();
+            if active < hold.active || Instant::now() >= hold.until {
+                self.admission_hold = None;
+            }
+        }
+        self.admission_hold.is_none()
     }
 
     /// Configure the contended decode time share in `(0.0, 1.0)`.
@@ -789,8 +822,9 @@ impl PagedAttentionScheduler {
             .any(|seq| get_mut_arcmutex!(seq).is_completion());
         let effective_max_seqs = self.effective_max_num_seqs();
         let active_total = self.running.len() + self.prefilling.len();
+        let admission_open = self.admission_open();
         let has_prefill_work = !self.prefilling.is_empty()
-            || (!self.waiting.is_empty() && active_total < effective_max_seqs);
+            || (!self.waiting.is_empty() && active_total < effective_max_seqs && admission_open);
         let contended = has_active_decode && has_prefill_work;
         let first_contended = contended && !self.contended;
         if !contended || first_contended {
@@ -821,7 +855,7 @@ impl PagedAttentionScheduler {
                 .iter()
                 .map(|s| get_mut_arcmutex!(s).prefill_remaining())
                 .min();
-            let can_admit_more = active_total < effective_max_seqs;
+            let can_admit_more = active_total < effective_max_seqs && admission_open;
             let allow_short_bypass =
                 has_long_demand && self.short_prefill_tokens_since_long < chunk_size;
 
@@ -2071,6 +2105,129 @@ mod continuous_batching_tests {
         assert_eq!(scheduled_ids(&sched.schedule(&log)), vec![1]);
         assert_eq!(sched.waiting_len(), 1);
         assert!(!sched.waiting_counts.contains_key(&2));
+    }
+
+    /// Stub recurrent-state pool with a fixed number of free slots.
+    struct StubPool {
+        free: usize,
+    }
+
+    impl StubPool {
+        fn allocate(&mut self) -> Option<usize> {
+            self.free.checked_sub(1).map(|left| {
+                self.free = left;
+                left
+            })
+        }
+    }
+
+    /// One engine iteration as seen by the scheduler: schedule, try to allocate a slot for each
+    /// newly admitted prompt, requeue the refused ones. Returns (decoded, deferred, idle).
+    fn engine_iteration(
+        sched: &mut PagedAttentionScheduler,
+        pool: &mut StubPool,
+        log: &IntervalLogger,
+    ) -> (bool, usize, bool) {
+        let out = sched.schedule(log);
+        if out.scheduled.is_empty() {
+            return (false, 0, true);
+        }
+        if !get_mut_arcmutex!(out.scheduled[0]).is_prompt() {
+            return (true, 0, false);
+        }
+        let mut deferred = Vec::new();
+        for seq in &out.scheduled {
+            let mut g = get_mut_arcmutex!(seq);
+            if g.recurrent_state_idx().is_none() {
+                match pool.allocate() {
+                    Some(slot) => g.set_recurrent_state_idx(Some(slot)),
+                    None => deferred.push(*g.id()),
+                }
+            }
+        }
+        let n = deferred.len();
+        sched.requeue_prefill_ids(&deferred);
+        (false, n, false)
+    }
+
+    /// With the recurrent-state pool full, a running sequence keeps decoding and refused
+    /// prompts are not re-admitted on every iteration: over a burst of iterations the engine
+    /// must not spin on deferral (iterations that neither decode nor wait).
+    #[test]
+    fn full_recurrent_pool_does_not_spin_on_deferred_prompts() {
+        const ITERATIONS: usize = 2_000;
+        let mut sched = scheduler(8, 4096);
+        sched.set_max_recurrent_slots(Some(8));
+        let (tx, _rx) = channel::<Response>(1);
+        let log = logger();
+        let mut pool = StubPool { free: 1 };
+
+        // One running sequence holding the pool's only slot.
+        sched.add_seq(waiting_seq(0, 2 * BLOCK_SIZE, &tx));
+        let (_, deferred, _) = engine_iteration(&mut sched, &mut pool, &log);
+        assert_eq!(deferred, 0);
+        assert_eq!(sched.running_len(), 1);
+
+        for id in 1..=4usize {
+            sched.add_seq(waiting_seq(id, 2 * BLOCK_SIZE, &tx));
+        }
+
+        let (mut decoded, mut deferrals, mut idle) = (0usize, 0usize, 0usize);
+        for _ in 0..ITERATIONS {
+            let (d, n, i) = engine_iteration(&mut sched, &mut pool, &log);
+            decoded += usize::from(d);
+            deferrals += usize::from(n > 0);
+            idle += usize::from(i);
+        }
+
+        assert!(
+            decoded > 0,
+            "the running sequence must keep decoding while prompts are deferred"
+        );
+        // Deferral without a release or a wait is a no-progress iteration. The only retries
+        // allowed are the bounded timer reopening admission, a handful in this short window.
+        assert!(
+            deferrals <= 4,
+            "{deferrals} of {ITERATIONS} iterations were deferral retries with no slot released \
+             (decoded {decoded}, idle {idle})"
+        );
+        assert_eq!(sched.waiting_len(), 4);
+        assert_eq!(sched.running_len(), 1);
+    }
+
+    /// Once an active sequence leaves, a slot can free, so admission reopens at once rather
+    /// than waiting out the bounded timer.
+    #[test]
+    fn deferred_prompts_are_retried_after_a_sequence_leaves() {
+        let mut sched = scheduler(8, 4096);
+        sched.set_max_recurrent_slots(Some(8));
+        let (tx, _rx) = channel::<Response>(1);
+        let log = logger();
+        let mut pool = StubPool { free: 1 };
+
+        sched.add_seq(waiting_seq(0, 2 * BLOCK_SIZE, &tx));
+        engine_iteration(&mut sched, &mut pool, &log);
+        sched.add_seq(waiting_seq(1, 2 * BLOCK_SIZE, &tx));
+        let (_, deferred, _) = engine_iteration(&mut sched, &mut pool, &log);
+        assert_eq!(deferred, 1);
+        assert_eq!(sched.waiting_len(), 1);
+
+        // Sequence 0 finishes and its slot returns to the pool.
+        {
+            let seq = sched.running.front().unwrap().clone();
+            let mut g = get_mut_arcmutex!(seq);
+            let len = g.prompt_tokens();
+            g.set_prefill_started(true);
+            g.set_prefill_chunk_offset(len);
+            g.set_state(SequenceState::Done(StopReason::Eos));
+        }
+        pool.free += 1;
+        sched.free_finished_sequence_groups();
+
+        let (_, deferred, idle) = engine_iteration(&mut sched, &mut pool, &log);
+        assert_eq!((deferred, idle), (0, false));
+        assert_eq!(sched.running_len(), 1);
+        assert_eq!(sched.waiting_len(), 0);
     }
 
     #[test]
