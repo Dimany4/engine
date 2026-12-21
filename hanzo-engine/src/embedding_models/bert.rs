@@ -348,12 +348,12 @@ impl BertLayer {
 }
 
 /// BERT encoder (stack of transformer layers)
-struct BertEncoder {
+pub(crate) struct BertEncoder {
     layers: Vec<BertLayer>,
 }
 
 impl BertEncoder {
-    fn new(cfg: &BertConfig, vb: ShardedVarBuilder) -> Result<Self> {
+    pub(crate) fn new(cfg: &BertConfig, vb: ShardedVarBuilder) -> Result<Self> {
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
             layers.push(BertLayer::new(cfg, vb.pp(format!("layer.{i}")))?);
@@ -361,13 +361,48 @@ impl BertEncoder {
         Ok(Self { layers })
     }
 
-    fn forward(&self, hidden_states: &Tensor, attention_mask: Option<&Tensor>) -> Result<Tensor> {
+    pub(crate) fn forward(
+        &self,
+        hidden_states: &Tensor,
+        attention_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let mut hidden_states = hidden_states.clone();
         for layer in &self.layers {
             hidden_states = layer.forward(&hidden_states, attention_mask)?;
         }
         Ok(hidden_states)
     }
+}
+
+/// Create additive attention mask `[batch_size, 1, 1, seq_len]` masking `pad_token_id`.
+pub(crate) fn make_attention_mask(
+    input_ids: &Tensor,
+    pad_token_id: Option<usize>,
+) -> Result<Option<Tensor>> {
+    let (batch_size, seq_len) = input_ids.dims2()?;
+
+    // Create mask based on pad_token_id if available
+    let attention_mask = if let Some(pad_id) = pad_token_id {
+        // 1 for real tokens, 0 for padding
+        let mask = input_ids.ne(pad_id as u32)?;
+        mask.to_dtype(DType::F32)?
+    } else {
+        // No padding - all ones
+        Tensor::ones((batch_size, seq_len), DType::F32, input_ids.device())?
+    };
+
+    // Expand to [batch_size, 1, 1, seq_len] for broadcasting
+    let extended_mask = attention_mask.unsqueeze(1)?.unsqueeze(2)?;
+
+    // Convert to attention bias: 0 -> large negative, 1 -> 0
+    // Using -10000.0 instead of NEG_INFINITY to avoid BF16 precision issues
+    // (1.0 - mask) * -10000.0
+    let ones = Tensor::ones_like(&extended_mask)?;
+    let inverted = ones.sub(&extended_mask)?;
+    let mask_value = Tensor::new(-10000.0f32, input_ids.device())?;
+    let extended_mask = inverted.broadcast_mul(&mask_value)?;
+
+    Ok(Some(extended_mask))
 }
 
 /// Main BERT model for embeddings
@@ -409,30 +444,7 @@ impl BertEmbeddingModel {
 
     /// Create attention mask from input_ids (mask padding tokens)
     fn make_attention_mask(&self, input_ids: &Tensor) -> Result<Option<Tensor>> {
-        let (batch_size, seq_len) = input_ids.dims2()?;
-
-        // Create mask based on pad_token_id if available
-        let attention_mask = if let Some(pad_id) = self.cfg.pad_token_id {
-            // 1 for real tokens, 0 for padding
-            let mask = input_ids.ne(pad_id as u32)?;
-            mask.to_dtype(DType::F32)?
-        } else {
-            // No padding - all ones
-            Tensor::ones((batch_size, seq_len), DType::F32, input_ids.device())?
-        };
-
-        // Expand to [batch_size, 1, 1, seq_len] for broadcasting
-        let extended_mask = attention_mask.unsqueeze(1)?.unsqueeze(2)?;
-
-        // Convert to attention bias: 0 -> large negative, 1 -> 0
-        // Using -10000.0 instead of NEG_INFINITY to avoid BF16 precision issues
-        // (1.0 - mask) * -10000.0
-        let ones = Tensor::ones_like(&extended_mask)?;
-        let inverted = ones.sub(&extended_mask)?;
-        let mask_value = Tensor::new(-10000.0f32, input_ids.device())?;
-        let extended_mask = inverted.broadcast_mul(&mask_value)?;
-
-        Ok(Some(extended_mask))
+        make_attention_mask(input_ids, self.cfg.pad_token_id)
     }
 }
 
