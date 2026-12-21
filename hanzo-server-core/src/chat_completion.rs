@@ -349,7 +349,7 @@ impl futures::Stream for ChatCompletionStreamer {
         }
 
         match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(resp)) => match resp {
+            Poll::Ready(Some(resp)) => match shape::from_engine(&self.state, resp) {
                 Response::ModelError(msg, _) => {
                     Hanzo::maybe_log_error(self.state.clone(), &ModelErrorMessage(msg.to_string()));
                     // Done now, just need to send the [DONE]
@@ -1708,7 +1708,7 @@ pub async fn process_non_streaming_response(
 
 /// Matches and processes different types of model responses into appropriate chat completion responses.
 pub fn match_responses(state: SharedState, response: Response) -> ChatCompletionResponder {
-    match response {
+    match shape::from_engine(&state, response) {
         Response::InternalError(e) => {
             Hanzo::maybe_log_error(state, &*e);
             ChatCompletionResponder::InternalError(e)

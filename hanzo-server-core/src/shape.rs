@@ -3,9 +3,29 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hanzo_engine::{ChatCompletionChunkResponse, ChatCompletionResponse, Usage};
+use hanzo_engine::{ChatCompletionChunkResponse, ChatCompletionResponse, Hanzo, Response, Usage};
 use serde::Serialize;
 use serde_json::{json, Value};
+
+/// Resolve the pipeline that answered. Its loader name may be a local path,
+/// while the model registry advertises the configured alias as its primary ID.
+pub(crate) fn from_engine(state: &Hanzo, response: Response) -> Response {
+    registered(response, |name| state.resolve_model_alias(name))
+}
+
+fn registered(mut response: Response, resolve: impl FnOnce(&str) -> Option<String>) -> Response {
+    let name = match &mut response {
+        Response::Done(r) | Response::ModelError(_, r) => &mut r.model,
+        Response::CompletionDone(r) | Response::CompletionModelError(_, r) => &mut r.model,
+        Response::Chunk(r) => &mut r.model,
+        Response::CompletionChunk(r) => &mut r.model,
+        _ => return response,
+    };
+    if let Some(id) = resolve(name) {
+        *name = id;
+    }
+    response
+}
 
 /// Per-request settings for how responses are written.
 #[derive(Debug, Clone, Default)]
@@ -452,6 +472,67 @@ mod tests {
             object: "chat.completion.chunk".to_string(),
             usage: u,
             session_id: None,
+        }
+    }
+
+    #[test]
+    fn response_model_uses_the_registered_pipeline_id() {
+        use hanzo_engine::CompletionResponse;
+
+        let resolve = |name: &str| (name == "/weights/local").then(|| "served".to_owned());
+        for (pipeline, expected) in [("/weights/local", "served"), ("different", "different")] {
+            let chat = ChatCompletionResponse {
+                id: "1".into(),
+                choices: vec![],
+                created: 1,
+                model: pipeline.into(),
+                system_fingerprint: "local".into(),
+                object: "chat.completion".into(),
+                usage: usage_of(10, 0, 3),
+                agentic_tool_calls: None,
+                files: None,
+                session_id: None,
+            };
+            let Response::Done(mut done) = registered(Response::Done(chat), resolve) else {
+                panic!("unexpected response")
+            };
+            Framing::default().finish(&mut done);
+            assert_eq!(body(&done, &done.usage)["model"], expected);
+            let explicit = Framing {
+                model: Some("public".to_owned()),
+                ..Framing::default()
+            };
+            explicit.finish(&mut done);
+            assert_eq!(done.model, "public");
+
+            let response = CompletionResponse {
+                id: "1".into(),
+                choices: vec![],
+                created: 1,
+                model: pipeline.into(),
+                system_fingerprint: "local".into(),
+                object: "text_completion".into(),
+                usage: usage_of(10, 0, 3),
+            };
+            let Response::CompletionDone(done) =
+                registered(Response::CompletionDone(response), resolve)
+            else {
+                panic!("unexpected response")
+            };
+            assert_eq!(body(&done, &done.usage)["model"], expected);
+
+            let mut last = chat_chunk(None, Some("stop"), Some(usage_of(10, 0, 3)));
+            last.model = pipeline.into();
+            let Response::Chunk(last) = registered(Response::Chunk(last), resolve) else {
+                panic!("unexpected response")
+            };
+            let framing = Framing {
+                include_usage: true,
+                ..Framing::default()
+            };
+            let (frame, tail) = chunk(&last, last.usage.as_ref(), &framing);
+            assert_eq!(frame["model"], expected);
+            assert_eq!(tail.unwrap()["model"], expected);
         }
     }
 
