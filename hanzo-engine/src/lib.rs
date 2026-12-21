@@ -1023,6 +1023,18 @@ impl Builder {
     }
 }
 
+impl Hanzo {
+    /// Ask every engine to cancel its running and queued sequences on its next step. Queued
+    /// prompts are answered with an error; running ones finish as cancelled. Never blocks.
+    pub fn cancel_all_sequences(&self) {
+        if let Ok(engines) = self.engines.read() {
+            for engine in engines.values() {
+                let _ = engine.sender.try_send(Request::TerminateAllSeqsNextStep);
+            }
+        }
+    }
+}
+
 impl Drop for Hanzo {
     fn drop(&mut self) {
         // Terminate all engines
