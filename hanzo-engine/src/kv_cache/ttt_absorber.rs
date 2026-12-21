@@ -1290,6 +1290,1381 @@ impl TttEvictionAbsorber {
             );
         }
     }
+
+    // =========================================================================
+    // End-to-End Next-Token Cross-Entropy TTT (`TTT-E2E`) + Kai Epistemic Gate
+    // =========================================================================
+
+    /// Total flattened hidden width across all fast-weight heads (`num_heads * dim`).
+    #[inline]
+    pub const fn total_dim(&self) -> usize {
+        self.config.num_heads * self.config.dim
+    }
+
+    /// Compute the pure fast-weight MLP residual `delta_h = W2 * SiLU(W1 * k_hat + b1) + b2`
+    /// and add it to the frozen base hidden state: `h_eff = base_hidden + gamma_ttt * delta_h`.
+    ///
+    /// Operates with ZERO KV cache — only the caller's current frozen hidden state, query key,
+    /// and this absorber's O(1) fast weights.
+    pub fn predict_e2e_hidden(
+        &self,
+        base_hidden: &[f32],
+        key: &[f32],
+        gamma_ttt: f64,
+    ) -> Result<Vec<f32>> {
+        let total_d = self.total_dim();
+        if base_hidden.len() != total_d || key.len() != total_d {
+            hanzo_ml::bail!(
+                "TttEvictionAbsorber::predict_e2e_hidden: expected len {total_d}, got h={} k={}",
+                base_hidden.len(),
+                key.len()
+            );
+        }
+        if !gamma_ttt.is_finite()
+            || !base_hidden.iter().all(|x| x.is_finite())
+            || !key.iter().all(|x| x.is_finite())
+        {
+            return Ok(base_hidden.to_vec());
+        }
+        if gamma_ttt == 0.0 {
+            return Ok(base_hidden.to_vec());
+        }
+
+        let d = self.config.dim;
+        let h = self.config.hidden_dim;
+        let heads = self.config.num_heads;
+        let mut h_eff = vec![0.0f32; total_d];
+        let mut a_buf = vec![0.0f64; h];
+        let mut k_hat = vec![0.0f64; d];
+
+        for hi in 0..heads {
+            let off_d = hi * d;
+            let w1_off = hi * h * d;
+            let b1_off = hi * h;
+            let w2_off = hi * d * h;
+            let b2_off = hi * d;
+
+            let mut k_nsq = 0.0f64;
+            for m in 0..d {
+                let km = f64::from(key[off_d + m]);
+                k_hat[m] = km;
+                k_nsq += km * km;
+            }
+            if self.config.normalize_keys {
+                let inv_norm = 1.0 / (k_nsq + NORM_EPS_F64).sqrt();
+                for x in &mut k_hat {
+                    *x *= inv_norm;
+                }
+            }
+
+            let w1_ref = &self.weights.w1[w1_off..w1_off + h * d];
+            let b1_ref = &self.weights.b1[b1_off..b1_off + h];
+            let w2_ref = &self.weights.w2[w2_off..w2_off + d * h];
+            let b2_ref = &self.weights.b2[b2_off..b2_off + d];
+
+            for j in 0..h {
+                let mut acc = f64::from(b1_ref[j]);
+                let row = j * d;
+                for m in 0..d {
+                    acc += f64::from(w1_ref[row + m]) * k_hat[m];
+                }
+                let zc = acc.clamp(-SILU_CLAMP, SILU_CLAMP);
+                let s = 1.0 / (1.0 + (-zc).exp());
+                a_buf[j] = zc * s;
+            }
+
+            for i in 0..d {
+                let mut delta = f64::from(b2_ref[i]);
+                let row = i * h;
+                for j in 0..h {
+                    delta += f64::from(w2_ref[row + j]) * a_buf[j];
+                }
+                let val = f64::from(base_hidden[off_d + i]) + gamma_ttt * delta;
+                h_eff[off_d + i] = if val.is_finite() {
+                    val as f32
+                } else {
+                    base_hidden[off_d + i]
+                };
+            }
+        }
+        Ok(h_eff)
+    }
+
+    /// Compute next-token logits `lm_head(base_hidden + gamma_ttt * mlp_delta(key))` using ONLY
+    /// the frozen `lm_head` projection and this absorber's O(1) fast weights (ZERO KV cache).
+    pub fn predict_e2e_logits(
+        &self,
+        base_hidden: &[f32],
+        key: &[f32],
+        lm_head: &FrozenLmHead<'_>,
+        gamma_ttt: f64,
+    ) -> Result<Vec<f32>> {
+        if lm_head.dim != self.total_dim() {
+            hanzo_ml::bail!(
+                "TttEvictionAbsorber::predict_e2e_logits: lm_head.dim ({}) != total_dim ({})",
+                lm_head.dim,
+                self.total_dim()
+            );
+        }
+        let h_eff = self.predict_e2e_hidden(base_hidden, key, gamma_ttt)?;
+        Ok(lm_head.logits_f32(&h_eff))
+    }
+
+    /// Evaluate mean next-token cross-entropy NLL (nats) over an evicted chunk without mutating
+    /// fast weights.
+    pub fn eval_e2e_chunk_nll(
+        &self,
+        chunk: &EvictedE2eChunk<'_>,
+        lm_head: &FrozenLmHead<'_>,
+        gamma_ttt: f64,
+    ) -> Result<f64> {
+        self.validate_e2e_inputs(chunk, lm_head)?;
+        if chunk.is_empty() {
+            return Ok(0.0);
+        }
+        let (w1, b1, w2, b2) = self.weights_to_f64();
+        let (ce_loss, _) = Self::e2e_ce_forward_loss_and_optional_grad_f64(
+            self.config.num_heads,
+            self.config.dim,
+            self.config.hidden_dim,
+            self.config.normalize_keys,
+            gamma_ttt,
+            0.0,
+            &w1,
+            &b1,
+            &w2,
+            &b2,
+            None,
+            chunk,
+            lm_head,
+            false,
+        );
+        Ok(ce_loss)
+    }
+
+    /// Compute exact analytical `f64` next-token cross-entropy loss (plus optional L2 anchor
+    /// toward `anchor`) and exact gradients `(grad_w1, grad_b1, grad_w2, grad_b2)` backpropagated
+    /// strictly through the frozen `lm_head` without mutating fast weights.
+    pub fn e2e_ce_loss_and_grad_f64(
+        &self,
+        chunk: &EvictedE2eChunk<'_>,
+        lm_head: &FrozenLmHead<'_>,
+        cfg: &TttE2eCeConfig,
+        anchor: Option<&TttFastWeights>,
+    ) -> Result<TttE2eCeGradients> {
+        cfg.validate().map_err(hanzo_ml::Error::Msg)?;
+        self.validate_e2e_inputs(chunk, lm_head)?;
+
+        let (w1, b1, w2, b2) = self.weights_to_f64();
+        let anchor_f64 = anchor.map(|a| {
+            (
+                a.w1.iter().map(|&x| f64::from(x)).collect::<Vec<f64>>(),
+                a.b1.iter().map(|&x| f64::from(x)).collect::<Vec<f64>>(),
+                a.w2.iter().map(|&x| f64::from(x)).collect::<Vec<f64>>(),
+                a.b2.iter().map(|&x| f64::from(x)).collect::<Vec<f64>>(),
+            )
+        });
+        let anchor_ref = anchor_f64.as_ref().map(|(aw1, ab1, aw2, ab2)| {
+            (
+                aw1.as_slice(),
+                ab1.as_slice(),
+                aw2.as_slice(),
+                ab2.as_slice(),
+            )
+        });
+
+        let (_, grads) = Self::e2e_ce_forward_loss_and_optional_grad_f64(
+            self.config.num_heads,
+            self.config.dim,
+            self.config.hidden_dim,
+            self.config.normalize_keys,
+            cfg.gamma_ttt,
+            cfg.l2_anchor,
+            &w1,
+            &b1,
+            &w2,
+            &b2,
+            anchor_ref,
+            chunk,
+            lm_head,
+            true,
+        );
+        Ok(grads.expect("compute_grad=true always produces TttE2eCeGradients"))
+    }
+
+    /// Evaluate exact `f64` scalar `TTT-E2E` objective (`CE + 0.5 * l2_anchor * ||W - W_0||^2`)
+    /// for arbitrary `f64` parameter slices (used for exact central finite-difference gradient
+    /// verification without `f32` rounding noise).
+    #[allow(clippy::too_many_arguments)]
+    pub fn e2e_ce_forward_loss_raw_f64(
+        num_heads: usize,
+        dim: usize,
+        hidden_dim: usize,
+        normalize_keys: bool,
+        gamma_ttt: f64,
+        l2_anchor: f64,
+        w1: &[f64],
+        b1: &[f64],
+        w2: &[f64],
+        b2: &[f64],
+        anchor: Option<(&[f64], &[f64], &[f64], &[f64])>,
+        chunk: &EvictedE2eChunk<'_>,
+        lm_head: &FrozenLmHead<'_>,
+    ) -> f64 {
+        let (ce_loss, reg_opt) = Self::e2e_ce_forward_loss_and_optional_grad_f64(
+            num_heads,
+            dim,
+            hidden_dim,
+            normalize_keys,
+            gamma_ttt,
+            l2_anchor,
+            w1,
+            b1,
+            w2,
+            b2,
+            anchor,
+            chunk,
+            lm_head,
+            false,
+        );
+        debug_assert!(reg_opt.is_none());
+        let reg_loss = if l2_anchor > 0.0 {
+            if let Some((aw1, ab1, aw2, ab2)) = anchor {
+                let mut r = 0.0f64;
+                for (x, x0) in w1.iter().zip(aw1.iter()) {
+                    let df = x - x0;
+                    r += 0.5 * l2_anchor * df * df;
+                }
+                for (x, x0) in b1.iter().zip(ab1.iter()) {
+                    let df = x - x0;
+                    r += 0.5 * l2_anchor * df * df;
+                }
+                for (x, x0) in w2.iter().zip(aw2.iter()) {
+                    let df = x - x0;
+                    r += 0.5 * l2_anchor * df * df;
+                }
+                for (x, x0) in b2.iter().zip(ab2.iter()) {
+                    let df = x - x0;
+                    r += 0.5 * l2_anchor * df * df;
+                }
+                r
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        ce_loss + reg_loss
+    }
+
+    /// End-to-end next-token cross-entropy eviction absorption (`TTT-E2E`) with strictly
+    /// unsupervised 2-stage Kai aleatoric/epistemic gating and bit-exact transactional rollback.
+    ///
+    /// 1. **Stage 1 (Low-NLL Short-Circuit)**: computes pre-update chunk cross-entropy `pre_nll`.
+    ///    If `pre_nll < cfg.kai_nll_tau`, short-circuits immediately with exact `0.0` weight drift.
+    /// 2. **Stage 2 (Cross-Half Epistemic Generalization Probe)**: opens a CoW transaction
+    ///    (`begin_tx()`), runs `cfg.kai_probe_steps` virtual `TTT-E2E` CE updates on Half 1 ONLY,
+    ///    evaluates Half-2 NLL reduction `Delta_gen = (NLL_before - NLL_after) / (NLL_before + 1e-6)`
+    ///    and entropy floor `NLL_after < cfg.kai_entropy_floor`, then unconditionally calls
+    ///    `rollback()` to verify exact `0.0` drift. High-entropy aleatoric noise fails to
+    ///    generalize across halves and is rejected with exact `0.0` fast-weight drift.
+    /// 3. **Stage 3 (Bounded Titans-Momentum `TTT-E2E` Consolidation)**: on accepted structured
+    ///    chunks, executes `cfg.inner_steps` RMS-preconditioned Titans-momentum steps minimizing
+    ///    exact next-token cross-entropy through the frozen `lm_head` (with L2 anchor toward
+    ///    pre-chunk weights `W_0`, gradient clipping, and Frobenius trust-region projection).
+    pub fn absorb_chunk_e2e_ce(
+        &mut self,
+        chunk: &EvictedE2eChunk<'_>,
+        lm_head: &FrozenLmHead<'_>,
+        cfg: &TttE2eCeConfig,
+    ) -> Result<TttE2eCeReport> {
+        cfg.validate().map_err(hanzo_ml::Error::Msg)?;
+        self.validate_e2e_inputs(chunk, lm_head)?;
+
+        let n = chunk.len();
+        if n == 0 || cfg.inner_steps == 0 {
+            return Ok(TttE2eCeReport {
+                chunk_positions: n,
+                pre_nll: 0.0,
+                nll_half2_before: 0.0,
+                nll_half2_after: 0.0,
+                epistemic_gen_gain: 0.0,
+                accepted: false,
+                short_circuited_low_nll: false,
+                initial_ce_loss: 0.0,
+                final_ce_loss: 0.0,
+                steps_executed: 0,
+                fast_weight_delta_l2: 0.0,
+                rollback_drift: 0.0,
+            });
+        }
+
+        // Fail-closed guard on any non-finite inputs or frozen lm_head elements.
+        if !chunk.is_all_finite() || !lm_head.is_all_finite() {
+            self.runtime.nan_guard_trips += 1;
+            return Ok(TttE2eCeReport {
+                chunk_positions: n,
+                pre_nll: 0.0,
+                nll_half2_before: 0.0,
+                nll_half2_after: 0.0,
+                epistemic_gen_gain: 0.0,
+                accepted: false,
+                short_circuited_low_nll: false,
+                initial_ce_loss: 0.0,
+                final_ce_loss: 0.0,
+                steps_executed: 0,
+                fast_weight_delta_l2: 0.0,
+                rollback_drift: 0.0,
+            });
+        }
+
+        let pre_nll = self.eval_e2e_chunk_nll(chunk, lm_head, cfg.gamma_ttt)?;
+        if !pre_nll.is_finite() {
+            self.runtime.nan_guard_trips += 1;
+            return Ok(TttE2eCeReport {
+                chunk_positions: n,
+                pre_nll: 0.0,
+                nll_half2_before: 0.0,
+                nll_half2_after: 0.0,
+                epistemic_gen_gain: 0.0,
+                accepted: false,
+                short_circuited_low_nll: false,
+                initial_ce_loss: 0.0,
+                final_ce_loss: 0.0,
+                steps_executed: 0,
+                fast_weight_delta_l2: 0.0,
+                rollback_drift: 0.0,
+            });
+        }
+
+        let mut nll_half2_before = pre_nll;
+        let mut nll_half2_after = pre_nll;
+        let mut epistemic_gen_gain = 0.0f64;
+        let mut rollback_drift = 0.0f64;
+
+        if cfg.kai_gate_enabled {
+            // Stage 1: Low-NLL short-circuit on already-known routine content (0.0 weight drift).
+            if pre_nll < cfg.kai_nll_tau {
+                self.runtime.updates_gated_out += 1;
+                return Ok(TttE2eCeReport {
+                    chunk_positions: n,
+                    pre_nll,
+                    nll_half2_before: pre_nll,
+                    nll_half2_after: pre_nll,
+                    epistemic_gen_gain: 0.0,
+                    accepted: false,
+                    short_circuited_low_nll: true,
+                    initial_ce_loss: pre_nll,
+                    final_ce_loss: pre_nll,
+                    steps_executed: 0,
+                    fast_weight_delta_l2: 0.0,
+                    rollback_drift: 0.0,
+                });
+            }
+
+            // Cross-half Kai epistemic probe requires at least 4 supervised positions.
+            if n < 4 {
+                self.runtime.updates_gated_out += 1;
+                return Ok(TttE2eCeReport {
+                    chunk_positions: n,
+                    pre_nll,
+                    nll_half2_before: pre_nll,
+                    nll_half2_after: pre_nll,
+                    epistemic_gen_gain: 0.0,
+                    accepted: false,
+                    short_circuited_low_nll: false,
+                    initial_ce_loss: pre_nll,
+                    final_ce_loss: pre_nll,
+                    steps_executed: 0,
+                    fast_weight_delta_l2: 0.0,
+                    rollback_drift: 0.0,
+                });
+            }
+
+            // Stage 2: Transactional cross-half epistemic probe (Half 1 -> Half 2) + exact rollback.
+            let mid = n / 2;
+            let half1 = chunk.slice(0, mid);
+            let half2 = chunk.slice(mid, n - mid);
+            nll_half2_before = self.eval_e2e_chunk_nll(&half2, lm_head, cfg.gamma_ttt)?;
+
+            let pre_probe_weights = self.weights.clone();
+            let _probe_tx = self.begin_tx();
+            let probe_steps = cfg.kai_probe_steps.max(1);
+            let probe_ok = self.run_e2e_titans_steps(&half1, lm_head, cfg, probe_steps);
+            nll_half2_after = if probe_ok.is_some() {
+                self.eval_e2e_chunk_nll(&half2, lm_head, cfg.gamma_ttt)?
+            } else {
+                nll_half2_before
+            };
+            self.rollback()?;
+            rollback_drift = weights_max_abs_diff(&self.weights, &pre_probe_weights);
+
+            epistemic_gen_gain = (nll_half2_before - nll_half2_after) / (nll_half2_before + 1e-6);
+            let accepted = probe_ok.is_some()
+                && epistemic_gen_gain.is_finite()
+                && nll_half2_after.is_finite()
+                && epistemic_gen_gain >= cfg.kai_gen_gain_tau
+                && nll_half2_after < cfg.kai_entropy_floor;
+
+            if !accepted {
+                self.runtime.updates_gated_out += 1;
+                return Ok(TttE2eCeReport {
+                    chunk_positions: n,
+                    pre_nll,
+                    nll_half2_before,
+                    nll_half2_after,
+                    epistemic_gen_gain,
+                    accepted: false,
+                    short_circuited_low_nll: false,
+                    initial_ce_loss: pre_nll,
+                    final_ce_loss: pre_nll,
+                    steps_executed: 0,
+                    fast_weight_delta_l2: 0.0,
+                    rollback_drift,
+                });
+            }
+        }
+
+        // Stage 3: Full bounded Titans-momentum TTT-E2E CE consolidation inside a fail-closed tx.
+        let _commit_tx = self.begin_tx();
+        let Some((initial_ce_loss, final_ce_loss, delta_l2)) =
+            self.run_e2e_titans_steps(chunk, lm_head, cfg, cfg.inner_steps)
+        else {
+            self.rollback()?;
+            self.runtime.nan_guard_trips += 1;
+            return Ok(TttE2eCeReport {
+                chunk_positions: n,
+                pre_nll,
+                nll_half2_before,
+                nll_half2_after,
+                epistemic_gen_gain,
+                accepted: false,
+                short_circuited_low_nll: false,
+                initial_ce_loss: pre_nll,
+                final_ce_loss: pre_nll,
+                steps_executed: 0,
+                fast_weight_delta_l2: 0.0,
+                rollback_drift,
+            });
+        };
+        self.commit()?;
+
+        self.runtime.tokens_absorbed += n as u64;
+        self.runtime.blocks_absorbed += 1;
+        self.runtime.updates_applied += cfg.inner_steps as u64;
+        self.runtime.last_loss = final_ce_loss;
+        self.runtime.last_eta = cfg.inner_lr;
+
+        Ok(TttE2eCeReport {
+            chunk_positions: n,
+            pre_nll,
+            nll_half2_before,
+            nll_half2_after,
+            epistemic_gen_gain,
+            accepted: true,
+            short_circuited_low_nll: false,
+            initial_ce_loss,
+            final_ce_loss,
+            steps_executed: cfg.inner_steps,
+            fast_weight_delta_l2: delta_l2,
+            rollback_drift,
+        })
+    }
+
+    fn validate_e2e_inputs(
+        &self,
+        chunk: &EvictedE2eChunk<'_>,
+        lm_head: &FrozenLmHead<'_>,
+    ) -> Result<()> {
+        let total_d = self.total_dim();
+        if lm_head.dim != total_d {
+            hanzo_ml::bail!(
+                "TttEvictionAbsorber: lm_head.dim ({}) != absorber total_dim ({total_d})",
+                lm_head.dim
+            );
+        }
+        if chunk.total_dim != total_d {
+            hanzo_ml::bail!(
+                "TttEvictionAbsorber: chunk.total_dim ({}) != absorber total_dim ({total_d})",
+                chunk.total_dim
+            );
+        }
+        let expected_elems = chunk.len() * total_d;
+        if chunk.keys.len() != expected_elems || chunk.base_hidden.len() != expected_elems {
+            hanzo_ml::bail!(
+                "TttEvictionAbsorber: chunk buffer length mismatch (expected {expected_elems}, got keys={} base_hidden={})",
+                chunk.keys.len(),
+                chunk.base_hidden.len()
+            );
+        }
+        for (pos, &tok) in chunk.target_tokens.iter().enumerate() {
+            if tok >= lm_head.vocab_size {
+                hanzo_ml::bail!(
+                    "TttEvictionAbsorber: target_tokens[{pos}] = {tok} >= vocab_size {}",
+                    lm_head.vocab_size
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn weights_to_f64(&self) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        (
+            self.weights.w1.iter().map(|&x| f64::from(x)).collect(),
+            self.weights.b1.iter().map(|&x| f64::from(x)).collect(),
+            self.weights.w2.iter().map(|&x| f64::from(x)).collect(),
+            self.weights.b2.iter().map(|&x| f64::from(x)).collect(),
+        )
+    }
+
+    /// Execute `steps` RMS-preconditioned Titans-momentum `TTT-E2E` CE inner steps in `f64`
+    /// with L2 anchor toward pre-chunk `W_0`, gradient norm clipping, Frobenius trust region,
+    /// and per-head max-norm projection, committing updated `f32` weights into `self.weights`.
+    fn run_e2e_titans_steps(
+        &mut self,
+        chunk: &EvictedE2eChunk<'_>,
+        lm_head: &FrozenLmHead<'_>,
+        cfg: &TttE2eCeConfig,
+        steps: usize,
+    ) -> Option<(f64, f64, f64)> {
+        let (mut w1, mut b1, mut w2, mut b2) = self.weights_to_f64();
+        let w1_0 = w1.clone();
+        let b1_0 = b1.clone();
+        let w2_0 = w2.clone();
+        let b2_0 = b2.clone();
+
+        let mut m_w1 = vec![0.0f64; w1.len()];
+        let mut m_b1 = vec![0.0f64; b1.len()];
+        let mut m_w2 = vec![0.0f64; w2.len()];
+        let mut m_b2 = vec![0.0f64; b2.len()];
+        let mut v_w1 = vec![0.0f64; w1.len()];
+        let mut v_b1 = vec![0.0f64; b1.len()];
+        let mut v_w2 = vec![0.0f64; w2.len()];
+        let mut v_b2 = vec![0.0f64; b2.len()];
+
+        let heads = self.config.num_heads;
+        let d = self.config.dim;
+        let h = self.config.hidden_dim;
+        let b1_coef = cfg.titans_momentum.clamp(0.05, 0.95);
+        let b2_coef = cfg.titans_rms_beta2.clamp(0.5, 0.9999);
+        let eps = 1e-6f64;
+        let mut opt_step = 0u32;
+        let mut initial_ce = 0.0f64;
+
+        for step in 0..steps {
+            let (ce_loss, grads_opt) = Self::e2e_ce_forward_loss_and_optional_grad_f64(
+                heads,
+                d,
+                h,
+                self.config.normalize_keys,
+                cfg.gamma_ttt,
+                cfg.l2_anchor,
+                &w1,
+                &b1,
+                &w2,
+                &b2,
+                Some((&w1_0, &b1_0, &w2_0, &b2_0)),
+                chunk,
+                lm_head,
+                true,
+            );
+            let grads = grads_opt?;
+            if !ce_loss.is_finite() || !grads.total_loss.is_finite() {
+                return None;
+            }
+            if step == 0 {
+                initial_ce = ce_loss;
+            }
+
+            let mut gnorm_sq = 0.0f64;
+            for &g in &grads.grad_w1 {
+                if !g.is_finite() {
+                    return None;
+                }
+                gnorm_sq += g * g;
+            }
+            for &g in &grads.grad_b1 {
+                if !g.is_finite() {
+                    return None;
+                }
+                gnorm_sq += g * g;
+            }
+            for &g in &grads.grad_w2 {
+                if !g.is_finite() {
+                    return None;
+                }
+                gnorm_sq += g * g;
+            }
+            if cfg.update_b2 {
+                for &g in &grads.grad_b2 {
+                    if !g.is_finite() {
+                        return None;
+                    }
+                    gnorm_sq += g * g;
+                }
+            }
+            let gnorm = gnorm_sq.sqrt();
+            if !gnorm.is_finite() {
+                return None;
+            }
+            let clip_scale = if cfg.inner_grad_clip > 0.0 && gnorm > cfg.inner_grad_clip {
+                cfg.inner_grad_clip / gnorm
+            } else {
+                1.0
+            };
+
+            opt_step += 1;
+            let bc1 = 1.0 - b1_coef.powi(opt_step as i32);
+            let bc2 = 1.0 - b2_coef.powi(opt_step as i32);
+
+            let apply_slice =
+                |params: &mut [f64], m_buf: &mut [f64], v_buf: &mut [f64], grad: &[f64]| {
+                    for i in 0..params.len() {
+                        let g = grad[i] * clip_scale;
+                        m_buf[i] = b1_coef * m_buf[i] + (1.0 - b1_coef) * g;
+                        v_buf[i] = b2_coef * v_buf[i] + (1.0 - b2_coef) * g * g;
+                        let mh = m_buf[i] / bc1;
+                        let vh = v_buf[i] / bc2;
+                        params[i] -= cfg.inner_lr * mh / (vh.sqrt() + eps);
+                    }
+                };
+
+            apply_slice(&mut w1, &mut m_w1, &mut v_w1, &grads.grad_w1);
+            apply_slice(&mut b1, &mut m_b1, &mut v_b1, &grads.grad_b1);
+            apply_slice(&mut w2, &mut m_w2, &mut v_w2, &grads.grad_w2);
+            if cfg.update_b2 {
+                apply_slice(&mut b2, &mut m_b2, &mut v_b2, &grads.grad_b2);
+            }
+
+            // Bounded Frobenius trust region around pre-chunk W_0.
+            if cfg.spectral_frob_cap > 0.0 {
+                let mut diff_sq = 0.0f64;
+                for (a, b) in w1.iter().zip(&w1_0) {
+                    let df = a - b;
+                    diff_sq += df * df;
+                }
+                for (a, b) in b1.iter().zip(&b1_0) {
+                    let df = a - b;
+                    diff_sq += df * df;
+                }
+                for (a, b) in w2.iter().zip(&w2_0) {
+                    let df = a - b;
+                    diff_sq += df * df;
+                }
+                if cfg.update_b2 {
+                    for (a, b) in b2.iter().zip(&b2_0) {
+                        let df = a - b;
+                        diff_sq += df * df;
+                    }
+                }
+                let delta = diff_sq.sqrt();
+                if delta > cfg.spectral_frob_cap && delta.is_finite() {
+                    let s = cfg.spectral_frob_cap / delta;
+                    for (a, b) in w1.iter_mut().zip(&w1_0) {
+                        *a = *b + (*a - *b) * s;
+                    }
+                    for (a, b) in b1.iter_mut().zip(&b1_0) {
+                        *a = *b + (*a - *b) * s;
+                    }
+                    for (a, b) in w2.iter_mut().zip(&w2_0) {
+                        *a = *b + (*a - *b) * s;
+                    }
+                    if cfg.update_b2 {
+                        for (a, b) in b2.iter_mut().zip(&b2_0) {
+                            *a = *b + (*a - *b) * s;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Project each head buffer into max_weight_norm and verify strict finiteness.
+        let max_norm = self.config.max_weight_norm;
+        for hi in 0..heads {
+            project_norm_f64(&mut w1[hi * h * d..(hi + 1) * h * d], max_norm);
+            project_norm_f64(&mut b1[hi * h..(hi + 1) * h], max_norm);
+            project_norm_f64(&mut w2[hi * d * h..(hi + 1) * d * h], max_norm);
+            if cfg.update_b2 {
+                project_norm_f64(&mut b2[hi * d..(hi + 1) * d], max_norm);
+            }
+        }
+        if !w1.iter().all(|x| x.is_finite())
+            || !b1.iter().all(|x| x.is_finite())
+            || !w2.iter().all(|x| x.is_finite())
+            || !b2.iter().all(|x| x.is_finite())
+        {
+            return None;
+        }
+
+        let (final_ce, _) = Self::e2e_ce_forward_loss_and_optional_grad_f64(
+            heads,
+            d,
+            h,
+            self.config.normalize_keys,
+            cfg.gamma_ttt,
+            0.0,
+            &w1,
+            &b1,
+            &w2,
+            &b2,
+            None,
+            chunk,
+            lm_head,
+            false,
+        );
+        if !final_ce.is_finite() {
+            return None;
+        }
+
+        // Write updated f32 weights via CoW Arc::make_mut and measure exact f32 delta L2.
+        let mut delta_sq = 0.0f64;
+        {
+            let w1_mut = Arc::make_mut(&mut self.weights.w1);
+            for (dst, &src) in w1_mut.iter_mut().zip(&w1) {
+                let next = src as f32;
+                let df = f64::from(next) - f64::from(*dst);
+                delta_sq += df * df;
+                *dst = next;
+            }
+        }
+        {
+            let b1_mut = Arc::make_mut(&mut self.weights.b1);
+            for (dst, &src) in b1_mut.iter_mut().zip(&b1) {
+                let next = src as f32;
+                let df = f64::from(next) - f64::from(*dst);
+                delta_sq += df * df;
+                *dst = next;
+            }
+        }
+        {
+            let w2_mut = Arc::make_mut(&mut self.weights.w2);
+            for (dst, &src) in w2_mut.iter_mut().zip(&w2) {
+                let next = src as f32;
+                let df = f64::from(next) - f64::from(*dst);
+                delta_sq += df * df;
+                *dst = next;
+            }
+        }
+        if cfg.update_b2 {
+            let b2_mut = Arc::make_mut(&mut self.weights.b2);
+            for (dst, &src) in b2_mut.iter_mut().zip(&b2) {
+                let next = src as f32;
+                let df = f64::from(next) - f64::from(*dst);
+                delta_sq += df * df;
+                *dst = next;
+            }
+        }
+
+        Some((initial_ce, final_ce, delta_sq.sqrt()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn e2e_ce_forward_loss_and_optional_grad_f64(
+        heads: usize,
+        d: usize,
+        h: usize,
+        normalize_keys: bool,
+        gamma_ttt: f64,
+        l2_anchor: f64,
+        w1: &[f64],
+        b1: &[f64],
+        w2: &[f64],
+        b2: &[f64],
+        anchor: Option<(&[f64], &[f64], &[f64], &[f64])>,
+        chunk: &EvictedE2eChunk<'_>,
+        lm_head: &FrozenLmHead<'_>,
+        compute_grad: bool,
+    ) -> (f64, Option<TttE2eCeGradients>) {
+        let n = chunk.len();
+        let total_d = heads * d;
+        let inv_n = 1.0 / (n.max(1) as f64);
+
+        let mut grad_w1 = if compute_grad {
+            vec![0.0f64; w1.len()]
+        } else {
+            Vec::new()
+        };
+        let mut grad_b1 = if compute_grad {
+            vec![0.0f64; b1.len()]
+        } else {
+            Vec::new()
+        };
+        let mut grad_w2 = if compute_grad {
+            vec![0.0f64; w2.len()]
+        } else {
+            Vec::new()
+        };
+        let mut grad_b2 = if compute_grad {
+            vec![0.0f64; b2.len()]
+        } else {
+            Vec::new()
+        };
+
+        let mut ce_loss = 0.0f64;
+        let mut k_hat_all = vec![0.0f64; total_d];
+        let mut z_all = vec![0.0f64; heads * h];
+        let mut sig_all = vec![0.0f64; heads * h];
+        let mut a_all = vec![0.0f64; heads * h];
+        let mut h_eff = vec![0.0f64; total_d];
+        let mut dh_eff = vec![0.0f64; total_d];
+        let mut da = vec![0.0f64; h];
+
+        for idx in 0..n {
+            let row_off = idx * total_d;
+
+            // Forward through each fast-weight head MLP: h_eff = base_hidden + gamma_ttt * delta_h.
+            for hi in 0..heads {
+                let off_d = hi * d;
+                let off_h = hi * h;
+                let w1_off = hi * h * d;
+                let w2_off = hi * d * h;
+
+                let mut k_nsq = 0.0f64;
+                for m in 0..d {
+                    let km = f64::from(chunk.keys[row_off + off_d + m]);
+                    k_hat_all[off_d + m] = km;
+                    k_nsq += km * km;
+                }
+                if normalize_keys {
+                    let inv_norm = 1.0 / (k_nsq + NORM_EPS_F64).sqrt();
+                    for m in 0..d {
+                        k_hat_all[off_d + m] *= inv_norm;
+                    }
+                }
+
+                for j in 0..h {
+                    let mut acc = b1[off_h + j];
+                    let r1 = w1_off + j * d;
+                    for m in 0..d {
+                        acc += w1[r1 + m] * k_hat_all[off_d + m];
+                    }
+                    let zc = acc.clamp(-SILU_CLAMP, SILU_CLAMP);
+                    let s = 1.0 / (1.0 + (-zc).exp());
+                    z_all[off_h + j] = zc;
+                    sig_all[off_h + j] = s;
+                    a_all[off_h + j] = zc * s;
+                }
+
+                for i in 0..d {
+                    let mut delta = b2[off_d + i];
+                    let r2 = w2_off + i * h;
+                    for j in 0..h {
+                        delta += w2[r2 + j] * a_all[off_h + j];
+                    }
+                    h_eff[off_d + i] =
+                        f64::from(chunk.base_hidden[row_off + off_d + i]) + gamma_ttt * delta;
+                }
+            }
+
+            // Forward through FROZEN lm_head + exact softmax cross-entropy loss & logit gradient.
+            let logits = lm_head.logits_f64(&h_eff);
+            let (loss_t, mut dlogits) =
+                softmax_ce_loss_and_grad_f64(&logits, chunk.target_tokens[idx]);
+            ce_loss += loss_t * inv_n;
+
+            if !compute_grad {
+                continue;
+            }
+
+            for g in &mut dlogits {
+                *g *= inv_n;
+            }
+
+            // Backprop strictly through FROZEN lm_head: dh_eff = lm_head.weight^T @ dlogits.
+            dh_eff.fill(0.0);
+            for (v, &dl) in dlogits.iter().enumerate() {
+                if dl == 0.0 {
+                    continue;
+                }
+                let lm_row = &lm_head.weight[v * total_d..(v + 1) * total_d];
+                for c in 0..total_d {
+                    dh_eff[c] += dl * f64::from(lm_row[c]);
+                }
+            }
+
+            // Backprop into each head's fast-weight MLP parameters (W1, b1, W2, b2).
+            for hi in 0..heads {
+                let off_d = hi * d;
+                let off_h = hi * h;
+                let w1_off = hi * h * d;
+                let w2_off = hi * d * h;
+
+                da.fill(0.0);
+                for i in 0..d {
+                    let d_delta = dh_eff[off_d + i] * gamma_ttt;
+                    grad_b2[off_d + i] += d_delta;
+                    let r2 = w2_off + i * h;
+                    for j in 0..h {
+                        grad_w2[r2 + j] += d_delta * a_all[off_h + j];
+                        da[j] += w2[r2 + j] * d_delta;
+                    }
+                }
+
+                for j in 0..h {
+                    let s = sig_all[off_h + j];
+                    let dsilu = s * (1.0 + z_all[off_h + j] * (1.0 - s));
+                    let dz = da[j] * dsilu;
+                    grad_b1[off_h + j] += dz;
+                    let r1 = w1_off + j * d;
+                    for m in 0..d {
+                        grad_w1[r1 + m] += dz * k_hat_all[off_d + m];
+                    }
+                }
+            }
+        }
+
+        if !compute_grad {
+            return (ce_loss, None);
+        }
+
+        // Optional L2 anchor regularization toward pre-chunk W_0: 0.5 * l2_anchor * ||W - W_0||^2.
+        let mut reg_loss = 0.0f64;
+        if l2_anchor > 0.0 {
+            if let Some((aw1, ab1, aw2, ab2)) = anchor {
+                for i in 0..w1.len() {
+                    let df = w1[i] - aw1[i];
+                    reg_loss += 0.5 * l2_anchor * df * df;
+                    grad_w1[i] += l2_anchor * df;
+                }
+                for i in 0..b1.len() {
+                    let df = b1[i] - ab1[i];
+                    reg_loss += 0.5 * l2_anchor * df * df;
+                    grad_b1[i] += l2_anchor * df;
+                }
+                for i in 0..w2.len() {
+                    let df = w2[i] - aw2[i];
+                    reg_loss += 0.5 * l2_anchor * df * df;
+                    grad_w2[i] += l2_anchor * df;
+                }
+                for i in 0..b2.len() {
+                    let df = b2[i] - ab2[i];
+                    reg_loss += 0.5 * l2_anchor * df * df;
+                    grad_b2[i] += l2_anchor * df;
+                }
+            }
+        }
+
+        (
+            ce_loss,
+            Some(TttE2eCeGradients {
+                ce_loss,
+                reg_loss,
+                total_loss: ce_loss + reg_loss,
+                grad_w1,
+                grad_b1,
+                grad_w2,
+                grad_b2,
+            }),
+        )
+    }
+}
+
+/// Borrowed read-only view of a frozen language-model output projection (`lm_head`).
+///
+/// Holding an immutable slice guarantees strictly `0.0` drift on the frozen LM head during
+/// test-time fast-weight adaptation (`absorb_chunk_e2e_ce`).
+#[derive(Clone, Copy, Debug)]
+pub struct FrozenLmHead<'a> {
+    /// Row-major projection matrix `[vocab_size, dim]`.
+    pub weight: &'a [f32],
+    /// Optional bias vector `[vocab_size]`.
+    pub bias: Option<&'a [f32]>,
+    /// Output vocabulary size `V`.
+    pub vocab_size: usize,
+    /// Input hidden width `D = num_heads * dim`.
+    pub dim: usize,
+}
+
+impl<'a> FrozenLmHead<'a> {
+    /// Construct and validate a read-only frozen `lm_head` view.
+    pub fn new(
+        weight: &'a [f32],
+        bias: Option<&'a [f32]>,
+        vocab_size: usize,
+        dim: usize,
+    ) -> Result<Self> {
+        if vocab_size == 0 || dim == 0 {
+            hanzo_ml::bail!(
+                "FrozenLmHead: vocab_size ({vocab_size}) and dim ({dim}) must both be > 0"
+            );
+        }
+        if weight.len() != vocab_size * dim {
+            hanzo_ml::bail!(
+                "FrozenLmHead: weight len ({}) != vocab_size * dim ({})",
+                weight.len(),
+                vocab_size * dim
+            );
+        }
+        if let Some(b) = bias {
+            if b.len() != vocab_size {
+                hanzo_ml::bail!(
+                    "FrozenLmHead: bias len ({}) != vocab_size ({vocab_size})",
+                    b.len()
+                );
+            }
+        }
+        Ok(Self {
+            weight,
+            bias,
+            vocab_size,
+            dim,
+        })
+    }
+
+    /// Returns `true` iff every weight and optional bias element is finite.
+    pub fn is_all_finite(&self) -> bool {
+        self.weight.iter().all(|x| x.is_finite())
+            && self.bias.is_none_or(|b| b.iter().all(|x| x.is_finite()))
+    }
+
+    /// Compute exact `f64` output logits `weight @ hidden (+ bias)` for `hidden.len() == dim`.
+    pub fn logits_f64(&self, hidden: &[f64]) -> Vec<f64> {
+        debug_assert_eq!(hidden.len(), self.dim);
+        let mut out = vec![0.0f64; self.vocab_size];
+        for v in 0..self.vocab_size {
+            let mut acc = self.bias.map_or(0.0, |b| f64::from(b[v]));
+            let row = &self.weight[v * self.dim..(v + 1) * self.dim];
+            for c in 0..self.dim {
+                acc += f64::from(row[c]) * hidden[c];
+            }
+            out[v] = acc;
+        }
+        out
+    }
+
+    /// Compute `f32` output logits `weight @ hidden (+ bias)` for `hidden.len() == dim`.
+    pub fn logits_f32(&self, hidden: &[f32]) -> Vec<f32> {
+        debug_assert_eq!(hidden.len(), self.dim);
+        let hidden_f64: Vec<f64> = hidden.iter().map(|&x| f64::from(x)).collect();
+        self.logits_f64(&hidden_f64)
+            .into_iter()
+            .map(|x| x as f32)
+            .collect()
+    }
+}
+
+/// Evicted sequence chunk for end-to-end next-token cross-entropy TTT (`TTT-E2E`).
+///
+/// Represents `len` causal positions `(keys[t], base_hidden[t] -> target_tokens[t])` where
+/// `keys` and `base_hidden` are flattened `[len, total_dim]` row-major buffers.
+#[derive(Clone, Copy, Debug)]
+pub struct EvictedE2eChunk<'a> {
+    pub keys: &'a [f32],
+    pub base_hidden: &'a [f32],
+    pub target_tokens: &'a [usize],
+    pub total_dim: usize,
+}
+
+impl<'a> EvictedE2eChunk<'a> {
+    /// Construct and validate an evicted `TTT-E2E` chunk.
+    pub fn new(
+        keys: &'a [f32],
+        base_hidden: &'a [f32],
+        target_tokens: &'a [usize],
+        total_dim: usize,
+    ) -> Result<Self> {
+        if total_dim == 0 {
+            hanzo_ml::bail!("EvictedE2eChunk: total_dim must be > 0");
+        }
+        let expected = target_tokens.len() * total_dim;
+        if keys.len() != expected || base_hidden.len() != expected {
+            hanzo_ml::bail!(
+                "EvictedE2eChunk: expected {expected} floats for {} positions x dim {total_dim}, got keys={} base_hidden={}",
+                target_tokens.len(),
+                keys.len(),
+                base_hidden.len()
+            );
+        }
+        Ok(Self {
+            keys,
+            base_hidden,
+            target_tokens,
+            total_dim,
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.target_tokens.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.target_tokens.is_empty()
+    }
+
+    /// Zero-copy sub-chunk slice over positions `[start .. start + count)`.
+    #[inline]
+    pub fn slice(&self, start: usize, count: usize) -> Self {
+        let f_start = start * self.total_dim;
+        let f_end = (start + count) * self.total_dim;
+        Self {
+            keys: &self.keys[f_start..f_end],
+            base_hidden: &self.base_hidden[f_start..f_end],
+            target_tokens: &self.target_tokens[start..start + count],
+            total_dim: self.total_dim,
+        }
+    }
+
+    pub fn is_all_finite(&self) -> bool {
+        self.keys.iter().all(|x| x.is_finite()) && self.base_hidden.iter().all(|x| x.is_finite())
+    }
+}
+
+/// Configuration for end-to-end next-token cross-entropy TTT absorption (`absorb_chunk_e2e_ce`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TttE2eCeConfig {
+    /// Number of inner Titans-momentum gradient steps on an accepted evicted chunk.
+    pub inner_steps: usize,
+    /// Inner RMS-preconditioned Titans learning rate `eta`.
+    pub inner_lr: f64,
+    /// Residual readout scale `gamma_ttt` in `h_eff = base_hidden + gamma_ttt * delta_h`.
+    pub gamma_ttt: f64,
+    /// First-moment Titans momentum coefficient `beta_1` in `[0.05, 0.95]`.
+    pub titans_momentum: f64,
+    /// Second-moment RMS preconditioner decay `beta_2` in `[0.5, 0.9999]`.
+    pub titans_rms_beta2: f64,
+    /// L2 anchor regularization strength toward pre-chunk weights `W_0`.
+    pub l2_anchor: f64,
+    /// Global gradient L2 norm clipping threshold per inner step (`0.0` disables).
+    pub inner_grad_clip: f64,
+    /// Bounded Frobenius trust-region radius `||W - W_0||_F` (`0.0` disables).
+    pub spectral_frob_cap: f64,
+    /// Whether to also update the output bias `b2` (`false` keeps `b2` zero-anchored).
+    pub update_b2: bool,
+    /// Enable the unsupervised 2-stage Kai epistemic/aleatoric surprise gate.
+    pub kai_gate_enabled: bool,
+    /// Stage-1 low-NLL short-circuit threshold (nats): already-known chunks skip with `0.0` drift.
+    pub kai_nll_tau: f64,
+    /// Stage-2 minimum relative cross-half NLL reduction `Delta_gen` to accept.
+    pub kai_gen_gain_tau: f64,
+    /// Stage-2 maximum post-probe Half-2 NLL (aleatoric entropy floor in nats).
+    pub kai_entropy_floor: f64,
+    /// Number of virtual inner steps on Half 1 during the Stage-2 Kai cross-half probe.
+    pub kai_probe_steps: usize,
+}
+
+impl Default for TttE2eCeConfig {
+    fn default() -> Self {
+        Self {
+            inner_steps: 16,
+            inner_lr: 0.05,
+            gamma_ttt: 1.0,
+            titans_momentum: 0.65,
+            titans_rms_beta2: 0.99,
+            l2_anchor: 1e-4,
+            inner_grad_clip: 30.0,
+            spectral_frob_cap: 64.0,
+            update_b2: false,
+            kai_gate_enabled: true,
+            kai_nll_tau: 0.15,
+            kai_gen_gain_tau: 0.25,
+            kai_entropy_floor: 3.0,
+            kai_probe_steps: 6,
+        }
+    }
+}
+
+impl TttE2eCeConfig {
+    pub fn with_inner_steps(mut self, inner_steps: usize) -> Self {
+        self.inner_steps = inner_steps;
+        self
+    }
+
+    pub fn with_inner_lr(mut self, inner_lr: f64) -> Self {
+        self.inner_lr = inner_lr;
+        self
+    }
+
+    pub fn with_gamma_ttt(mut self, gamma_ttt: f64) -> Self {
+        self.gamma_ttt = gamma_ttt;
+        self
+    }
+
+    pub fn with_titans_momentum(mut self, titans_momentum: f64) -> Self {
+        self.titans_momentum = titans_momentum;
+        self
+    }
+
+    pub fn with_l2_anchor(mut self, l2_anchor: f64) -> Self {
+        self.l2_anchor = l2_anchor;
+        self
+    }
+
+    pub fn with_update_b2(mut self, update_b2: bool) -> Self {
+        self.update_b2 = update_b2;
+        self
+    }
+
+    pub fn with_kai_gate_enabled(mut self, enabled: bool) -> Self {
+        self.kai_gate_enabled = enabled;
+        self
+    }
+
+    pub fn with_kai_thresholds(
+        mut self,
+        nll_tau: f64,
+        gen_gain_tau: f64,
+        entropy_floor: f64,
+    ) -> Self {
+        self.kai_nll_tau = nll_tau;
+        self.kai_gen_gain_tau = gen_gain_tau;
+        self.kai_entropy_floor = entropy_floor;
+        self
+    }
+
+    pub fn with_kai_probe_steps(mut self, probe_steps: usize) -> Self {
+        self.kai_probe_steps = probe_steps;
+        self
+    }
+
+    /// Validate all `TTT-E2E` configuration invariants.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if !self.inner_lr.is_finite() || self.inner_lr <= 0.0 || self.inner_lr > 5.0 {
+            return Err(format!(
+                "ttt_e2e_ce.inner_lr must be finite in (0.0, 5.0], got {}",
+                self.inner_lr
+            ));
+        }
+        if !self.gamma_ttt.is_finite() || self.gamma_ttt < 0.0 {
+            return Err(format!(
+                "ttt_e2e_ce.gamma_ttt must be finite and >= 0.0, got {}",
+                self.gamma_ttt
+            ));
+        }
+        if !self.titans_momentum.is_finite()
+            || self.titans_momentum < 0.0
+            || self.titans_momentum >= 1.0
+        {
+            return Err(format!(
+                "ttt_e2e_ce.titans_momentum must be finite in [0.0, 1.0), got {}",
+                self.titans_momentum
+            ));
+        }
+        if !self.titans_rms_beta2.is_finite()
+            || self.titans_rms_beta2 < 0.5
+            || self.titans_rms_beta2 >= 1.0
+        {
+            return Err(format!(
+                "ttt_e2e_ce.titans_rms_beta2 must be finite in [0.5, 1.0), got {}",
+                self.titans_rms_beta2
+            ));
+        }
+        if !self.l2_anchor.is_finite() || self.l2_anchor < 0.0 {
+            return Err(format!(
+                "ttt_e2e_ce.l2_anchor must be finite and >= 0.0, got {}",
+                self.l2_anchor
+            ));
+        }
+        if !self.inner_grad_clip.is_finite() || self.inner_grad_clip < 0.0 {
+            return Err(format!(
+                "ttt_e2e_ce.inner_grad_clip must be finite and >= 0.0, got {}",
+                self.inner_grad_clip
+            ));
+        }
+        if !self.spectral_frob_cap.is_finite() || self.spectral_frob_cap < 0.0 {
+            return Err(format!(
+                "ttt_e2e_ce.spectral_frob_cap must be finite and >= 0.0, got {}",
+                self.spectral_frob_cap
+            ));
+        }
+        if !self.kai_nll_tau.is_finite() || self.kai_nll_tau < 0.0 {
+            return Err(format!(
+                "ttt_e2e_ce.kai_nll_tau must be finite and >= 0.0, got {}",
+                self.kai_nll_tau
+            ));
+        }
+        if !self.kai_gen_gain_tau.is_finite()
+            || self.kai_gen_gain_tau < -1.0
+            || self.kai_gen_gain_tau > 1.0
+        {
+            return Err(format!(
+                "ttt_e2e_ce.kai_gen_gain_tau must be finite in [-1.0, 1.0], got {}",
+                self.kai_gen_gain_tau
+            ));
+        }
+        if !self.kai_entropy_floor.is_finite() || self.kai_entropy_floor <= 0.0 {
+            return Err(format!(
+                "ttt_e2e_ce.kai_entropy_floor must be finite and > 0.0, got {}",
+                self.kai_entropy_floor
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Exact analytical `f64` next-token CE loss (plus L2 anchor) and parameter gradients
+/// `(W1, b1, W2, b2)` backpropagated strictly through the frozen `lm_head`.
+#[derive(Clone, Debug)]
+pub struct TttE2eCeGradients {
+    pub ce_loss: f64,
+    pub reg_loss: f64,
+    pub total_loss: f64,
+    pub grad_w1: Vec<f64>,
+    pub grad_b1: Vec<f64>,
+    pub grad_w2: Vec<f64>,
+    pub grad_b2: Vec<f64>,
+}
+
+/// Telemetry receipt returned by [`TttEvictionAbsorber::absorb_chunk_e2e_ce`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TttE2eCeReport {
+    pub chunk_positions: usize,
+    pub pre_nll: f64,
+    pub nll_half2_before: f64,
+    pub nll_half2_after: f64,
+    pub epistemic_gen_gain: f64,
+    pub accepted: bool,
+    pub short_circuited_low_nll: bool,
+    pub initial_ce_loss: f64,
+    pub final_ce_loss: f64,
+    pub steps_executed: usize,
+    pub fast_weight_delta_l2: f64,
+    pub rollback_drift: f64,
+}
+
+#[inline]
+fn softmax_ce_loss_and_grad_f64(logits: &[f64], target: usize) -> (f64, Vec<f64>) {
+    let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut probs = vec![0.0f64; logits.len()];
+    let mut sum_e = 0.0f64;
+    for (i, &l) in logits.iter().enumerate() {
+        let e = (l - max_l).exp();
+        probs[i] = e;
+        sum_e += e;
+    }
+    let inv_sum = 1.0 / sum_e;
+    for p in &mut probs {
+        *p *= inv_sum;
+    }
+    let p_tgt = probs[target].max(1e-30);
+    let loss = -p_tgt.ln();
+    probs[target] -= 1.0;
+    (loss, probs)
+}
+
+#[inline]
+fn project_norm_f64(params: &mut [f64], max_norm: f64) {
+    let norm = params.iter().map(|&x| x * x).sum::<f64>().sqrt();
+    if norm > max_norm && norm.is_finite() {
+        let scale = max_norm / norm;
+        for p in params.iter_mut() {
+            *p *= scale;
+        }
+    }
+}
+
+fn weights_max_abs_diff(a: &TttFastWeights, b: &TttFastWeights) -> f64 {
+    let slice_diff = |xs: &[f32], ys: &[f32]| -> f64 {
+        xs.iter().zip(ys.iter()).fold(0.0f64, |m, (&x, &y)| {
+            m.max((f64::from(x) - f64::from(y)).abs())
+        })
+    };
+    slice_diff(&a.w1, &b.w1)
+        .max(slice_diff(&a.b1, &b.b1))
+        .max(slice_diff(&a.w2, &b.w2))
+        .max(slice_diff(&a.b2, &b.b2))
 }
 
 impl EvictionAbsorber for TttEvictionAbsorber {
@@ -2106,6 +3481,614 @@ mod tests {
         let pure_vec: Vec<f32> = pure.output.flatten_all()?.to_vec1()?;
         let fused_vec: Vec<f32> = fused.output.flatten_all()?.to_vec1()?;
         assert_eq!(pure_vec, fused_vec);
+        Ok(())
+    }
+
+    fn det_normal_vec(seed: &mut u64, len: usize, std: f64) -> Vec<f32> {
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            let u1 = ((splitmix64_uniform_signed(seed) + 1.0) * 0.5).clamp(1e-7, 1.0 - 1e-7);
+            let u2 = (splitmix64_uniform_signed(seed) + 1.0) * 0.5;
+            let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+            out.push((z * std) as f32);
+        }
+        out
+    }
+
+    fn argmax_f32(xs: &[f32]) -> usize {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in xs.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        best_i
+    }
+
+    #[test]
+    fn test_ttt_e2e_ce_analytic_gradient_finite_difference_exact() -> Result<()> {
+        // Verify exact analytic TTT-E2E gradients through frozen lm_head against central finite
+        // differences for BOTH single-head and multi-head absorbers with non-zero L2 anchor & bias.
+        for &(heads, d, h, vocab) in &[(1usize, 8usize, 12usize, 16usize), (2, 6, 8, 20)] {
+            let total_d = heads * d;
+            let cfg = TttAbsorberConfig::default()
+                .with_num_heads(heads)
+                .with_dim(d)
+                .with_hidden_dim(h)
+                .with_seed(0xE2E0_0042 + (heads as u64));
+            let mut absorber = TttEvictionAbsorber::new(cfg)?;
+            let anchor_snap = absorber.snapshot();
+
+            // Perturb fast weights slightly away from anchor W_0 so L2 anchor gradient is active.
+            for x in Arc::make_mut(&mut absorber.weights.w1).iter_mut() {
+                *x += 0.03;
+            }
+            for x in Arc::make_mut(&mut absorber.weights.b1).iter_mut() {
+                *x -= 0.02;
+            }
+            for x in Arc::make_mut(&mut absorber.weights.w2).iter_mut() {
+                *x += 0.015;
+            }
+            for x in Arc::make_mut(&mut absorber.weights.b2).iter_mut() {
+                *x -= 0.01;
+            }
+
+            let mut rng = 0x777E_2E17u64 ^ (heads as u64);
+            let lm_w = det_normal_vec(&mut rng, vocab * total_d, 0.35);
+            let lm_b = det_normal_vec(&mut rng, vocab, 0.15);
+            let lm_head = FrozenLmHead::new(&lm_w, Some(&lm_b), vocab, total_d)?;
+
+            let n = 4usize;
+            let keys = det_normal_vec(&mut rng, n * total_d, 1.0);
+            let base_hidden = det_normal_vec(&mut rng, n * total_d, 0.8);
+            let targets = vec![2, vocab - 1, 5, 0];
+            let chunk = EvictedE2eChunk::new(&keys, &base_hidden, &targets, total_d)?;
+
+            let e2e_cfg = TttE2eCeConfig::default()
+                .with_gamma_ttt(0.85)
+                .with_l2_anchor(2e-2)
+                .with_update_b2(true);
+
+            let grads = absorber.e2e_ce_loss_and_grad_f64(
+                &chunk,
+                &lm_head,
+                &e2e_cfg,
+                Some(&anchor_snap.weights),
+            )?;
+
+            let (mut w1, mut b1, mut w2, mut b2) = absorber.weights_to_f64();
+            let aw1: Vec<f64> = anchor_snap
+                .weights
+                .w1
+                .iter()
+                .map(|&x| f64::from(x))
+                .collect();
+            let ab1: Vec<f64> = anchor_snap
+                .weights
+                .b1
+                .iter()
+                .map(|&x| f64::from(x))
+                .collect();
+            let aw2: Vec<f64> = anchor_snap
+                .weights
+                .w2
+                .iter()
+                .map(|&x| f64::from(x))
+                .collect();
+            let ab2: Vec<f64> = anchor_snap
+                .weights
+                .b2
+                .iter()
+                .map(|&x| f64::from(x))
+                .collect();
+            let anchor_ref = Some((
+                aw1.as_slice(),
+                ab1.as_slice(),
+                aw2.as_slice(),
+                ab2.as_slice(),
+            ));
+
+            let eps = 1e-6f64;
+            let mut max_abs_err = 0.0f64;
+            let mut max_rel_err = 0.0f64;
+
+            for idx in 0..w1.len() {
+                let orig = w1[idx];
+                w1[idx] = orig + eps;
+                let lp = TttEvictionAbsorber::e2e_ce_forward_loss_raw_f64(
+                    heads,
+                    d,
+                    h,
+                    true,
+                    e2e_cfg.gamma_ttt,
+                    e2e_cfg.l2_anchor,
+                    &w1,
+                    &b1,
+                    &w2,
+                    &b2,
+                    anchor_ref,
+                    &chunk,
+                    &lm_head,
+                );
+                w1[idx] = orig - eps;
+                let lm = TttEvictionAbsorber::e2e_ce_forward_loss_raw_f64(
+                    heads,
+                    d,
+                    h,
+                    true,
+                    e2e_cfg.gamma_ttt,
+                    e2e_cfg.l2_anchor,
+                    &w1,
+                    &b1,
+                    &w2,
+                    &b2,
+                    anchor_ref,
+                    &chunk,
+                    &lm_head,
+                );
+                w1[idx] = orig;
+                let fd = (lp - lm) / (2.0 * eps);
+                let err = (fd - grads.grad_w1[idx]).abs();
+                let rel = err / fd.abs().max(grads.grad_w1[idx].abs()).max(1e-8);
+                max_abs_err = max_abs_err.max(err);
+                max_rel_err = max_rel_err.max(rel);
+            }
+            for idx in 0..b1.len() {
+                let orig = b1[idx];
+                b1[idx] = orig + eps;
+                let lp = TttEvictionAbsorber::e2e_ce_forward_loss_raw_f64(
+                    heads,
+                    d,
+                    h,
+                    true,
+                    e2e_cfg.gamma_ttt,
+                    e2e_cfg.l2_anchor,
+                    &w1,
+                    &b1,
+                    &w2,
+                    &b2,
+                    anchor_ref,
+                    &chunk,
+                    &lm_head,
+                );
+                b1[idx] = orig - eps;
+                let lm = TttEvictionAbsorber::e2e_ce_forward_loss_raw_f64(
+                    heads,
+                    d,
+                    h,
+                    true,
+                    e2e_cfg.gamma_ttt,
+                    e2e_cfg.l2_anchor,
+                    &w1,
+                    &b1,
+                    &w2,
+                    &b2,
+                    anchor_ref,
+                    &chunk,
+                    &lm_head,
+                );
+                b1[idx] = orig;
+                let fd = (lp - lm) / (2.0 * eps);
+                let err = (fd - grads.grad_b1[idx]).abs();
+                let rel = err / fd.abs().max(grads.grad_b1[idx].abs()).max(1e-8);
+                max_abs_err = max_abs_err.max(err);
+                max_rel_err = max_rel_err.max(rel);
+            }
+            for idx in 0..w2.len() {
+                let orig = w2[idx];
+                w2[idx] = orig + eps;
+                let lp = TttEvictionAbsorber::e2e_ce_forward_loss_raw_f64(
+                    heads,
+                    d,
+                    h,
+                    true,
+                    e2e_cfg.gamma_ttt,
+                    e2e_cfg.l2_anchor,
+                    &w1,
+                    &b1,
+                    &w2,
+                    &b2,
+                    anchor_ref,
+                    &chunk,
+                    &lm_head,
+                );
+                w2[idx] = orig - eps;
+                let lm = TttEvictionAbsorber::e2e_ce_forward_loss_raw_f64(
+                    heads,
+                    d,
+                    h,
+                    true,
+                    e2e_cfg.gamma_ttt,
+                    e2e_cfg.l2_anchor,
+                    &w1,
+                    &b1,
+                    &w2,
+                    &b2,
+                    anchor_ref,
+                    &chunk,
+                    &lm_head,
+                );
+                w2[idx] = orig;
+                let fd = (lp - lm) / (2.0 * eps);
+                let err = (fd - grads.grad_w2[idx]).abs();
+                let rel = err / fd.abs().max(grads.grad_w2[idx].abs()).max(1e-8);
+                max_abs_err = max_abs_err.max(err);
+                max_rel_err = max_rel_err.max(rel);
+            }
+            for idx in 0..b2.len() {
+                let orig = b2[idx];
+                b2[idx] = orig + eps;
+                let lp = TttEvictionAbsorber::e2e_ce_forward_loss_raw_f64(
+                    heads,
+                    d,
+                    h,
+                    true,
+                    e2e_cfg.gamma_ttt,
+                    e2e_cfg.l2_anchor,
+                    &w1,
+                    &b1,
+                    &w2,
+                    &b2,
+                    anchor_ref,
+                    &chunk,
+                    &lm_head,
+                );
+                b2[idx] = orig - eps;
+                let lm = TttEvictionAbsorber::e2e_ce_forward_loss_raw_f64(
+                    heads,
+                    d,
+                    h,
+                    true,
+                    e2e_cfg.gamma_ttt,
+                    e2e_cfg.l2_anchor,
+                    &w1,
+                    &b1,
+                    &w2,
+                    &b2,
+                    anchor_ref,
+                    &chunk,
+                    &lm_head,
+                );
+                b2[idx] = orig;
+                let fd = (lp - lm) / (2.0 * eps);
+                let err = (fd - grads.grad_b2[idx]).abs();
+                let rel = err / fd.abs().max(grads.grad_b2[idx].abs()).max(1e-8);
+                max_abs_err = max_abs_err.max(err);
+                max_rel_err = max_rel_err.max(rel);
+            }
+
+            eprintln!(
+                "[ttt_e2e_ce::fd_check] heads={heads} d={d} h={h} V={vocab} max_abs_err={max_abs_err:.3e} max_rel_err={max_rel_err:.3e}"
+            );
+            assert!(
+                max_abs_err < 1e-4,
+                "TTT-E2E analytic gradient max_abs_err ({max_abs_err:.3e}) >= 1e-4"
+            );
+            assert!(
+                max_rel_err < 1e-4,
+                "TTT-E2E analytic gradient max_rel_err ({max_rel_err:.3e}) >= 1e-4"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_ttt_e2e_ce_evicted_unseen_sequence_exact_logit_victory_zero_kv() -> Result<()> {
+        // Construct a frozen lm_head where the base hidden states initially predict a default
+        // abstention token (token 0) with 0/8 exact matches on an unseen 8-token sequence.
+        // After Kai-gated TTT-E2E absorption and discarding the chunk completely (ZERO KV cache),
+        // querying fast weights alone achieves 8/8 (100%) exact next-token argmax logit victory!
+        let d = 32usize;
+        let h = 48usize;
+        let vocab = 64usize;
+        let mut rng = 0xBEEF_2026_0042u64;
+
+        let lm_w = det_normal_vec(&mut rng, vocab * d, 1.0 / (d as f64).sqrt());
+        let mut lm_b = vec![0.0f32; vocab];
+        // Bias frozen base LM toward default "UNKNOWN" token 0 before test-time adaptation.
+        lm_b[0] = 3.5;
+        let lm_w_snapshot = lm_w.clone();
+        let lm_head = FrozenLmHead::new(&lm_w, Some(&lm_b), vocab, d)?;
+
+        let unseen_targets = [41usize, 17, 53, 8, 29, 61, 12, 47];
+        let m = unseen_targets.len();
+
+        // Generate 8 distinct context keys and base hidden states for the unseen fact sequence.
+        let base_keys: Vec<Vec<f32>> = (0..m).map(|_| det_normal_vec(&mut rng, d, 1.0)).collect();
+        let base_hiddens: Vec<Vec<f32>> =
+            (0..m).map(|_| det_normal_vec(&mut rng, d, 0.35)).collect();
+
+        // Build an evicted structured chunk with Half 1 (primary presentation) + Half 2
+        // (verification framing with mild perturbation -> tests true cross-half generalization).
+        let mut chunk_keys = Vec::with_capacity(2 * m * d);
+        let mut chunk_hiddens = Vec::with_capacity(2 * m * d);
+        let mut chunk_targets = Vec::with_capacity(2 * m);
+        for half_idx in 0..2 {
+            let jitter_std = if half_idx == 0 { 0.0 } else { 0.05 };
+            for pos in 0..m {
+                let k_jit = det_normal_vec(&mut rng, d, jitter_std);
+                let h_jit = det_normal_vec(&mut rng, d, jitter_std);
+                for c in 0..d {
+                    chunk_keys.push(base_keys[pos][c] + k_jit[c]);
+                    chunk_hiddens.push(base_hiddens[pos][c] + h_jit[c]);
+                }
+                chunk_targets.push(unseen_targets[pos]);
+            }
+        }
+        let chunk = EvictedE2eChunk::new(&chunk_keys, &chunk_hiddens, &chunk_targets, d)?;
+
+        let cfg = TttAbsorberConfig::default()
+            .with_num_heads(1)
+            .with_dim(d)
+            .with_hidden_dim(h)
+            .with_seed(42);
+        let mut absorber = TttEvictionAbsorber::new(cfg)?;
+        let e2e_cfg = TttE2eCeConfig::default()
+            .with_inner_steps(18)
+            .with_inner_lr(0.08)
+            .with_gamma_ttt(1.0)
+            .with_titans_momentum(0.65)
+            .with_kai_thresholds(0.15, 0.30, 3.0)
+            .with_kai_probe_steps(6);
+
+        // Pre-absorption check: frozen base gets 0/8 exact matches and high CE loss.
+        let mut pre_hits = 0usize;
+        for pos in 0..m {
+            let logits = absorber.predict_e2e_logits(
+                &base_hiddens[pos],
+                &base_keys[pos],
+                &lm_head,
+                e2e_cfg.gamma_ttt,
+            )?;
+            if argmax_f32(&logits) == unseen_targets[pos] {
+                pre_hits += 1;
+            }
+        }
+        assert_eq!(pre_hits, 0, "unseen sequence must start with 0/8 base hits");
+
+        // Absorb evicted chunk via TTT-E2E + Kai epistemic gate.
+        let report = absorber.absorb_chunk_e2e_ce(&chunk, &lm_head, &e2e_cfg)?;
+        eprintln!(
+            "[ttt_e2e_ce::recall] accepted={} pre_nll={:.4} h2_before={:.4} h2_after={:.4} delta_gen={:.4} ce={:.4}->{:.4} delta_l2={:.4} rb_drift={:.2e}",
+            report.accepted,
+            report.pre_nll,
+            report.nll_half2_before,
+            report.nll_half2_after,
+            report.epistemic_gen_gain,
+            report.initial_ce_loss,
+            report.final_ce_loss,
+            report.fast_weight_delta_l2,
+            report.rollback_drift
+        );
+
+        assert!(
+            report.accepted,
+            "structured unseen chunk must pass Kai gate"
+        );
+        assert!(!report.short_circuited_low_nll);
+        assert_eq!(report.rollback_drift, 0.0);
+        assert!(
+            report.epistemic_gen_gain > 0.40,
+            "expected strong cross-half epistemic gain > 0.40, got {:.4}",
+            report.epistemic_gen_gain
+        );
+        assert!(
+            report.initial_ce_loss > 3.5 && report.final_ce_loss < 0.05,
+            "expected sharp multi-step CE drop (>3.5 -> <0.05), got {:.4} -> {:.4}",
+            report.initial_ce_loss,
+            report.final_ce_loss
+        );
+
+        // ZERO KV cache query test: discard chunk and query fast weights on unseen framing noise.
+        let mut exact_hits = 0usize;
+        let mut min_margin = f32::INFINITY;
+        for pos in 0..m {
+            let q_jit = det_normal_vec(&mut rng, d, 0.04);
+            let q_key: Vec<f32> = base_keys[pos]
+                .iter()
+                .zip(&q_jit)
+                .map(|(&a, &b)| a + b)
+                .collect();
+            let logits = absorber.predict_e2e_logits(
+                &base_hiddens[pos],
+                &q_key,
+                &lm_head,
+                e2e_cfg.gamma_ttt,
+            )?;
+            let tgt = unseen_targets[pos];
+            let pred = argmax_f32(&logits);
+            let tgt_logit = logits[tgt];
+            let runner_up = logits
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != tgt)
+                .map(|(_, &v)| v)
+                .fold(f32::NEG_INFINITY, f32::max);
+            min_margin = min_margin.min(tgt_logit - runner_up);
+            if pred == tgt {
+                exact_hits += 1;
+            }
+        }
+        eprintln!(
+            "[ttt_e2e_ce::recall] ZERO-KV exact token victory: {exact_hits}/{m} min_logit_margin={min_margin:.3}"
+        );
+        assert_eq!(
+            exact_hits, m,
+            "expected 100% ({m}/{m}) exact token logit victory with ZERO KV cache"
+        );
+        assert!(
+            min_margin > 2.0,
+            "expected clear positive logit margin > 2.0, got {min_margin:.3}"
+        );
+        // Frozen lm_head guaranteed exact 0.0 drift.
+        assert_eq!(lm_w, lm_w_snapshot);
+        Ok(())
+    }
+
+    #[test]
+    fn test_ttt_e2e_ce_kai_gate_rejects_aleatoric_noise_zero_drift() -> Result<()> {
+        let d = 32usize;
+        let h = 48usize;
+        let vocab = 64usize;
+        let mut rng = 0xA1EA_7081_0001u64;
+
+        let lm_w = det_normal_vec(&mut rng, vocab * d, 1.0 / (d as f64).sqrt());
+        let lm_head = FrozenLmHead::new(&lm_w, None, vocab, d)?;
+
+        let cfg = TttAbsorberConfig::default()
+            .with_num_heads(1)
+            .with_dim(d)
+            .with_hidden_dim(h)
+            .with_seed(99);
+        let mut absorber = TttEvictionAbsorber::new(cfg)?;
+        let e2e_cfg = TttE2eCeConfig::default()
+            .with_inner_steps(16)
+            .with_inner_lr(0.08)
+            .with_gamma_ttt(1.0)
+            .with_kai_thresholds(0.15, 0.25, 3.0)
+            .with_kai_probe_steps(6);
+
+        // 1. High-entropy i.i.d. aleatoric noise episodes (4 independent seeds):
+        //    Half 1 and Half 2 carry independent random keys & uniform random targets.
+        //    Kai MUST reject every single one with exact 0.0 fast-weight drift!
+        for ep_idx in 0..4usize {
+            let snap_before = absorber.snapshot();
+            let sha_before = absorber.weights_digest_sha256();
+
+            let n = 16usize;
+            let noise_keys = det_normal_vec(&mut rng, n * d, 1.0);
+            let noise_hiddens = det_normal_vec(&mut rng, n * d, 0.5);
+            let noise_targets: Vec<usize> = (0..n)
+                .map(|_| (splitmix64_next(&mut rng) as usize) % vocab)
+                .collect();
+            let noise_chunk = EvictedE2eChunk::new(&noise_keys, &noise_hiddens, &noise_targets, d)?;
+
+            let rep = absorber.absorb_chunk_e2e_ce(&noise_chunk, &lm_head, &e2e_cfg)?;
+            eprintln!(
+                "[ttt_e2e_ce::kai_noise] ep={ep_idx} pre_nll={:.4} h2={:.4}->{:.4} delta_gen={:.4} accepted={} delta_l2={:.2e} rb_drift={:.2e}",
+                rep.pre_nll,
+                rep.nll_half2_before,
+                rep.nll_half2_after,
+                rep.epistemic_gen_gain,
+                rep.accepted,
+                rep.fast_weight_delta_l2,
+                rep.rollback_drift
+            );
+
+            assert!(
+                !rep.accepted,
+                "aleatoric noise episode {ep_idx} must be rejected by Kai gate"
+            );
+            assert!(!rep.short_circuited_low_nll);
+            assert_eq!(rep.steps_executed, 0);
+            assert_eq!(rep.fast_weight_delta_l2, 0.0);
+            assert_eq!(rep.rollback_drift, 0.0);
+            assert_eq!(absorber.weights_digest_sha256(), sha_before);
+            assert_eq!(
+                weights_max_abs_diff(absorber.weights(), &snap_before.weights),
+                0.0
+            );
+        }
+
+        // 2. Stage-1 low-NLL short-circuit: already-known tokens (pre_nll < kai_nll_tau) skip with 0.0 drift.
+        let mut lm_b_easy = vec![-6.0f32; vocab];
+        lm_b_easy[3] = 8.0;
+        let lm_head_easy = FrozenLmHead::new(&lm_w, Some(&lm_b_easy), vocab, d)?;
+        let easy_keys = det_normal_vec(&mut rng, 8 * d, 1.0);
+        let easy_hiddens = vec![0.0f32; 8 * d];
+        let easy_targets = vec![3usize; 8];
+        let easy_chunk = EvictedE2eChunk::new(&easy_keys, &easy_hiddens, &easy_targets, d)?;
+        let sha_easy = absorber.weights_digest_sha256();
+        let rep_easy = absorber.absorb_chunk_e2e_ce(&easy_chunk, &lm_head_easy, &e2e_cfg)?;
+        assert!(!rep_easy.accepted);
+        assert!(rep_easy.short_circuited_low_nll);
+        assert_eq!(rep_easy.fast_weight_delta_l2, 0.0);
+        assert_eq!(absorber.weights_digest_sha256(), sha_easy);
+        Ok(())
+    }
+
+    #[test]
+    fn test_ttt_e2e_ce_transactional_snapshot_and_rollback_exact_zero_drift() -> Result<()> {
+        let d = 24usize;
+        let h = 32usize;
+        let vocab = 32usize;
+        let mut rng = 0x51A9_5007_0042u64;
+
+        let lm_w = det_normal_vec(&mut rng, vocab * d, 1.0 / (d as f64).sqrt());
+        let mut lm_b = vec![0.0f32; vocab];
+        lm_b[0] = 3.0;
+        let lm_head = FrozenLmHead::new(&lm_w, Some(&lm_b), vocab, d)?;
+
+        let cfg = TttAbsorberConfig::default()
+            .with_num_heads(1)
+            .with_dim(d)
+            .with_hidden_dim(h)
+            .with_seed(777);
+        let mut absorber = TttEvictionAbsorber::new(cfg)?;
+
+        let motif_targets = [11usize, 23, 7, 19];
+        let motif_keys: Vec<Vec<f32>> = (0..4).map(|_| det_normal_vec(&mut rng, d, 1.0)).collect();
+        let motif_hiddens: Vec<Vec<f32>> =
+            (0..4).map(|_| det_normal_vec(&mut rng, d, 0.3)).collect();
+        let mut chunk_keys = Vec::with_capacity(8 * d);
+        let mut chunk_hiddens = Vec::with_capacity(8 * d);
+        let mut chunk_targets = Vec::with_capacity(8);
+        for _ in 0..2 {
+            for pos in 0..4 {
+                chunk_keys.extend_from_slice(&motif_keys[pos]);
+                chunk_hiddens.extend_from_slice(&motif_hiddens[pos]);
+                chunk_targets.push(motif_targets[pos]);
+            }
+        }
+        let chunk = EvictedE2eChunk::new(&chunk_keys, &chunk_hiddens, &chunk_targets, d)?;
+        let e2e_cfg = TttE2eCeConfig::default()
+            .with_inner_steps(12)
+            .with_inner_lr(0.08)
+            .with_gamma_ttt(1.0);
+
+        let snap0 = absorber.snapshot();
+        let sha0 = absorber.weights_digest_sha256();
+        let logits_before =
+            absorber.predict_e2e_logits(&motif_hiddens[0], &motif_keys[0], &lm_head, 1.0)?;
+
+        // 1. Nested CoW begin_tx() -> absorb_chunk_e2e_ce() -> rollback() must restore exact 0.0 drift.
+        let tx = absorber.begin_tx();
+        let rep = absorber.absorb_chunk_e2e_ce(&chunk, &lm_head, &e2e_cfg)?;
+        assert!(rep.accepted && rep.fast_weight_delta_l2 > 1e-2);
+        assert_ne!(absorber.weights_digest_sha256(), sha0);
+        let logits_mutated =
+            absorber.predict_e2e_logits(&motif_hiddens[0], &motif_keys[0], &lm_head, 1.0)?;
+        assert_ne!(logits_mutated, logits_before);
+
+        assert_eq!(absorber.rollback()?, tx);
+        assert_eq!(absorber.weights_digest_sha256(), sha0);
+        assert_eq!(
+            weights_max_abs_diff(absorber.weights(), &snap0.weights),
+            0.0
+        );
+        assert_eq!(absorber.runtime_state(), snap0.runtime);
+        let logits_after_rb =
+            absorber.predict_e2e_logits(&motif_hiddens[0], &motif_keys[0], &lm_head, 1.0)?;
+        assert_eq!(logits_after_rb, logits_before);
+
+        // 2. Committed absorb_chunk_e2e_ce() -> restore_snapshot(&snap0) must also restore exact 0.0 drift.
+        let rep2 = absorber.absorb_chunk_e2e_ce(&chunk, &lm_head, &e2e_cfg)?;
+        assert!(rep2.accepted && rep2.fast_weight_delta_l2 > 1e-2);
+        assert_ne!(absorber.weights_digest_sha256(), sha0);
+
+        absorber.restore_snapshot(&snap0)?;
+        assert_eq!(absorber.weights_digest_sha256(), sha0);
+        assert_eq!(
+            weights_max_abs_diff(absorber.weights(), &snap0.weights),
+            0.0
+        );
+        assert_eq!(absorber.runtime_state(), snap0.runtime);
+        eprintln!(
+            "[ttt_e2e_ce::rollback] verified exact 0.0 drift on BOTH begin_tx/rollback and snapshot/restore_snapshot (sha256={}...)",
+            &sha0[..16]
+        );
         Ok(())
     }
 }

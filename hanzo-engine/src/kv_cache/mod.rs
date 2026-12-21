@@ -63,10 +63,6 @@ pub use qsa_sliding::{
     rerotate_partial_rope_neg_delta, AlignedQsaZones, QsaEvictionReport, QsaSlidingLayerState,
     QsaSlidingWindowConfig,
 };
-pub use zen8_ttt::{
-    KaiConsolidationDecision, Zen8TttConfig, Zen8TttLayerState, Zen8TttLayerWeights,
-    Zen8TttOverlay, Zen8TttSnapshot,
-};
 pub use rotating_cache::{RotatingCache, RotatingCacheSnapshot};
 pub use single_cache::{SingleCache, SingleCacheSnapshot};
 pub use sparse_tier::{
@@ -82,7 +78,8 @@ pub use sparse_tier::{
 };
 pub use ttt_absorber::{
     fuse_qsa_and_ttt, fuse_qsa_and_ttt_detailed, kai_fusion_weight, kai_fusion_weight_with_config,
-    CausalStepReport, KaiFusionConfig, KaiFusionOutput, TttAbsorberConfig, TttAnalyticalGradients,
+    CausalStepReport, EvictedE2eChunk, FrozenLmHead, KaiFusionConfig, KaiFusionOutput,
+    TttAbsorberConfig, TttAnalyticalGradients, TttE2eCeConfig, TttE2eCeGradients, TttE2eCeReport,
     TttEvictionAbsorber, TttFastWeights, TttRuntimeState, TttWeightsSnapshot,
 };
 pub use unlimited_qsa::{
@@ -90,6 +87,10 @@ pub use unlimited_qsa::{
     ActiveKvView, EvictedKvBlock, EvictedLandmark, EvictionAbsorber, LandmarkEvictionPolicy,
     NoopEvictionAbsorber, TttFusedAttentionOutput, UnlimitedQsaAttentionOutput, UnlimitedQsaCache,
     UnlimitedQsaConfig, UnlimitedQsaMemoryEstimate,
+};
+pub use zen8_ttt::{
+    KaiConsolidationDecision, Zen8TttConfig, Zen8TttLayerState, Zen8TttLayerWeights,
+    Zen8TttOverlay, Zen8TttSnapshot,
 };
 
 pub trait CacheManager<T: CacheManagerMixin + MetadataMixin + ?Sized> {
