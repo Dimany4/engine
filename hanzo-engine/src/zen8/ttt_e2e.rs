@@ -523,6 +523,16 @@ impl TttE2eFastWeights {
         self.w1.len() + self.b1.len() + self.w2.len()
     }
 
+    /// Exact logical memory footprint in bytes of all fast weights, Titans optimizer
+    /// accumulators, immutable anchor `W_0`, and bounded key prototypes (`O(1)` in sequence length).
+    #[inline]
+    pub fn state_bytes(&self) -> usize {
+        let param_elems = self.w1.len() + self.b1.len() + self.w2.len();
+        let proto_elems: usize = self.key_protos.iter().map(Vec::len).sum();
+        // Live weights + anchor + m + v = 4x param_elems plus key prototypes
+        (param_elems * 4 + proto_elems) * std::mem::size_of::<f64>()
+    }
+
     /// Total inner steps executed so far.
     #[inline]
     pub fn steps_taken(&self) -> usize {

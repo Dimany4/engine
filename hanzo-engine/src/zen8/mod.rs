@@ -6,6 +6,7 @@
 //! [`Zen8RuntimeConfig`] or `HANZO_ZEN8_*` environment variables.
 
 pub mod deltaproduct;
+pub mod gdn_hook;
 pub mod ttt_e2e;
 
 use std::sync::{OnceLock, RwLock};
@@ -19,6 +20,7 @@ pub use deltaproduct::{
     DeltaProductConfig, DeltaProductSnapshot, DeltaProductState, DeltaProductStepReport,
     DeltaProductWrite,
 };
+pub use gdn_hook::{Zen8GdnForwardHook, Zen8GdnHookSnapshot, Zen8GdnLayerReport};
 pub use ttt_e2e::{
     KaiEntropyGateDecision, TttE2eAdaptReport, TttE2eConfig, TttE2eFastWeights, TttE2eGradients,
     TttE2eSnapshot,

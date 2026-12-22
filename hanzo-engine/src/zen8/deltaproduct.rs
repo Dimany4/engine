@@ -325,6 +325,10 @@ pub struct DeltaProductState {
     seqlen_offset: usize,
     total_writes_executed: u64,
     total_writes_skipped: u64,
+    /// Reusable zero-allocation per-step scratch buffers (excluded from snapshot/SHA-256).
+    scratch_k_hat: Vec<f64>,
+    scratch_pred_v: Vec<f64>,
+    scratch_err: Vec<f64>,
 }
 
 impl DeltaProductState {
@@ -342,13 +346,48 @@ impl DeltaProductState {
                 }
             }
         }
+        let dk = cfg.head_k_dim;
+        let dv = cfg.head_v_dim;
         Ok(Self {
             cfg,
             state,
             seqlen_offset: 0,
             total_writes_executed: 0,
             total_writes_skipped: 0,
+            scratch_k_hat: vec![0.0; dk],
+            scratch_pred_v: vec![0.0; dv],
+            scratch_err: vec![0.0; dv],
         })
+    }
+
+    /// Exact logical memory footprint of the recurrent state matrix in bytes (`O(1)` in sequence length).
+    #[inline]
+    pub fn state_bytes(&self) -> usize {
+        self.state.len() * std::mem::size_of::<f64>()
+    }
+
+    /// Exact total heap bytes allocated by this `DeltaProductState` (state + reusable scratch).
+    #[inline]
+    pub fn allocated_bytes(&self) -> usize {
+        (self.state.capacity()
+            + self.scratch_k_hat.capacity()
+            + self.scratch_pred_v.capacity()
+            + self.scratch_err.capacity())
+            * std::mem::size_of::<f64>()
+    }
+
+    /// Load state directly from a flattened `[num_heads, head_k_dim, head_v_dim]` slice.
+    pub fn load_state_from_slice(&mut self, data: &[f64], seqlen_offset: usize) -> Result<()> {
+        if data.len() != self.state.len() {
+            hanzo_ml::bail!(
+                "DeltaProductState::load_state_from_slice: len {} != expected {}",
+                data.len(),
+                self.state.len()
+            );
+        }
+        self.state.copy_from_slice(data);
+        self.seqlen_offset = seqlen_offset;
+        Ok(())
     }
 
     #[inline]
@@ -510,6 +549,18 @@ impl DeltaProductState {
         head_writes: &[Vec<DeltaProductWrite<'_>>],
         queries: Option<&[&[f64]]>,
     ) -> Result<(Option<Vec<Vec<f64>>>, DeltaProductStepReport)> {
+        let slices: Vec<&[DeltaProductWrite<'_>]> = head_writes.iter().map(Vec::as_slice).collect();
+        self.step_slices(alphas, &slices, queries)
+    }
+
+    /// Zero-allocation slice variant of [`Self::step`] for hot streaming loops (`1M–100M` tokens)
+    /// and direct `hanzo_ml::Tensor` GDN forward hooks.
+    pub fn step_slices(
+        &mut self,
+        alphas: &[f64],
+        head_writes: &[&[DeltaProductWrite<'_>]],
+        queries: Option<&[&[f64]]>,
+    ) -> Result<(Option<Vec<Vec<f64>>>, DeltaProductStepReport)> {
         let nh = self.cfg.num_heads;
         let dk = self.cfg.head_k_dim;
         let dv = self.cfg.head_v_dim;
@@ -544,12 +595,12 @@ impl DeltaProductState {
         let mut max_eff_alpha = 0.0f64;
         let mut norm_clamps = 0usize;
 
-        let mut k_hat = vec![0.0; dk];
-        let mut pred_v = vec![0.0; dv];
-        let mut err = vec![0.0; dv];
+        let k_hat = &mut self.scratch_k_hat;
+        let pred_v = &mut self.scratch_pred_v;
+        let err = &mut self.scratch_err;
 
         for h in 0..nh {
-            let writes = &head_writes[h];
+            let writes = head_writes[h];
             if writes.len() > self.cfg.rank_k {
                 hanzo_ml::bail!(
                     "DeltaProductState::step: head {h} supplied {} writes > rank_k ({})",
