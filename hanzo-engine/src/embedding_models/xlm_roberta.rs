@@ -14,15 +14,15 @@
 use std::sync::Arc;
 
 use hanzo_ml::{DType, Device, Module, Result, Tensor};
-use hanzo_nn::{Embedding, LayerNorm, LayerNormConfig};
+use hanzo_nn::Embedding;
 use hanzo_quant::{QuantMethod, ShardedVarBuilder};
 use serde::{Deserialize, Serialize};
 
-use super::bert::{make_attention_mask, BertConfig, BertEncoder};
+use super::bert::{make_attention_mask, BertConfig, BertEncoder, F32LayerNorm};
 use crate::{
     amoe::AnyMoeBaseModelMixin,
     device_map::DeviceMapper,
-    layers::{embedding, layer_norm, Activation},
+    layers::{embedding, Activation},
     paged_attention::AttentionImplementation,
     pipeline::{
         text_models_inputs_processor::FlashParams, EmbeddingModel, IsqModel, NormalLoadingMetadata,
@@ -134,12 +134,12 @@ pub(crate) fn create_position_ids_from_input_ids(
     Tensor::from_vec(pos, (batch_size, seq_len), input_ids.device())
 }
 
-/// XLM-RoBERTa embeddings: word + offset position + token_type + LayerNorm.
+/// XLM-RoBERTa embeddings: word + offset position + token_type + F32 LayerNorm.
 struct XLMRobertaEmbeddings {
     word_embeddings: Embedding,
     position_embeddings: Embedding,
     token_type_embeddings: Embedding,
-    layer_norm: LayerNorm,
+    layer_norm: F32LayerNorm,
     pad_token_id: u32,
 }
 
@@ -163,11 +163,8 @@ impl XLMRobertaEmbeddings {
             vb.pp("token_type_embeddings"),
             &None,
         )?;
-        let ln_config = LayerNormConfig {
-            eps: cfg.layer_norm_eps,
-            ..Default::default()
-        };
-        let layer_norm = layer_norm(cfg.hidden_size, ln_config, vb.pp("LayerNorm"))?;
+        let layer_norm =
+            F32LayerNorm::new(cfg.hidden_size, cfg.layer_norm_eps, vb.pp("LayerNorm"))?;
 
         Ok(Self {
             word_embeddings,
@@ -183,6 +180,7 @@ impl XLMRobertaEmbeddings {
         let device = input_ids.device();
 
         let word_embeds = self.word_embeddings.forward(input_ids)?;
+        let orig_dtype = word_embeds.dtype();
         let position_ids = create_position_ids_from_input_ids(input_ids, self.pad_token_id)?;
         let position_embeds = self.position_embeddings.forward(&position_ids)?;
 
@@ -194,8 +192,16 @@ impl XLMRobertaEmbeddings {
             }
         };
 
-        let embeddings = (word_embeds + position_embeds)?.add(&token_type_embeds)?;
-        self.layer_norm.forward(&embeddings)
+        // Sum embeddings and compute LayerNorm in F32 to prevent FP16 overflow.
+        if orig_dtype != DType::F32 {
+            let sum = ((word_embeds.to_dtype(DType::F32)?
+                + position_embeds.to_dtype(DType::F32)?)?
+                + token_type_embeds.to_dtype(DType::F32)?)?;
+            self.layer_norm.forward_f32(&sum)?.to_dtype(orig_dtype)
+        } else {
+            let sum = ((word_embeds + position_embeds)? + token_type_embeds)?;
+            self.layer_norm.forward_f32(&sum)
+        }
     }
 }
 
@@ -249,14 +255,14 @@ impl XLMRobertaEmbeddingModel {
 }
 
 impl EmbeddingModel for XLMRobertaEmbeddingModel {
-    fn forward(&self, input_ids: &Tensor, _flash_params: &FlashParams) -> Result<Tensor> {
+    fn forward(&self, input_ids: &Tensor, flash_params: &FlashParams) -> Result<Tensor> {
         let hidden_states = self.embeddings.forward(input_ids, None)?;
         let attention_mask = match make_attention_mask(input_ids, Some(self.cfg.pad_token_id))? {
             Some(mask) => Some(mask.to_dtype(hidden_states.dtype())?),
             None => None,
         };
         self.encoder
-            .forward(&hidden_states, attention_mask.as_ref())
+            .forward(&hidden_states, attention_mask.as_ref(), flash_params)
     }
 
     fn device(&self) -> &Device {
@@ -368,15 +374,16 @@ mod tests {
         Ok(path)
     }
 
-    fn load_toy(
+    fn load_toy_dtype(
         path: &std::path::Path,
         cfg: &XLMRobertaConfig,
         device: &Device,
+        dtype: DType,
     ) -> Result<XLMRobertaEmbeddingModel> {
         let vb = crate::utils::varbuilder_utils::from_mmaped_safetensors(
             vec![path.to_path_buf()],
             Vec::new(),
-            Some(DType::F32),
+            Some(dtype),
             device,
             vec![None],
             true,
@@ -386,6 +393,14 @@ mod tests {
         )?;
         let metadata = loading_metadata(device, cfg.num_hidden_layers)?;
         XLMRobertaEmbeddingModel::new(cfg, vb, false, metadata, AttentionImplementation::Eager)
+    }
+
+    fn load_toy(
+        path: &std::path::Path,
+        cfg: &XLMRobertaConfig,
+        device: &Device,
+    ) -> Result<XLMRobertaEmbeddingModel> {
+        load_toy_dtype(path, cfg, device, DType::F32)
     }
 
     fn matryoshka_truncate(mut v: Vec<f32>, dim: usize) -> Vec<f32> {
@@ -617,6 +632,143 @@ mod tests {
             assert_eq!(trunc.len(), dim);
             let norm: f32 = trunc.iter().map(|x| x * x).sum::<f32>().sqrt();
             assert!((norm - 1.0).abs() < 1e-5, "dim={dim} norm={norm}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn xlm_roberta_f16_matches_f32_cosine_parity() -> Result<()> {
+        let device = Device::Cpu;
+        // Use head_dim=32 (valid Metal/CPU/CUDA fused SDPA head dim) and hidden_size=128 with
+        // large embedding/LayerNorm scales so naive F16 LayerNorm/Normalize variance sums would
+        // exceed 65504 (F16 max), verifying F32 upcasting preserves >= 0.9999 cosine parity.
+        let cfg = XLMRobertaConfig {
+            vocab_size: 32,
+            hidden_size: 128,
+            num_hidden_layers: 3,
+            num_attention_heads: 4,
+            intermediate_size: 256,
+            hidden_act: Activation::Gelu,
+            layer_norm_eps: 1e-5,
+            max_position_embeddings: 24,
+            type_vocab_size: 1,
+            pad_token_id: 1,
+            position_embedding_type: "absolute".to_string(),
+        };
+        let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
+        let mut rng = StdRng::seed_from_u64(0xf16b);
+        let mut t = |shape: &[usize], scale: f32| -> Result<Tensor> {
+            let n: usize = shape.iter().product();
+            let data: Vec<f32> = (0..n).map(|_| rng.random_range(-scale..scale)).collect();
+            Tensor::from_vec(data, shape, &Device::Cpu)
+        };
+        let h = cfg.hidden_size;
+        let i = cfg.intermediate_size;
+        let mut ts = std::collections::HashMap::new();
+        // Large word embeddings ([-40, 40]) so sum(x^2) over h=128 exceeds F16 max (65504).
+        ts.insert(
+            "embeddings.word_embeddings.weight".to_string(),
+            t(&[cfg.vocab_size, h], 40.0)?,
+        );
+        ts.insert(
+            "embeddings.position_embeddings.weight".to_string(),
+            t(&[cfg.max_position_embeddings, h], 5.0)?,
+        );
+        ts.insert(
+            "embeddings.token_type_embeddings.weight".to_string(),
+            t(&[cfg.type_vocab_size, h], 1.0)?,
+        );
+        // Scale LayerNorm weights to ~20 so post-LN activations are large too.
+        ts.insert(
+            "embeddings.LayerNorm.weight".to_string(),
+            Tensor::full(20.0f32, (h,), &Device::Cpu)?,
+        );
+        ts.insert(
+            "embeddings.LayerNorm.bias".to_string(),
+            Tensor::zeros((h,), DType::F32, &Device::Cpu)?,
+        );
+        for l in 0..cfg.num_hidden_layers {
+            let p = format!("encoder.layer.{l}");
+            for proj in ["query", "key", "value"] {
+                ts.insert(
+                    format!("{p}.attention.self.{proj}.weight"),
+                    t(&[h, h], 0.08)?,
+                );
+                ts.insert(
+                    format!("{p}.attention.self.{proj}.bias"),
+                    Tensor::zeros((h,), DType::F32, &Device::Cpu)?,
+                );
+            }
+            ts.insert(
+                format!("{p}.attention.output.dense.weight"),
+                t(&[h, h], 0.08)?,
+            );
+            ts.insert(
+                format!("{p}.attention.output.dense.bias"),
+                Tensor::zeros((h,), DType::F32, &Device::Cpu)?,
+            );
+            ts.insert(
+                format!("{p}.attention.output.LayerNorm.weight"),
+                Tensor::full(15.0f32, (h,), &Device::Cpu)?,
+            );
+            ts.insert(
+                format!("{p}.attention.output.LayerNorm.bias"),
+                Tensor::zeros((h,), DType::F32, &Device::Cpu)?,
+            );
+            ts.insert(format!("{p}.intermediate.dense.weight"), t(&[i, h], 0.06)?);
+            ts.insert(
+                format!("{p}.intermediate.dense.bias"),
+                Tensor::zeros((i,), DType::F32, &Device::Cpu)?,
+            );
+            ts.insert(format!("{p}.output.dense.weight"), t(&[h, i], 0.06)?);
+            ts.insert(
+                format!("{p}.output.dense.bias"),
+                Tensor::zeros((h,), DType::F32, &Device::Cpu)?,
+            );
+            ts.insert(
+                format!("{p}.output.LayerNorm.weight"),
+                Tensor::full(25.0f32, (h,), &Device::Cpu)?,
+            );
+            ts.insert(
+                format!("{p}.output.LayerNorm.bias"),
+                Tensor::zeros((h,), DType::F32, &Device::Cpu)?,
+            );
+        }
+        let path = dir.path().join("model.safetensors");
+        safetensors::save(&ts, &path)?;
+
+        let model_f32 = load_toy_dtype(&path, &cfg, &device, DType::F32)?;
+        let model_f16 = load_toy_dtype(&path, &cfg, &device, DType::F16)?;
+        let pooling: Pooling = serde_json::from_str(
+            r#"{"word_embedding_dimension": 128, "pooling_mode_cls_token": true}"#,
+        )
+        .unwrap();
+        let flash = FlashParams::empty(false);
+
+        for seq in [
+            vec![0u32, 4, 7, 11, 15, 2],
+            vec![0u32, 4, 7, 11, 15, 2, 1, 1],
+        ] {
+            let ids = Tensor::from_vec(seq.clone(), (1, seq.len()), &device)?;
+            let v32 = Normalize
+                .forward(&pooling.forward(&model_f32.forward(&ids, &flash)?)?)?
+                .squeeze(0)?
+                .to_vec1::<f32>()?;
+            let v16 = Normalize
+                .forward(&pooling.forward(&model_f16.forward(&ids, &flash)?)?)?
+                .to_dtype(DType::F32)?
+                .squeeze(0)?
+                .to_vec1::<f32>()?;
+            assert!(
+                v16.iter().all(|x| x.is_finite()),
+                "F16 output must be finite"
+            );
+            let cos: f32 = v32.iter().zip(&v16).map(|(a, b)| a * b).sum();
+            assert!(
+                cos >= 0.9999,
+                "F16 vs F32 cosine parity below 0.9999 (got {cos} for seq len {})",
+                seq.len()
+            );
         }
         Ok(())
     }
