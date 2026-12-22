@@ -54,6 +54,10 @@ pub trait EmbeddingModelLoader: IsqModelLoader + Send + Sync + DeviceMappedModel
     ) -> Result<Box<dyn EmbeddingModel + Send + Sync>>;
     fn is_gptx(&self, config: &str) -> Result<bool>;
     fn has_causal_attention(&self, config: &str) -> Result<bool>;
+    /// Whether `ModelDType::Auto` should prefer `DType::F16` over `DType::BF16` on GPU/Metal.
+    fn prefer_f16_auto_dtype(&self, _config: &str) -> Result<bool> {
+        Ok(false)
+    }
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>>;
     fn get_device_for_tensor(
         &self,
@@ -336,6 +340,9 @@ impl EmbeddingModelLoader for AutoEmbeddingLoader {
     }
     fn has_causal_attention(&self, config: &str) -> Result<bool> {
         Self::get_loader(config)?.has_causal_attention(config)
+    }
+    fn prefer_f16_auto_dtype(&self, config: &str) -> Result<bool> {
+        Self::get_loader(config)?.prefer_f16_auto_dtype(config)
     }
     fn is_gptx(&self, config: &str) -> Result<bool> {
         Self::get_loader(config)?.is_gptx(config)
@@ -930,6 +937,9 @@ impl EmbeddingModelLoader for BertLoader {
     fn has_causal_attention(&self, _: &str) -> Result<bool> {
         Ok(false)
     }
+    fn prefer_f16_auto_dtype(&self, _: &str) -> Result<bool> {
+        Ok(true)
+    }
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
         let cfg: BertConfig = serde_json::from_str(config)?;
         Ok(Box::new(cfg))
@@ -1074,6 +1084,9 @@ impl EmbeddingModelLoader for XLMRobertaLoader {
     }
     fn has_causal_attention(&self, _: &str) -> Result<bool> {
         Ok(false)
+    }
+    fn prefer_f16_auto_dtype(&self, _: &str) -> Result<bool> {
+        Ok(true)
     }
     fn get_config_repr(&self, config: &str) -> Result<Box<dyn Debug>> {
         let cfg: XLMRobertaConfig = serde_json::from_str(config)?;

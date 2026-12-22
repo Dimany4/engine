@@ -44,7 +44,7 @@ pub use auto::{AutoLoader, AutoLoaderBuilder};
 use chat_template::ChatTemplate;
 pub use diffusion::{DiffusionLoader, DiffusionLoaderBuilder};
 pub use diffusion_lm::DiffusionLmLoader;
-pub(crate) use embedding::EmbeddingLoadContext;
+pub(crate) use embedding::{resolve_embedding_auto_dtype, EmbeddingLoadContext};
 pub use embedding::{EmbeddingLoader, EmbeddingLoaderBuilder, EmbeddingSpecificConfig};
 pub use ggml::{GGMLLoader, GGMLLoaderBuilder, GGMLSpecificConfig};
 pub use gguf::{GGUFLoader, GGUFLoaderBuilder, GGUFSpecificConfig};

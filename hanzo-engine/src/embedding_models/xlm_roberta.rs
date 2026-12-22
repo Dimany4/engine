@@ -772,4 +772,53 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn auto_dtype_prefers_f16_for_xlm_roberta_and_bert_on_gpu() {
+        use crate::pipeline::{
+            resolve_embedding_auto_dtype, AutoEmbeddingLoader, BertLoader, EmbeddingGemma2Loader,
+            EmbeddingModelLoader, XLMRobertaLoader,
+        };
+        use crate::{ModelDType, TryIntoDType};
+
+        let xlm_cfg = r#"{"architectures": ["XLMRobertaModel"]}"#;
+        let bert_cfg = r#"{"architectures": ["BertModel"]}"#;
+        let gemma2_cfg = r#"{"architectures": ["EmbeddingGemma2Model"]}"#;
+
+        assert!(XLMRobertaLoader.prefer_f16_auto_dtype(xlm_cfg).unwrap());
+        assert!(BertLoader.prefer_f16_auto_dtype(bert_cfg).unwrap());
+        assert!(AutoEmbeddingLoader.prefer_f16_auto_dtype(xlm_cfg).unwrap());
+        assert!(AutoEmbeddingLoader.prefer_f16_auto_dtype(bert_cfg).unwrap());
+        // EmbeddingGemma 2 overflows FP16 and must keep BF16 under Auto.
+        assert!(!EmbeddingGemma2Loader
+            .prefer_f16_auto_dtype(gemma2_cfg)
+            .unwrap());
+        assert!(!AutoEmbeddingLoader
+            .prefer_f16_auto_dtype(gemma2_cfg)
+            .unwrap());
+
+        assert!(ModelDType::Auto.is_auto());
+        assert!(!ModelDType::BF16.is_auto());
+        assert!(!ModelDType::F32.is_auto());
+
+        // Auto on GPU/Metal steers BF16 -> F16 for XLM-RoBERTa & BERT.
+        assert_eq!(
+            resolve_embedding_auto_dtype(DType::BF16, ModelDType::Auto.is_auto(), true, true),
+            DType::F16
+        );
+        // Explicit --dtype bf16 is always honored.
+        assert_eq!(
+            resolve_embedding_auto_dtype(DType::BF16, ModelDType::BF16.is_auto(), true, true),
+            DType::BF16
+        );
+        // CPU keeps F32; EmbeddingGemma 2 keeps BF16 on GPU.
+        assert_eq!(
+            resolve_embedding_auto_dtype(DType::F32, ModelDType::Auto.is_auto(), true, false),
+            DType::F32
+        );
+        assert_eq!(
+            resolve_embedding_auto_dtype(DType::BF16, ModelDType::Auto.is_auto(), false, true),
+            DType::BF16
+        );
+    }
 }
