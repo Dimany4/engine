@@ -23,13 +23,13 @@
     "machine": "AMD64",
     "processor": "Intel64 Family 6 Model 94 Stepping 3, GenuineIntel",
     "python": "3.12.8",
-    "commit": "db39287",
+    "commit": "6c6bc5e",
     "git_dirty": false,
     "backend": "cpu-simulation",
     "quantization": "none (synthetic access telemetry, no model weights)",
     "gpu": "none"
   },
-  "elapsed_ms": 154.54,
+  "elapsed_ms": 110.313,
   "measured": {
     "retrieval_recall": 0.41,
     "retrieval_precision": 1.0,

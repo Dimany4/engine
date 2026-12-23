@@ -28,9 +28,9 @@ weights. Per issue #52 triage, a valid negative result completes the bounty.
 | machine | AMD64 |
 | processor | Intel64 Family 6 Model 94 Stepping 3, GenuineIntel |
 | python | 3.12.8 |
-| commit | `db39287` (dirty=False) |
+| commit | `6c6bc5e` (dirty=False) |
 | seed / trials | 1346 / 5 |
-| elapsed_ms | 154.54 |
+| elapsed_ms | 110.313 |
 
 ## Classifier results (measured, synthetic telemetry)
 
