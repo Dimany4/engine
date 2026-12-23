@@ -170,6 +170,7 @@ pub mod matformer;
 pub mod memory;
 mod mla;
 mod models;
+pub mod npu;
 pub mod network;
 pub mod zen;
 pub mod zen8;
