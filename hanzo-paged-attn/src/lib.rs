@@ -14,6 +14,16 @@ pub mod kv_quant;
 // Grow-only per-(device, stream) scratch buffer pool for partitioned PagedAttention decode.
 pub mod scratch_pool;
 
+// Per-head cache strategy selection (retrieval vs streaming heads) for bounty #52.
+pub mod cache_selection;
+pub use cache_selection::{
+    HeadStrategy, HeadStrategyRegistry, PageStrategyTag, SelectionStats,
+};
+
+// Integration of cache strategy tracking with the CUDA paged-attention op.
+pub mod cache_integration;
+pub use cache_integration::PagedAttentionWithStrategy;
+
 #[cfg(all(feature = "cuda", target_family = "unix"))]
 mod cuda;
 #[cfg(all(feature = "cuda", target_family = "unix"))]

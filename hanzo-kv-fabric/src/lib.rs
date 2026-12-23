@@ -27,6 +27,11 @@ pub use composition::{
     ChunkMeta, CompositionDecision, CompositionPlan, CompositionPlanner, CompositionRequest,
     RecomputeReason,
 };
+pub mod cache_strategy;
+pub use cache_strategy::{
+    AdaptiveConfig, AdaptiveSelector, CacheStats, CacheStrategy, CacheStrategyError,
+    ClassificationReason, HeadAccessMetrics, HeadClassification, select_cache_strategy,
+};
 
 const WIRE_MAGIC: [u8; 4] = *b"HKV1";
 const OP_PULL: u8 = 1;
