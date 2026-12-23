@@ -219,28 +219,8 @@ fn canonical_ple_file_ids(
     files
 }
 
-fn env_truthy(var: &str) -> bool {
-    std::env::var(var)
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false)
-}
-
-fn ple_mlock_requested() -> bool {
-    env_truthy("HANZO_PLE_MLOCK")
-}
-
-/// Opt-in eager page-cache prefetch for the multi-GB PLE table (`HANZO_PLE_PREFETCH=1` or
-/// `HANZO_PLE_MLOCK=1`). Off by default so the 10+ GiB PLE table stays purely demand-paged
-/// (`MADV_RANDOM` only): disabling OS sequential read-ahead avoids 5-10s short-prompt startup
-/// stalls and keeps 16 GB unified-memory devices within their ~11 GiB resident budget.
-fn ple_prefetch_requested() -> bool {
-    env_truthy("HANZO_PLE_PREFETCH") || ple_mlock_requested()
-}
-
-/// Advise the OS kernel for a host-mapped PLE byte range:
-/// - Always applies `MADV_RANDOM` (pure demand-paging, zero sequential OS read-ahead, evictable).
-/// - Applies `MADV_WILLNEED` only when explicitly requested (`HANZO_PLE_PREFETCH=1` or
-///   `HANZO_PLE_MLOCK=1`), and optionally attempts non-fatal `mlock` when `HANZO_PLE_MLOCK=1`.
+/// Advise the OS kernel for pure demand-paged random access (`MADV_RANDOM`) on a host-mapped PLE
+/// byte range so the multi-GB table never triggers sequential OS read-ahead stalls or eager faults.
 #[cfg(unix)]
 fn advise_ple_mmap_resident(map: &memmap2::Mmap, first: usize, end: usize, label: &str) {
     let hi = end.min(map.len());
@@ -270,38 +250,6 @@ fn advise_ple_mmap_resident(map: &memmap2::Mmap, first: usize, end: usize, label
                 err = %std::io::Error::last_os_error(),
                 "PLE mmap MADV_RANDOM advisory returned non-zero (continuing)"
             );
-        }
-        // iOS Jetsam and constrained unified-memory targets (16 GB PS5 / BC-250 / laptops)
-        // rely on MADV_RANDOM-only demand paging so the 10+ GiB PLE table never eagerly faults
-        // into RAM or triggers 128-256 KiB sequential read-ahead on startup.
-        #[cfg(not(target_os = "ios"))]
-        if ple_prefetch_requested() {
-            let will_rc = libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_WILLNEED);
-            if will_rc != 0 {
-                tracing::debug!(
-                    label,
-                    bytes_mib = len / (1024 * 1024),
-                    err = %std::io::Error::last_os_error(),
-                    "PLE mmap MADV_WILLNEED advisory returned non-zero (continuing)"
-                );
-            }
-            if ple_mlock_requested() {
-                let lock_rc = libc::mlock(ptr as *const libc::c_void, len);
-                if lock_rc == 0 {
-                    tracing::info!(
-                        label,
-                        bytes_mib = len / (1024 * 1024),
-                        "PLE mmap pinned in RAM via mlock (HANZO_PLE_MLOCK=1)"
-                    );
-                } else {
-                    tracing::warn!(
-                        label,
-                        bytes_mib = len / (1024 * 1024),
-                        err = %std::io::Error::last_os_error(),
-                        "HANZO_PLE_MLOCK=1 mlock failed (falling back to MADV_WILLNEED page-cache residency)"
-                    );
-                }
-            }
         }
     }
 }
@@ -2628,11 +2576,6 @@ mod tests {
     #[test]
     fn ple_mmap_demand_paged_random_advisory_is_default_and_non_fatal() -> Result<()> {
         // Default must be demand-paged MADV_RANDOM only (no eager MADV_WILLNEED prefetch).
-        if std::env::var_os("HANZO_PLE_PREFETCH").is_none()
-            && std::env::var_os("HANZO_PLE_MLOCK").is_none()
-        {
-            assert!(!ple_prefetch_requested());
-        }
         let dir = tempfile::tempdir().map_err(hanzo_ml::Error::wrap)?;
         let path = dir.path().join("ple_test.bin");
         std::fs::write(&path, vec![0x3Cu8; 32 * 1024]).map_err(hanzo_ml::Error::wrap)?;

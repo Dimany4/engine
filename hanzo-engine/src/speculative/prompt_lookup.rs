@@ -95,11 +95,12 @@ pub struct PromptLookupProposer {
 
 impl PromptLookupProposer {
     pub fn new(ngram_min: usize, ngram_max: usize, gamma: usize) -> Result<Self> {
+        let max_gamma = gamma.max(1);
         Ok(Self {
             lookup: Lookup::new(ngram_min, ngram_max, gamma)?,
             automatons: AHashMap::new(),
             guard: AdaptiveSpeculativeGuard::new(0.25, 4, 8),
-            adaptive_gamma_bounds: None,
+            adaptive_gamma_bounds: Some((1, max_gamma)),
         })
     }
 

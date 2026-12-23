@@ -165,6 +165,22 @@ pub(crate) fn plan_unified(
 /// one shared physical pool, so KV is sized to DEMAND, not capacity -- more concurrent
 /// sessions/agents raise `max_batch_size` and grow KV automatically, always bounded by the
 /// post-model/OS-reserve ceiling. On discrete CUDA this is ignored. Falls back to one context.
+/// Resolves `PagedCacheType::Auto` using the hardware memory budget: constrained Vulkan devices
+/// (`<= 16.5 GiB`, e.g. 16 GB unified-memory consoles/laptops or 8–12 GB discrete GPUs) auto-select
+/// `Int8` KV cache out of the box without any env vars or manual config flags.
+pub(crate) fn resolve_cache_type_for_budget(
+    requested: PagedCacheType,
+    is_vulkan: bool,
+    total_vram_gib: f64,
+) -> PagedCacheType {
+    if matches!(requested, PagedCacheType::Auto) && is_vulkan {
+        crate::kv_cache::KvPhasePolicy::recommended_for_vulkan_budget(total_vram_gib)
+            .paged_cache_type_for_decode(0)
+    } else {
+        requested
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn calculate_cache_config(
     mem_gpu: MemoryGpuConfig,
@@ -185,6 +201,21 @@ pub fn calculate_cache_config(
     if config.kv_layers().is_empty() {
         anyhow::bail!("Model has no layer that holds a KV cache; disable PagedAttention.");
     }
+    let cache_type = if matches!(cache_type, PagedCacheType::Auto) && device.is_vulkan() {
+        let total_gib = MemoryUsage
+            .query(device)
+            .map(|m| m.total() as f64 / (1024.0 * 1024.0 * 1024.0))
+            .unwrap_or(f64::INFINITY);
+        let resolved = resolve_cache_type_for_budget(cache_type, true, total_gib);
+        if !matches!(resolved, PagedCacheType::Auto) && !silent {
+            info!(
+                "Vulkan memory budget {total_gib:.1} GiB <= 16.5 GiB: auto-selected {resolved:?} KV cache."
+            );
+        }
+        resolved
+    } else {
+        cache_type
+    };
     let act_dtype = dtype;
     let dtype = cache_type.to_dtype(act_dtype);
     let per_token_bytes = cache_type.bytes_per_token(config, act_dtype);
@@ -321,6 +352,30 @@ mod tests {
             27_456,
         )
         .map(|kv| ceiling - 77_632_650_240 - fixed - kv)
+    }
+
+    #[test]
+    fn vulkan_budget_auto_selects_int8_kv_out_of_box() {
+        assert_eq!(
+            resolve_cache_type_for_budget(PagedCacheType::Auto, true, 16.0),
+            PagedCacheType::Int8
+        );
+        assert_eq!(
+            resolve_cache_type_for_budget(PagedCacheType::Auto, true, 12.0),
+            PagedCacheType::Int8
+        );
+        assert_eq!(
+            resolve_cache_type_for_budget(PagedCacheType::Auto, true, 128.0),
+            PagedCacheType::Auto
+        );
+        assert_eq!(
+            resolve_cache_type_for_budget(PagedCacheType::F8E4M3, true, 16.0),
+            PagedCacheType::F8E4M3
+        );
+        assert_eq!(
+            resolve_cache_type_for_budget(PagedCacheType::Auto, false, 16.0),
+            PagedCacheType::Auto
+        );
     }
 
     #[test]

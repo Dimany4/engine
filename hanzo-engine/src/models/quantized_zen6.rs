@@ -1233,22 +1233,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
         } else {
             let output_qt = ct.tensor("output.weight", device)?;
             let (output_out, output_in) = output_qt.shape().dims2()?;
-            let hot_vocab_env = std::env::var("HANZO_LM_HEAD_HOT_VOCAB")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .filter(|&n| n > 0 && n < output_out);
-            let qmm: Arc<dyn QuantMethod> = if let Some(hot_n) = hot_vocab_env {
-                Arc::new(
-                    crate::models::vocab_head::FrequencyBucketedHead::from_qtensor_hot_prefix(
-                        &output_qt,
-                        hot_n,
-                        hanzo_ml::quantized::GgmlDType::PQ2_0,
-                        device,
-                    )?,
-                )
-            } else {
-                gguf_qmm(output_qt)?
-            };
+            let qmm: Arc<dyn QuantMethod> = gguf_qmm(output_qt)?;
             if hanzo_quant::projection::training() {
                 hanzo_quant::projection::wrap("lm_head", output_in, output_out, qmm)
             } else {
