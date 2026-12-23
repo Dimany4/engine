@@ -19,7 +19,7 @@ Xcode Instruments / MetricKit (`{"total_energy_j": ...}`) or the driver reports
    the JSON result to stdout when launched with driver arguments.
 2. Build/install the app on the device (`xcrun devicectl device install app ...`).
 3. Package the `.mlpackage` / `.mlmodelc` and a prompt token-id JSON array
-   (tokenized from the shared prompts; for the 20-turn suite use the prompts in
+   (tokenized from `scripts/ios/prompts_20turn.json`, exported verbatim from
    `hanzo-cli/examples/zen6_agent_20turn_bench.rs::developer_turn_prompts`).
 4. Run on the host:
 

@@ -76,6 +76,7 @@ def protocol() -> dict[str, Any]:
         "shared_matrix": ["4B", "9B", "27B"],
         "coding_agent_benchmark": {
             "turns": 20,
+            "prompts_file": "scripts/ios/prompts_20turn.json",
             "reference_prompts": "hanzo-cli/examples/zen6_agent_20turn_bench.rs::developer_turn_prompts",
         },
         "required_metadata": list(REQUIRED_METADATA),
