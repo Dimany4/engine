@@ -2,7 +2,65 @@
   "version": 1,
   "pins": [
     {
+      "id": "zen6-nano-2b-ptq1",
+      "canonical_model": "zen6-nano-2b",
+      "format": "ptq1",
+      "repo": "zenlm/zen6-nano-2b",
+      "revision": "e16527916d8b4986e74e90fa77a7c98b658c8078",
+      "license": "apache-2.0",
+      "params": "2B",
+      "rank": 1,
+      "memory_bytes": 1342177280,
+      "weights": {
+        "path": "zen6-nano-2b-PTQ1_0.gguf",
+        "size": 429183680,
+        "sha256": "52d5027eb93f8436da4f0e1853c3fd44c05a3b3525c2157c093018a742a969ea"
+      },
+      "files": [
+        {
+          "path": "LICENSE",
+          "size": 10174,
+          "sha256": "69849221bfb90053de2134ef5e6d540287b4b98062326492f1f96f5da685524b"
+        },
+        {
+          "path": "NOTICE",
+          "size": 826,
+          "sha256": "393aa95484efbf3fe9e2e69659f611f7e39d89789a683e20ed4eb170565012ee"
+        }
+      ]
+    },
+    {
+      "id": "zen6-nano-2b-pq2",
+      "canonical_model": "zen6-nano-2b",
+      "format": "pq2",
+      "repo": "zenlm/zen6-nano-2b",
+      "revision": "e16527916d8b4986e74e90fa77a7c98b658c8078",
+      "license": "apache-2.0",
+      "params": "2B",
+      "rank": 2,
+      "memory_bytes": 1610612736,
+      "weights": {
+        "path": "zen6-nano-2b-PQ2_0.gguf",
+        "size": 517313216,
+        "sha256": "b248a5db9793e886a5e4eb9cc59d0dbd7494dc2835462a98e69ead6c28ffbb4c"
+      },
+      "files": [
+        {
+          "path": "LICENSE",
+          "size": 10174,
+          "sha256": "69849221bfb90053de2134ef5e6d540287b4b98062326492f1f96f5da685524b"
+        },
+        {
+          "path": "NOTICE",
+          "size": 826,
+          "sha256": "393aa95484efbf3fe9e2e69659f611f7e39d89789a683e20ed4eb170565012ee"
+        }
+      ]
+    },
+    {
       "id": "zen6-nano-4b-pq2",
+      "canonical_model": "zen6-nano-4b",
+      "format": "pq2",
       "repo": "zenlm/zen6-nano-4b",
       "revision": "3ca6341be3a8de6b2d5aed4cb506cb1beb485c67",
       "license": "apache-2.0",
@@ -29,6 +87,8 @@
     },
     {
       "id": "zen6-nano-9b-pq2",
+      "canonical_model": "zen6-nano-9b",
+      "format": "pq2",
       "repo": "zenlm/zen6-nano-9b",
       "revision": "2a62df6fb233a66d3c7ee5d0562316033147f517",
       "license": "apache-2.0",
@@ -50,6 +110,90 @@
           "path": "NOTICE",
           "size": 1016,
           "sha256": "3672ad378d74d1da79e0e92a38e1043bb1f55feaf120fcd29991063f55324e45"
+        }
+      ]
+    },
+    {
+      "id": "zen7-mini-ptq1",
+      "canonical_model": "zen7-mini",
+      "format": "ptq1",
+      "repo": "zenlm/zen7-mini-35b-a3b-GGUF",
+      "revision": "cb41b1db29aede0927e712f446ee751d5094e24c",
+      "license": "apache-2.0",
+      "params": "35B-A3B",
+      "rank": 5,
+      "memory_bytes": 12348030976,
+      "weights": {
+        "path": "Zen7-Mini-35B-A3B-PTQ1_0.gguf",
+        "size": 10346116768,
+        "sha256": "4de4500311484fc4fb45808d6d82bd9f3ffbb322d4bbd91872c8dd9d388c02ce"
+      },
+      "files": [
+        {
+          "path": "LICENSE",
+          "size": 11544,
+          "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+        },
+        {
+          "path": "NOTICE",
+          "size": 222,
+          "sha256": "02044a83c0fb86f58d7a12095343b324c4e321980c15cf91ce0260d94a98cacc"
+        }
+      ]
+    },
+    {
+      "id": "zen7-mini-pq2",
+      "canonical_model": "zen7-mini",
+      "format": "pq2",
+      "repo": "zenlm/zen7-mini-35b-a3b-GGUF",
+      "revision": "cb41b1db29aede0927e712f446ee751d5094e24c",
+      "license": "apache-2.0",
+      "params": "35B-A3B",
+      "rank": 6,
+      "memory_bytes": 14495514624,
+      "weights": {
+        "path": "Zen7-Mini-35B-A3B-PQ2_0.gguf",
+        "size": 12397131424,
+        "sha256": "c0357892bd5f7138851a363f5eff87ba80bc1d2d763d68d4437dcdc8f0d4a23a"
+      },
+      "files": [
+        {
+          "path": "LICENSE",
+          "size": 11544,
+          "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+        },
+        {
+          "path": "NOTICE",
+          "size": 222,
+          "sha256": "02044a83c0fb86f58d7a12095343b324c4e321980c15cf91ce0260d94a98cacc"
+        }
+      ]
+    },
+    {
+      "id": "zen7-q4km",
+      "canonical_model": "zen7",
+      "format": "gguf",
+      "repo": "zenlm/zen7-35b-a3b-GGUF",
+      "revision": "c46cbbaa644a160c70d6598614901abfdf029645",
+      "license": "apache-2.0",
+      "params": "35B-A3B",
+      "rank": 7,
+      "memory_bytes": 25769803776,
+      "weights": {
+        "path": "Zen7-35B-A3B-Q4_K_M.gguf",
+        "size": 22111139456,
+        "sha256": "525db8338548f9f6127a256bf63ef920632a77a52199808ccae89a0b67eec3e8"
+      },
+      "files": [
+        {
+          "path": "LICENSE",
+          "size": 11544,
+          "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+        },
+        {
+          "path": "NOTICE",
+          "size": 222,
+          "sha256": "02044a83c0fb86f58d7a12095343b324c4e321980c15cf91ce0260d94a98cacc"
         }
       ]
     }

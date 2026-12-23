@@ -12,6 +12,7 @@ crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
 hanzo-engine = { version = "1.7.41", path = "../hanzo-engine" }
+hanzo-ml = { workspace = true }
 hanzo-server-core = { version = "1.7.41", path = "../hanzo-server-core", default-features = false }
 tokio = { workspace = true }
 serde_json = { workspace = true }
@@ -23,3 +24,4 @@ indexmap = { workspace = true }
 accelerate = ["hanzo-engine/accelerate", "hanzo-server-core/accelerate"]
 metal = ["hanzo-engine/metal", "hanzo-server-core/metal"]
 cuda = ["hanzo-engine/cuda", "hanzo-server-core/cuda"]
+vulkan = ["hanzo-engine/vulkan", "hanzo-server-core/vulkan"]

@@ -28,6 +28,8 @@ pub enum ZenGeneration {
     Zen6,
     /// Zen 7 Programmable Intelligence generation (immutable Zen 7 + EngramEdit 3-gram overlays + MoDE).
     Zen7,
+    /// Zen 8 generation (TTT-E2E + persistent memory + null-space continual edits on the unified hybrid backbone).
+    Zen8,
 }
 
 impl ZenGeneration {
@@ -41,6 +43,7 @@ impl ZenGeneration {
             Self::Zen5 => "zen5",
             Self::Zen6 => "zen6",
             Self::Zen7 => "zen7",
+            Self::Zen8 => "zen8",
         }
     }
 
@@ -50,7 +53,7 @@ impl ZenGeneration {
             Self::Zen1 | Self::Zen2 => NormalLoaderType::Qwen2,
             Self::Zen3 | Self::Zen4 => NormalLoaderType::Qwen3,
             Self::Zen5 => NormalLoaderType::Qwen3Moe,
-            Self::Zen6 | Self::Zen7 => NormalLoaderType::Zen6,
+            Self::Zen6 | Self::Zen7 | Self::Zen8 => NormalLoaderType::Zen6,
         }
     }
 
@@ -60,7 +63,7 @@ impl ZenGeneration {
             Self::Zen1 | Self::Zen2 => GGUFArchitecture::Qwen2,
             Self::Zen3 | Self::Zen4 => GGUFArchitecture::Qwen3,
             Self::Zen5 => GGUFArchitecture::Qwen3MoE,
-            Self::Zen6 | Self::Zen7 => GGUFArchitecture::Zen6,
+            Self::Zen6 | Self::Zen7 | Self::Zen8 => GGUFArchitecture::Zen6,
         }
     }
 

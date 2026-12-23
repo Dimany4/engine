@@ -1811,7 +1811,14 @@ impl ScopedLoadLease {
         in_situ_quant: Option<hanzo_quant::IsqType>,
         initial_kv_bytes: usize,
     ) -> anyhow::Result<Self> {
-        let footprint = classify_weight_files_with_isq(paths, in_situ_quant);
+        let mut footprint = classify_weight_files_with_isq(paths, in_situ_quant);
+        if hanzo_ml::quantized::expert_stream::enabled() {
+            const DENSE_CORE_SLACK: u64 = 2 * 1024 * 1024 * 1024;
+            let cache_budget = hanzo_ml::quantized::expert_stream::budget_bytes()
+                .unwrap_or(2 * 1024 * 1024 * 1024);
+            let bounded = cache_budget.saturating_add(DENSE_CORE_SLACK) as usize;
+            footprint.private_bytes = footprint.private_bytes.min(bounded);
+        }
         let guard = admit_model_load_with_shared(
             device,
             model_id,

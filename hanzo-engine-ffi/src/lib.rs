@@ -511,3 +511,68 @@ pub unsafe extern "C" fn hanzo_ffi_free_f32(ptr: *mut f32, count: usize) {
         drop(Vec::from_raw_parts(ptr, count, count));
     }
 }
+
+/// Configure low-memory SSD expert streaming and page-cache policy before loading models
+/// (for native Swift/iOS/macOS, C/C++, Go, and mobile/embedded hosts).
+///
+/// - `profile`: `0=auto`, `1=ultra (256M SSD)`, `2=mobile (1G SSD)`, `3=laptop (2G SSD)`,
+///   `4=console (16G UMA)`, `5=handheld (24G UMA)`, `6=desktop`.
+/// - `budget_bytes`: optional explicit expert-cache byte budget (`0` keeps the profile default).
+/// - `no_page_cache`: non-zero enables `F_NOCACHE` (macOS/iOS) / `POSIX_FADV_DONTNEED` (Linux).
+///
+/// Returns `0` on success, `-1` if `profile` is out of range.
+#[no_mangle]
+pub extern "C" fn hanzo_ffi_set_low_memory(
+    profile: u8,
+    budget_bytes: u64,
+    no_page_cache: c_int,
+) -> c_int {
+    let Some(p) = hanzo_ml::quantized::expert_stream::LowMemoryProfile::from_u8(profile) else {
+        return -1;
+    };
+    p.apply();
+    if budget_bytes > 0 {
+        hanzo_ml::quantized::expert_stream::set_budget_bytes(Some(budget_bytes));
+        hanzo_ml::quantized::expert_stream::set_enabled(true);
+    }
+    if no_page_cache != 0 {
+        hanzo_ml::quantized::expert_stream::set_no_page_cache(true);
+    }
+    0
+}
+
+/// Snapshot aggregate disk-streaming expert cache telemetry into caller-provided pointers.
+/// Any output pointer may be NULL. Returns `0`.
+#[no_mangle]
+pub unsafe extern "C" fn hanzo_ffi_stream_stats(
+    out_hits: *mut u64,
+    out_misses: *mut u64,
+    out_bytes_read: *mut u64,
+    out_resident_bytes: *mut u64,
+) -> c_int {
+    let st = hanzo_ml::quantized::expert_stream::stats();
+    if !out_hits.is_null() {
+        *out_hits = st.hits;
+    }
+    if !out_misses.is_null() {
+        *out_misses = st.misses;
+    }
+    if !out_bytes_read.is_null() {
+        *out_bytes_read = st.bytes_read;
+    }
+    if !out_resident_bytes.is_null() {
+        *out_resident_bytes = st.resident_bytes;
+    }
+    0
+}
+
+/// Enable or disable dynamic adaptive RAM->SSD memory pressure governance (non-zero enables).
+#[no_mangle]
+pub extern "C" fn hanzo_ffi_set_adaptive_memory(enabled: c_int) -> c_int {
+    let on = enabled != 0;
+    hanzo_ml::quantized::expert_stream::set_adaptive_memory(on);
+    if on {
+        hanzo_ml::quantized::expert_stream::set_enabled(true);
+    }
+    0
+}

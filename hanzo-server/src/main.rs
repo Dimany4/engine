@@ -143,6 +143,26 @@ struct Args {
     #[arg(long)]
     cpu: bool,
 
+    /// Device / memory preset (`auto|ultra|mobile|laptop|console|handheld|desktop`).
+    #[arg(long = "low-mem", default_value = "auto", value_parser = parse_low_mem)]
+    low_mem: hanzo_ml::quantized::expert_stream::LowMemoryProfile,
+
+    /// Explicit expert-cache RAM budget for extreme low-memory MoE streaming (e.g. `256M`, `512M`, `2G`).
+    #[arg(long = "mem-budget", value_parser = parse_mem_budget)]
+    mem_budget: Option<u64>,
+
+    /// Stream routed MoE expert banks from disk through a bounded LRU cache (auto-enabled by `--mem-budget`).
+    #[arg(long = "stream-experts", default_value_t = false)]
+    stream_experts: bool,
+
+    /// Bypass OS file page cache (`F_NOCACHE` / `MADV_DONTNEED`) for deterministic low-RAM runs & benchmarks.
+    #[arg(long = "no-page-cache", default_value_t = false)]
+    no_page_cache: bool,
+
+    /// Dynamically shrink/grow SSD expert LRU cache under live OS RAM pressure (consumer APUs).
+    #[arg(long = "adaptive-memory", default_value_t = false)]
+    adaptive_memory: bool,
+
     /// Enable searching compatible with the OpenAI `web_search_options` setting. This loads the selected search embedding model for reranking web results.
     #[arg(long = "enable-search")]
     enable_search: bool,
@@ -382,6 +402,24 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let defaults = args.defaults.clone().validated()?;
 
+    // Prevent Windows handheld/laptop panel-sleep from tripping a 15W APU TDP throttle on Windows handhelds/laptops.
+    let _display_wake_guard = WindowsDisplayWakeGuard::acquire();
+
+    args.low_mem.apply();
+    if args.no_page_cache {
+        hanzo_ml::quantized::expert_stream::set_no_page_cache(true);
+    }
+    if args.adaptive_memory {
+        hanzo_ml::quantized::expert_stream::set_adaptive_memory(true);
+        hanzo_ml::quantized::expert_stream::set_enabled(true);
+    }
+    if let Some(bytes) = args.mem_budget {
+        hanzo_ml::quantized::expert_stream::set_budget_bytes(Some(bytes));
+        hanzo_ml::quantized::expert_stream::set_enabled(true);
+    } else if args.stream_experts {
+        hanzo_ml::quantized::expert_stream::set_enabled(true);
+    }
+
     initialize_logging();
 
     warn!("hanzo-server is deprecated. Please use `hanzo serve` from hanzo-cli instead.");
@@ -565,4 +603,70 @@ async fn main() -> Result<()> {
     let (_, _) = join!(oai_port, mcp_port);
 
     Ok(())
+}
+
+fn parse_low_mem(
+    raw: &str,
+) -> std::result::Result<hanzo_ml::quantized::expert_stream::LowMemoryProfile, String> {
+    hanzo_ml::quantized::expert_stream::LowMemoryProfile::parse(raw)
+}
+
+fn parse_mem_budget(raw: &str) -> std::result::Result<u64, String> {
+    let s = raw.trim().to_ascii_uppercase();
+    let (num_str, mult): (&str, f64) = if let Some(v) = s.strip_suffix("GIB").or_else(|| s.strip_suffix("GB")).or_else(|| s.strip_suffix('G')) {
+        (v, 1024.0 * 1024.0 * 1024.0)
+    } else if let Some(v) = s.strip_suffix("MIB").or_else(|| s.strip_suffix("MB")).or_else(|| s.strip_suffix('M')) {
+        (v, 1024.0 * 1024.0)
+    } else if let Some(v) = s.strip_suffix("KIB").or_else(|| s.strip_suffix("KB")).or_else(|| s.strip_suffix('K')) {
+        (v, 1024.0)
+    } else if let Some(v) = s.strip_suffix('B') {
+        (v, 1.0)
+    } else {
+        (s.as_str(), 1.0)
+    };
+    let val: f64 = num_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --mem-budget `{raw}` (expected e.g. `256M`, `2G`)"))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!("--mem-budget `{raw}` must be > 0"));
+    }
+    Ok((val * mult) as u64)
+}
+
+struct WindowsDisplayWakeGuard;
+
+impl WindowsDisplayWakeGuard {
+    fn acquire() -> Self {
+        #[cfg(windows)]
+        {
+            const ES_CONTINUOUS: u32 = 0x8000_0000;
+            const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+            const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+            extern "system" {
+                fn SetThreadExecutionState(es_flags: u32) -> u32;
+            }
+            unsafe {
+                let _ = SetThreadExecutionState(
+                    ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
+                );
+            }
+        }
+        Self
+    }
+}
+
+impl Drop for WindowsDisplayWakeGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            const ES_CONTINUOUS: u32 = 0x8000_0000;
+            extern "system" {
+                fn SetThreadExecutionState(es_flags: u32) -> u32;
+            }
+            unsafe {
+                let _ = SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        }
+    }
 }

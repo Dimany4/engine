@@ -257,6 +257,84 @@ fn advise_ple_mmap_resident(map: &memmap2::Mmap, first: usize, end: usize, label
 #[cfg(not(unix))]
 fn advise_ple_mmap_resident(_map: &memmap2::Mmap, _first: usize, _end: usize, _label: &str) {}
 
+/// Sort and coalesce page-aligned `(offset, len)` spans for the PLE `rows` touched in one step.
+/// Issuing one batched `madvise(MADV_WILLNEED)` across merged spans gives NVMe a deep parallel
+/// I/O queue instead of 16 serial page faults per token, while `MADV_DONTNEED`
+/// under `--no-page-cache` keeps resident PLE page cache near 0 MiB.
+fn merge_ple_page_ranges(
+    base: usize,
+    row_bytes: usize,
+    rows: &[u32],
+    page_size: usize,
+    map_len: usize,
+) -> Vec<(usize, usize)> {
+    if rows.is_empty() || row_bytes == 0 || page_size == 0 {
+        return Vec::new();
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(rows.len());
+    for &r in rows {
+        let Some(start) = (r as usize).checked_mul(row_bytes).and_then(|o| base.checked_add(o))
+        else {
+            continue;
+        };
+        let end = start.saturating_add(row_bytes).min(map_len);
+        if end <= start {
+            continue;
+        }
+        let lo = (start / page_size) * page_size;
+        let hi = end.div_ceil(page_size).saturating_mul(page_size).min(map_len);
+        if hi > lo {
+            ranges.push((lo, hi));
+        }
+    }
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|&(lo, _)| lo);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1 {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+    merged
+}
+
+#[cfg(unix)]
+fn advise_ple_rows_batch(
+    map: &memmap2::Mmap,
+    base: usize,
+    row_bytes: usize,
+    rows: &[u32],
+    advice: libc::c_int,
+) {
+    let page = unsafe {
+        let ps = libc::sysconf(libc::_SC_PAGESIZE);
+        if ps > 0 { ps as usize } else { 4096 }
+    };
+    for (lo, hi) in merge_ple_page_ranges(base, row_bytes, rows, page, map.len()) {
+        let len = hi - lo;
+        if len > 0 {
+            unsafe {
+                let _ = libc::madvise(map.as_ptr().add(lo) as *mut libc::c_void, len, advice);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn advise_ple_rows_batch(
+    _map: &memmap2::Mmap,
+    _base: usize,
+    _row_bytes: usize,
+    _rows: &[u32],
+    _advice: i32,
+) {}
+
 /// The FP8 n-gram table of a safetensors checkpoint, read from its file mapping(s) row by row.
 ///
 /// The checkpoint splits the table into `shard_{i}` tensors of `rows_per_shard` rows that may
@@ -831,6 +909,9 @@ pub(crate) enum Table {
 pub(crate) struct Ngram {
     hash: Hash,
     table: Table,
+    /// Optional backing mmap `(map, base_offset, row_bytes)` for GGUF PLE tables, used for
+    /// batched `MADV_WILLNEED` NVMe prefetch and `--no-page-cache` `MADV_DONTNEED` eviction.
+    ple_mmap: Option<(Arc<memmap2::Mmap>, usize, usize)>,
     /// Embedding to one key per stream, (streams · hidden).
     key: Arc<dyn QuantMethod>,
     /// Embedding to one value shared by the streams, (hidden).
@@ -930,11 +1011,14 @@ impl Ngram {
         eps: f64,
         dev: &Device,
     ) -> Result<Self> {
-        if let Some((map, first, end)) = ct.tensor_mmap_range("per_layer_token_embd.weight") {
-            advise_ple_mmap_resident(&map, first, end, "per_layer_token_embd.weight");
+        let ple_range = ct.tensor_mmap_range("per_layer_token_embd.weight");
+        if let Some((ref map, first, end)) = ple_range {
+            advise_ple_mmap_resident(map, first, end, "per_layer_token_embd.weight");
         }
         let table = ct.tensor_shared("per_layer_token_embd.weight", &Device::Cpu)?;
         let (rows, head_width) = table.shape().dims2()?;
+        let row_bytes = (head_width / table.dtype().block_size()) * table.dtype().type_size();
+        let ple_mmap = ple_range.map(|(map, first, _)| (map, first, row_bytes));
         let reach = hash.offset.last().zip(hash.size.last()).map(|(o, s)| o + s);
         if reach.is_none_or(|reach| reach > rows as u64) {
             bail!("n-gram table has {rows} rows; the hash reaches {reach:?}");
@@ -966,6 +1050,7 @@ impl Ngram {
             conv: get("conv1d")?.dequantize(dev)?.to_dtype(DType::BF16)?,
             hash,
             table: Table::Gguf(table),
+            ple_mmap,
             eps,
             overlay,
         })
@@ -1047,6 +1132,7 @@ impl Ngram {
             conv,
             hash,
             table,
+            ple_mmap: None,
             eps,
             overlay,
         })
@@ -1095,12 +1181,26 @@ impl Ngram {
         let seq = chunk.len();
         let base = match &self.table {
             Table::Gguf(table) => {
+                let no_pc = hanzo_ml::quantized::expert_stream::no_page_cache();
+                #[cfg(unix)]
+                if !no_pc {
+                    if let Some((ref map, base, row_bytes)) = self.ple_mmap {
+                        advise_ple_rows_batch(map, base, row_bytes, &rows, libc::MADV_WILLNEED);
+                    }
+                }
                 let row_t =
                     Tensor::from_vec(rows.clone(), (1, seq, self.hash.size.len()), &Device::Cpu)?;
-                table
+                let gathered = table
                     .embedding(&row_t)?
                     .reshape((1, seq, ()))?
-                    .to_device(dev)?
+                    .to_device(dev)?;
+                #[cfg(unix)]
+                if no_pc {
+                    if let Some((ref map, base, row_bytes)) = self.ple_mmap {
+                        advise_ple_rows_batch(map, base, row_bytes, &rows, libc::MADV_DONTNEED);
+                    }
+                }
+                gathered
             }
             Table::Fp8(table) => {
                 let bytes = table.bytes(&rows)?;
@@ -1221,15 +1321,29 @@ impl Ngram {
             .collect();
         let base = match &self.table {
             Table::Gguf(table) => {
+                let no_pc = hanzo_ml::quantized::expert_stream::no_page_cache();
+                #[cfg(unix)]
+                if !no_pc {
+                    if let Some((ref map, base, row_bytes)) = self.ple_mmap {
+                        advise_ple_rows_batch(map, base, row_bytes, &rows, libc::MADV_WILLNEED);
+                    }
+                }
                 let row_t = Tensor::from_vec(
                     rows.clone(),
                     (ids.len(), seq, self.hash.size.len()),
                     &Device::Cpu,
                 )?;
-                table
+                let gathered = table
                     .embedding(&row_t)?
                     .reshape((ids.len(), seq, ()))?
-                    .to_device(dev)?
+                    .to_device(dev)?;
+                #[cfg(unix)]
+                if no_pc {
+                    if let Some((ref map, base, row_bytes)) = self.ple_mmap {
+                        advise_ple_rows_batch(map, base, row_bytes, &rows, libc::MADV_DONTNEED);
+                    }
+                }
+                gathered
             }
             // 16 x 160 bytes of E4M3 per token go up; the device dequantizes and rounds once to
             // bf16, as the served dequant kernel stores f32(fp8) · f32(scale).
@@ -2733,5 +2847,18 @@ mod tests {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ple_prefetch_unit_tests {
+    use super::merge_ple_page_ranges;
+
+    #[test]
+    fn merge_ple_page_ranges_coalesces_adjacent_and_unsorted_rows() {
+        // 4 KiB pages, base=0, row_bytes=128 (32 rows/page).
+        // Rows 50 (page 1), 0 (page 0), 31 (page 0), 32 (page 1), 200 (page 6).
+        let merged = merge_ple_page_ranges(0, 128, &[50, 0, 31, 32, 200], 4096, 1024 * 1024);
+        assert_eq!(merged, vec![(0, 8192), (24576, 28672)]);
     }
 }

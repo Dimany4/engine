@@ -318,6 +318,41 @@ impl VulkanDeviceInfo {
         }
     }
 
+    /// Returns `true` for AMD GFX1013 (RDNA 2 console UMA APU), which lacks hardware
+    /// `v_dot4_i32_i8` and WMMA and requires conservative prefill chunks.
+    pub const fn is_amd_gfx1013(&self) -> bool {
+        matches!(self.vendor, VulkanVendor::Amd)
+            && matches!(self.device_id, 0x13F8..=0x13FE | 0x143F)
+    }
+
+    /// Returns `true` for compact AMD RDNA 3.5 handheld / mobile UMA APUs (<= 24 GiB UMA).
+    pub const fn is_amd_rdna35_handheld(&self) -> bool {
+        matches!(self.vendor, VulkanVendor::Amd)
+            && !self.is_amd_gfx1013()
+            && self.is_unified_memory()
+            && self.device_local_bytes <= 24 * GIB
+    }
+
+    /// Returns `true` for high-capacity AMD RDNA 3.5 workstation UMA APUs (Strix Halo / > 24 GiB UMA).
+    pub const fn is_amd_strix_halo(&self) -> bool {
+        matches!(self.vendor, VulkanVendor::Amd)
+            && !self.is_amd_gfx1013()
+            && self.is_unified_memory()
+            && self.device_local_bytes > 24 * GIB
+    }
+
+    /// Recommended maximum prefill token chunk size for Vulkan watchdog / TDR liveness.
+    /// Clamps GFX1013 (RDNA 2 console APU) to 1024 tokens to avoid amdgpu 10s ring-timeout TDR.
+    pub const fn recommended_prefill_chunk(&self) -> usize {
+        if self.is_amd_gfx1013() {
+            1024
+        } else if self.is_unified_memory() && self.device_local_bytes <= 24 * GIB {
+            2048
+        } else {
+            4096
+        }
+    }
+
     /// Returns `true` for discrete Intel Arc GPUs (Battlemage / Alchemist) or Core Ultra Xe2/Xe3 iGPUs.
     pub const fn is_intel(&self) -> bool {
         matches!(self.vendor, VulkanVendor::Intel)
@@ -362,7 +397,9 @@ impl VulkanDeviceInfo {
                 }
             },
             VulkanVendor::Amd => {
-                if self.is_unified_memory() {
+                if self.is_amd_gfx1013() {
+                    "amd-rdna2-console-vulkan"
+                } else if self.is_unified_memory() {
                     "amd-radeon-apu-vulkan"
                 } else {
                     "amd-radeon-vulkan"
@@ -453,8 +490,9 @@ impl VulkanDeviceInfo {
     /// Recommended concurrent sequence cap tuned to dedicated VRAM vs unified-memory pool size.
     pub const fn recommended_max_seqs(&self) -> usize {
         if self.is_unified_memory() {
-            // Core Ultra Xe2/Xe3 iGPUs & APUs share host RAM with OS/CPU.
-            if self.device_local_bytes >= 32 * GIB {
+            if self.is_amd_gfx1013() {
+                2
+            } else if self.device_local_bytes >= 32 * GIB {
                 8
             } else {
                 4
@@ -1208,5 +1246,70 @@ mod tests {
             radv_fallback.recommended_profile_name(),
             "amd-radeon-apu-vulkan"
         );
+    }
+}
+
+#[cfg(test)]
+mod console_handheld_tests {
+    use super::*;
+
+    #[test]
+    fn rdna2_console_and_rdna35_handheld_profiles() {
+        let rdna2_console = VulkanDeviceInfo {
+            ordinal: 0,
+            name: "AMD Radeon Graphics (RADV CYAN_SKILLFISH2)".into(),
+            vendor_id: VENDOR_ID_AMD,
+            device_id: 0x13FE,
+            vendor: VulkanVendor::Amd,
+            intel_arch: None,
+            device_type: VulkanDeviceType::IntegratedGpu,
+            api_version_major: 1,
+            api_version_minor: 4,
+            api_version_patch: 0,
+            device_local_bytes: 16 * GIB,
+            available_memory_bytes: Some(14 * GIB),
+            has_memory_budget: true,
+            subgroup_size: 64,
+            native_subgroup_size: 64,
+            required_subgroup_size: None,
+            coopmat: VulkanCoopMatCaps::default(),
+            supports_mmq_q4k_wave64: false,
+        };
+        assert!(rdna2_console.is_amd_gfx1013());
+        assert_eq!(rdna2_console.recommended_profile_name(), "amd-rdna2-console-vulkan");
+        assert_eq!(rdna2_console.recommended_prefill_chunk(), 1024);
+        assert_eq!(rdna2_console.recommended_max_seqs(), 2);
+
+        let rdna35_apu = VulkanDeviceInfo {
+            ordinal: 0,
+            name: "AMD Radeon 890M Graphics (RADV GFX1150)".into(),
+            vendor_id: VENDOR_ID_AMD,
+            device_id: 0x150E,
+            vendor: VulkanVendor::Amd,
+            intel_arch: None,
+            device_type: VulkanDeviceType::IntegratedGpu,
+            api_version_major: 1,
+            api_version_minor: 4,
+            api_version_patch: 0,
+            device_local_bytes: 24 * GIB,
+            available_memory_bytes: Some(16 * GIB),
+            has_memory_budget: true,
+            subgroup_size: 64,
+            native_subgroup_size: 64,
+            required_subgroup_size: None,
+            coopmat: VulkanCoopMatCaps {
+                f16_16x16x16: true,
+                i8_16x16x16: true,
+                active_f16_tile: Some((16, 16, 16)),
+                shader_float16: true,
+                int_dot8: true,
+                ..Default::default()
+            },
+            supports_mmq_q4k_wave64: true,
+        };
+        assert!(!rdna35_apu.is_amd_gfx1013());
+        assert_eq!(rdna35_apu.recommended_profile_name(), "amd-radeon-apu-vulkan");
+        assert_eq!(rdna35_apu.recommended_prefill_chunk(), 2048);
+        assert_eq!(rdna35_apu.recommended_max_seqs(), 4);
     }
 }

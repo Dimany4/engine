@@ -866,6 +866,7 @@ pub(crate) fn extract_paged_attn_settings(
         _ => return (None, None, None, None, None, PagedCacheType::Auto),
     };
 
+    cache.apply_low_memory_settings();
     cache.paged_attn.clone().into_builder_flags()
 }
 

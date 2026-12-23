@@ -104,10 +104,67 @@ pub async fn run_bench(
         .await?;
 
     measure::run(&hanzo, &spec).await?;
+    print_low_memory_bench_summary();
 
     // The samples are written. A GPU runtime's exit-time teardown can abort after the fact
     // (ROCm on gfx1151 does), and a harness would read that as a failed run.
     use std::io::Write;
     std::io::stdout().flush()?;
     std::process::exit(0)
+}
+
+fn print_low_memory_bench_summary() {
+    let streaming = hanzo_ml::quantized::expert_stream::enabled();
+    let evicted = hanzo_ml::quantized::expert_stream::evict_page_cache();
+    let no_pc = hanzo_ml::quantized::expert_stream::no_page_cache();
+    if !streaming && !evicted && !no_pc {
+        return;
+    }
+    let st = hanzo_ml::quantized::expert_stream::stats();
+    let total_lookups = st.hits + st.misses;
+    let hit_pct = if total_lookups > 0 {
+        (st.hits as f64 / total_lookups as f64) * 100.0
+    } else {
+        0.0
+    };
+    let mem_str = process_memory_summary();
+    eprintln!(
+        "[low-mem-bench] streaming={streaming} no_page_cache={no_pc} evicted={evicted}          banks={} hits={} misses={} ({hit_pct:.1}% hit) read={:.1} MiB resident_cache={:.1} MiB{mem_str}",
+        st.banks,
+        st.hits,
+        st.misses,
+        st.bytes_read as f64 / (1024.0 * 1024.0),
+        st.resident_bytes as f64 / (1024.0 * 1024.0),
+    );
+}
+
+fn process_memory_summary() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
+            let mut rss = None;
+            let mut hwm = None;
+            let mut swap = None;
+            for line in text.lines() {
+                let parse_mib = |rest: &str| {
+                    rest.split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .map(|kb| kb as f64 / 1024.0)
+                };
+                if let Some(r) = line.strip_prefix("VmRSS:") {
+                    rss = parse_mib(r);
+                } else if let Some(r) = line.strip_prefix("VmHWM:") {
+                    hwm = parse_mib(r);
+                } else if let Some(r) = line.strip_prefix("VmSwap:") {
+                    swap = parse_mib(r);
+                }
+            }
+            if let (Some(r), Some(h)) = (rss, hwm) {
+                let sw = swap.unwrap_or(0.0);
+                return format!(" VmRSS={r:.1}MiB VmHWM={h:.1}MiB VmSwap={sw:.1}MiB");
+            }
+        }
+    }
+    String::new()
 }

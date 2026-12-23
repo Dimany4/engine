@@ -342,11 +342,19 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
                             }
                         })
                     };
-                    return tensor_info.read_mmap_shared(mmap, offset, device, file_id, digest);
+                    let qt = tensor_info.read_mmap_shared(mmap, offset, device, file_id, digest)?;
+                    advise_uploaded_tensor_dontneed(mmap, offset, tensor_info);
+                    return Ok(qt);
                 }
             }
             return match mmap {
-                Some(mmap) => tensor_info.read_mmap(&mmap, offset, device),
+                Some(mmap) => {
+                    let qt = tensor_info.read_mmap(&mmap, offset, device)?;
+                    if !device.is_cpu() {
+                        advise_uploaded_tensor_dontneed(&mmap, offset, tensor_info);
+                    }
+                    Ok(qt)
+                }
                 None => tensor_info.read(&mut *self.readers[i], offset, device),
             };
         }
@@ -1031,3 +1039,44 @@ impl<R: std::io::Seek + std::io::Read> Drop for Content<'_, R> {
         }
     }
 }
+
+/// Release OS page-cache pages for a GGUF weight slice immediately after uploading it to a GPU
+/// buffer: prevents 11.5-13 GiB models from double-buffering in Linux/macOS
+/// page cache alongside VRAM/GTT on 16-24 GB UMA consoles and handhelds.
+#[cfg(unix)]
+fn advise_uploaded_tensor_dontneed(
+    mmap: &memmap2::Mmap,
+    tensor_data_offset: u64,
+    info: &hanzo_ml::quantized::gguf_file::TensorInfo,
+) {
+    let start = (tensor_data_offset + info.offset) as usize;
+    let bytes =
+        (info.shape.elem_count() / info.ggml_dtype.block_size()) * info.ggml_dtype.type_size();
+    let end = start.saturating_add(bytes).min(mmap.len());
+    if end <= start {
+        return;
+    }
+    let page = unsafe {
+        let ps = libc::sysconf(libc::_SC_PAGESIZE);
+        if ps > 0 { ps as usize } else { 4096 }
+    };
+    // Only drop interior full pages so adjacent tensors sharing a boundary page are undisturbed.
+    let lo = start.div_ceil(page).saturating_mul(page);
+    let hi = (end / page).saturating_mul(page);
+    if hi > lo {
+        unsafe {
+            let _ = libc::madvise(
+                mmap.as_ptr().add(lo) as *mut libc::c_void,
+                hi - lo,
+                libc::MADV_DONTNEED,
+            );
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn advise_uploaded_tensor_dontneed(
+    _mmap: &memmap2::Mmap,
+    _tensor_data_offset: u64,
+    _info: &hanzo_ml::quantized::gguf_file::TensorInfo,
+) {}

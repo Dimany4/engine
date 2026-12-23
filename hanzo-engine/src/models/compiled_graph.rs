@@ -58,7 +58,13 @@ pub fn compiled_graph_enabled() -> bool {
 pub fn detect_hw_profile_for_vulkan_info(
     info: &crate::VulkanDeviceInfo,
 ) -> (HwProfile, &'static str) {
-    let profile = if info.subgroup_size == 64 {
+    let profile = if info.is_amd_gfx1013() {
+        HwProfile::AmdRdna2Console
+    } else if info.is_amd_rdna35_handheld() {
+        HwProfile::AmdRdna35Handheld
+    } else if info.is_amd_strix_halo() {
+        HwProfile::AmdRadeon8060S
+    } else if info.subgroup_size == 64 {
         HwProfile::VulkanWave64
     } else {
         HwProfile::VulkanWave32

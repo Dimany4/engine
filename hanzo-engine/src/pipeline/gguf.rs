@@ -926,15 +926,38 @@ impl Loader for GGUFLoader {
 
         let mut files = Vec::new();
         let weight_filenames: Vec<std::path::PathBuf> = paths.get_weight_filenames().to_vec();
+        if hanzo_ml::quantized::expert_stream::evict_page_cache() {
+            for filename in &weight_filenames {
+                let _ = hanzo_ml::quantized::expert_stream::evict_file_page_cache(filename);
+            }
+        }
         for filename in &weight_filenames {
             files.push(hanzo_quant::pinned::open(filename)?);
         }
+        if env::var("STREAM_EXPERTS").is_ok_and(|v| v != "0" && !v.is_empty()) {
+            hanzo_ml::quantized::expert_stream::set_enabled(true);
+        }
+        let streaming_experts = hanzo_ml::quantized::expert_stream::enabled();
+        let has_pinned_identity = weight_filenames
+            .iter()
+            .any(|p| hanzo_quant::pinned::pin(p).is_some());
+        if streaming_experts && has_pinned_identity {
+            anyhow::bail!(
+                "Expert streaming reads expert banks from disk after the model is measured; \
+                 disable --mem-budget/--stream-experts to serve a model with a pinned measured identity"
+            );
+        }
+
         let mmaps: Vec<std::sync::Arc<memmap2::Mmap>> = files
             .iter()
             .map(|f| {
                 let mm = unsafe { memmap2::Mmap::map(f) }?;
                 #[cfg(target_os = "linux")]
-                let _ = mm.advise(memmap2::Advice::Sequential);
+                let _ = mm.advise(if streaming_experts {
+                    memmap2::Advice::Random
+                } else {
+                    memmap2::Advice::Sequential
+                });
                 Ok(std::sync::Arc::new(mm))
             })
             .collect::<std::io::Result<_>>()?;
@@ -942,15 +965,6 @@ impl Loader for GGUFLoader {
         let mut model = Content::from_readers_with_mmaps(&mut readers, mmaps)?;
         if let Some(factor) = self.config.rope_yarn_factor {
             model.extend_context(factor)?;
-        }
-
-        // Stacked MoE expert banks streamed from disk are read after the weights are measured,
-        // by path, so what is served would not be what was hashed. A measured model refuses it.
-        if env::var("STREAM_EXPERTS").is_ok_and(|v| v != "0" && !v.is_empty()) {
-            anyhow::bail!(
-                "STREAM_EXPERTS reads expert banks from disk after the model is measured; \
-                 unset it to serve a model with a measured identity"
-            );
         }
         // Always record shard paths so `Content::tensor_shared` can deduplicate shared PLE /
         // expert tensors across multi-model slots by `(dev, ino)`.
@@ -1219,6 +1233,10 @@ impl Loader for GGUFLoader {
             },
             _ => unreachable!(),
         };
+
+        if hanzo_ml::quantized::expert_stream::enabled() {
+            hanzo_ml::quantized::expert_stream::finalize();
+        }
 
         let (cache_config, cache_engine) = if let Some(paged_attn_config) = paged_attn_config {
             let (model_config, cache_layer_devices): (&dyn ModelConfigLike, Vec<Option<Device>>) =

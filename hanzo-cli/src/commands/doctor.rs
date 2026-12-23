@@ -184,7 +184,10 @@ struct ExtendedDoctorReport {
 }
 
 pub fn run_doctor(json: bool) -> Result<()> {
-    let report = run_doctor_report();
+    let mut report = run_doctor_report();
+    if let Some(npu_check) = check_amd_xdna_npu_readiness() {
+        report.checks.push(npu_check);
+    }
     let platform = collect_platform_info(&report.system);
     let compiled = CompiledFeatures::current();
     let detected_gpus = detect_gpus(&report.system);
@@ -1079,5 +1082,65 @@ mod tests {
             f.format_core_matrix(),
             "cuda=on  metal=off  flash-attn=off  cudnn=off  cutlass-nvfp4=sm120a  cutlass-fp8=off"
         );
+    }
+}
+
+/// Probe Linux `/dev/accel/accel0` (AMD XDNA / XDNA2 NPU) readiness: device access,
+/// XRT userspace runtime (`xrt-smi` / `libxrt_coreutil.so`), and locked-memory limit.
+fn check_amd_xdna_npu_readiness() -> Option<DoctorCheck> {
+    #[cfg(target_os = "linux")]
+    {
+        let accel = std::path::Path::new("/dev/accel/accel0");
+        if !accel.exists() {
+            return None;
+        }
+        let accessible = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(accel)
+            .is_ok();
+        let has_xrt = Command::new("which")
+            .arg("xrt-smi")
+            .output()
+            .is_ok_and(|o| o.status.success())
+            || std::path::Path::new("/usr/lib/x86_64-linux-gnu/libxrt_coreutil.so").exists()
+            || std::path::Path::new("/usr/lib/x86_64-linux-gnu/libxrt_coreutil.so.2").exists();
+        let memlock_ok = {
+            let mut rl = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let ok = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rl) } == 0;
+            ok && (rl.rlim_cur == libc::RLIM_INFINITY || rl.rlim_cur >= 1024 * 1024 * 1024)
+        };
+        let mut missing = Vec::new();
+        if !accessible {
+            missing.push("access to /dev/accel/accel0 (add user to `render` group)");
+        }
+        if !has_xrt {
+            missing.push("XRT runtime (`sudo apt install libxrt2 libxrt-npu2 libxrt-dev libxrt-utils libxrt-utils-npu uuid-dev`)");
+        }
+        if !memlock_ok {
+            missing.push("locked memory >= 1 GiB (`prlimit --pid $$ --memlock=unlimited:unlimited`)");
+        }
+        if missing.is_empty() {
+            Some(DoctorCheck {
+                name: "npu_xdna".to_string(),
+                status: DoctorStatus::Ok,
+                message: "AMD XDNA/XDNA2 NPU ready (/dev/accel/accel0 + XRT + memlock)".to_string(),
+                suggestion: None,
+            })
+        } else {
+            Some(DoctorCheck {
+                name: "npu_xdna".to_string(),
+                status: DoctorStatus::Warn,
+                message: format!("AMD XDNA/XDNA2 NPU detected at /dev/accel/accel0, missing: {}", missing.join("; ")),
+                suggestion: Some("Install XRT packages and raise RLIMIT_MEMLOCK to enable NPU offload.".to_string()),
+            })
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }

@@ -76,6 +76,22 @@ void hanzo_ffi_free(uint8_t *ptr, size_t len);
 /* Release a buffer from hanzo_ffi_embed. */
 void hanzo_ffi_free_f32(float *ptr, size_t count);
 
+/* Configure low-memory SSD expert streaming and page-cache policy before loading models
+ * (native Swift/iOS/macOS, C/C++, Go, and embedded hosts).
+ * profile: 0=auto, 1=ultra (256M SSD), 2=mobile (1G SSD), 3=laptop (2G SSD),
+ *          4=console (16G UMA), 5=handheld (24G UMA), 6=desktop.
+ * budget_bytes: explicit expert-cache byte budget (0 = profile default).
+ * no_page_cache: non-zero enables F_NOCACHE (Apple) / POSIX_FADV_DONTNEED (Linux).
+ * Returns 0 on success, -1 on invalid profile. */
+int32_t hanzo_ffi_set_low_memory(uint8_t profile, uint64_t budget_bytes, int32_t no_page_cache);
+
+/* Snapshot aggregate disk-streaming expert cache telemetry (any pointer may be NULL). Returns 0. */
+/* Enable/disable dynamic adaptive RAM->SSD memory pressure governance (non-zero enables). Returns 0. */
+int32_t hanzo_ffi_set_adaptive_memory(int32_t enabled);
+
+int32_t hanzo_ffi_stream_stats(uint64_t *out_hits, uint64_t *out_misses,
+                               uint64_t *out_bytes_read, uint64_t *out_resident_bytes);
+
 #ifdef __cplusplus
 }
 #endif

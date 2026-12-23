@@ -2522,8 +2522,13 @@ impl AdaptiveDFlashGate {
                 } if !warmup && anchor_pos > prev_pos => {
                     let step_ms = now.saturating_duration_since(started_at).as_secs_f64() * 1000.0
                         / ((anchor_pos - prev_pos) as f64);
-                    outcome =
-                        Self::record_probe_observation(seq_id, state, step_ms, is_cuda_backend);
+                    outcome = Self::record_probe_observation(
+                        seq_id,
+                        state,
+                        max_bs,
+                        step_ms,
+                        is_cuda_backend,
+                    );
                 }
                 _ => {}
             }
@@ -2600,20 +2605,10 @@ impl AdaptiveDFlashGate {
                     state.stand_down_reason = Some(reason);
                     state.phase = AdaptivePhase::StoodDown;
                     AdaptiveOutcome::StoodDown
-                } else if mean_commit >= 4.2 {
-                    if state.active_bs < max_bs && mean_commit >= (state.active_bs as f64 - 1.5) {
-                        state.active_bs = max_bs;
-                    }
-                    tracing::info!(
-                        "dflash2 adaptive: seq {seq_id} locked active at bs={} (mean_commit={mean_commit:.2}, spec={spec_ms_per_tok:.2}ms/tok)",
-                        state.active_bs
-                    );
-                    state.phase = AdaptivePhase::Active {
-                        ema_commit: mean_commit,
-                        total_rounds: commits.len(),
-                    };
-                    AdaptiveOutcome::BecameActive
                 } else {
+                    // Always probe plain decode before locking active: high token acceptance
+                    // (e.g. mean_commit >= 4.2) can still be net-slower than plain M=1 decode
+                    // when batched verify is compute/memory bound on a given backend.
                     state.phase = AdaptivePhase::PlainProbe {
                         remaining: ADAPTIVE_PROBE_STEPS,
                         spec_ms_per_tok,
@@ -2657,6 +2652,7 @@ impl AdaptiveDFlashGate {
     fn record_probe_observation(
         seq_id: usize,
         state: &mut SeqAdaptiveState,
+        max_bs: usize,
         step_ms: f64,
         is_cuda_backend: bool,
     ) -> AdaptiveOutcome {
@@ -2670,7 +2666,7 @@ impl AdaptiveDFlashGate {
             *probe_min_ms = probe_min_ms.min(step_ms);
             if *remaining == 0 {
                 // Only CUDA replays plain decode inside a CUDA graph (faster than the eager
-                // probe); Metal/CPU run plain decode at the measured probe speed.
+                // probe); Metal/CPU/Vulkan run plain decode at the measured probe speed.
                 let discount = if is_cuda_backend {
                     ADAPTIVE_CUDA_GRAPH_DISCOUNT
                 } else {
@@ -2679,6 +2675,9 @@ impl AdaptiveDFlashGate {
                 let est_plain_ms = *probe_min_ms * discount;
                 if *spec_ms_per_tok < est_plain_ms {
                     let ema = *mean_commit;
+                    if state.active_bs < max_bs && ema >= (state.active_bs as f64 - 1.5) {
+                        state.active_bs = max_bs;
+                    }
                     tracing::info!(
                         "dflash2 adaptive: seq {seq_id} staying active at bs={} (spec={:.2}ms/tok < est_plain={:.2}ms/tok, mean_commit={ema:.2})",
                         state.active_bs,
@@ -3596,20 +3595,54 @@ mod tests {
         let t0 = Instant::now();
         let mut pos = 100usize;
 
-        // First 4 warmup rounds start at bs=8; committing 7 tokens/round (out of 8 max)
-        // triggers expansion back to checkpoint max_bs=16.
-        for r in 0..ADAPTIVE_WARMUP_ROUNDS {
-            let dec = gate.on_step(1, pos, t0 + Duration::from_millis((r as u64) * 20));
+        // First 4 warmup rounds start at bs=8; committing 7 tokens/round at 20ms/round
+        // (~2.86 ms/tok) still probes plain decode (15ms/tok), confirms a net speedup,
+        // and expands back to checkpoint max_bs=16.
+        let mut now = t0;
+        for _ in 0..ADAPTIVE_WARMUP_ROUNDS {
+            let dec = gate.on_step(1, pos, now);
             assert_eq!(dec, AdaptiveDecision::Draft(8));
             pos += 7;
+            now += Duration::from_millis(20);
         }
-        let dec_after = gate.on_step(1, pos, t0 + Duration::from_millis(80));
+        for _ in 0..ADAPTIVE_PROBE_STEPS {
+            assert_eq!(gate.on_step(1, pos, now), AdaptiveDecision::ProbePlain);
+            pos += 1;
+            now += Duration::from_millis(15);
+        }
+        let dec_after = gate.on_step(1, pos, now);
         assert_eq!(dec_after, AdaptiveDecision::Draft(16));
         assert!(!gate.is_paused_for_seq(Some(1)));
 
         // retain_seqs drops finished sequences cleanly.
         gate.retain_seqs(&[2]);
         assert!(!gate.seqs.contains_key(&1));
+    }
+
+    #[test]
+    fn dflash_adaptive_gate_high_acceptance_stands_down_when_slower_than_plain() {
+        use std::time::Duration;
+        let mut gate = AdaptiveDFlashGate::new_for_device(8, true, false);
+        let mut now = Instant::now();
+        let mut pos = 100usize;
+
+        // High acceptance (7.75 tok/round) at 2154ms/round (~277.9 ms/tok) vs 34ms/tok plain
+        // must NOT lock active; PlainProbe catches the slowdown and stands down.
+        for c in [8usize, 8, 8, 7] {
+            assert_eq!(gate.on_step(3, pos, now), AdaptiveDecision::Draft(8));
+            pos += c;
+            now += Duration::from_millis(2154);
+        }
+        for _ in 0..ADAPTIVE_PROBE_STEPS {
+            assert_eq!(gate.on_step(3, pos, now), AdaptiveDecision::ProbePlain);
+            pos += 1;
+            now += Duration::from_millis(34);
+        }
+        assert_eq!(gate.on_step(3, pos, now), AdaptiveDecision::Paused);
+        assert!(gate.is_paused_for_seq(Some(3)));
+        assert!(gate
+            .stand_down_reason(3)
+            .is_some_and(|r| r.starts_with("slower_than_plain_probe(")));
     }
 
     #[test]
@@ -3829,7 +3862,7 @@ mod tests {
         assert_eq!(gate.cooldown_skip_remaining.load(Ordering::Acquire), 0);
         assert!(!gate.is_paused_for_seq(Some(402)));
 
-        // A high-acceptance warmup sequence mid-streak also resets consecutive stand-downs.
+        // A high-acceptance warmup sequence mid-streak that beats PlainProbe also resets consecutive stand-downs.
         drive_slow_stand_down(&mut gate, 402, &mut now);
         assert_eq!(gate.consecutive_stand_downs.load(Ordering::Acquire), 2);
         let mut pos = 100usize;
@@ -3837,6 +3870,11 @@ mod tests {
             assert_eq!(gate.on_step(403, pos, now), AdaptiveDecision::Draft(8));
             pos += 7;
             now += Duration::from_millis(20);
+        }
+        for _ in 0..ADAPTIVE_PROBE_STEPS {
+            assert_eq!(gate.on_step(403, pos, now), AdaptiveDecision::ProbePlain);
+            pos += 1;
+            now += Duration::from_millis(15);
         }
         assert_eq!(gate.on_step(403, pos, now), AdaptiveDecision::Draft(16));
         assert_eq!(gate.consecutive_stand_downs.load(Ordering::Acquire), 0);

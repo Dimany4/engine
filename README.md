@@ -218,6 +218,54 @@ Measured on a 64 GB M1 Max with `vmmap -summary`: `zen-nano-0.6b` at 16 bits ser
 
 On Apple Silicon the GPU budget is the larger of Metal's recommended working set and 2/3 of RAM (3/4 above 36 GB), or `sysctl iogpu.wired_limit_mb` when that is set (`hanzo-engine/src/utils/memory_usage.rs`). For the 64 GB M1 Max above the device map reported 52 GB. On a 24 GB Mac the budget starts at 16 GB, about what a 14B model at Q8_0 needs for weights alone.
 
+### Hardware Profiles, Memory Tiers & Extreme Low-Memory Streaming
+
+Hanzo Engine auto-configures KV quantization, speculative decoding, paged attention, and unified-memory safeguards out of the box with zero required environment variables:
+
+| Deployment Tier | Typical Memory | Recommended Command / Flags | Key Automatic Optimizations |
+|---|---|---|---|
+| **Datacenter / Workstation GPU** (CUDA Blackwell/Hopper, ROCm Instinct/RDNA3.5, Apple Silicon ≥ 32 GB) | 32–192 GB | `hanzo serve -m zenlm/zen7-35b-a3b-nvfp4` | NVFP4/FP8 Tensor Cores, CUDA/HIP decode graphs, multi-shard FP8 PLE mmap dedup, DFlash 2 adaptive speculative decode (`PlainProbe` speed-verified) |
+| **Compact APU / Handheld** (24 GB RDNA 3.5 / Xe2 UMA, Windows & Linux) | 16–24 GB | `hanzo serve --pa-cache-type auto -m zenlm/zen7-mini-35b-a3b-GGUF` | Native 17-word `PQ2_0` + CSR-grouped Vulkan MoE, demand-paged `MADV_RANDOM` PLE with batched `MADV_WILLNEED` NVMe prefetch, post-upload GPU weight `MADV_DONTNEED` page-cache hygiene, persistent `VkPipelineCache`, Windows display-wake TDP guard |
+| **Console / 16 GB UMA** (RDNA 2 `GFX1013` 16 GB GDDR6, 12–16 GB laptops) | 12–16 GB | `hanzo serve -m zenlm/zen7-mini-35b-a3b-GGUF` | Auto `Int8` KV cache on `<= 16.5 GiB` Vulkan devices, `GFX1013` scalar-dot8/WMMA guard, 1024-token watchdog-safe prefill chunking, ACE compute-queue selection, ~11–13 GiB resident weights + ~0.5 GiB host RSS |
+| **Extreme Low-Memory Streaming** (2–8 GB RAM devices, constrained VMs, edge) | 2–8 GB | `hanzo serve --mem-budget 512M --no-page-cache -m <model.gguf>` | Concurrent lock-free disk-streaming routed MoE experts (`--mem-budget 256M\|512M\|2G\|4G`), post-prefill union demotion, `F_NOCACHE`/`MADV_DONTNEED` page-cache bypass on experts and PLE, bounded admission lease |
+
+#### Low-Memory Presets & Streaming Flags (`hanzo serve`, `hanzo run`, `hanzo bench`, `hanzo-server`)
+
+- `--low-mem <auto|ultra|mobile|laptop|console|handheld|desktop>`: One-flag device/memory preset:
+  - `ultra`: 2–4 GB RAM (mobile / iOS / edge) — 256 MiB NVMe expert LRU + page-cache bypass (`F_NOCACHE` / `DONTNEED`).
+  - `mobile`: 4–8 GB RAM — 1 GiB NVMe expert LRU + page-cache bypass.
+  - `laptop`: 8–16 GB RAM (macOS / Linux / Windows notebooks) — 2 GiB NVMe expert LRU.
+  - `console`: 12–16 GB UMA consoles (`GFX1013`) — resident weights, `Int8` KV, 1024-tok prefill chunk, post-upload `MADV_DONTNEED`.
+  - `handheld`: 16–24 GB UMA handhelds / mobile APUs — resident weights, `Int8` KV, 2048-tok prefill chunk, Windows display-wake TDP guard.
+  - `desktop` / `auto`: automatic hardware probe.
+- `--mem-budget <SIZE>` (e.g. `256M`, `512M`, `2G`, `4G`): Overrides the preset with an exact LRU expert-cache byte budget (auto-enables `--stream-experts`).
+
+#### Native Swift / iOS / macOS / C Embedding (`hanzo-engine-ffi`)
+
+`hanzo-engine-ffi` compiles to a static or dynamic library (`--features metal` on Apple Silicon/iOS, `--features vulkan` or `--features cuda` elsewhere) exposing `hanzo_ffi_set_low_memory(profile, budget_bytes, no_page_cache)` and `hanzo_ffi_stream_stats(...)` in `hanzo-engine-ffi/include/hanzo_engine_ffi.h`:
+
+```swift
+// Swift (iOS / macOS): configure 256 MiB SSD streaming + F_NOCACHE before model load
+hanzo_ffi_set_low_memory(1 /* Ultra */, 0, 1)
+```
+- `--stream-experts`: Streams stacked `[E, N, K]` routed-expert banks from NVMe on demand while sizing the LRU automatically from live OS available memory.
+- `--no-page-cache`: Sets `F_NOCACHE` (macOS/iOS) or `POSIX_FADV_DONTNEED` / `MADV_DONTNEED` (Linux) on streamed expert and PLE reads for deterministic low-RAM operation and reproducible cold-cache benchmarks.
+- `--pa-cache-type <auto|int8|q4|q3|f8e4m3>`: Controls KV cache quantization (`auto` promotes to `Int8` on tight unified-memory GPUs).
+- `--no-dflash`: Opt out of opportunistic DFlash 2 speculative drafter auto-discovery (otherwise auto-enabled only when memory headroom exceeds the drafter footprint + 4 GiB margin, and runtime-verified via `PlainProbe`).
+
+- `--evict-page-cache`: Evicts only the target model files from the OS page cache before load (`posix_fadvise(DONTNEED)` on Linux, `msync(MS_INVALIDATE)` on macOS, rootless) for honest cold-cache benchmarking.
+
+#### Pure-Rust Low-Memory Benchmarking
+
+Run `hanzo bench` directly with `--mem-budget`, `--no-page-cache`, and `--evict-page-cache` to drop only the model files from the OS page cache (no root/sudo, zero external scripts) and report cache hit rate, bytes read, and peak `VmRSS` / `VmHWM` / `VmSwap`:
+
+```bash
+hanzo bench \
+  --mem-budget 512M --no-page-cache --evict-page-cache \
+  --json low-mem-512m.json \
+  -m /path/to/model-dir -f "Zen7-Mini-35B-A3B.gguf;Zen7-35B-A3B-PLE-Q8_0.gguf"
+```
+
 [Full CLI documentation](https://hanzoai.github.io/engine/reference/cli/)
 
 <details open>
@@ -231,7 +279,10 @@ On Apple Silicon the GPU budget is the larger of Metal's recommended working set
 **Performance**
 - Continuous batching support by default on all devices.
 - CUDA with [FlashAttention](https://hanzoai.github.io/engine/guides/perf/use-flash-attention/) V2/V3, Metal, [multi-GPU tensor parallelism](https://hanzoai.github.io/engine/guides/perf/multi-gpu-tensor-parallel/)
-- [PagedAttention](https://hanzoai.github.io/engine/guides/perf/use-paged-attention/) for high throughput continuous batching on CUDA or Apple Silicon, prefix caching (including multimodal)
+- [PagedAttention](https://hanzoai.github.io/engine/guides/perf/use-paged-attention/) for high throughput continuous batching on CUDA, Metal, ROCm, and Vulkan (with automatic `Int8`/`Q4`/`FP8` KV quantization) and prefix caching (including multimodal)
+- Adaptive speculative decoding: DFlash 2 (with mandatory `PlainProbe` speed verification so high-acceptance sequences never lock slower than plain decode) and adaptive-gamma prompt-lookup decoding
+- Native Vulkan & DSL compute: 17-word packed `PQ2_0` decode/MoE/prefill with LDS lookup tables, persistent CSR-grouped `moe_grouped_pq2_0`, frequency-bucketed vocabulary head, persistent `VkPipelineCache`, and UMA page-cache hygiene
+- Extreme low-memory MoE streaming (`--mem-budget`, `--stream-experts`, `--no-page-cache`) with concurrent positional reads, post-prefill union demotion, and demand-paged PLE
 
 **Quantization** ([full docs](https://hanzoai.github.io/engine/reference/quantization-types/))
 - [In-situ quantization (ISQ)](https://hanzoai.github.io/engine/guides/perf/pick-a-quantization/) of any Hugging Face model
