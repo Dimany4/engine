@@ -1,0 +1,1065 @@
+{
+  "schema_version": 1,
+  "bounty": 48,
+  "hip": "HIP-1346",
+  "protocol": "docs/research/hip-1346-npu-48/PREREGISTRATION.md",
+  "spec": "docs/research/hip-1346-npu-48/EXPORT_PATH_SPEC.md",
+  "harness": "scripts/npu_export_prereg.py",
+  "preregistration": {
+    "seed": 1348,
+    "trials": 5,
+    "shapes": {
+      "4B": {
+        "hidden": 2560,
+        "ffn": 9216,
+        "layers": 32,
+        "heads": 20,
+        "kv_heads": 4,
+        "head_dim": 128,
+        "vocab": 131072,
+        "attn_layers": 9,
+        "gdn_layers": 27
+      },
+      "9B": {
+        "hidden": 4096,
+        "ffn": 14336,
+        "layers": 40,
+        "heads": 32,
+        "kv_heads": 8,
+        "head_dim": 128,
+        "vocab": 131072,
+        "attn_layers": 10,
+        "gdn_layers": 30
+      },
+      "27B": {
+        "hidden": 5120,
+        "ffn": 17408,
+        "layers": 48,
+        "heads": 40,
+        "kv_heads": 8,
+        "head_dim": 128,
+        "vocab": 131072,
+        "attn_layers": 16,
+        "gdn_layers": 48
+      }
+    },
+    "context_tokens_for_attention_flops": 2048,
+    "partition_cost_model": {
+      "rate_ref_flops_per_s": 1073741824.0,
+      "rate_delegate_flops_per_s": 1099511627776.0,
+      "bandwidth_bytes_per_s": 1073741824.0,
+      "sync_latency_s": 1.52587890625e-05,
+      "pack_unpack_latency_s": 9.5367431640625e-07,
+      "note": "declared synthetic parameters; not measured on iPhone/Snapdragon"
+    },
+    "operator_taxonomy": {
+      "EmbeddingLookup": {
+        "repo": "hanzo-engine TokenEmbedding / layers.rs",
+        "coreml": "direct",
+        "qnn": "direct"
+      },
+      "RmsNorm": {
+        "repo": "hanzo-engine layers.rs::RmsNorm",
+        "coreml": "composite",
+        "qnn": "composite"
+      },
+      "LayerNorm": {
+        "repo": "hanzo-engine layers.rs::layer_norm",
+        "coreml": "composite",
+        "qnn": "composite"
+      },
+      "LinearDense": {
+        "repo": "hanzo-engine layers.rs::linear*",
+        "coreml": "direct",
+        "qnn": "direct"
+      },
+      "QuantLinearQ4K": {
+        "repo": "hanzo-quant IsqType/Q4K/Q8_0",
+        "coreml": "composite",
+        "qnn": "composite"
+      },
+      "TernaryLinear": {
+        "repo": "hanzo-quant/hanzo-ml TQ1_0/TQ2_0/PTQ1_0/PQ2_0",
+        "coreml": "host_fallback",
+        "qnn": "host_fallback"
+      },
+      "MatMul": {
+        "repo": "hanzo-engine ops.rs / models",
+        "coreml": "direct",
+        "qnn": "direct"
+      },
+      "CausalSDPA": {
+        "repo": "hanzo-engine models / paged_attention",
+        "coreml": "composite",
+        "qnn": "composite"
+      },
+      "RotaryEmbedding": {
+        "repo": "hanzo-engine layers.rs Phi/Llama3 rope",
+        "coreml": "composite",
+        "qnn": "composite"
+      },
+      "Activation": {
+        "repo": "hanzo-engine layers.rs::Activation",
+        "coreml": "direct",
+        "qnn": "direct"
+      },
+      "Softmax": {
+        "repo": "hanzo-ml / ops.rs",
+        "coreml": "direct",
+        "qnn": "direct"
+      },
+      "ResidualAdd": {
+        "repo": "hanzo-engine layers.rs::forward_residual*",
+        "coreml": "direct",
+        "qnn": "direct"
+      },
+      "KvCacheReadWrite": {
+        "repo": "hanzo-paged-attn / paged_attention",
+        "coreml": "composite",
+        "qnn": "composite"
+      },
+      "MoeRoute": {
+        "repo": "hanzo-engine ops.rs::moe_router_topk",
+        "coreml": "composite",
+        "qnn": "composite"
+      },
+      "GdnRecurrence": {
+        "repo": "hanzo-engine models/gdn.rs",
+        "coreml": "host_fallback",
+        "qnn": "host_fallback"
+      },
+      "HyperConnection": {
+        "repo": "hanzo-engine models/quantized_zen6.rs",
+        "coreml": "host_fallback",
+        "qnn": "host_fallback"
+      },
+      "Sampler": {
+        "repo": "hanzo-engine sampler.rs",
+        "coreml": "host_fallback",
+        "qnn": "host_fallback"
+      }
+    }
+  },
+  "environment": {
+    "platform": "Windows-10-10.0.19045-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 94 Stepping 3, GenuineIntel",
+    "python": "3.12.8",
+    "commit": "03c9f45",
+    "git_dirty": true,
+    "backend": "cpu-simulation",
+    "quantization": "synthetic operator inventory; ternary formats from repo codecs (no model weights)",
+    "gpu": "none",
+    "npu": "none",
+    "devices": "none (iPhone 17 Pro Max and Snapdragon NOT_MEASURED)"
+  },
+  "elapsed_ms": 36.666,
+  "measured": {
+    "min_flop_coverage": 0.04946,
+    "unlisted_fallback_total": 0,
+    "partition_oracle_agreement": 1.0,
+    "partition_greedy_agreement": 1.0,
+    "partition_nonpositive_emitted": 0,
+    "ternary_probe_accuracy": 1.0,
+    "ternary_traces_total": 40,
+    "scorecard_selftests_passed": 6,
+    "scorecard_selftests_total": 6
+  },
+  "inventory": {
+    "scenarios": {
+      "4B:dense_f16_decoder": {
+        "shape": "4B",
+        "scenario": "dense_f16",
+        "backends": {
+          "coreml": {
+            "op_coverage": 0.95,
+            "flop_coverage": 0.999326,
+            "total_ops": 20,
+            "total_flops": 194410496.0,
+            "host_fallback_ops": 1,
+            "host_fallback_flops": 131072.0,
+            "unlisted_fallback": 0
+          },
+          "qnn": {
+            "op_coverage": 0.95,
+            "flop_coverage": 0.999326,
+            "total_ops": 20,
+            "total_flops": 194410496.0,
+            "host_fallback_ops": 1,
+            "host_fallback_flops": 131072.0,
+            "unlisted_fallback": 0
+          }
+        }
+      },
+      "4B:q4k_decoder": {
+        "shape": "4B",
+        "scenario": "q4k",
+        "backends": {
+          "coreml": {
+            "op_coverage": 0.95,
+            "flop_coverage": 0.999326,
+            "total_ops": 20,
+            "total_flops": 194410496.0,
+            "host_fallback_ops": 1,
+            "host_fallback_flops": 131072.0,
+            "unlisted_fallback": 0
+          },
+          "qnn": {
+            "op_coverage": 0.95,
+            "flop_coverage": 0.999326,
+            "total_ops": 20,
+            "total_flops": 194410496.0,
+            "host_fallback_ops": 1,
+            "host_fallback_flops": 131072.0,
+            "unlisted_fallback": 0
+          }
+        }
+      },
+      "4B:ternary_decoder": {
+        "shape": "4B",
+        "scenario": "ternary",
+        "backends": {
+          "coreml": {
+            "op_coverage": 0.6,
+            "flop_coverage": 0.109379,
+            "total_ops": 20,
+            "total_flops": 194410496.0,
+            "host_fallback_ops": 8,
+            "host_fallback_flops": 173146112.0,
+            "unlisted_fallback": 0
+          },
+          "qnn": {
+            "op_coverage": 0.6,
+            "flop_coverage": 0.109379,
+            "total_ops": 20,
+            "total_flops": 194410496.0,
+            "host_fallback_ops": 8,
+            "host_fallback_flops": 173146112.0,
+            "unlisted_fallback": 0
+          }
+        }
+      },
+      "4B:hybrid_q4k": {
+        "shape": "4B",
+        "scenario": "hybrid_q4k",
+        "backends": {
+          "coreml": {
+            "op_coverage": 0.791667,
+            "flop_coverage": 0.831169,
+            "total_ops": 24,
+            "total_flops": 233742336.0,
+            "host_fallback_ops": 5,
+            "host_fallback_flops": 39462912.0,
+            "unlisted_fallback": 0
+          },
+          "qnn": {
+            "op_coverage": 0.791667,
+            "flop_coverage": 0.831169,
+            "total_ops": 24,
+            "total_flops": 233742336.0,
+            "host_fallback_ops": 5,
+            "host_fallback_flops": 39462912.0,
+            "unlisted_fallback": 0
+          }
+        }
+      },
+      "4B:hybrid_ternary": {
+        "shape": "4B",
+        "scenario": "hybrid_ternary",
+        "backends": {
+          "coreml": {
+            "op_coverage": 0.5,
+            "flop_coverage": 0.090974,
+            "total_ops": 24,
+            "total_flops": 233742336.0,
+            "host_fallback_ops": 12,
+            "host_fallback_flops": 212477952.0,
+            "unlisted_fallback": 0
+          },
+          "qnn": {
+            "op_coverage": 0.5,
+            "flop_coverage": 0.090974,
+            "total_ops": 24,
+            "total_flops": 233742336.0,
+            "host_fallback_ops": 12,
+            "host_fallback_flops": 212477952.0,
+            "unlisted_fallback": 0
+          }
+        }
+      },
+      "9B:dense_f16_decoder": {
+        "shape": "9B",
+        "scenario": "dense_f16",
+        "backends": {
+          "coreml": {
+            "op_coverage": 0.95,
+            "flop_coverage": 0.999721,
+            "total_ops": 20,
+            "total_flops": 470392832.0,
+            "host_fallback_ops": 1,
+            "host_fallback_flops": 131072.0,
+            "unlisted_fallback": 0
+          },
+          "qnn": {
+            "op_coverage": 0.95,
+            "flop_coverage": 0.999721,
+            "total_ops": 20,
+            "total_flops": 470392832.0,
+            "host_fallback_ops": 1,
+            "host_fallback_flops": 131072.0,
+            "unlisted_fallback": 0
+          }
+        }
+      },
+      "9B:q4k_decoder": {
+        "shape": "9B",
+        "scenario": "q4k",
+        "backends": {
+          "coreml": {
+            "op_coverage": 0.95,
+            "flop_coverage": 0.999721,
+            "total_ops": 20,
+            "total_flops": 470392832.0,
+            "host_fallback_ops": 1,
+            "host_fallback_flops": 131072.0,
+            "unlisted_fallback": 0
+          },
+          "qnn": {
+            "op_coverage": 0.95,
+            "flop_coverage": 0.999721,
+            "total_ops": 20,
+            "total_flops": 470392832.0,
+            "host_fallback_ops": 1,
+            "host_fallback_flops": 131072.0,
+            "unlisted_fallback": 0
+          }
+        }
+      },
+      "9B:ternary_decoder": {
+        "shape": "9B",
+        "scenario": "ternary",
+        "backends": {
+          "coreml": {
+            "op_coverage": 0.6,
+            "flop_coverage": 0.072395,
+            "total_ops": 20,
+            "total_flops": 470392832.0,
+            "host_fallback_ops": 8,
+            "host_fallback_flops": 436338688.0,
+            "unlisted_fallback": 0
+          },
+          "qnn": {
+            "op_coverage": 0.6,
+            "flop_coverage": 0.072395,
+            "total_ops": 20,
+            "total_flops": 470392832.0,
+            "host_fallback_ops": 8,
+            "host_fallback_flops": 436338688.0,
+            "unlisted_fallback": 0
+          }
+        }
+      },
+      "9B:hybrid_q4k": {
+        "shape": "9B",
+        "scenario": "hybrid_q4k",
+        "backends": {
+          "coreml": {
+            "op_coverage": 0.791667,
+            "flop_coverage": 0.823471,
+            "total_ops": 24,
+            "total_flops": 571072512.0,
+            "host_fallback_ops": 5,
+            "host_fallback_flops": 100810752.0,
+            "unlisted_fallback": 0
+          },
+          "qnn": {
+            "op_coverage": 0.791667,
+            "flop_coverage": 0.823471,
+            "total_ops": 24,
+            "total_flops": 571072512.0,
+            "host_fallback_ops": 5,
+            "host_fallback_flops": 100810752.0,
+            "unlisted_fallback": 0
+          }
+        }
+      },
+      "9B:hybrid_ternary": {
+        "shape": "9B",
+        "scenario": "hybrid_ternary",
+        "backends": {
+          "coreml": {
+            "op_coverage": 0.5,
+            "flop_coverage": 0.059632,
+            "total_ops": 24,
+            "total_flops": 571072512.0,
+            "host_fallback_ops": 12,
+            "host_fallback_flops": 537018368.0,
+            "unlisted_fallback": 0
+          },
+          "qnn": {
+            "op_coverage": 0.5,
+            "flop_coverage": 0.059632,
+            "total_ops": 24,
+            "total_flops": 571072512.0,
+            "host_fallback_ops": 12,
+            "host_fallback_flops": 537018368.0,
+            "unlisted_fallback": 0
+          }
+        }
+      },
+      "27B:dense_f16_decoder": {
+        "shape": "27B",
+        "scenario": "dense_f16",
+        "backends": {
+          "coreml": {
+            "op_coverage": 0.95,
+            "flop_coverage": 0.999814,
+            "total_ops": 20,
+            "total_flops": 703299584.0,
+            "host_fallback_ops": 1,
+            "host_fallback_flops": 131072.0,
+            "unlisted_fallback": 0
+          },
+          "qnn": {
+            "op_coverage": 0.95,
+            "flop_coverage": 0.999814,
+            "total_ops": 20,
+            "total_flops": 703299584.0,
+            "host_fallback_ops": 1,
+            "host_fallback_flops": 131072.0,
+            "unlisted_fallback": 0
+          }
+        }
+      },
+      "27B:q4k_decoder": {
+        "shape": "27B",
+        "scenario": "q4k",
+        "backends": {
+          "coreml": {
+            "op_coverage": 0.95,
+            "flop_coverage": 0.999814,
+            "total_ops": 20,
+            "total_flops": 703299584.0,
+            "host_fallback_ops": 1,
+            "host_fallback_flops": 131072.0,
+            "unlisted_fallback": 0
+          },
+          "qnn": {
+            "op_coverage": 0.95,
+            "flop_coverage": 0.999814,
+            "total_ops": 20,
+            "total_flops": 703299584.0,
+            "host_fallback_ops": 1,
+            "host_fallback_flops": 131072.0,
+            "unlisted_fallback": 0
+          }
+        }
+      },
+      "27B:ternary_decoder": {
+        "shape": "27B",
+        "scenario": "ternary",
+        "backends": {
+          "coreml": {
+            "op_coverage": 0.6,
+            "flop_coverage": 0.060523,
+            "total_ops": 20,
+            "total_flops": 703299584.0,
+            "host_fallback_ops": 8,
+            "host_fallback_flops": 660733952.0,
+            "unlisted_fallback": 0
+          },
+          "qnn": {
+            "op_coverage": 0.6,
+            "flop_coverage": 0.060523,
+            "total_ops": 20,
+            "total_flops": 703299584.0,
+            "host_fallback_ops": 8,
+            "host_fallback_flops": 660733952.0,
+            "unlisted_fallback": 0
+          }
+        }
+      },
+      "27B:hybrid_q4k": {
+        "shape": "27B",
+        "scenario": "hybrid_q4k",
+        "backends": {
+          "coreml": {
+            "op_coverage": 0.791667,
+            "flop_coverage": 0.817062,
+            "total_ops": 24,
+            "total_flops": 860606464.0,
+            "host_fallback_ops": 5,
+            "host_fallback_flops": 157437952.0,
+            "unlisted_fallback": 0
+          },
+          "qnn": {
+            "op_coverage": 0.791667,
+            "flop_coverage": 0.817062,
+            "total_ops": 24,
+            "total_flops": 860606464.0,
+            "host_fallback_ops": 5,
+            "host_fallback_flops": 157437952.0,
+            "unlisted_fallback": 0
+          }
+        }
+      },
+      "27B:hybrid_ternary": {
+        "shape": "27B",
+        "scenario": "hybrid_ternary",
+        "backends": {
+          "coreml": {
+            "op_coverage": 0.5,
+            "flop_coverage": 0.04946,
+            "total_ops": 24,
+            "total_flops": 860606464.0,
+            "host_fallback_ops": 12,
+            "host_fallback_flops": 818040832.0,
+            "unlisted_fallback": 0
+          },
+          "qnn": {
+            "op_coverage": 0.5,
+            "flop_coverage": 0.04946,
+            "total_ops": 24,
+            "total_flops": 860606464.0,
+            "host_fallback_ops": 12,
+            "host_fallback_flops": 818040832.0,
+            "unlisted_fallback": 0
+          }
+        }
+      }
+    },
+    "min_flop_coverage": 0.04946,
+    "unlisted_fallback_total": 0,
+    "worst_by_backend": {
+      "coreml": {
+        "scenario": "27B:hybrid_ternary",
+        "flop_coverage": 0.04946,
+        "op_coverage": 0.5,
+        "host_fallback_ops": 12
+      },
+      "qnn": {
+        "scenario": "27B:hybrid_ternary",
+        "flop_coverage": 0.04946,
+        "op_coverage": 0.5,
+        "host_fallback_ops": 12
+      }
+    }
+  },
+  "partitioning": {
+    "cost_model": {
+      "rate_ref_flops_per_s": 1073741824.0,
+      "rate_delegate_flops_per_s": 1099511627776.0,
+      "bandwidth_bytes_per_s": 1073741824.0,
+      "sync_latency_s": 1.52587890625e-05,
+      "pack_unpack_latency_s": 9.5367431640625e-07,
+      "note": "declared synthetic parameters; not measured on iPhone/Snapdragon"
+    },
+    "boundary_cases": {
+      "profitable_cut": {
+        "selected": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "oracle_selected": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "avoided_compute": 95.90625,
+        "transfer_bytes": 0,
+        "transfer_cost": 0.0,
+        "sync_overhead": 1.5258789e-05,
+        "net_saving": 95.906234741211,
+        "transitions": 1,
+        "oracle_match": true,
+        "greedy_match": true
+      },
+      "unprofitable_cut": {
+        "selected": [],
+        "oracle_selected": [],
+        "avoided_compute": 0.0,
+        "transfer_bytes": 0.0,
+        "transfer_cost": 0.0,
+        "sync_overhead": 0.0,
+        "net_saving": 0.0,
+        "transitions": 0,
+        "oracle_match": true,
+        "greedy_match": true
+      },
+      "equal_cost": {
+        "selected": [],
+        "oracle_selected": [],
+        "avoided_compute": 0.0,
+        "transfer_bytes": 0.0,
+        "transfer_cost": 0.0,
+        "sync_overhead": 0.0,
+        "net_saving": 0.0,
+        "transitions": 0,
+        "oracle_match": true,
+        "greedy_match": true,
+        "candidate_probe": {
+          "subset": [
+            0
+          ],
+          "avoided_compute": 1023.0,
+          "transfer_cost": 1022.999969482422,
+          "sync_overhead": 3.0517578e-05,
+          "net_saving": 0.0,
+          "transitions": 2
+        }
+      },
+      "chain_of_unsupported": {
+        "selected": [],
+        "oracle_selected": [],
+        "avoided_compute": 0.0,
+        "transfer_bytes": 0.0,
+        "transfer_cost": 0.0,
+        "sync_overhead": 0.0,
+        "net_saving": 0.0,
+        "transitions": 0,
+        "oracle_match": true,
+        "greedy_match": true
+      },
+      "multi_consumer_fanout": {
+        "selected": [
+          0,
+          1
+        ],
+        "oracle_selected": [
+          0,
+          1
+        ],
+        "avoided_compute": 31.96875,
+        "transfer_bytes": 1049600.0,
+        "transfer_cost": 0.000979423523,
+        "sync_overhead": 3.0517578e-05,
+        "net_saving": 31.967740058899,
+        "transitions": 2,
+        "oracle_match": true,
+        "greedy_match": true
+      }
+    },
+    "oracle_agreement": 1.0,
+    "greedy_agreement": 1.0,
+    "nonpositive_emitted": 0,
+    "low_fallback_total_net_saving": 6.81500894716,
+    "decoder_dags": {
+      "4B:q4k:low_fallback": {
+        "trials": 5,
+        "mean_net_saving": 0.180728631094,
+        "min_net_saving": 0.180728631094,
+        "max_net_saving": 0.180728631094,
+        "trials_with_selected_region": 5,
+        "mean_supported_runs": 1.0,
+        "nonpositive_emitted": 0
+      },
+      "4B:q4k:boundary": {
+        "trials": 5,
+        "mean_net_saving": 2.8682791e-05,
+        "min_net_saving": 2.8682791e-05,
+        "max_net_saving": 2.8682791e-05,
+        "trials_with_selected_region": 5,
+        "mean_supported_runs": 2.0,
+        "nonpositive_emitted": 0
+      },
+      "4B:q4k:transfer_dominated": {
+        "trials": 5,
+        "mean_net_saving": 0.0,
+        "min_net_saving": 0.0,
+        "max_net_saving": 0.0,
+        "trials_with_selected_region": 0,
+        "mean_supported_runs": 2.0,
+        "nonpositive_emitted": 0
+      },
+      "4B:ternary:low_fallback": {
+        "trials": 5,
+        "mean_net_saving": 0.019649755675,
+        "min_net_saving": 0.019649755675,
+        "max_net_saving": 0.019649755675,
+        "trials_with_selected_region": 5,
+        "mean_supported_runs": 5.0,
+        "nonpositive_emitted": 0
+      },
+      "4B:ternary:boundary": {
+        "trials": 5,
+        "mean_net_saving": 0.0,
+        "min_net_saving": 0.0,
+        "max_net_saving": 0.0,
+        "trials_with_selected_region": 0,
+        "mean_supported_runs": 5.0,
+        "nonpositive_emitted": 0
+      },
+      "4B:ternary:transfer_dominated": {
+        "trials": 5,
+        "mean_net_saving": 0.0,
+        "min_net_saving": 0.0,
+        "max_net_saving": 0.0,
+        "trials_with_selected_region": 0,
+        "mean_supported_runs": 5.0,
+        "nonpositive_emitted": 0
+      },
+      "9B:q4k:low_fallback": {
+        "trials": 5,
+        "mean_net_saving": 0.437506206334,
+        "min_net_saving": 0.437506206334,
+        "max_net_saving": 0.437506206334,
+        "trials_with_selected_region": 5,
+        "mean_supported_runs": 1.0,
+        "nonpositive_emitted": 0
+      },
+      "9B:q4k:boundary": {
+        "trials": 5,
+        "mean_net_saving": 0.000139591355,
+        "min_net_saving": 0.000139591355,
+        "max_net_saving": 0.000139591355,
+        "trials_with_selected_region": 5,
+        "mean_supported_runs": 2.0,
+        "nonpositive_emitted": 0
+      },
+      "9B:q4k:transfer_dominated": {
+        "trials": 5,
+        "mean_net_saving": 0.0,
+        "min_net_saving": 0.0,
+        "max_net_saving": 0.0,
+        "trials_with_selected_region": 0,
+        "mean_supported_runs": 2.0,
+        "nonpositive_emitted": 0
+      },
+      "9B:ternary:low_fallback": {
+        "trials": 5,
+        "mean_net_saving": 0.031509015709,
+        "min_net_saving": 0.031509015709,
+        "max_net_saving": 0.031509015709,
+        "trials_with_selected_region": 5,
+        "mean_supported_runs": 5.0,
+        "nonpositive_emitted": 0
+      },
+      "9B:ternary:boundary": {
+        "trials": 5,
+        "mean_net_saving": 0.0,
+        "min_net_saving": 0.0,
+        "max_net_saving": 0.0,
+        "trials_with_selected_region": 0,
+        "mean_supported_runs": 5.0,
+        "nonpositive_emitted": 0
+      },
+      "9B:ternary:transfer_dominated": {
+        "trials": 5,
+        "mean_net_saving": 0.0,
+        "min_net_saving": 0.0,
+        "max_net_saving": 0.0,
+        "trials_with_selected_region": 0,
+        "mean_supported_runs": 5.0,
+        "nonpositive_emitted": 0
+      },
+      "27B:q4k:low_fallback": {
+        "trials": 5,
+        "mean_net_saving": 0.654205694795,
+        "min_net_saving": 0.654205694795,
+        "max_net_saving": 0.654205694795,
+        "trials_with_selected_region": 5,
+        "mean_supported_runs": 1.0,
+        "nonpositive_emitted": 0
+      },
+      "27B:q4k:boundary": {
+        "trials": 5,
+        "mean_net_saving": 0.000244124496,
+        "min_net_saving": 0.000244124496,
+        "max_net_saving": 0.000244124496,
+        "trials_with_selected_region": 5,
+        "mean_supported_runs": 2.0,
+        "nonpositive_emitted": 0
+      },
+      "27B:q4k:transfer_dominated": {
+        "trials": 5,
+        "mean_net_saving": 0.0,
+        "min_net_saving": 0.0,
+        "max_net_saving": 0.0,
+        "trials_with_selected_region": 0,
+        "mean_supported_runs": 2.0,
+        "nonpositive_emitted": 0
+      },
+      "27B:ternary:low_fallback": {
+        "trials": 5,
+        "mean_net_saving": 0.039402485825,
+        "min_net_saving": 0.039402485825,
+        "max_net_saving": 0.039402485825,
+        "trials_with_selected_region": 5,
+        "mean_supported_runs": 5.0,
+        "nonpositive_emitted": 0
+      },
+      "27B:ternary:boundary": {
+        "trials": 5,
+        "mean_net_saving": 0.0,
+        "min_net_saving": 0.0,
+        "max_net_saving": 0.0,
+        "trials_with_selected_region": 0,
+        "mean_supported_runs": 5.0,
+        "nonpositive_emitted": 0
+      },
+      "27B:ternary:transfer_dominated": {
+        "trials": 5,
+        "mean_net_saving": 0.0,
+        "min_net_saving": 0.0,
+        "max_net_saving": 0.0,
+        "trials_with_selected_region": 0,
+        "mean_supported_runs": 5.0,
+        "nonpositive_emitted": 0
+      }
+    }
+  },
+  "ternary_probe": {
+    "traces_total": 40,
+    "correct": 40,
+    "accuracy": 1.0,
+    "classification_counts": {
+      "NATIVE_COMPRESSED_TERNARY": 20,
+      "DELEGATE_DEQUANTISES_TERNARY": 10,
+      "HOST_FALLBACK": 5,
+      "INCONCLUSIVE": 5
+    },
+    "formats": {
+      "TQ1_0": 1.6875,
+      "TQ2_0": 2.0625,
+      "PTQ1_0": 1.75,
+      "PQ2_0": 2.125,
+      "TERNARY_ABSMEAN_1_58": 1.835
+    },
+    "samples": [
+      {
+        "trial": 0,
+        "format": "PTQ1_0",
+        "effective_bpw": 1.750488,
+        "expected": "NATIVE_COMPRESSED_TERNARY",
+        "classified": "NATIVE_COMPRESSED_TERNARY",
+        "correct": true
+      },
+      {
+        "trial": 0,
+        "format": "PQ2_0",
+        "effective_bpw": 2.125488,
+        "expected": "NATIVE_COMPRESSED_TERNARY",
+        "classified": "NATIVE_COMPRESSED_TERNARY",
+        "correct": true
+      },
+      {
+        "trial": 0,
+        "format": "TQ1_0",
+        "effective_bpw": 1.687988,
+        "expected": "NATIVE_COMPRESSED_TERNARY",
+        "classified": "NATIVE_COMPRESSED_TERNARY",
+        "correct": true
+      },
+      {
+        "trial": 0,
+        "format": "TERNARY_ABSMEAN_1_58",
+        "effective_bpw": 1.835495,
+        "expected": "NATIVE_COMPRESSED_TERNARY",
+        "classified": "NATIVE_COMPRESSED_TERNARY",
+        "correct": true
+      },
+      {
+        "trial": 0,
+        "format": "INT8_DEQUANT",
+        "effective_bpw": 8.03125,
+        "expected": "DELEGATE_DEQUANTISES_TERNARY",
+        "classified": "DELEGATE_DEQUANTISES_TERNARY",
+        "correct": true
+      },
+      {
+        "trial": 0,
+        "format": "FP16_DEQUANT",
+        "effective_bpw": 16.03125,
+        "expected": "DELEGATE_DEQUANTISES_TERNARY",
+        "classified": "DELEGATE_DEQUANTISES_TERNARY",
+        "correct": true
+      },
+      {
+        "trial": 0,
+        "format": "HOST_FALLBACK",
+        "effective_bpw": null,
+        "expected": "HOST_FALLBACK",
+        "classified": "HOST_FALLBACK",
+        "correct": true
+      },
+      {
+        "trial": 0,
+        "format": "MISSING_TRACE",
+        "effective_bpw": null,
+        "expected": "INCONCLUSIVE",
+        "classified": "INCONCLUSIVE",
+        "correct": true
+      },
+      {
+        "trial": 1,
+        "format": "PTQ1_0",
+        "effective_bpw": 1.750488,
+        "expected": "NATIVE_COMPRESSED_TERNARY",
+        "classified": "NATIVE_COMPRESSED_TERNARY",
+        "correct": true
+      },
+      {
+        "trial": 1,
+        "format": "PQ2_0",
+        "effective_bpw": 2.125488,
+        "expected": "NATIVE_COMPRESSED_TERNARY",
+        "classified": "NATIVE_COMPRESSED_TERNARY",
+        "correct": true
+      }
+    ],
+    "device_probe_status": "NOT_MEASURED",
+    "device_probe_reason": "no Core ML/QNN/ExecuTorch delegate or target device on this host"
+  },
+  "scorecard_selftests": {
+    "checks": [
+      {
+        "name": "percentile_p50_nearest_rank",
+        "expected": 5.0,
+        "got": 5,
+        "pass": true
+      },
+      {
+        "name": "percentile_p95_nearest_rank",
+        "expected": 10.0,
+        "got": 10,
+        "pass": true
+      },
+      {
+        "name": "percentile_p95_100",
+        "expected": 95.0,
+        "got": 95,
+        "pass": true
+      },
+      {
+        "name": "gate_pass_case",
+        "expected": [
+          "PASS",
+          "OK"
+        ],
+        "got": [
+          "PASS",
+          "OK"
+        ],
+        "pass": true
+      },
+      {
+        "name": "microbench_win_e2e_regress_rejected",
+        "expected": [
+          "FAIL",
+          "REJECTED"
+        ],
+        "got": [
+          "FAIL",
+          "REJECTED"
+        ],
+        "pass": true
+      },
+      {
+        "name": "quality_regression_rejected",
+        "expected": [
+          "FAIL",
+          "REJECTED"
+        ],
+        "got": [
+          "FAIL",
+          "REJECTED"
+        ],
+        "pass": true
+      }
+    ],
+    "passed": 6,
+    "total": 6
+  },
+  "device_scorecard": {
+    "devices": {
+      "iphone_17_pro_max_coreml": {
+        "status": "NOT_MEASURED",
+        "reason": "no device/SDK on measurement host",
+        "metadata": {
+          "gpu_npu_cpu_architecture": null,
+          "driver_os_version": null,
+          "quantization_format": null,
+          "commit": "03c9f45",
+          "sustained_decode_window_s": 300,
+          "shared_matrix": [
+            "4B",
+            "9B",
+            "27B"
+          ],
+          "coding_agent_benchmark": "20-turn (hanzo-cli/examples/zen6_agent_20turn_bench.rs prompts)"
+        },
+        "metrics": {
+          "cold_load_ms": null,
+          "warm_ttft_ms": null,
+          "itl_p50_ms": null,
+          "itl_p95_ms": null,
+          "agent_loop_wall_ms": null,
+          "peak_memory_mb": null,
+          "energy_per_token_j": null,
+          "output_mismatches": null,
+          "quality_pass_rate": null
+        }
+      },
+      "snapdragon_qnn_executortorch": {
+        "status": "NOT_MEASURED",
+        "reason": "no device/SDK on measurement host",
+        "metadata": {
+          "gpu_npu_cpu_architecture": null,
+          "driver_os_version": null,
+          "quantization_format": null,
+          "commit": "03c9f45",
+          "sustained_decode_window_s": 300,
+          "shared_matrix": [
+            "4B",
+            "9B",
+            "27B"
+          ],
+          "coding_agent_benchmark": "20-turn (hanzo-cli/examples/zen6_agent_20turn_bench.rs prompts)"
+        },
+        "metrics": {
+          "cold_load_ms": null,
+          "warm_ttft_ms": null,
+          "itl_p50_ms": null,
+          "itl_p95_ms": null,
+          "agent_loop_wall_ms": null,
+          "peak_memory_mb": null,
+          "energy_per_token_j": null,
+          "output_mismatches": null,
+          "quality_pass_rate": null
+        }
+      }
+    },
+    "required_fields": [
+      "cold_load_ms",
+      "warm_ttft_ms",
+      "itl_p50_ms",
+      "itl_p95_ms",
+      "agent_loop_wall_ms",
+      "peak_memory_mb",
+      "energy_per_token_j",
+      "output_mismatches",
+      "quality_pass_rate"
+    ]
+  },
+  "gates": {
+    "G1_export_coverage": "FAIL",
+    "G2_partitioning_rule": "PASS",
+    "G3_ternary_probe_protocol": "PASS",
+    "G4_end_to_end_device": {
+      "status": "NOT_MEASURED",
+      "reason": "no iPhone 17 Pro Max / Snapdragon / Core ML / QNN / ExecuTorch / 4B-9B-27B weights on host"
+    },
+    "G5_anti_microbenchmark_logic": "PASS"
+  },
+  "failed_host_gates": [
+    "G1_export_coverage"
+  ],
+  "decision": "NEGATIVE_HOST_GATE_FAILURE_AND_INSUFFICIENT_DEVICE_EVIDENCE"
+}
