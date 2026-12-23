@@ -17,8 +17,13 @@ permissions:
   contents: read
 
 jobs:
+  probe-ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "hosted runner probe ok"
+
   build-unsigned-ipa:
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
 
