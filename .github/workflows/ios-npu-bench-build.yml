@@ -17,18 +17,18 @@ permissions:
   contents: read
 
 jobs:
-  probe-ubuntu:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "hosted runner probe ok"
-
   build-unsigned-ipa:
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          sudo "$RUNNER_TEMP/xcodegen/install.sh" /usr/local
+          xcodegen --version
 
       - uses: actions/setup-python@v5
         with:
