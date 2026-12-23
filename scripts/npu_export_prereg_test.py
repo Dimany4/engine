@@ -111,6 +111,24 @@ class NpuExportPreregTest(unittest.TestCase):
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in prompts["prompts"]))
         self.assertIn("developer_turn_prompts", prompts["source"])
 
+    def test_ios_app_scaffold_and_workflow(self) -> None:
+        ios = SCRIPTS / "ios"
+        project_yml = (ios / "project.yml").read_text(encoding="utf-8")
+        self.assertIn("NpuBench:", project_yml)
+        self.assertIn("NpuBenchApp/Resources", project_yml)
+        workflow = (ROOT / ".github/workflows/ios-npu-bench-build.yml").read_text(encoding="utf-8")
+        self.assertIn("workflow_dispatch", workflow)
+        self.assertIn("NpuBench-unsigned.ipa", workflow)
+        self.assertIn("xcodebuild", workflow)
+        app = (ios / "NpuBenchApp/App/NpuBenchApp.swift").read_text(encoding="utf-8")
+        self.assertIn("@main", app)
+        self.assertIn("runBenchmark", app)
+        driver = (ios / "NpuBench.swift").read_text(encoding="utf-8")
+        self.assertIn("#if NPU_BENCH_CLI", driver)
+        self.assertTrue((ios / "make_test_model.py").is_file())
+        ids = json.loads((ios / "NpuBenchApp/Resources/prompt_ids.json").read_text(encoding="utf-8"))
+        self.assertEqual(ids, [1, 2, 3, 4])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -466,7 +466,7 @@ def main() -> int:
     p_run.add_argument("--app-bundle", required=True)
     p_run.add_argument("--bundle-id", default="")
     p_run.add_argument("--device", required=True, help="devicectl UDID")
-    p_run.add_argument("--mode", choices=("cold", "warm", "sustained"), default="sustained")
+    p_run.add_argument("--mode", choices=("cold", "warm", "sustained", "warm_sustained", "suite"), default="sustained")
     p_run.add_argument("--model", required=True, help="model path inside app container/bundle")
     p_run.add_argument("--prompt-ids-file", required=True, help="prompt ids JSON path on device")
     p_run.add_argument("--device-label", default="iphone_17_pro_max")

@@ -43,6 +43,7 @@ struct Options {
     var energyJSON: String = ""
     var warmSteps: Int = 20
     var outPath: String = ""
+    var processStartUptime: Double = 0.0
 
     static func parse(_ args: [String]) -> Options {
         var o = Options()
@@ -203,7 +204,7 @@ func runBenchmark(_ opts: Options) throws -> [String: Any] {
     if !["cold", "warm", "sustained"].contains(opts.mode) {
         throw MeasurementError("--mode must be cold, warm or sustained")
     }
-    let processStart = uptimeSeconds()
+    let processStart = opts.processStartUptime > 0 ? opts.processStartUptime : uptimeSeconds()
     let promptIds = try loadPromptIds(resolvePath(opts.promptIdsFile))
 
     let modelURL = URL(fileURLWithPath: resolvePath(opts.modelPath))
@@ -385,10 +386,12 @@ func runBenchmark(_ opts: Options) throws -> [String: Any] {
     return result
 }
 
+#if NPU_BENCH_CLI
 @main
 struct NpuBenchMain {
     static func main() {
-        let opts = Options.parse(Array(CommandLine.arguments.dropFirst()))
+        var opts = Options.parse(Array(CommandLine.arguments.dropFirst()))
+        opts.processStartUptime = uptimeSeconds()
         do {
             let result = try runBenchmark(opts)
             let data = try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys])
@@ -412,3 +415,4 @@ struct NpuBenchMain {
         }
     }
 }
+#endif

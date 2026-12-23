@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name: NpuBench
+options:
+  bundleIdPrefix: ai.hanzo
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    GIT_COMMIT: "unknown"
+    NPU_QUANT_FORMAT: "test-fp16"
+targets:
+  NpuBench:
+    type: application
+    platform: iOS
+    sources:
+      - path: NpuBenchApp/App
+      - path: NpuBench.swift
+    resources:
+      - path: NpuBenchApp/Resources
+    info:
+      path: NpuBenchApp/Info.plist
+      properties:
+        CFBundleDevelopmentRegion: en
+        CFBundleDisplayName: NpuBench
+        CFBundleExecutable: $(EXECUTABLE_NAME)
+        CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
+        CFBundleInfoDictionaryVersion: "6.0"
+        CFBundleName: $(PRODUCT_NAME)
+        CFBundlePackageType: APPL
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPHONEOS: true
+        UILaunchScreen: {}
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NpuQuantFormat: $(NPU_QUANT_FORMAT)
+        NpuCommit: $(GIT_COMMIT)
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ai.hanzo.npubench
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""
+schemes:
+  NpuBench:
+    build:
+      targets:
+        NpuBench: all
+    run:
+      config: Release
+    archive:
+      config: Release
