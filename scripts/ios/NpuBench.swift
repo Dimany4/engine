@@ -112,6 +112,17 @@ func nearestRankPercentile(_ values: [Double], _ q: Double) -> Double? {
     return sorted[idx]
 }
 
+func resolvePath(_ path: String) -> String {
+    if path.hasPrefix("/") { return path }
+    if let res = Bundle.main.resourcePath {
+        let candidate = (res as NSString).appendingPathComponent(path)
+        if FileManager.default.fileExists(atPath: candidate) {
+            return candidate
+        }
+    }
+    return path
+}
+
 func loadPromptIds(_ path: String) throws -> [Int32] {
     let data = try Data(contentsOf: URL(fileURLWithPath: path))
     guard let raw = try JSONSerialization.jsonObject(with: data) as? [Any] else {
@@ -193,9 +204,9 @@ func runBenchmark(_ opts: Options) throws -> [String: Any] {
         throw MeasurementError("--mode must be cold, warm or sustained")
     }
     let processStart = uptimeSeconds()
-    let promptIds = try loadPromptIds(opts.promptIdsFile)
+    let promptIds = try loadPromptIds(resolvePath(opts.promptIdsFile))
 
-    let modelURL = URL(fileURLWithPath: opts.modelPath)
+    let modelURL = URL(fileURLWithPath: resolvePath(opts.modelPath))
     var compiledURL = modelURL
     if modelURL.pathExtension == "mlpackage" {
         compiledURL = try MLModel.compileModel(at: modelURL)
@@ -326,7 +337,7 @@ func runBenchmark(_ opts: Options) throws -> [String: Any] {
 
     var energyTotalJ: Double? = opts.energyTotalJ
     if energyTotalJ == nil && !opts.energyJSON.isEmpty {
-        if let data = FileManager.default.contents(atPath: opts.energyJSON),
+        if let data = FileManager.default.contents(atPath: resolvePath(opts.energyJSON)),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let e = obj["total_energy_j"] as? NSNumber {
             energyTotalJ = e.doubleValue
