@@ -20,8 +20,11 @@ pub use cache_selection::{
     HeadStrategy, HeadStrategyRegistry, PageStrategyTag, SelectionStats,
 };
 
-// Integration of cache strategy tracking with the CUDA paged-attention op.
+// Integration of cache strategy tracking with the CUDA paged-attention op
+// (compiled only where `cuda` exists: the wrapper calls `crate::paged_attention`).
+#[cfg(all(feature = "cuda", target_family = "unix"))]
 pub mod cache_integration;
+#[cfg(all(feature = "cuda", target_family = "unix"))]
 pub use cache_integration::PagedAttentionWithStrategy;
 
 #[cfg(all(feature = "cuda", target_family = "unix"))]

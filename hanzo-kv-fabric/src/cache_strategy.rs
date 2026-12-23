@@ -109,6 +109,10 @@ pub enum CacheStrategyError {
     InvalidThreshold(String),
 }
 
+fn default_num_heads() -> usize {
+    32
+}
+
 /// Runtime configuration for [`AdaptiveSelector`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdaptiveConfig {
@@ -119,8 +123,14 @@ pub struct AdaptiveConfig {
     pub streaming_threshold: f32,
     /// Minimum queries before a head can be classified (default 128).
     pub min_queries: u64,
-    /// Steps after which metrics are rotated (default 1000).
+    /// Steps after which a head is reclassified (default 1000).
     pub rotation_steps: u64,
+    /// Number of attention heads this configuration describes (default 32).
+    /// [`AdaptiveSelector::new`] sizes its tables from this; use
+    /// [`AdaptiveSelector::with_heads_and_config`] when the head count is
+    /// known separately.
+    #[serde(default = "default_num_heads")]
+    pub num_heads: usize,
     /// User-forced strategy per head, if any.
     pub forced: HashMap<usize, CacheStrategy>,
 }
@@ -132,6 +142,7 @@ impl Default for AdaptiveConfig {
             streaming_threshold: 0.10,
             min_queries: 128,
             rotation_steps: 1000,
+            num_heads: default_num_heads(),
             forced: HashMap::new(),
         }
     }
@@ -145,6 +156,8 @@ pub struct AdaptiveSelector {
     config: AdaptiveConfig,
     metrics: ParkingRwLock<Vec<HeadAccessMetrics>>,
     classifications: ParkingRwLock<Vec<HeadClassification>>,
+    /// Live user overrides; guarded because force/unforce take `&self`.
+    forced: ParkingRwLock<HashMap<usize, CacheStrategy>>,
     current_step: AtomicU64,
 }
 
@@ -155,9 +168,17 @@ impl Default for AdaptiveSelector {
 }
 
 impl AdaptiveSelector {
-    /// Create a selector for `num_heads` attention heads.
+    /// Create a selector sized from `config.num_heads` (default 32).
     pub fn new(config: AdaptiveConfig) -> Self {
-        let num_heads = config.min_queries.max(1) as usize;
+        let num_heads = config.num_heads.max(1);
+        let mut config = config;
+        config.num_heads = num_heads;
+        Self::with_heads_and_config(num_heads, config)
+    }
+
+    /// Create a selector for exactly `num_heads` heads with `config`.
+    pub fn with_heads_and_config(num_heads: usize, config: AdaptiveConfig) -> Self {
+        let num_heads = num_heads.max(1);
         let metrics = (0..num_heads)
             .map(|_| HeadAccessMetrics::default())
             .collect::<Vec<_>>();
@@ -169,33 +190,19 @@ impl AdaptiveSelector {
                 reason: ClassificationReason::InsufficientData,
             })
             .collect::<Vec<_>>();
+        let forced = config.forced.clone();
         Self {
             config,
             metrics: ParkingRwLock::new(metrics),
             classifications: ParkingRwLock::new(classifications),
+            forced: ParkingRwLock::new(forced),
             current_step: AtomicU64::new(0),
         }
     }
 
     /// Create a selector sized for `num_heads` heads with default config.
     pub fn with_heads(num_heads: usize) -> Self {
-        let metrics = (0..num_heads)
-            .map(|_| HeadAccessMetrics::default())
-            .collect::<Vec<_>>();
-        let classifications = (0..num_heads)
-            .map(|i| HeadClassification {
-                head_idx: i,
-                strategy: CacheStrategy::Adaptive,
-                confidence: 0.0,
-                reason: ClassificationReason::InsufficientData,
-            })
-            .collect::<Vec<_>>();
-        Self {
-            config: AdaptiveConfig::default(),
-            metrics: ParkingRwLock::new(metrics),
-            classifications: ParkingRwLock::new(classifications),
-            current_step: AtomicU64::new(0),
-        }
+        Self::with_heads_and_config(num_heads, AdaptiveConfig::default())
     }
 
     /// Record one access observation for `head_idx`.
@@ -225,7 +232,7 @@ impl AdaptiveSelector {
         h.old_key_weight_sum += old_key_weight;
         h.total_weight_sum += total_weight;
 
-        if step % self.config.rotation_steps == 0 {
+        if step > 0 && self.config.rotation_steps > 0 && step % self.config.rotation_steps == 0 {
             self.reclassify_locked(&mut m);
         }
 
@@ -242,7 +249,7 @@ impl AdaptiveSelector {
             });
         }
 
-        if let Some(forced) = self.config.forced.get(&head_idx) {
+        if let Some(forced) = self.forced.read().get(&head_idx) {
             return Ok(*forced);
         }
 
@@ -268,7 +275,7 @@ impl AdaptiveSelector {
                 num_heads,
             });
         }
-        let prev = self.config.forced.insert(head_idx, strategy);
+        let prev = self.forced.write().insert(head_idx, strategy);
         let mut m = self.metrics.write();
         self.reclassify_locked(&mut m);
         Ok(prev)
@@ -276,7 +283,7 @@ impl AdaptiveSelector {
 
     /// Clear a user override for a head.
     pub fn unforce_strategy(&self, head_idx: usize) -> Option<CacheStrategy> {
-        let prev = self.config.forced.remove(&head_idx);
+        let prev = self.forced.write().remove(&head_idx);
         if prev.is_some() {
             let mut m = self.metrics.write();
             self.reclassify_locked(&mut m);
@@ -296,12 +303,13 @@ impl AdaptiveSelector {
 
     /// Reclassify all heads from accumulated metrics. Caller must hold the metrics write lock.
     fn reclassify_locked(&self, metrics: &mut Vec<HeadAccessMetrics>) {
+        let forced = self.forced.read().clone();
         let mut classifications = self.classifications.write();
         for (i, m) in metrics.iter().enumerate() {
-            let classification = if let Some(&forced) = self.config.forced.get(&i) {
+            let classification = if let Some(&forced_strategy) = forced.get(&i) {
                 HeadClassification {
                     head_idx: i,
-                    strategy: forced,
+                    strategy: forced_strategy,
                     confidence: 1.0,
                     reason: ClassificationReason::UserOverride,
                 }
@@ -356,7 +364,7 @@ impl AdaptiveSelector {
             }
         }
     }
-
+}
 
 /// Aggregate cache statistics across all heads.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -373,49 +381,30 @@ pub struct CacheStats {
     pub estimated_bytes_saved: u64,
 }
 
-/// Select the cache strategy for a model based on offline calibration results.
+/// Select the cache strategy for a model from a real, offline calibration table.
 ///
-/// `model_id` is used to look up a pre-calibrated config. Returns
-/// [`CacheStrategyError::NotCalibrated`] if no calibration exists for the model.
+/// Per bounty #52 a model's retrieval/streaming split must be calibrated offline
+/// on that model's own train/held-out split; these thresholds are not a safe
+/// universal transformation. This function is deliberately fail-closed: any
+/// model id without a recorded calibration is refused with
+/// [`CacheStrategyError::NotCalibrated`]. See
+/// `docs/research/hip-1346-cache-selection-52/` for the pre-registered method
+/// and the negative result of the synthetic-telemetry evaluation.
 pub fn select_cache_strategy(
     model_id: &str,
     num_heads: usize,
 ) -> Result<AdaptiveSelector, CacheStrategyError> {
-    let calibration: &[(u64, AdaptiveConfig)] = &[
-        (
-            hash_model_id(model_id),
-            AdaptiveConfig {
-                retrieval_threshold: 0.30,
-                streaming_threshold: 0.10,
-                min_queries: 128,
-                rotation_steps: 1000,
-                ..Default::default()
-            },
-        ),
-    ];
-
-    let config = calibration
-        .iter()
-        .find(|(id, _)| *id == hash_model_id(model_id))
-        .map(|(_, cfg)| cfg.clone())
-        .ok_or_else(|| CacheStrategyError::NotCalibrated {
+    let config =
+        calibration_for_model(model_id).ok_or_else(|| CacheStrategyError::NotCalibrated {
             model_id: model_id.to_string(),
         })?;
-
-    Ok(AdaptiveSelector::with_heads(num_heads))
+    Ok(AdaptiveSelector::with_heads_and_config(num_heads, config))
 }
 
-/// Hash a model id into a stable u64 key for the calibration table.
-///
-/// This is a placeholder; a real implementation would key off the model's
-/// architecture fingerprint (hidden size, head count, rotary layout, etc.).
-fn hash_model_id(model_id: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in model_id.bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x1000_0000_1b3);
-    }
-    h
+/// Real offline calibration entries belong here, keyed by exact model id.
+/// Empty until a per-model calibration on that model's own split is recorded.
+fn calibration_for_model(_model_id: &str) -> Option<AdaptiveConfig> {
+    None
 }
 
 #[cfg(test)]
@@ -526,5 +515,23 @@ mod tests {
         assert_eq!(CacheStrategy::Retrieval.to_string(), "retrieval");
         assert_eq!(CacheStrategy::Streaming.to_string(), "streaming");
         assert_eq!(CacheStrategy::Adaptive.to_string(), "adaptive");
+    }
+
+    #[test]
+    fn uncalibrated_model_is_fail_closed() {
+        let err = select_cache_strategy("zen-unknown", 32).unwrap_err();
+        assert!(matches!(err, CacheStrategyError::NotCalibrated { .. }));
+    }
+
+    #[test]
+    fn new_uses_configured_head_count() {
+        let config = AdaptiveConfig {
+            min_queries: 1,
+            num_heads: 7,
+            ..Default::default()
+        };
+        let s = AdaptiveSelector::new(config);
+        assert!(s.strategy_for(6).is_ok());
+        assert!(s.strategy_for(7).is_err());
     }
 }

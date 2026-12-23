@@ -3,47 +3,44 @@
 
 //! Integration of [`HeadStrategyRegistry`] with the CUDA paged-attention op.
 //!
-//! Wraps [`crate::cuda::backend::PagedAttention`] so every forward pass records
-//! per-head access metrics (attention distance, old-key weight) and classifies
-//! heads as retrieval vs streaming. The resulting [`PageStrategyTag`] per head
-//! can be used by the scheduler to apply different retention/eviction policies
-//! for retrieval vs streaming KV cache pages.
+//! [`PagedAttentionWithStrategy`] runs the canonical `paged_attention` op and
+//! records per-head access telemetry after every forward pass, classifying
+//! heads as retrieval vs streaming. The decision is advisory: a scheduler may
+//! query [`HeadStrategyRegistry::should_drop_old_keys`] (via [`Self::strategies`])
+//! to apply different retention/eviction policies, but this wrapper moves no
+//! KV tensors itself.
+//!
+//! NOTE (bounty #52): the telemetry here uses `context_lens` as an
+//! attention-distance proxy and a uniform old-key-weight proxy; it is NOT
+//! derived from real attention weights. The pre-registered evaluation in
+//! `docs/research/hip-1346-cache-selection-52/` shows this proxy produces
+//! false-streaming on sink+local heads, so the result is NEGATIVE / not safe
+//! as a universal transformation until a model-specific offline calibration
+//! and a real-attention-weight probe land.
 
-use hanzo_kv_fabric::cache_strategy::{
-    AdaptiveConfig, CacheStrategy, CacheStrategyError,
-};
+use hanzo_kv_fabric::cache_strategy::{AdaptiveConfig, CacheStrategy, CacheStrategyError};
 use hanzo_ml::{Result, Tensor};
 
 use crate::cache_selection::{HeadStrategy, HeadStrategyRegistry, SelectionStats};
 
-/// A `PagedAttention` op augmented with per-head cache strategy tracking.
+/// Paged-attention op augmented with per-head cache strategy tracking.
 pub struct PagedAttentionWithStrategy {
-    inner: crate::cuda::backend::PagedAttention,
     registry: HeadStrategyRegistry,
     tokens_processed: u64,
 }
 
 impl PagedAttentionWithStrategy {
-    /// Wrap an existing `PagedAttention` op with strategy tracking.
-    pub fn new(
-        inner: crate::cuda::backend::PagedAttention,
-        head_count: usize,
-    ) -> Self {
+    /// Wrap paged attention with strategy tracking for `head_count` heads.
+    pub fn new(head_count: usize) -> Self {
         Self {
-            inner,
             registry: HeadStrategyRegistry::new(head_count),
             tokens_processed: 0,
         }
     }
 
     /// Wrap with a custom [`AdaptiveConfig`].
-    pub fn with_config(
-        inner: crate::cuda::backend::PagedAttention,
-        head_count: usize,
-        config: AdaptiveConfig,
-    ) -> Self {
+    pub fn with_config(head_count: usize, config: AdaptiveConfig) -> Self {
         Self {
-            inner,
             registry: HeadStrategyRegistry::with_config(head_count, config),
             tokens_processed: 0,
         }
@@ -53,6 +50,7 @@ impl PagedAttentionWithStrategy {
     ///
     /// `context_lens` gives the KV length per sequence; we use it as the
     /// "attention distance" proxy (full context = retrieval, short = streaming).
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &mut self,
         q: &Tensor,
@@ -68,7 +66,7 @@ impl PagedAttentionWithStrategy {
         softcapping: f32,
         sinks: Option<&Tensor>,
     ) -> Result<Tensor> {
-        let out = crate::cuda::backend::paged_attention(
+        let out = crate::paged_attention(
             q,
             k_scale,
             v_scale,
@@ -83,37 +81,34 @@ impl PagedAttentionWithStrategy {
             sinks,
         )?;
 
-        // Record access metrics per head.
-        // We use context_len as a proxy for attention distance: longer context
-        // means the head attends further back (retrieval-style).
         let (num_seqs, num_heads, _head_size) = q.dims3()?;
-        let cls = context_lens
-            .to_vec1::<u32>()?
-            .into_iter()
-            .map(|c| c as u64)
-            .collect::<Vec<_>>();
-
+        if num_heads != self.registry.head_count() {
+            return Err(hanzo_ml::Error::Msg(format!(
+                "cache strategy head_count mismatch: registry={} q={num_heads}",
+                self.registry.head_count()
+            )));
+        }
+        let cls = context_lens.to_vec1::<u32>()?;
+        let window = 64u64;
         for seq in 0..num_seqs {
-            let ctx_len = cls.get(seq).copied().unwrap_or(1).max(1);
+            let ctx_len = cls.get(seq).copied().unwrap_or(1).max(1) as u64;
+            let old_weight = if ctx_len > window {
+                (ctx_len - window) as f32 / ctx_len as f32
+            } else {
+                0.0
+            };
             for head in 0..num_heads {
-                // old_key_weight proxy: fraction of context beyond a short window.
-                let window = 64u64;
-                let old_weight = if ctx_len > window {
-                    (ctx_len - window) as f32 / ctx_len as f32
-                } else {
-                    0.0
-                };
                 self.registry.observe_access(
                     head,
-                    ctx_len, // attention distance
+                    ctx_len,
                     old_weight,
-                    1.0, // total_weight (normalized)
-                    ctx_len.min(16), // distinct_keys proxy
+                    1.0,
+                    ctx_len.min(16),
                 )?;
             }
         }
 
-        self.tokens_processed += num_seqs as u64 * num_heads as u64;
+        self.tokens_processed += (num_seqs * num_heads) as u64;
         Ok(out)
     }
 
@@ -136,7 +131,7 @@ impl PagedAttentionWithStrategy {
         self.registry.force_strategy(head_idx, strategy)
     }
 
-    /// Clear a user override.
+    /// Clear a user override for a head.
     pub fn unforce_strategy(&mut self, head_idx: usize) -> Option<CacheStrategy> {
         self.registry.unforce_strategy(head_idx)
     }
@@ -155,11 +150,10 @@ impl PagedAttentionWithStrategy {
     pub fn head_count(&self) -> usize {
         self.registry.head_count()
     }
-}
 
-impl From<PagedAttentionWithStrategy> for crate::cuda::backend::PagedAttention {
-    fn from(val: PagedAttentionWithStrategy) -> Self {
-        val.inner
+    /// Total tokens observed by the strategy tracker.
+    pub fn tokens_processed(&self) -> u64 {
+        self.tokens_processed
     }
 }
 
@@ -168,59 +162,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wrap_and_forward_records_access() {
-        let inner = crate::cuda::backend::PagedAttention {
-            softmax_scale: 1.0,
-            softcapping: 1.0,
-            key_cache: Tensor::zeros((0, 0, 0, 0, 0), hanzo_ml::DType::F32, &hanzo_ml::Device::Cpu)
-                .unwrap(),
-            value_cache: Tensor::zeros((0, 0, 0, 0), hanzo_ml::DType::F32, &hanzo_ml::Device::Cpu)
-                .unwrap(),
-            block_tables: Tensor::zeros((0, 0), hanzo_ml::DType::U32, &hanzo_ml::Device::Cpu)
-                .unwrap(),
-            context_lens: Tensor::zeros((0,), hanzo_ml::DType::U32, &hanzo_ml::Device::Cpu)
-                .unwrap(),
-            alibi_slopes: None,
-            max_context_len: 0,
-            k_scale: None,
-            v_scale: None,
-            sinks: None,
-        };
-        let mut wrapped = PagedAttentionWithStrategy::new(inner, 4);
+    fn new_wraps_registry_with_head_count() {
+        let wrapped = PagedAttentionWithStrategy::new(4);
+        assert_eq!(wrapped.head_count(), 4);
+        assert_eq!(wrapped.tokens_processed(), 0);
+        assert_eq!(wrapped.step(), 0);
         for i in 0..4 {
             assert_eq!(
                 wrapped.strategy_for(i).unwrap().strategy,
                 CacheStrategy::Adaptive
             );
         }
-        assert_eq!(wrapped.head_count(), 4);
-        assert_eq!(wrapped.step(), 0);
+        let stats = wrapped.stats();
+        assert_eq!(stats.total_heads, 4);
+        assert_eq!(stats.adaptive_heads, 4);
+        assert_eq!(stats.retrieval_heads, 0);
+        assert_eq!(stats.streaming_heads, 0);
     }
 
     #[test]
-    fn stats_initial_are_zero() {
-        let inner = crate::cuda::backend::PagedAttention {
-            softmax_scale: 1.0,
-            softcapping: 1.0,
-            key_cache: Tensor::zeros((0, 0, 0, 0, 0), hanzo_ml::DType::F32, &hanzo_ml::Device::Cpu)
-                .unwrap(),
-            value_cache: Tensor::zeros((0, 0, 0, 0), hanzo_ml::DType::F32, &hanzo_ml::Device::Cpu)
-                .unwrap(),
-            block_tables: Tensor::zeros((0, 0), hanzo_ml::DType::U32, &hanzo_ml::Device::Cpu)
-                .unwrap(),
-            context_lens: Tensor::zeros((0,), hanzo_ml::DType::U32, &hanzo_ml::Device::Cpu)
-                .unwrap(),
-            alibi_slopes: None,
-            max_context_len: 0,
-            k_scale: None,
-            v_scale: None,
-            sinks: None,
-        };
-        let wrapped = PagedAttentionWithStrategy::new(inner, 3);
+    fn overrides_reflect_in_stats() {
+        let mut wrapped = PagedAttentionWithStrategy::new(3);
+        wrapped.force_strategy(0, CacheStrategy::Retrieval).unwrap();
+        wrapped.force_strategy(1, CacheStrategy::Streaming).unwrap();
         let stats = wrapped.stats();
+        assert_eq!(stats.retrieval_heads, 1);
+        assert_eq!(stats.streaming_heads, 1);
+        assert_eq!(stats.adaptive_heads, 1);
         assert_eq!(stats.total_heads, 3);
-        assert_eq!(stats.adaptive_heads, 3);
-        assert_eq!(stats.retrieval_heads, 0);
-        assert_eq!(stats.streaming_heads, 0);
+        assert_eq!(
+            wrapped.unforce_strategy(0),
+            Some(CacheStrategy::Retrieval)
+        );
     }
 }

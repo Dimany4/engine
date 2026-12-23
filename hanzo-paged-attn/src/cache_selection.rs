@@ -48,7 +48,7 @@ impl HeadStrategyRegistry {
     /// Create a registry with a custom [`AdaptiveConfig`].
     pub fn with_config(head_count: usize, config: AdaptiveConfig) -> Self {
         Self {
-            selector: AdaptiveSelector::new(config),
+            selector: AdaptiveSelector::with_heads_and_config(head_count, config),
             step: AtomicU64::new(0),
             head_count,
         }
@@ -139,6 +139,29 @@ impl HeadStrategyRegistry {
     /// Number of heads registered.
     pub fn head_count(&self) -> usize {
         self.head_count
+    }
+
+    /// Scheduler-facing retention tag for one head's KV pages.
+    ///
+    /// Retrieval and not-yet-classified (Adaptive) heads default to full
+    /// retention; only a head explicitly classified as Streaming carries the
+    /// Streaming tag. The tag itself moves no tensors: a consumer that wants
+    /// to reclaim old keys asks [`Self::should_drop_old_keys`].
+    pub fn page_tag_for(&self, head_idx: usize) -> PageStrategyTag {
+        match self.strategy_for(head_idx) {
+            Ok(st) => match st.strategy {
+                CacheStrategy::Retrieval => PageStrategyTag::Retrieval,
+                CacheStrategy::Streaming => PageStrategyTag::Streaming,
+                CacheStrategy::Adaptive => PageStrategyTag::Unclassified,
+            },
+            Err(_) => PageStrategyTag::Unclassified,
+        }
+    }
+
+    /// Whether the scheduler may drop/aggressively quantize old KV pages for
+    /// this head. Fail-safe: true only for a definitively Streaming head.
+    pub fn should_drop_old_keys(&self, head_idx: usize) -> bool {
+        self.page_tag_for(head_idx) == PageStrategyTag::Streaming
     }
 }
 
@@ -265,5 +288,22 @@ mod tests {
     fn page_tag_defaults() {
         assert_eq!(PageStrategyTag::default(), PageStrategyTag::Unclassified);
         assert_ne!(PageStrategyTag::Retrieval, PageStrategyTag::Streaming);
+    }
+
+    #[test]
+    fn scheduler_tags_only_streaming_heads_for_drop() {
+        let reg = HeadStrategyRegistry::new(3);
+        // Unclassified heads keep full retention (fail-safe).
+        for i in 0..3 {
+            assert_eq!(reg.page_tag_for(i), PageStrategyTag::Unclassified);
+            assert!(!reg.should_drop_old_keys(i));
+        }
+        reg.force_strategy(0, CacheStrategy::Retrieval).unwrap();
+        reg.force_strategy(1, CacheStrategy::Streaming).unwrap();
+        assert_eq!(reg.page_tag_for(0), PageStrategyTag::Retrieval);
+        assert!(!reg.should_drop_old_keys(0));
+        assert_eq!(reg.page_tag_for(1), PageStrategyTag::Streaming);
+        assert!(reg.should_drop_old_keys(1));
+        assert_eq!(reg.page_tag_for(2), PageStrategyTag::Unclassified);
     }
 }
