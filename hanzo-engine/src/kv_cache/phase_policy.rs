@@ -31,6 +31,8 @@ const REF_DECODER_KV_LAYERS: usize = 36;
 pub enum KvPhasePolicy {
     Bf16Only,
     Fp8Always,
+    /// Symmetric per-token Int8 KV cache (`PagedCacheType::Int8`, Vulkan `paged_attn_q8`).
+    Int8Always,
     Q4Always,
     Q3Always,
     PhaseAware { min_fp8_decode_ctx: usize },
@@ -57,6 +59,7 @@ impl KvPhasePolicy {
             "auto" | "phase_aware" | "prefill_bf16_decode_fp8" => Some(Self::default()),
             "bf16" | "bf16_only" => Some(Self::Bf16Only),
             "fp8" | "f8e4m3" | "fp8_always" => Some(Self::Fp8Always),
+            "int8" | "q8" | "int8_always" | "q8_always" => Some(Self::Int8Always),
             "q4" | "int4" | "q4_always" => Some(Self::Q4Always),
             "q3" | "turboquant" | "polar" | "q3_always" => Some(Self::Q3Always),
             _ => None,
@@ -66,7 +69,7 @@ impl KvPhasePolicy {
     /// Prefill computes causal attention over full-precision activations under PhaseAware / Q4 / Q3.
     pub fn prefill_compute_dtype(&self, act_dtype: DType) -> DType {
         match self {
-            Self::Bf16Only | Self::Q4Always | Self::Q3Always | Self::PhaseAware { .. } => act_dtype,
+            Self::Bf16Only | Self::Int8Always | Self::Q4Always | Self::Q3Always | Self::PhaseAware { .. } => act_dtype,
             Self::Fp8Always => DType::F8E4M3,
         }
     }
@@ -75,7 +78,7 @@ impl KvPhasePolicy {
         match *self {
             Self::Bf16Only => act_dtype,
             Self::Fp8Always => DType::F8E4M3,
-            Self::Q4Always | Self::Q3Always => DType::U32,
+            Self::Int8Always | Self::Q4Always | Self::Q3Always => DType::U32,
             Self::PhaseAware { min_fp8_decode_ctx } => {
                 if context_len >= min_fp8_decode_ctx {
                     DType::F8E4M3
@@ -90,6 +93,7 @@ impl KvPhasePolicy {
         match *self {
             Self::Bf16Only => PagedCacheType::Auto,
             Self::Fp8Always => PagedCacheType::F8E4M3,
+            Self::Int8Always => PagedCacheType::Int8,
             Self::Q4Always => PagedCacheType::Q4,
             Self::Q3Always => PagedCacheType::Q3,
             Self::PhaseAware { min_fp8_decode_ctx } => {
@@ -111,6 +115,10 @@ impl KvPhasePolicy {
         head_dim: usize,
     ) -> usize {
         match *self {
+            Self::Int8Always => {
+                // Packed 4 int8 codes per u32 + 1 f32 per-token scale per head (matches paged_attn_q8).
+                2 * kv_layers * kv_heads * (head_dim.div_ceil(4) + 1) * 4
+            }
             Self::Q4Always => {
                 kv_layers
                     * kv_heads
@@ -130,6 +138,17 @@ impl KvPhasePolicy {
                     .size_in_bytes();
                 2 * kv_layers * kv_heads * head_dim * elem_bytes
             }
+        }
+    }
+
+    /// Recommended KV policy for a Vulkan device with `total_vram_gib` GiB memory.
+    /// Unified-memory 16 GB targets (PS5 / BC-250 / laptops) and 8-12 GB discrete GPUs default
+    /// to packed Int8 KV (`paged_attn_q8`) so KV stays compact within an 11-11.5 GiB weight budget.
+    pub fn recommended_for_vulkan_budget(total_vram_gib: f64) -> Self {
+        if total_vram_gib <= 16.5 {
+            Self::Int8Always
+        } else {
+            Self::default()
         }
     }
 }
@@ -2986,5 +3005,36 @@ mod tests {
             assert!(!ctrl.get_table("ple.layer1").unwrap().device().is_cpu());
         }
         Ok(())
+    }
+
+    #[test]
+    fn int8_kv_policy_and_vulkan_16gb_budget_preset() {
+        assert_eq!(KvPhasePolicy::parse("int8"), Some(KvPhasePolicy::Int8Always));
+        assert_eq!(KvPhasePolicy::parse("q8"), Some(KvPhasePolicy::Int8Always));
+        assert_eq!(
+            KvPhasePolicy::Int8Always.paged_cache_type_for_decode(512),
+            PagedCacheType::Int8
+        );
+        assert_eq!(
+            KvPhasePolicy::Int8Always.decode_page_dtype(DType::BF16, 512),
+            DType::U32
+        );
+        // PS5 / BC-250 / 16 GB unified memory & 8-12 GB discrete GPUs select packed Int8 KV.
+        assert_eq!(
+            KvPhasePolicy::recommended_for_vulkan_budget(16.0),
+            KvPhasePolicy::Int8Always
+        );
+        assert_eq!(
+            KvPhasePolicy::recommended_for_vulkan_budget(12.0),
+            KvPhasePolicy::Int8Always
+        );
+        assert_eq!(
+            KvPhasePolicy::recommended_for_vulkan_budget(24.0),
+            KvPhasePolicy::default()
+        );
+        // Int8 KV uses strictly less memory than BF16 KV (head_dim=256: 65 u32 = 260 B vs 512 B).
+        let bf16_b = KvPhasePolicy::Bf16Only.kv_bytes_per_token(DType::BF16, 4096, 10, 4, 256);
+        let int8_b = KvPhasePolicy::Int8Always.kv_bytes_per_token(DType::BF16, 4096, 10, 4, 256);
+        assert!(int8_b < bf16_b, "int8={int8_b} must be smaller than bf16={bf16_b}");
     }
 }

@@ -575,8 +575,75 @@ impl Layer {
     }
 }
 
+/// Token embedding table: dense tensor for safetensors checkpoints or resident quantized
+/// `QTensor` for GGUF checkpoints (eliminates the 1.63-2.03 GiB FP32 dequantize spike at load).
+#[derive(Clone)]
+pub(crate) enum TokenEmbedding {
+    Dense(Embedding),
+    Quant {
+        weight: Arc<hanzo_ml::quantized::QTensor>,
+        vocab: usize,
+        hidden: usize,
+    },
+}
+
+impl TokenEmbedding {
+    pub(crate) fn dense(weight: Tensor, hidden: usize) -> Self {
+        Self::Dense(Embedding::new(weight, hidden))
+    }
+
+    pub(crate) fn quant(weight: hanzo_ml::quantized::QTensor) -> Result<Self> {
+        let (vocab, hidden) = weight.shape().dims2()?;
+        Ok(Self::Quant {
+            weight: Arc::new(weight),
+            vocab,
+            hidden,
+        })
+    }
+
+    pub(crate) fn vocab_size(&self) -> Result<usize> {
+        match self {
+            Self::Dense(e) => e.embeddings().dim(0),
+            Self::Quant { vocab, .. } => Ok(*vocab),
+        }
+    }
+
+    pub(crate) fn hidden_size(&self) -> usize {
+        match self {
+            Self::Dense(e) => e.hidden_size(),
+            Self::Quant { hidden, .. } => *hidden,
+        }
+    }
+
+    pub(crate) fn dims2(&self) -> Result<(usize, usize)> {
+        Ok((self.vocab_size()?, self.hidden_size()))
+    }
+
+    pub(crate) fn dtype(&self) -> DType {
+        match self {
+            Self::Dense(e) => e.embeddings().dtype(),
+            Self::Quant { .. } => DType::F32,
+        }
+    }
+
+    pub(crate) fn forward(&self, ids: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Dense(e) => e.forward(ids),
+            Self::Quant { weight, .. } => weight.embedding(ids),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dequantize_table(&self) -> Result<Tensor> {
+        match self {
+            Self::Dense(e) => Ok(e.embeddings().clone()),
+            Self::Quant { weight, .. } => weight.dequantize(&weight.device()),
+        }
+    }
+}
+
 pub struct ModelWeights {
-    pub(crate) tok_embeddings: Embedding,
+    pub(crate) tok_embeddings: TokenEmbedding,
     /// Residual streams.
     pub(crate) streams: usize,
     /// The layer whose input the n-gram delta joins.
@@ -1032,7 +1099,7 @@ impl ModelWeights {
             &device,
         )?;
         Ok(Self {
-            tok_embeddings: Embedding::new(tok_embeddings, text.hidden_size),
+            tok_embeddings: TokenEmbedding::dense(tok_embeddings, text.hidden_size),
             streams,
             ngram_layer,
             layers,
@@ -1135,7 +1202,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
         let attention = |i: usize| (i + 1) % props.full_attention_interval == 0;
 
         let t_load_start = std::time::Instant::now();
-        let tok_embeddings = ct.tensor("token_embd.weight", device)?.dequantize(device)?;
+        let tok_embeddings = TokenEmbedding::quant(ct.tensor("token_embd.weight", device)?)?;
         let output_qt = ct.tensor("output.weight", device)?;
         let (output_out, output_in) = output_qt.shape().dims2()?;
         let output = {
@@ -1262,7 +1329,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             device,
         )?;
         Ok(Self {
-            tok_embeddings: Embedding::new(tok_embeddings, props.embedding_length),
+            tok_embeddings,
             streams,
             ngram_layer,
             layers,
@@ -1539,7 +1606,7 @@ impl ModelWeights {
                 return Ok(Arc::clone(existing));
             }
         }
-        let hidden_size = self.tok_embeddings.embeddings().dim(1)?;
+        let hidden_size = self.tok_embeddings.hidden_size();
         let overlay = Arc::new(build_zen8_ttt_overlay(
             &self.layers,
             hidden_size,
@@ -1887,7 +1954,7 @@ impl ModelWeights {
     /// Advertises native request-scoped latent-editing capabilities (`hanzoai/engine#311`).
     pub fn latent_edit_capabilities(&self) -> crate::latent_edit::LatentEditCapabilities {
         let num_layers = self.layers.len();
-        let hidden_size = self.tok_embeddings.embeddings().dim(1).unwrap_or(0);
+        let hidden_size = self.tok_embeddings.hidden_size();
         let coordinate_revision = format!(
             "zen6:layers={num_layers}:hidden={hidden_size}:streams={}",
             self.streams
@@ -12224,7 +12291,7 @@ pub(crate) mod tests {
         let overlay = m.memory_overlay().expect("zen7 overlay");
         let hw = m.ple_head_width()?;
         let num_heads = m.ple_num_heads()?;
-        let hidden = m.tok_embeddings.embeddings().dim(1)?;
+        let hidden = m.tok_embeddings.hidden_size();
         let e_dim = hw * num_heads;
 
         let prompt = [3u32, 7, 12, 5];
@@ -12349,7 +12416,7 @@ pub(crate) mod tests {
         let overlay = m.memory_overlay().expect("zen7 overlay");
         let hw = m.ple_head_width()?;
         let num_heads = m.ple_num_heads()?;
-        let hidden = m.tok_embeddings.embeddings().dim(1)?;
+        let hidden = m.tok_embeddings.hidden_size();
         let e_dim = hw * num_heads;
 
         let p0 = [2u32, 5, 9, 13];
@@ -13565,12 +13632,12 @@ pub(crate) mod tests {
         assert!(caps.backend_qualified);
         assert_eq!(caps.backend, "cpu");
         assert_eq!(caps.num_hidden_layers, m.layers.len());
-        assert_eq!(caps.hidden_size, m.tok_embeddings.embeddings().dim(1)?);
+        assert_eq!(caps.hidden_size, m.tok_embeddings.hidden_size());
 
         // Snapshot base embedding weights before any edits to prove zero base-weight mutation.
         let emb_before = m
             .tok_embeddings
-            .embeddings()
+            .dequantize_table()?
             .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
@@ -13731,7 +13798,7 @@ pub(crate) mod tests {
         );
         let emb_after = m
             .tok_embeddings
-            .embeddings()
+            .dequantize_table()?
             .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;

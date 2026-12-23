@@ -89,6 +89,8 @@ pub struct PromptLookupProposer {
     lookup: Lookup,
     automatons: AHashMap<usize, SuffixAutomaton>,
     guard: AdaptiveSpeculativeGuard,
+    /// Optional `(min_gamma, max_gamma)` bounds for per-sequence adaptive draft length.
+    adaptive_gamma_bounds: Option<(usize, usize)>,
 }
 
 impl PromptLookupProposer {
@@ -97,13 +99,23 @@ impl PromptLookupProposer {
             lookup: Lookup::new(ngram_min, ngram_max, gamma)?,
             automatons: AHashMap::new(),
             guard: AdaptiveSpeculativeGuard::new(0.25, 4, 8),
+            adaptive_gamma_bounds: None,
         })
+    }
+
+    /// Enable per-sequence adaptive draft length bounded by `[min_gamma, max_gamma]`.
+    pub fn with_adaptive_gamma(mut self, min_gamma: usize, max_gamma: usize) -> Self {
+        let lo = min_gamma.max(1);
+        self.adaptive_gamma_bounds = Some((lo, max_gamma.max(lo)));
+        self
     }
 }
 
 impl SpeculativeProposer for PromptLookupProposer {
     fn proposal_len(&self) -> usize {
-        self.lookup.gamma
+        self.adaptive_gamma_bounds
+            .map(|(_, hi)| hi.max(self.lookup.gamma))
+            .unwrap_or(self.lookup.gamma)
     }
 
     fn needs_target_hiddens(&self) -> bool {
@@ -130,6 +142,12 @@ impl SpeculativeProposer for PromptLookupProposer {
                 let tokens = if !allowed {
                     Vec::new()
                 } else {
+                    let gamma = match self.adaptive_gamma_bounds {
+                        Some((lo, hi)) => {
+                            self.guard.adaptive_gamma(seq_id, lo, self.lookup.gamma, hi)
+                        }
+                        None => self.lookup.gamma,
+                    };
                     self.automatons
                         .entry(seq_id)
                         .or_default()
@@ -137,7 +155,7 @@ impl SpeculativeProposer for PromptLookupProposer {
                             seq.get_toks(),
                             self.lookup.ngram_min,
                             self.lookup.ngram_max,
-                            self.lookup.gamma,
+                            gamma,
                         )
                         .1
                 };

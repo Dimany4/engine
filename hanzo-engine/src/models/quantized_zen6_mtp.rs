@@ -487,7 +487,7 @@ impl ModelWeights {
     pub(crate) fn shared_heads(&self) -> SpeculativeSharedHeads {
         let embed = self.tok_embeddings.clone();
         let output = Arc::clone(&self.output);
-        let dtype = self.tok_embeddings.embeddings().dtype();
+        let dtype = self.tok_embeddings.dtype();
         SpeculativeSharedHeads {
             embed: Arc::new(move |ids: &Tensor| embed.forward(ids)),
             lm_head: Arc::new(move |hidden: &Tensor| {
@@ -510,7 +510,7 @@ impl SelfSpeculative for ModelWeights {
         let file = Head::load(&mut ct, self.rotary.clone(), &self.device, self.dtype)?;
 
         // A head reads the target's streams and writes its vocabulary: both must match.
-        let (vocab, hidden) = self.tok_embeddings.embeddings().dims2()?;
+        let (vocab, hidden) = self.tok_embeddings.dims2()?;
         if (file.hidden, file.head.streams) != (hidden, self.streams) {
             hanzo_ml::bail!(
                 "the MTP head is {} wide over {} streams; the model is {hidden} wide over {}",
@@ -564,7 +564,7 @@ impl SelfSpeculative for ModelWeights {
             Box::new(Drafter {
                 slot: self.mtp.clone(),
                 device: self.device.clone(),
-                dtype: self.tok_embeddings.embeddings().dtype(),
+                dtype: self.tok_embeddings.dtype(),
             }),
             heads,
             n_predict,
@@ -978,7 +978,7 @@ mod tests {
         let head_bytes = head_gguf(&target_bytes, Tables::Borrowed)?;
         let target = model(&target_bytes)?;
         let heads = target.shared_heads();
-        let (n, h) = (target.streams, target.tok_embeddings.embeddings().dim(1)?);
+        let (n, h) = (target.streams, target.tok_embeddings.hidden_size());
 
         let mut rng = StdRng::seed_from_u64(17);
         let toks: Vec<u32> = (0..LEN).map(|_| rng.random_range(0..24)).collect();
@@ -1053,7 +1053,7 @@ mod tests {
     #[test]
     fn a_self_contained_head_uses_its_own_tables() -> Result<()> {
         let target_bytes = gguf(TARGET_SEED)?;
-        let vocab = model(&target_bytes)?.tok_embeddings.embeddings().dim(0)?;
+        let vocab = model(&target_bytes)?.tok_embeddings.vocab_size()?;
         let first_draft = |tables: Tables| -> Result<Vec<f64>> {
             let head_bytes = head_gguf(&target_bytes, tables)?;
             let (model, mut proposer) = attach(&target_bytes, &head_bytes, 1, None)?;
@@ -1090,7 +1090,7 @@ mod tests {
         // The target's own file counts no head.
         let err = refusal(&target_bytes);
         assert!(err.contains("carries no MTP head"), "{err}");
-        let vocab = model(&target_bytes)?.tok_embeddings.embeddings().dim(0)?;
+        let vocab = model(&target_bytes)?.tok_embeddings.vocab_size()?;
         let err = refusal(&head_gguf(&target_bytes, Tables::Own(vocab + 8))?);
         assert!(err.contains("vocabulary"), "{err}");
         Ok(())

@@ -29,6 +29,7 @@ pub(crate) mod minimax_m2;
 pub(crate) mod mistral;
 pub(crate) mod mixtral;
 pub(crate) mod ngram;
+pub mod vocab_head;
 pub(crate) mod olmo;
 pub(crate) mod phi2;
 pub(crate) mod phi3;

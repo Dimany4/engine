@@ -13,6 +13,8 @@ struct SeqGuardState {
     armed: bool,
     has_sample: bool,
     ewma_accepted: f32,
+    ewma_accept_rate: f32,
+    adaptive_gamma: usize,
     low_streak: u32,
     backoff_shift: u32,
     cooldown_left: u32,
@@ -159,11 +161,14 @@ impl AdaptiveSpeculativeGuard {
         if st.armed && delta_prop > 0 {
             st.plain_warmup_seen = false;
             let acc_f = f32::from(u16::try_from(delta_acc).unwrap_or(u16::MAX));
+            let rate = (delta_acc as f32 / delta_prop as f32).clamp(0.0, 1.0);
             if !st.has_sample {
                 st.ewma_accepted = acc_f;
+                st.ewma_accept_rate = rate;
                 st.has_sample = true;
             } else {
                 st.ewma_accepted = 0.5 * st.ewma_accepted + 0.5 * acc_f;
+                st.ewma_accept_rate = 0.5 * st.ewma_accept_rate + 0.5 * rate;
             }
             if let Some(ms) = valid_elapsed {
                 let committed = (1 + delta_acc) as f64;
@@ -305,6 +310,35 @@ impl AdaptiveSpeculativeGuard {
     }
 
     /// Drop state for sequences no longer active in the scheduler.
+    /// Compute and update an adaptive speculative draft length (`gamma`) for `seq_id` bounded by
+    /// `[min_gamma, max_gamma]` based on its rolling acceptance rate:
+    /// - High acceptance (`>= 0.75`, e.g. copy-heavy edits): ramps `gamma` up (`+2`, up to `max_gamma`).
+    /// - Low acceptance (`< 0.40`, e.g. creative writing): shrinks `gamma` (`gamma / 2`, down to `min_gamma`).
+    /// - Moderate acceptance (`0.40..0.75`): holds steady.
+    pub fn adaptive_gamma(
+        &mut self,
+        seq_id: usize,
+        min_gamma: usize,
+        base_gamma: usize,
+        max_gamma: usize,
+    ) -> usize {
+        let lo = min_gamma.max(1);
+        let hi = max_gamma.max(lo);
+        let init = base_gamma.clamp(lo, hi);
+        let st = self.ensure_seq(seq_id);
+        if st.adaptive_gamma == 0 {
+            st.adaptive_gamma = init;
+        }
+        if st.has_sample {
+            if st.ewma_accept_rate >= 0.75 {
+                st.adaptive_gamma = st.adaptive_gamma.saturating_add(2).min(hi);
+            } else if st.ewma_accept_rate < 0.40 {
+                st.adaptive_gamma = (st.adaptive_gamma / 2).max(lo);
+            }
+        }
+        st.adaptive_gamma
+    }
+
     pub fn retain_seqs(&mut self, live: &[usize]) {
         self.sync_carried();
         self.seqs.retain(|id, _| live.contains(id));
@@ -597,5 +631,25 @@ mod tests {
         );
         assert_eq!(guard.stand_down_reason(1), "slower_than_plain_probe");
         assert!(guard.global_in_cooldown());
+    }
+
+    #[test]
+    fn adaptive_gamma_ramps_on_copy_heavy_and_shrinks_on_low_accept() {
+        let mut guard = AdaptiveSpeculativeGuard::new(0.25, 4, 8);
+        assert_eq!(guard.adaptive_gamma(7, 2, 4, 12), 4);
+        // Copy-heavy edit: 4/4 accepted (100% rate >= 0.75) -> ramp +2 each round up to max=12.
+        guard.mark_proposed(7);
+        guard.observe(7, (4, 4));
+        assert_eq!(guard.adaptive_gamma(7, 2, 4, 12), 6);
+        guard.mark_proposed(7);
+        guard.observe(7, (10, 10));
+        assert_eq!(guard.adaptive_gamma(7, 2, 4, 12), 8);
+        // Shift to high-entropy writing: 0/8 accepted -> EWMA rate drops, shrinks toward min=2.
+        guard.mark_proposed(7);
+        guard.observe(7, (18, 10));
+        guard.mark_proposed(7);
+        guard.observe(7, (26, 10));
+        let shrunk = guard.adaptive_gamma(7, 2, 4, 12);
+        assert!(shrunk < 8 && shrunk >= 2, "expected shrink in [2,8), got {shrunk}");
     }
 }
