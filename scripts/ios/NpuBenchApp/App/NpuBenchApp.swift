@@ -17,6 +17,7 @@ struct ContentView: View {
     let launchUptime: Double
     @State private var status = "Ready"
     @State private var output = ""
+    @State private var fullOutput = ""
     @State private var running = false
 
     var body: some View {
@@ -34,7 +35,7 @@ struct ContentView: View {
                         Button("Full Suite") { run("suite") }
                     }
                     Button("Copy JSON") {
-                        UIPasteboard.general.string = output
+                        UIPasteboard.general.string = fullOutput.isEmpty ? output : fullOutput
                         status = "Copied JSON to clipboard"
                     }
                     Text("Files are also saved in the app Documents folder (Files app).")
@@ -105,6 +106,7 @@ struct ContentView: View {
         let optsWarm = makeOptions(mode: "warm")
         let optsSustained = makeOptions(mode: "sustained")
         running = true
+        UIApplication.shared.isIdleTimerDisabled = true
         status = "Running \(mode)..."
         DispatchQueue.global(qos: .userInitiated).async {
             var payload: [String: Any]
@@ -137,15 +139,20 @@ struct ContentView: View {
                 }
                 print(text)
                 DispatchQueue.main.async {
-                    self.output = text
+                    self.fullOutput = text
+                    self.output = text.count > 8000
+                        ? String(text.prefix(8000)) + "\n... truncated preview (\(text.count) chars total; full JSON saved in Documents)"
+                        : text
                     self.status = "Done: \(mode)"
                     self.running = false
+                    UIApplication.shared.isIdleTimerDisabled = false
                 }
             } catch {
                 DispatchQueue.main.async {
                     self.output = "ERROR: \(error)"
                     self.status = "Failed"
                     self.running = false
+                    UIApplication.shared.isIdleTimerDisabled = false
                 }
             }
         }

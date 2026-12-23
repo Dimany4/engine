@@ -227,6 +227,19 @@ func runBenchmark(_ opts: Options) throws -> [String: Any] {
     guard outputDescriptions["logits"] != nil else {
         throw MeasurementError("model contract violation: missing `logits` output")
     }
+    let fixedInputLen: Int? = {
+        guard let shape = inputDescriptions["input_ids"]?.multiArrayConstraint?.shape,
+              let last = shape.last?.intValue, last > 0 else { return nil }
+        return last
+    }()
+    func fitIds(_ values: [Int32], to len: Int?) -> [Int32] {
+        guard let n = len, n > 0, values.count != n else { return values }
+        if values.count > n { return Array(values.suffix(n)) }
+        var out = values
+        let pad = values.last ?? 0
+        while out.count < n { out.append(pad) }
+        return out
+    }
 
     var carried: [String: MLMultiArray] = [:]
     for (name, desc) in inputDescriptions {
@@ -255,10 +268,11 @@ func runBenchmark(_ opts: Options) throws -> [String: Any] {
 
     func step(_ tokens: [Int32], positionOffset: Int) throws -> Int32 {
         var features: [String: MLFeatureValue] = [:]
-        features["input_ids"] = MLFeatureValue(multiArray: try makeInt32Array(tokens))
+        let ids = fitIds(tokens, to: fixedInputLen)
+        features["input_ids"] = MLFeatureValue(multiArray: try makeInt32Array(ids))
         if inputDescriptions["position_ids"] != nil {
             let positions = (positionOffset..<(positionOffset + tokens.count)).map { Int32($0) }
-            features["position_ids"] = MLFeatureValue(multiArray: try makeInt32Array(positions))
+            features["position_ids"] = MLFeatureValue(multiArray: try makeInt32Array(fitIds(positions, to: fixedInputLen)))
         }
         for (name, arr) in carried {
             features[name] = MLFeatureValue(multiArray: arr)
@@ -364,6 +378,7 @@ func runBenchmark(_ opts: Options) throws -> [String: Any] {
         "commit": opts.commit,
         "mode": opts.mode,
         "model_path": opts.modelPath,
+        "fixed_input_tokens": fixedInputLen.map { $0 as Any } ?? NSNull(),
         "prompt_tokens": gen.count,
         "generated_tokens": generated,
         "warmup_steps": opts.mode == "cold" ? 0 : 1,
