@@ -71,6 +71,11 @@ jobs:
           rm -rf Payload NpuBench-unsigned.ipa
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/NpuBench.app Payload/
+          rm -rf Payload/NpuBench.app/model.mlpackage
+          cp -R NpuBenchApp/Resources/model.mlpackage Payload/NpuBench.app/model.mlpackage
+          cp -f NpuBenchApp/Resources/prompt_ids.json Payload/NpuBench.app/prompt_ids.json
+          test -f Payload/NpuBench.app/model.mlpackage/Manifest.json
+          test -f Payload/NpuBench.app/prompt_ids.json
           zip -qr NpuBench-unsigned.ipa Payload
           ls -lh NpuBench-unsigned.ipa
 
