@@ -345,6 +345,8 @@ pub fn is_integrated_gpu(device: &Device) -> bool {
             .unwrap_or_else(|| dev.is_integrated()),
         #[cfg(feature = "vulkan")]
         Device::Vulkan(_) => crate::vulkan::device_info::vulkan_device_is_unified(device),
+        #[cfg(feature = "wgpu")]
+        Device::Wgpu(dev) => dev.is_integrated(),
         #[cfg(feature = "cuda")]
         Device::Cuda(dev) => {
             use hanzo_ml::cuda::cudarc::driver::{result, sys};

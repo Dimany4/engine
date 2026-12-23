@@ -61,7 +61,8 @@ cuda = [
 nccl = ["cuda", "hanzo-ml/nccl"]
 rocm = ["hanzo-ml/rocm", "hanzo-nn/rocm"]
 vulkan = ["hanzo-ml/vulkan", "hanzo-nn/vulkan"]
-wgpu = ["hanzo-ml/wgpu"]
+wgpu = ["hanzo-ml/wgpu", "hanzo-nn/wgpu"]
+dx12 = ["wgpu"]
 metal = [
     "hanzo-ml/metal",
     "hanzo-nn/metal",

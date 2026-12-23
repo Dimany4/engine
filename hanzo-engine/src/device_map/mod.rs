@@ -264,6 +264,10 @@ fn mapped_device_for_ordinal(
         DeviceLocation::Vulkan { gpu_id } if gpu_id == ordinal => Ok(device.clone()),
         #[cfg(feature = "vulkan")]
         DeviceLocation::Vulkan { .. } => Device::new_vulkan(ordinal),
+        #[cfg(feature = "wgpu")]
+        DeviceLocation::Wgpu { gpu_id } if gpu_id == ordinal => Ok(device.clone()),
+        #[cfg(feature = "wgpu")]
+        DeviceLocation::Wgpu { .. } => Device::new_wgpu(ordinal),
     }
 }
 
@@ -276,6 +280,8 @@ fn device_ordinal(device: &Device) -> usize {
         DeviceLocation::Rocm { gpu_id } => gpu_id,
         #[cfg(feature = "vulkan")]
         DeviceLocation::Vulkan { gpu_id } => gpu_id,
+        #[cfg(feature = "wgpu")]
+        DeviceLocation::Wgpu { gpu_id } => gpu_id,
     }
 }
 
@@ -384,6 +390,26 @@ pub fn get_all_similar_devices(base: &Device) -> Result<Vec<Device>> {
                     continue;
                 }
                 if let Ok(dev) = Device::new_vulkan(ord) {
+                    devices.push(dev);
+                    ord += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        #[cfg(feature = "wgpu")]
+        Device::Wgpu(_) => {
+            let mut ord = 0;
+            let DeviceLocation::Wgpu { gpu_id: base_ord } = base.location() else {
+                hanzo_ml::bail!("location and device do not match");
+            };
+            loop {
+                if base_ord == ord {
+                    devices.push(base.clone());
+                    ord += 1;
+                    continue;
+                }
+                if let Ok(dev) = Device::new_wgpu(ord) {
                     devices.push(dev);
                     ord += 1;
                 } else {

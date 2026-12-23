@@ -35,6 +35,8 @@ tempfile.workspace = true
 [features]
 cuda = ["hanzo-engine/cuda", "hanzo-server-core/cuda"]
 vulkan = ["hanzo-engine/vulkan", "hanzo-server-core/vulkan"]
+wgpu = ["hanzo-engine/wgpu", "hanzo-server-core/wgpu"]
+dx12 = ["wgpu"]
 rocm = ["hanzo-engine/rocm", "hanzo-server-core/rocm"]
 cudnn = ["hanzo-engine/cudnn", "hanzo-server-core/cudnn"]
 cutile = ["hanzo-engine/cutile", "hanzo-server-core/cutile"]

@@ -163,7 +163,8 @@ vulkan = [
     "hanzo-quant/vulkan",
     "hanzo-paged-attn/vulkan",
 ]
-wgpu = ["hanzo-ml/wgpu", "hanzo-quant/wgpu"]
+wgpu = ["hanzo-ml/wgpu", "hanzo-nn/wgpu", "hanzo-quant/wgpu"]
+dx12 = ["wgpu"]
 rocm = [
     "hanzo-ml/rocm",
     "hanzo-nn/rocm",

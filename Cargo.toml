@@ -275,5 +275,6 @@ hanzo-kernel = { git = "https://github.com/hanzoai/ml.git", rev = "028bd986f822e
 hanzo-kernel-macros = { git = "https://github.com/hanzoai/ml.git", rev = "028bd986f822e39b24ce72867d3107647d5a174a" }
 hanzo-metal-kernels = { git = "https://github.com/hanzoai/ml.git", rev = "028bd986f822e39b24ce72867d3107647d5a174a" }
 hanzo-ml = { git = "https://github.com/hanzoai/ml.git", rev = "028bd986f822e39b24ce72867d3107647d5a174a" }
+hanzo-nn = { git = "https://github.com/hanzoai/ml.git", rev = "028bd986f822e39b24ce72867d3107647d5a174a" }
 
 

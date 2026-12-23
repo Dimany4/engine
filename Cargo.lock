@@ -3658,8 +3658,7 @@ dependencies = [
 [[package]]
 name = "hanzo-nn"
 version = "0.11.51"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d783d50ed8fb82f489e01d4446b9d98b9525dd8411ba19d4f0e4c9070a5586a7"
+source = "git+https://github.com/hanzoai/ml.git?rev=028bd986f822e39b24ce72867d3107647d5a174a#028bd986f822e39b24ce72867d3107647d5a174a"
 dependencies = [
  "accelerate-src",
  "float8",

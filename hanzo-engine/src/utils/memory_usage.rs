@@ -34,7 +34,7 @@ impl DeviceMemory {
 
 /// `(total, available)` system RAM in bytes via a memory-only `sysinfo` refresh.
 /// `System::new_all()` also scans every process/CPU (~110ms on GB10); we only need memory.
-#[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
+#[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", feature = "wgpu", test))]
 fn system_memory_bytes() -> Result<(usize, usize)> {
     use sysinfo::{MemoryRefreshKind, RefreshKind};
     let sys = System::new_with_specifics(
@@ -262,6 +262,24 @@ impl MemoryUsage {
                     fraction,
                 ))
             }
+            #[cfg(feature = "wgpu")]
+            Device::Wgpu(dev) => {
+                let (total_bytes, avail_bytes) = system_memory_bytes()?;
+                if dev.is_integrated() {
+                    let fraction = igpu_memory_fraction();
+                    let budget = (total_bytes as f64 * fraction) as usize;
+                    let free = (avail_bytes as f64 * fraction) as usize;
+                    Ok(DeviceMemory::Unified {
+                        budget,
+                        allocated: budget.saturating_sub(free),
+                    })
+                } else {
+                    Ok(DeviceMemory::Discrete {
+                        total: total_bytes,
+                        free: avail_bytes,
+                    })
+                }
+            }
             #[cfg(feature = "rocm")]
             Device::Rocm(dev) => {
                 // Distinguish discrete Instinct HBM cards (MI210/MI250X/MI300X/MI325X/MI350X/MI355X)
@@ -379,7 +397,7 @@ impl MemoryUsage {
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", test))]
+#[cfg(any(feature = "cuda", feature = "rocm", feature = "vulkan", feature = "wgpu", test))]
 fn igpu_memory_fraction() -> f64 {
     // Fraction of the unified pool the GPU may use on an integrated/UMA device
     // (NVIDIA GB10/DGX Spark, Apple Silicon, Strix Halo). On true unified memory
