@@ -1203,10 +1203,52 @@ impl ModelConfig::FromGGUF for ModelWeights {
 
         let t_load_start = std::time::Instant::now();
         let tok_embeddings = TokenEmbedding::quant(ct.tensor("token_embd.weight", device)?)?;
-        let output_qt = ct.tensor("output.weight", device)?;
-        let (output_out, output_in) = output_qt.shape().dims2()?;
-        let output = {
-            let qmm = gguf_qmm(output_qt)?;
+        let output: Arc<dyn QuantMethod> = if ct.has_tensor("output_hot.weight")
+            && ct.has_tensor("output_cold.weight")
+            && ct.has_tensor("output_hot.indices")
+        {
+            let hot_qt = ct.tensor("output_hot.weight", device)?;
+            let cold_qt = ct.tensor("output_cold.weight", device)?;
+            let hot_ids = ct
+                .tensor("output_hot.indices", &Device::Cpu)?
+                .dequantize(&Device::Cpu)?
+                .to_dtype(DType::U32)?
+                .flatten_all()?
+                .to_vec1::<u32>()?;
+            let (hot_rows, _) = hot_qt.shape().dims2()?;
+            let (cold_rows, _) = cold_qt.shape().dims2()?;
+            let total_vocab = hot_rows + cold_rows;
+            let mut is_hot = vec![false; total_vocab];
+            for &id in &hot_ids {
+                if (id as usize) < total_vocab {
+                    is_hot[id as usize] = true;
+                }
+            }
+            let cold_ids: Vec<u32> = (0..total_vocab as u32)
+                .filter(|&id| !is_hot[id as usize])
+                .collect();
+            Arc::new(crate::models::vocab_head::FrequencyBucketedHead::from_quantized_buckets(
+                hot_qt, cold_qt, hot_ids, cold_ids, device,
+            )?)
+        } else {
+            let output_qt = ct.tensor("output.weight", device)?;
+            let (output_out, output_in) = output_qt.shape().dims2()?;
+            let hot_vocab_env = std::env::var("HANZO_LM_HEAD_HOT_VOCAB")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n > 0 && n < output_out);
+            let qmm: Arc<dyn QuantMethod> = if let Some(hot_n) = hot_vocab_env {
+                Arc::new(
+                    crate::models::vocab_head::FrequencyBucketedHead::from_qtensor_hot_prefix(
+                        &output_qt,
+                        hot_n,
+                        hanzo_ml::quantized::GgmlDType::PQ2_0,
+                        device,
+                    )?,
+                )
+            } else {
+                gguf_qmm(output_qt)?
+            };
             if hanzo_quant::projection::training() {
                 hanzo_quant::projection::wrap("lm_head", output_in, output_out, qmm)
             } else {

@@ -7,8 +7,12 @@
 //! the top hot logit exceeds the exact Cauchy-Schwarz upper bound `||h||_2 * max_{v in C} ||w_v||_2`,
 //! guaranteeing bit-exact identical argmax with zero cold-tail reads.
 
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
+
 use hanzo_ml::quantized::{GgmlDType, QMatMul, QTensor};
 use hanzo_ml::{bail, DType, Device, Module, Result, Tensor};
+use hanzo_quant::{IsqType, QuantMethod, QuantMethodConfig, QuantizeOntoGuard, QuantizedSerde};
 
 /// Result of a single-token lossless greedy projection through [`FrequencyBucketedHead`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,8 +34,20 @@ pub struct FrequencyBucketedHead {
     cold_ids: Vec<u32>,
     vocab_size: usize,
     hidden_size: usize,
+    device: Device,
     /// Exact maximum L2 norm across all dequantized rows in `cold`, precomputed once at load time.
     cold_max_row_norm: f32,
+}
+
+impl std::fmt::Debug for FrequencyBucketedHead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrequencyBucketedHead")
+            .field("vocab_size", &self.vocab_size)
+            .field("hot_size", &self.hot_ids.len())
+            .field("hidden_size", &self.hidden_size)
+            .field("cold_max_row_norm", &self.cold_max_row_norm)
+            .finish()
+    }
 }
 
 impl FrequencyBucketedHead {
@@ -143,6 +159,7 @@ impl FrequencyBucketedHead {
             cold_ids,
             vocab_size,
             hidden_size,
+            device: device.clone(),
             cold_max_row_norm,
         })
     }
@@ -252,6 +269,67 @@ impl FrequencyBucketedHead {
         Tensor::from_vec(full, out_dims, &Device::Cpu)?
             .to_device(&dev)?
             .to_dtype(out_dtype)
+    }
+}
+
+impl FrequencyBucketedHead {
+    /// Partition a single quantized `[vocab, hidden]` `QTensor` into a prefix hot bucket
+    /// (`0..hot_vocab` in its native dtype) and cold tail (`hot_vocab..vocab` in `cold_dtype`).
+    pub fn from_qtensor_hot_prefix(
+        qt: &QTensor,
+        hot_vocab: usize,
+        cold_dtype: GgmlDType,
+        device: &Device,
+    ) -> Result<Self> {
+        let (vocab_size, _hidden) = qt.shape().dims2()?;
+        let hot_n = hot_vocab.clamp(1, vocab_size.saturating_sub(1));
+        let hot_ids: Vec<u32> = (0..hot_n as u32).collect();
+        let dense = qt.dequantize(&Device::Cpu)?;
+        Self::from_dense_partition(&dense, hot_ids, qt.dtype(), cold_dtype, device)
+    }
+}
+
+impl QuantizedSerde for FrequencyBucketedHead {
+    fn name(&self) -> &'static str {
+        "frequency_bucketed_head"
+    }
+}
+
+impl QuantMethod for FrequencyBucketedHead {
+    fn new(_method: QuantMethodConfig) -> Result<Self> {
+        bail!("FrequencyBucketedHead must be constructed via from_quantized_buckets or from_dense_partition")
+    }
+
+    fn dequantize_w(&self) -> Result<Tensor> {
+        let eye = Tensor::eye(self.hidden_size, DType::F32, &self.device)?;
+        self.forward_full_logits(&eye)?.t()?.contiguous()
+    }
+
+    fn forward_raw(&self, a: &Tensor) -> Result<Tensor> {
+        self.forward_full_logits(a)
+    }
+
+    fn quantized_act_type(&self) -> Option<DType> {
+        Some(DType::F32)
+    }
+
+    fn dtype_and_device(&self) -> (DType, Device) {
+        (DType::F32, self.device.clone())
+    }
+
+    fn add_delta_w(&self, _delta: &Tensor) -> Result<Arc<dyn QuantMethod>> {
+        bail!("FrequencyBucketedHead does not support add_delta_w")
+    }
+
+    fn apply_isq(
+        self: Arc<Self>,
+        _dtype: Option<IsqType>,
+        _device: Device,
+        _n_quantized: &AtomicUsize,
+        _imatrix_weight: Option<Vec<f32>>,
+        _guard: QuantizeOntoGuard,
+    ) -> Result<Arc<dyn QuantMethod>> {
+        Ok(self)
     }
 }
 
