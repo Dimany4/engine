@@ -18,7 +18,8 @@ import numpy as np
 
 def main() -> int:
     import coremltools as ct
-    from coremltools.converters.mil import Builder as mb, types
+    from coremltools.converters.mil import Builder as mb
+    from coremltools.converters.mil.mil import types
 
     @mb.program(input_specs=[mb.TensorSpec(shape=(1, 4), dtype=types.int32)])
     def prog(input_ids):
