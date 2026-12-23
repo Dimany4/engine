@@ -58,6 +58,24 @@ Engine #263, #264, #269. The core span, layers 12-27, re-runs up to 3 passes.
 | GGUF, `PQ2_0` (2.125 bpw) and PLE builds | `zen7-35b-a3b-GGUF`, `zen7-mini-35b-a3b-GGUF` |
 | MLX 2, 3, 4, 6, 8-bit | `zen7-35b-a3b-mlx-*bit`, `zen7-mini-35b-a3b-mlx-2bit`, `zen7-coder-35b-a3b-mlx-4bit`, `zen7-cyber-35b-a3b-mlx-4bit` |
 
+## Running Zen 7 Across Memory & Hardware Tiers
+
+Zen 7 (`zen7-35b-a3b` and `zen7-mini-35b-a3b`) runs across datacenter GPUs, APUs, consoles, and
+memory-constrained machines from a single binary:
+
+- **Full-speed resident (32+ GB GPU / UMA):** Serve `zen7-35b-a3b-nvfp4` (CUDA) or
+  `zen7-35b-a3b-mlx-4bit` (Metal) with multi-shard FP8 PLE mmap sharing and DFlash 2 speculative
+  decode.
+- **16–24 GB UMA (Vulkan RDNA 2 `GFX1013` / RDNA 3.5 / Xe2 APUs):** Serve `zen7-mini-35b-a3b-GGUF`
+  (native 17-word `PQ2_0` MoE + `Q4_K`/`Q6_K`/`Q8_0` dense layers + demand-paged `Q8_0` PLE).
+  The engine automatically enables `Int8` KV caching on `<= 16.5 GiB` Vulkan devices, drops
+  uploaded weight pages from OS page cache (`MADV_DONTNEED`), batches PLE page hints
+  (`MADV_WILLNEED`), caches compiled Vulkan pipelines on disk, and caps `GFX1013` prefill chunks
+  at 1024 tokens.
+- **Extreme low-memory (2–8 GB RAM):** Pass `--mem-budget 512M --no-page-cache` (or `256M`/`2G`)
+  to stream routed MoE expert banks concurrently from NVMe under a strict LRU budget while keeping
+  the 10.73 GiB PLE table demand-paged with zero page-cache growth.
+
 ## Attribution
 
 Apache-2.0 section 4 for the base: `LICENSE` verbatim in every repository and directory that ships

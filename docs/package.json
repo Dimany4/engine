@@ -1,22 +1,30 @@
 {
-  "name": "hanzo-docs",
+  "name": "hanzo-engine-docs",
   "version": "0.1.0",
   "private": true,
-  "type": "module",
   "scripts": {
     "render-pyi": "python3 scripts/render_pyi.py",
     "predev": "npm run render-pyi",
-    "prestart": "npm run render-pyi",
     "prebuild": "npm run render-pyi",
-    "dev": "astro dev",
-    "start": "astro dev",
-    "build": "astro build",
-    "preview": "astro preview",
-    "astro": "astro"
+    "dev": "next dev --port 3007",
+    "build": "next build",
+    "start": "next start"
   },
   "dependencies": {
-    "@astrojs/starlight": "^0.41.10",
-    "astro": "^7.0.2",
-    "sharp": "^0.35.4"
+    "@hanzo/docs": "^17.0.4",
+    "@hanzo/docs-core": "^17.0.1",
+    "@hanzo/docs-mdx": "^15.0.10",
+    "@hanzo/docs-ui": "^17.0.5",
+    "next": "^16.1.6",
+    "react": "^19.2.3",
+    "react-dom": "^19.2.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.1.18",
+    "@types/mdx": "^2.0.13",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.2.0",
+    "tailwindcss": "^4.1.18",
+    "typescript": "^5.9.0"
   }
 }

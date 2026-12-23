@@ -4,7 +4,7 @@ Render hanzo-pyo3/hanzo.pyi as Starlight Markdown pages.
 
 The .pyi file is the single source of truth for the Python API. This script
 parses it with `ast` and writes one Markdown file per logical group into
-`docs/src/content/docs/reference/python/`. The Starlight sidebar picks
+`docs/content/docs/reference/python/`. The Starlight sidebar picks
 them up via its `autogenerate` rule.
 
 Run from the repo root or the docs directory.
