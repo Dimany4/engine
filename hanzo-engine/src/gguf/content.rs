@@ -391,6 +391,31 @@ impl<'a, R: std::io::Seek + std::io::Read> Content<'a, R> {
         Ok(Arc::new(self.tensor(name, device)?))
     }
 
+    /// Return the `(mmap, start, end)` byte extent of `name` when the shard is memory-mapped.
+    /// Used by demand-paged tables (e.g. `per_layer_token_embd.weight`) to advise `MADV_RANDOM`
+    /// without triggering OS sequential read-ahead on startup.
+    pub fn tensor_mmap_range(
+        &self,
+        name: &str,
+    ) -> Option<(std::sync::Arc<memmap2::Mmap>, usize, usize)> {
+        for (i, ct) in self.contents.iter().enumerate() {
+            let Some(info) = ct.tensor_infos.get(name) else {
+                continue;
+            };
+            let mmap = self.mmaps.get(i)?.clone();
+            let elems = info.shape.elem_count();
+            let blk = info.ggml_dtype.block_size();
+            let size_bytes = (elems / blk).checked_mul(info.ggml_dtype.type_size())?;
+            let start = ct.tensor_data_offset.checked_add(info.offset)? as usize;
+            let end = start.checked_add(size_bytes)?;
+            if end <= mmap.len() {
+                return Some((mmap, start, end));
+            }
+            return None;
+        }
+        None
+    }
+
     /// Check for a tensor, searching through each content.
     pub fn has_tensor(&self, name: &str) -> bool {
         for ct in self.contents.iter() {
