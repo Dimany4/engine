@@ -51,6 +51,11 @@ If the app is launched with arguments (e.g. via `run-ios` / `devicectl`),
 `--mode cold|warm|sustained|warm_sustained|suite` selects the mode and the
 JSON is also printed to stdout.
 
+> Test-model caveat: the generated `test-fp16` model is extremely fast
+> (~35k tok/s), so do not run the 300 s sustained mode on it (it would produce
+> millions of samples). Use `Cold`/`Warm` on the test model to validate the
+> pipeline; run 300 s sustained only with a real exported model.
+
 ### Energy caveat (no Mac)
 
 Without Xcode Instruments / external power instrumentation, `energy_per_token_j`
