@@ -938,6 +938,7 @@ impl ServerBuilder {
             hanzo_engine::log_selected_cuda_device(&device);
             hanzo_engine::log_selected_rocm_device(&device);
             hanzo_engine::log_selected_vulkan_device(&device);
+            hanzo_engine::log_selected_wgpu_device(&device);
             device
         } else {
             init_device(self.cpu, self.seed)?
@@ -1205,6 +1206,7 @@ impl ServerBuilder {
             hanzo_engine::log_selected_cuda_device(&device);
             hanzo_engine::log_selected_rocm_device(&device);
             hanzo_engine::log_selected_vulkan_device(&device);
+            hanzo_engine::log_selected_wgpu_device(&device);
             device
         } else {
             init_device(self.cpu, self.seed)?
@@ -1928,6 +1930,7 @@ fn init_device(force_cpu: bool, seed: Option<u64>) -> Result<hanzo_ml::Device> {
     hanzo_engine::log_selected_cuda_device(&device);
     hanzo_engine::log_selected_rocm_device(&device);
     hanzo_engine::log_selected_vulkan_device(&device);
+    hanzo_engine::log_selected_wgpu_device(&device);
 
     if let Some(seed) = seed {
         device.set_seed(seed)?;

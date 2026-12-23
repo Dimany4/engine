@@ -132,7 +132,7 @@ impl SparseKvTierConfig {
     /// `ENGINE_SPARSE_KV_NVME_DIR`, `ENGINE_IDLE_FLEX_MS`, `ENGINE_SPARSE_KV_HOT_PAGES`) without
     /// requiring any env vars for optimal out-of-the-box behavior.
     pub fn for_backend(backend: &str, cuda_sm_cap: Option<u32>, is_ios: bool) -> Self {
-        let mut cfg = match backend {
+        let cfg = match backend {
             "cuda" => {
                 let sm = cuda_sm_cap.unwrap_or(121);
                 if sm >= 100 {
@@ -186,6 +186,15 @@ impl SparseKvTierConfig {
                 idle_flex_threshold_ms: 5_000,
                 ..Self::default()
             },
+            "wgpu" => Self {
+                gpu_hot_budget_bytes: 1024 * 1024 * 1024,
+                host_warm_budget_bytes: 2 * 1024 * 1024 * 1024,
+                hot_pages_per_session: 64,
+                idle_flex_threshold_ms: 3_000,
+                min_offload_context_tokens: 8_192,
+                nvme_cold_dir: None,
+                ..Self::default()
+            },
             _ => Self {
                 gpu_hot_budget_bytes: 2 * 1024 * 1024 * 1024,
                 hot_pages_per_session: 64,
@@ -194,6 +203,63 @@ impl SparseKvTierConfig {
             },
         };
 
+        Self::apply_env_overrides(cfg)
+    }
+
+    /// Resolve zero-config sparse KV tier defaults tailored to a classified `wgpu` memory tier
+    /// (Xbox Series S Zen Nano `<= 8 GiB`, Xbox Series X / AMD BC-250 Oberon Zen 7 Mini
+    /// `<= 16 GiB`, or `>= 24 GiB` desktop/handheld full tier).
+    pub fn for_wgpu_tier(
+        tier: crate::wgpu::device_info::WgpuMemoryTier,
+        is_unified: bool,
+        total_mem_bytes: u64,
+    ) -> Self {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+        const GIB_U64: u64 = 1024 * 1024 * 1024;
+
+        let cfg = match tier {
+            crate::wgpu::device_info::WgpuMemoryTier::ZenNano => Self {
+                gpu_hot_budget_bytes: 512 * MIB,
+                host_warm_budget_bytes: GIB,
+                hot_pages_per_session: 32,
+                idle_flex_threshold_ms: 2_000,
+                min_offload_context_tokens: 4_096,
+                nvme_cold_dir: None,
+                ..Self::default()
+            },
+            crate::wgpu::device_info::WgpuMemoryTier::Zen7Mini => Self {
+                gpu_hot_budget_bytes: GIB,
+                host_warm_budget_bytes: 2 * GIB,
+                hot_pages_per_session: 64,
+                idle_flex_threshold_ms: 3_000,
+                min_offload_context_tokens: 8_192,
+                nvme_cold_dir: None,
+                ..Self::default()
+            },
+            crate::wgpu::device_info::WgpuMemoryTier::Full => {
+                if is_unified && total_mem_bytes < 32 * GIB_U64 {
+                    Self {
+                        gpu_hot_budget_bytes: 2 * GIB,
+                        hot_pages_per_session: 96,
+                        idle_flex_threshold_ms: 5_000,
+                        ..Self::default()
+                    }
+                } else {
+                    Self {
+                        gpu_hot_budget_bytes: 4 * GIB,
+                        hot_pages_per_session: 128,
+                        idle_flex_threshold_ms: 5_000,
+                        ..Self::default()
+                    }
+                }
+            }
+        };
+
+        Self::apply_env_overrides(cfg)
+    }
+
+    fn apply_env_overrides(mut cfg: Self) -> Self {
         if Self::env_disabled() {
             cfg.enabled = false;
         }

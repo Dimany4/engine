@@ -72,6 +72,7 @@ pub mod resident_registry;
 pub(crate) mod rocm;
 mod video_input;
 mod vulkan;
+mod wgpu;
 pub use model_loader::{
     get_auto_device_map_params, get_model_dtype, get_tgt_non_granular_index, LoaderBuilder,
 };
@@ -574,6 +575,11 @@ pub use vulkan::device_info::{
     classify_intel_arch, log_selected_vulkan_device, vulkan_device_info, IntelGpuArch,
     VulkanCoopMatCaps, VulkanDeviceInfo, VulkanDeviceType, VulkanVendor, VENDOR_ID_AMD,
     VENDOR_ID_APPLE, VENDOR_ID_ARM, VENDOR_ID_INTEL, VENDOR_ID_NVIDIA, VENDOR_ID_QUALCOMM,
+};
+pub use wgpu::device_info::{
+    classify_wgpu_device, log_selected_wgpu_device, normalize_wgpu_backend, wgpu_device_info,
+    WgpuDeviceInfo, WgpuMemoryTier, WGPU_FULL_TIER_MIN_BYTES, WGPU_MINI_TIER_MAX_BYTES,
+    WGPU_NANO_TIER_MAX_BYTES,
 };
 
 // re-export llguidance for easier LlguidanceGrammar construction

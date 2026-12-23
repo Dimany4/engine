@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use hanzo_engine::{
-    LsaConfig, PagedCacheType, PrefixMode, PrefixStats, RocmDeviceInfo, SparseKvTierConfig,
-    VulkanDeviceInfo,
+    classify_wgpu_device, LsaConfig, PagedCacheType, PrefixMode, PrefixStats, RocmDeviceInfo,
+    SparseKvTierConfig, VulkanDeviceInfo, WgpuDeviceInfo, WgpuMemoryTier,
 };
 use hanzo_ml::Device;
 use hanzo_quant::rocm_dispatch::RocmCompiledKernels;
@@ -126,6 +126,35 @@ impl RocmHardwareSummary {
     }
 }
 
+/// `wgpu` (DX12 / Xbox Series X|S Dev Mode / Vulkan / Metal / WebGPU) adapter capability summary
+/// attached to [`AutoHardwareProfile`] on `Device::Wgpu` devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WgpuHardwareSummary {
+    pub adapter_name: String,
+    pub graphics_backend: String,
+    pub memory_tier: WgpuMemoryTier,
+    pub unified_memory: bool,
+    pub vram_mib: u64,
+    pub shader_f16: bool,
+    pub compute_dtype: String,
+    pub recommended_prefill_chunk: usize,
+}
+
+impl WgpuHardwareSummary {
+    pub fn from_device_info(info: &WgpuDeviceInfo) -> Self {
+        Self {
+            adapter_name: info.name.clone(),
+            graphics_backend: info.backend.clone(),
+            memory_tier: info.tier,
+            unified_memory: info.is_unified_memory(),
+            vram_mib: info.vram_mib(),
+            shader_f16: info.shader_f16,
+            compute_dtype: info.compute_dtype().to_string(),
+            recommended_prefill_chunk: info.recommended_prefill_chunk(),
+        }
+    }
+}
+
 /// Active Latent Sparse Attention (Paged-LSA) summary for `/health` and startup logs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LsaProfile {
@@ -167,6 +196,8 @@ pub struct AutoHardwareProfile {
     pub vulkan: Option<VulkanHardwareSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rocm: Option<RocmHardwareSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wgpu: Option<WgpuHardwareSummary>,
 }
 
 /// Default long-context LSA activation threshold (tokens) when auto-enabled.
@@ -565,6 +596,32 @@ static ACTIVE_PROFILES: std::sync::LazyLock<
     std::sync::RwLock<std::collections::HashMap<hanzo_ml::DeviceLocation, AutoHardwareProfile>>,
 > = std::sync::LazyLock::new(Default::default);
 
+/// Pure, platform-independent `wgpu` profile classifier testable on macOS/Linux/Windows without
+/// attaching a physical DX12/Xbox/Vulkan GPU:
+/// - Detects Xbox Series S / low-VRAM Dev Mode (`<= 8 GiB` unified/budget -> Zen Nano tier,
+///   conservative KV/seqs, eager attention to save VRAM)
+/// - Detects Xbox Series X / AMD BC-250 Oberon / 13.5–16 GiB unified (`<= 16 GiB` -> Zen 7 Mini
+///   tier, bounded KV budget)
+/// - Detects Desktop/Handheld DX12/Vulkan/Metal `wgpu` GPUs (`>= 24 GiB`, or `>= 20 GiB` runtime
+///   unified budget -> full tier)
+/// - Never forces CUDA/ROCm/Metal-only decode graphs or flash/paged-attention flags on `wgpu`.
+pub fn classify_wgpu_profile(
+    adapter_name: &str,
+    backend_name: &str,
+    total_mem_bytes: usize,
+    is_unified: bool,
+    supports_f16: bool,
+) -> AutoHardwareProfile {
+    let info = classify_wgpu_device(
+        adapter_name,
+        backend_name,
+        total_mem_bytes,
+        is_unified,
+        supports_f16,
+    );
+    AutoHardwareProfile::for_wgpu_device(&info)
+}
+
 impl AutoHardwareProfile {
     /// Return the cached probed hardware profile for `device` (populated at startup by
     /// [`Self::apply_runtime_defaults`]), probing once and caching for GPU devices on a cache miss.
@@ -593,6 +650,8 @@ impl AutoHardwareProfile {
             "rocm"
         } else if device.is_vulkan() {
             "vulkan"
+        } else if device.is_wgpu() {
+            "wgpu"
         } else {
             "cpu"
         }
@@ -610,6 +669,22 @@ impl AutoHardwareProfile {
                 return Self::for_vulkan_device(&info);
             }
         }
+        #[cfg(feature = "wgpu")]
+        if let Device::Wgpu(dev) = device {
+            let info = dev.adapter_info();
+            let mem = hanzo_engine::MemoryUsage.query(device).ok();
+            let total_mem_bytes = mem.map(|m| m.total()).unwrap_or(0);
+            let is_unified = mem
+                .map(|m| m.is_unified())
+                .unwrap_or_else(|| dev.is_integrated());
+            return classify_wgpu_profile(
+                &info.name,
+                &info.backend,
+                total_mem_bytes,
+                is_unified,
+                dev.supports_shader_f16(),
+            );
+        }
         let backend = Self::backend_name(device);
         let sm_cap = hanzo_engine::cuda_device_compute_cap(device).or_else(|| {
             std::env::var("CUDA_COMPUTE_CAP")
@@ -617,6 +692,40 @@ impl AutoHardwareProfile {
                 .and_then(|v| v.trim().parse::<u32>().ok())
         });
         Self::for_backend(backend, sm_cap, cfg!(target_os = "ios"))
+    }
+
+    /// Build a tuned `wgpu` (DX12 / Xbox Series X|S Dev Mode / Vulkan / Metal / WebGPU) hardware
+    /// profile from probed or classified adapter metadata.
+    ///
+    /// Never forces CUDA/ROCm/Metal-only decode graphs or flash/paged-attention flags on `wgpu`.
+    pub fn for_wgpu_device(info: &WgpuDeviceInfo) -> Self {
+        let lsa = active_lsa_profile();
+        let dflash_auto_discover = info.dflash_auto_discover_default() && !dflash_env_disabled();
+        let effort_loops = hanzo_engine::recurrence::effort_loops_enabled();
+        let sparse_cfg = SparseKvTierConfig::for_wgpu_tier(
+            info.tier,
+            info.is_unified_memory(),
+            info.total_mem_bytes,
+        );
+        let sparse_kv_tier = SparseKvTierProfile::from_config(&sparse_cfg);
+
+        Self {
+            profile_name: info.recommended_profile_name(),
+            backend: "wgpu".to_string(),
+            kv_cache_dtype: info.recommended_kv_cache_dtype().to_string(),
+            paged_attn_default: info.paged_attn_default(),
+            recommended_max_seqs: info.recommended_max_seqs(),
+            lsa,
+            sparse_kv_tier,
+            dflash_auto_discover,
+            decode_graphs: info.decode_graphs_default(),
+            chunked_wy_gdn: true,
+            qsa_sparse_prefill: info.qsa_sparse_prefill_default(),
+            effort_loops,
+            vulkan: None,
+            rocm: None,
+            wgpu: Some(WgpuHardwareSummary::from_device_info(info)),
+        }
     }
 
     /// Build a tuned Vulkan hardware profile from probed adapter identity and `VK_KHR_cooperative_matrix`
@@ -644,6 +753,7 @@ impl AutoHardwareProfile {
             effort_loops,
             vulkan: Some(VulkanHardwareSummary::from_device_info(info)),
             rocm: None,
+            wgpu: None,
         }
     }
 
@@ -673,6 +783,7 @@ impl AutoHardwareProfile {
             effort_loops,
             vulkan: None,
             rocm: Some(RocmHardwareSummary::from_device_info(info)),
+            wgpu: None,
         }
     }
 
@@ -686,6 +797,8 @@ impl AutoHardwareProfile {
             "rocm"
         } else if cfg!(feature = "vulkan") {
             "vulkan"
+        } else if cfg!(feature = "wgpu") {
+            "wgpu"
         } else {
             "cpu"
         };
@@ -728,6 +841,7 @@ impl AutoHardwareProfile {
                     effort_loops,
                     vulkan: None,
                     rocm: None,
+                    wgpu: None,
                 }
             }
             "metal" if is_ios => Self {
@@ -745,6 +859,7 @@ impl AutoHardwareProfile {
                 effort_loops,
                 vulkan: None,
                 rocm: None,
+                wgpu: None,
             },
             "metal" => Self {
                 profile_name: "apple-silicon-metal".to_string(),
@@ -761,6 +876,7 @@ impl AutoHardwareProfile {
                 effort_loops,
                 vulkan: None,
                 rocm: None,
+                wgpu: None,
             },
             "rocm" => Self {
                 profile_name: "amd-strix-halo-rocm".to_string(),
@@ -777,6 +893,7 @@ impl AutoHardwareProfile {
                 effort_loops,
                 vulkan: None,
                 rocm: None,
+                wgpu: None,
             },
             "vulkan" => Self {
                 // Without a probed Vulkan adapter (e.g. fallback or compile-time host check),
@@ -796,6 +913,26 @@ impl AutoHardwareProfile {
                 effort_loops,
                 vulkan: None,
                 rocm: None,
+                wgpu: None,
+            },
+            "wgpu" => Self {
+                // Generic wgpu fallback without a probed adapter: bounded concurrency, eager
+                // attention, and never forces CUDA/ROCm/Metal-only graphs or flash-attn flags.
+                profile_name: "wgpu-generic".to_string(),
+                backend: "wgpu".to_string(),
+                kv_cache_dtype: "Auto".to_string(),
+                paged_attn_default: false,
+                recommended_max_seqs: 4,
+                lsa,
+                sparse_kv_tier,
+                dflash_auto_discover,
+                decode_graphs: false,
+                chunked_wy_gdn: true,
+                qsa_sparse_prefill: true,
+                effort_loops,
+                vulkan: None,
+                rocm: None,
+                wgpu: None,
             },
             _ => Self {
                 profile_name: "cpu-portable".to_string(),
@@ -812,6 +949,7 @@ impl AutoHardwareProfile {
                 effort_loops,
                 vulkan: None,
                 rocm: None,
+                wgpu: None,
             },
         }
     }
@@ -949,12 +1087,20 @@ impl AutoHardwareProfile {
     /// the engine-wide active config slot (unless explicitly opted out via
     /// `ENGINE_SPARSE_KV_TIER=0`).
     pub fn apply_runtime_defaults(&self, device: &Device) {
-        let sm_cap = hanzo_engine::cuda_device_compute_cap(device).or_else(|| {
-            std::env::var("CUDA_COMPUTE_CAP")
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-        });
-        let cfg = SparseKvTierConfig::for_backend(&self.backend, sm_cap, cfg!(target_os = "ios"));
+        let cfg = if let Some(wgpu) = &self.wgpu {
+            SparseKvTierConfig::for_wgpu_tier(
+                wgpu.memory_tier,
+                wgpu.unified_memory,
+                wgpu.vram_mib.saturating_mul(1024 * 1024),
+            )
+        } else {
+            let sm_cap = hanzo_engine::cuda_device_compute_cap(device).or_else(|| {
+                std::env::var("CUDA_COMPUTE_CAP")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+            });
+            SparseKvTierConfig::for_backend(&self.backend, sm_cap, cfg!(target_os = "ios"))
+        };
         SparseKvTierConfig::set_global(cfg);
         ACTIVE_PROFILES
             .write()
@@ -1007,6 +1153,36 @@ impl AutoHardwareProfile {
                 vk.unified_memory,
                 vk.subgroup_size,
                 vk.matrix_core_dtype,
+                self.kv_cache_dtype,
+                self.paged_attn_default,
+                self.recommended_max_seqs,
+                self.lsa.enabled,
+                self.lsa.min_seq_len,
+                self.lsa.top_k,
+                self.lsa.top_p,
+                self.dflash_auto_discover,
+                self.decode_graphs,
+                self.chunked_wy_gdn,
+                self.qsa_sparse_prefill,
+                self.effort_loops,
+            );
+            return;
+        }
+        if let Some(wgpu) = &self.wgpu {
+            info!(
+                "AutoHardwareProfile [{}] backend={} gfx={} adapter=\"{}\" tier={} vram_mib={} \
+                 unified={} shader_f16={} prefill_chunk={} kv_cache={} paged_attn_default={} \
+                 max_seqs={} lsa={}(min_seq={},k={},p={}) dflash_auto={} graphs={} chunked_wy={} \
+                 qsa_sparse={} effort_loops={}",
+                self.profile_name,
+                self.backend,
+                wgpu.graphics_backend,
+                wgpu.adapter_name,
+                wgpu.memory_tier.as_str(),
+                wgpu.vram_mib,
+                wgpu.unified_memory,
+                wgpu.shader_f16,
+                wgpu.recommended_prefill_chunk,
                 self.kv_cache_dtype,
                 self.paged_attn_default,
                 self.recommended_max_seqs,
@@ -1333,6 +1509,7 @@ mod tests {
             ("metal", None, true, 32),
             ("rocm", None, false, 128),
             ("vulkan", None, false, 96),
+            ("wgpu", None, false, 64),
             ("cpu", None, false, 64),
         ] {
             let profile = AutoHardwareProfile::for_backend(backend, sm, is_ios);
@@ -1924,5 +2101,172 @@ mod tests {
         assert_eq!(rdna3.profile_name, "amd-radeon-rdna3-rocm");
         assert!(!rdna3.rocm.as_ref().unwrap().unified_memory);
         assert_eq!(rdna3.rocm.as_ref().unwrap().wavefront_size, 32);
+    }
+
+    #[test]
+    fn wgpu_auto_profile_covers_xbox_consoles_bc250_handhelds_and_desktop_gpus() {
+        // 1. Xbox Series S (DX12, 8 GiB Dev Mode unified) -> Zen Nano tier, eager attention.
+        let series_s = classify_wgpu_profile(
+            "AMD Radeon Graphics (Xbox Series S)",
+            "Dx12",
+            8 * GIB,
+            true,
+            true,
+        );
+        assert_eq!(series_s.profile_name, "xbox-series-s-wgpu-dx12");
+        assert_eq!(series_s.backend, "wgpu");
+        assert_eq!(series_s.kv_cache_dtype, "Q4");
+        assert!(!series_s.paged_attn_default);
+        assert!(!series_s.decode_graphs);
+        assert!(!series_s.qsa_sparse_prefill);
+        assert!(!series_s.dflash_auto_discover);
+        assert_eq!(series_s.recommended_max_seqs, 2);
+        assert_eq!(series_s.sparse_kv_tier.gpu_hot_budget_mib, 512);
+        assert_eq!(series_s.sparse_kv_tier.hot_pages_per_session, 32);
+        let s_meta = series_s.wgpu.as_ref().expect("wgpu summary");
+        assert_eq!(s_meta.graphics_backend, "dx12");
+        assert_eq!(s_meta.memory_tier, WgpuMemoryTier::ZenNano);
+        assert!(s_meta.unified_memory);
+        assert!(s_meta.shader_f16);
+        assert_eq!(s_meta.compute_dtype, "F16");
+        assert_eq!(s_meta.recommended_prefill_chunk, 1024);
+
+        // 2. Xbox Series X (DX12, 16 GiB & 13.5 GiB Dev Mode unified) -> Zen 7 Mini tier.
+        for mem in [13_500_000_000usize, 16 * GIB] {
+            let series_x = classify_wgpu_profile(
+                "AMD Radeon Graphics (Xbox Series X)",
+                "Dx12",
+                mem,
+                true,
+                true,
+            );
+            assert_eq!(series_x.profile_name, "xbox-series-x-wgpu-dx12");
+            assert_eq!(series_x.backend, "wgpu");
+            assert_eq!(series_x.kv_cache_dtype, "Int8");
+            assert!(!series_x.paged_attn_default);
+            assert!(!series_x.decode_graphs);
+            assert!(series_x.qsa_sparse_prefill);
+            assert_eq!(series_x.recommended_max_seqs, 4);
+            assert_eq!(series_x.sparse_kv_tier.gpu_hot_budget_mib, 1024);
+            assert_eq!(series_x.sparse_kv_tier.hot_pages_per_session, 64);
+            let x_meta = series_x.wgpu.as_ref().expect("wgpu summary");
+            assert_eq!(x_meta.graphics_backend, "dx12");
+            assert_eq!(x_meta.memory_tier, WgpuMemoryTier::Zen7Mini);
+            assert!(x_meta.unified_memory);
+            assert_eq!(x_meta.recommended_prefill_chunk, 1024);
+        }
+
+        // 3. AMD BC-250 / Oberon (Vulkan, 16 GiB unified) -> Zen 7 Mini tier.
+        let bc250 = classify_wgpu_profile(
+            "AMD BC-250 (Oberon)",
+            "Vulkan",
+            16 * GIB,
+            true,
+            true,
+        );
+        assert_eq!(bc250.profile_name, "amd-bc250-oberon-wgpu-vulkan");
+        assert_eq!(bc250.backend, "wgpu");
+        assert_eq!(bc250.kv_cache_dtype, "Int8");
+        assert!(!bc250.paged_attn_default);
+        assert!(!bc250.decode_graphs);
+        assert!(bc250.qsa_sparse_prefill);
+        assert_eq!(bc250.recommended_max_seqs, 4);
+        assert_eq!(bc250.sparse_kv_tier.gpu_hot_budget_mib, 1024);
+        assert_eq!(bc250.sparse_kv_tier.hot_pages_per_session, 64);
+        let bc_meta = bc250.wgpu.as_ref().expect("wgpu summary");
+        assert_eq!(bc_meta.graphics_backend, "vulkan");
+        assert_eq!(bc_meta.memory_tier, WgpuMemoryTier::Zen7Mini);
+        assert!(bc_meta.unified_memory);
+        assert_eq!(bc_meta.recommended_prefill_chunk, 1024);
+
+        // 4. ROG Ally X (DX12, 24 GiB unified) & Strix Halo (Vulkan, 96 GiB unified) -> Full tier.
+        let ally_x = classify_wgpu_profile(
+            "AMD Radeon 780M Graphics (ROG Ally X)",
+            "Dx12",
+            24 * GIB,
+            true,
+            true,
+        );
+        assert_eq!(ally_x.profile_name, "amd-rog-ally-x-wgpu-dx12");
+        assert_eq!(ally_x.kv_cache_dtype, "Auto");
+        assert!(!ally_x.paged_attn_default);
+        assert!(!ally_x.decode_graphs);
+        assert!(ally_x.qsa_sparse_prefill);
+        assert_eq!(ally_x.recommended_max_seqs, 8);
+        assert_eq!(ally_x.sparse_kv_tier.gpu_hot_budget_mib, 2048);
+        assert_eq!(ally_x.sparse_kv_tier.hot_pages_per_session, 96);
+        assert_eq!(
+            ally_x.wgpu.as_ref().unwrap().memory_tier,
+            WgpuMemoryTier::Full
+        );
+
+        let strix_halo = classify_wgpu_profile(
+            "AMD Radeon 8060S Graphics (RADV GFX1151)",
+            "Vulkan",
+            96 * GIB,
+            true,
+            true,
+        );
+        assert_eq!(strix_halo.profile_name, "amd-strix-halo-wgpu-vulkan");
+        assert_eq!(strix_halo.kv_cache_dtype, "Auto");
+        assert!(!strix_halo.paged_attn_default);
+        assert!(!strix_halo.decode_graphs);
+        assert_eq!(strix_halo.recommended_max_seqs, 12);
+        assert_eq!(strix_halo.sparse_kv_tier.gpu_hot_budget_mib, 4096);
+        assert_eq!(strix_halo.sparse_kv_tier.hot_pages_per_session, 128);
+        assert_eq!(
+            strix_halo.wgpu.as_ref().unwrap().memory_tier,
+            WgpuMemoryTier::Full
+        );
+
+        // 5. Discrete desktop DX12 / Vulkan adapters (RTX 4090, RX 7900 XTX, Arc Pro B60).
+        let rtx4090_dx12 = classify_wgpu_profile(
+            "NVIDIA GeForce RTX 4090",
+            "Dx12",
+            24 * GIB,
+            false,
+            true,
+        );
+        assert_eq!(rtx4090_dx12.profile_name, "nvidia-desktop-wgpu-dx12");
+        assert_eq!(rtx4090_dx12.kv_cache_dtype, "Auto");
+        assert!(!rtx4090_dx12.paged_attn_default);
+        assert!(!rtx4090_dx12.decode_graphs);
+        assert_eq!(rtx4090_dx12.recommended_max_seqs, 16);
+        assert_eq!(rtx4090_dx12.sparse_kv_tier.gpu_hot_budget_mib, 4096);
+        assert_eq!(rtx4090_dx12.sparse_kv_tier.hot_pages_per_session, 128);
+        assert!(!rtx4090_dx12.wgpu.as_ref().unwrap().unified_memory);
+
+        let rx7900xtx_vk = classify_wgpu_profile(
+            "AMD Radeon RX 7900 XTX",
+            "Vulkan",
+            24 * GIB,
+            false,
+            true,
+        );
+        assert_eq!(rx7900xtx_vk.profile_name, "amd-desktop-wgpu-vulkan");
+        assert!(!rx7900xtx_vk.paged_attn_default);
+        assert!(!rx7900xtx_vk.decode_graphs);
+        assert_eq!(rx7900xtx_vk.recommended_max_seqs, 16);
+
+        // No SHADER_F16 falls back to F32 compute dtype and halves concurrency cap.
+        let rtx_no_f16 = classify_wgpu_profile(
+            "NVIDIA GeForce RTX 4090",
+            "Vulkan",
+            24 * GIB,
+            false,
+            false,
+        );
+        assert_eq!(rtx_no_f16.recommended_max_seqs, 8);
+        assert_eq!(rtx_no_f16.wgpu.as_ref().unwrap().compute_dtype, "F32");
+        assert!(!rtx_no_f16.wgpu.as_ref().unwrap().shader_f16);
+
+        // Generic `for_backend("wgpu", ...)` fallback never forces graphs or paged-attn.
+        let generic_wgpu = AutoHardwareProfile::for_backend("wgpu", None, false);
+        assert_eq!(generic_wgpu.profile_name, "wgpu-generic");
+        assert_eq!(generic_wgpu.backend, "wgpu");
+        assert!(!generic_wgpu.paged_attn_default);
+        assert!(!generic_wgpu.decode_graphs);
+        assert_eq!(generic_wgpu.recommended_max_seqs, 4);
+        assert!(generic_wgpu.wgpu.is_none());
     }
 }
