@@ -17,8 +17,13 @@ targets:
     sources:
       - path: NpuBenchApp/App
       - path: NpuBench.swift
-    resources:
-      - path: NpuBenchApp/Resources
+      - path: NpuBenchApp/Resources/prompt_ids.json
+        buildPhase: resources
+      - path: NpuBenchApp/Resources/README.txt
+        buildPhase: resources
+      - path: NpuBenchApp/Resources/model.mlpackage
+        type: folder
+        buildPhase: resources
     info:
       path: NpuBenchApp/Info.plist
       properties:

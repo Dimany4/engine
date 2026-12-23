@@ -115,7 +115,8 @@ class NpuExportPreregTest(unittest.TestCase):
         ios = SCRIPTS / "ios"
         project_yml = (ios / "project.yml").read_text(encoding="utf-8")
         self.assertIn("NpuBench:", project_yml)
-        self.assertIn("NpuBenchApp/Resources", project_yml)
+        self.assertIn("buildPhase: resources", project_yml)
+        self.assertIn("model.mlpackage", project_yml)
         workflow = (ROOT / ".github/workflows/ios-npu-bench-build.yml").read_text(encoding="utf-8")
         self.assertIn("workflow_dispatch", workflow)
         self.assertIn("NpuBench-unsigned.ipa", workflow)
