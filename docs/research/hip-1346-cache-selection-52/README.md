@@ -7,7 +7,7 @@ in `hanzo-kv-fabric/src/cache_strategy.rs` and its paged-attention integration i
 | file | what it is |
 |---|---|
 | `PREREGISTRATION.md` | hypotheses, workloads, metric definitions, decision rule fixed before the run |
-| `raw_results.json` | raw per-workload / per-trial / per-head data produced by the harness |
+| `raw_results.json` | raw per-workload / per-trial summary data produced by the harness (full per-head trials are reproducible by running the harness) |
 | `scorecard.md` | issue #52 five-dimension scorecard + classifier table (generated) |
 | `../../../scripts/cache_selection_prereg.py` | stdlib-only reproducible harness (`--write-docs` regenerates the two files above) |
 
@@ -22,10 +22,17 @@ Retrieval; `old_key_fraction ≤ 0.10 AND avg_distance < 64` → Streaming;
 | workload (synthetic telemetry, 32 heads, 5 trials, seed 1346) | retrieval/streaming truth | retrieval recall | streaming precision | false-streaming | adaptive-on-retrieval |
 |---|---|---|---|---|---|
 | `needle_in_haystack` | 40 / 120 | 1.000 | 1.000 | 0 | 0 |
-| `rare_distant_reference` (1 distant ref in 512 queries) | 40 / 120 | 0.000 | 1.000 | **40 (rate 1.000)** | 0 |
+| `rare_distant_reference` (1 distant ref in 512 queries) | 40 / 120 | 0.000 | 0.750 | **40 (rate 1.000)** | 0 |
 | `diluted_retrieval` (30% distant queries) | 40 / 120 | 0.050 | 1.000 | 0 | 38 |
 | `threshold_cliff` (old fraction 0.299 / 0.301) | 80 / 80 | 0.500 | 1.000 | 0 | 40 |
-| **pooled** | 200 / 400 | 0.388 | 1.000 | **40 (rate 0.200)** | 78 |
+| **pooled** | 200 / 440 | 0.410 | 0.917 | **40 (rate 0.200)** | 78 |
+
+Metric correction after review (2026-12-24): `streaming_precision` is
+`TP(streaming) / (TP(streaming) + FP(streaming))`, where false-streaming
+retrieval heads classified Streaming are false positives for the Streaming
+class. The previous harness omitted the `fp_stream` increment and used the
+wrong denominator, reporting `1.000`; the corrected pooled value is `0.917`
+(`0.750` on `rare_distant_reference`), and the decision is unchanged.
 
 Mechanism: a retrieval head whose distant reference is **rare** (repository QA,
 code edits needing an old line) dilutes its cumulative old-key fraction below
@@ -85,10 +92,12 @@ workspace deps) and fixes correctness issues found while preparing this run:
 
 ## Verification notes
 
-- This host's Rust GNU toolchain cannot link (`dlltool.exe` fails with
-  `CreateProcess`), so `cargo test` could not be run locally here; CI for fork
-  PRs is not executed on the forge (`hanzo/ci: a fork's pull request is not run
-  on the forge`). The Python harness above is the reproducible receipt for the
+- This host's Rust GNU toolchain has no `dlltool.exe`, so `cargo test` could
+  not be linked/run locally here; `cargo check -p hanzo-kv-fabric
+  --no-default-features` and `cargo check -p hanzo-paged-attn
+  --no-default-features` pass after the fix, and CI for fork PRs is not
+  executed on the forge (`hanzo/ci: a fork's pull request is not run on the
+  forge`). The Python harness above is the reproducible receipt for the
   research result and runs on any host.
 - Suggested CI commands for a runner with a working toolchain:
 

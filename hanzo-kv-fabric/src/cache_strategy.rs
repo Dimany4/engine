@@ -81,7 +81,7 @@ pub struct HeadAccessMetrics {
 }
 
 /// Result of classifying one head.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HeadClassification {
     pub head_idx: usize,
     pub strategy: CacheStrategy,

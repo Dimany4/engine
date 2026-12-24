@@ -19,7 +19,7 @@ use hanzo_kv_fabric::cache_strategy::{
 };
 
 /// Per-head strategy decision with access context.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeadStrategy {
     pub head_idx: usize,
     pub strategy: CacheStrategy,

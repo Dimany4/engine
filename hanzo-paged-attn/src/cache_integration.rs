@@ -19,7 +19,7 @@
 //! and a real-attention-weight probe land.
 
 use hanzo_kv_fabric::cache_strategy::{AdaptiveConfig, CacheStrategy, CacheStrategyError};
-use hanzo_ml::{Result, Tensor};
+use hanzo_ml::Tensor;
 
 use crate::cache_selection::{HeadStrategy, HeadStrategyRegistry, SelectionStats};
 
@@ -65,7 +65,7 @@ impl PagedAttentionWithStrategy {
         softmax_scale: f32,
         softcapping: f32,
         sinks: Option<&Tensor>,
-    ) -> Result<Tensor> {
+    ) -> Result<Tensor, hanzo_ml::Error> {
         let out = crate::paged_attention(
             q,
             k_scale,
@@ -98,13 +98,9 @@ impl PagedAttentionWithStrategy {
                 0.0
             };
             for head in 0..num_heads {
-                self.registry.observe_access(
-                    head,
-                    ctx_len,
-                    old_weight,
-                    1.0,
-                    ctx_len.min(16),
-                )?;
+                self.registry
+                    .observe_access(head, ctx_len, old_weight, 1.0, ctx_len.min(16))
+                    .map_err(|e| hanzo_ml::Error::Msg(format!("cache strategy: {e}")))?;
             }
         }
 

@@ -151,6 +151,7 @@ def summarize(trials: list[dict[str, Any]]) -> dict[str, Any]:
                 else:  # classified streaming -> retrieval head loses old keys
                     fn_ret += 1
                     if got == "streaming":
+                        fp_stream += 1
                         false_streaming_heads.append(
                             {"workload": trial["workload"], "seed": trial["seed"], "head": h["head"]}
                         )
@@ -169,7 +170,7 @@ def summarize(trials: list[dict[str, Any]]) -> dict[str, Any]:
         "streaming_heads": total_stream,
         "retrieval_recall": round(tp_ret / total_ret, 6) if total_ret else 0.0,
         "retrieval_precision": round(tp_ret / (tp_ret + fp_ret), 6) if (tp_ret + fp_ret) else 0.0,
-        "streaming_precision": round(tp_stream / (tp_stream + fp_ret), 6) if (tp_stream + fp_ret) else 0.0,
+        "streaming_precision": round(tp_stream / (tp_stream + fp_stream), 6) if (tp_stream + fp_stream) else 0.0,
         "false_streaming": len(false_streaming_heads),
         "false_streaming_rate": round(len(false_streaming_heads) / total_ret, 6) if total_ret else 0.0,
         "false_retrieval": fp_ret,
@@ -274,7 +275,8 @@ def main() -> int:
             "end_to_end_model_gate": end_to_end_gate,
         },
         "decision": decision,
-        "trials": all_trials,
+        "trials_count": len(all_trials),
+        "reproduce": "python scripts/cache_selection_prereg.py --write-docs",
     }
 
     out_dir = Path(args.out_dir)
