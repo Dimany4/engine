@@ -28,21 +28,21 @@ weights. Per issue #52 triage, a valid negative result completes the bounty.
 | machine | AMD64 |
 | processor | Intel64 Family 6 Model 94 Stepping 3, GenuineIntel |
 | python | 3.12.8 |
-| commit | `6c6bc5e` (dirty=False) |
+| commit | `94e8732` (dirty=False) |
 | seed / trials | 1346 / 5 |
-| elapsed_ms | 110.313 |
+| elapsed_ms | 131.2 |
 
 ## Classifier results (measured, synthetic telemetry)
 
 | workload | truth retrieval/streaming | retrieval recall | retrieval precision | streaming precision | false-streaming | false-streaming rate | adaptive-on-retrieval |
 |---|---|---|---|---|---|---|---|
 | needle_in_haystack | 40 / 120 | 1.000 | 1.000 | 1.000 | 0 | 0.000 | 0 |
-| rare_distant_reference | 40 / 120 | 0.000 | 0.000 | 1.000 | 40 | 1.000 | 0 |
+| rare_distant_reference | 40 / 120 | 0.000 | 0.000 | 0.750 | 40 | 1.000 | 0 |
 | diluted_retrieval | 40 / 120 | 0.050 | 1.000 | 1.000 | 0 | 0.000 | 38 |
 | threshold_cliff | 80 / 80 | 0.500 | 1.000 | 1.000 | 0 | 0.000 | 40 |
 
 Pooled: retrieval recall 0.410, retrieval precision
-1.000, streaming precision 1.000,
+1.000, streaming precision 0.917,
 false-streaming 40 heads (rate 0.200).
 
 ## Issue #52 five-dimension scorecard
