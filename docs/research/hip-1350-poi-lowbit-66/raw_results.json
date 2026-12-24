@@ -1,0 +1,286 @@
+{
+  "schema": "hanzo.engine/research/hip-1350-poi-lowbit/raw-results/v1",
+  "issue": "hanzoai/engine#66",
+  "hip": "HIP-1350",
+  "paper_counterpart": "zoo-apps/papers#13",
+  "pre_registration": "docs/research/hip-1350-poi-lowbit-66/PREREGISTRATION.md",
+  "specification": "docs/research/hip-1350-poi-lowbit-66/SPEC.md",
+  "harness": "scripts/poi_lowbit_prereg.py",
+  "harness_sha256": "a68b93b5bc9d5f6cc87a473685b3fd0293a0fe2518d3225014d9a1c45f223f2f",
+  "measured_at_utc": "2026-12-24T14:41:13+00:00",
+  "elapsed_ms": 1450.4,
+  "git": {
+    "commit": "c8f520a72b315b796c260e6e21f4227509bc09cb",
+    "commit_short": "c8f520a",
+    "dirty": false,
+    "base_ref": "284afcc0b06adcded8d3e00fe9ccc64cf231e70f",
+    "base_ref_short": "284afcc",
+    "cargo_manifests_or_lock_changed_vs_base": []
+  },
+  "environment": {
+    "platform": "Windows-10-10.0.19045-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 94 Stepping 3, GenuineIntel",
+    "python": "3.12.8",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+    "gpu": "none",
+    "model_weights": "none",
+    "profile": "local fallback binaries compiled at dev opt-level=3 (workspace dev profile optimization; debuginfo may differ)"
+  },
+  "build_mode": "prebuilt-local-rustc-fallback",
+  "fallback_note": "Local Windows host rustc allocation failure building the full hanzo-engine test/example binary; the exact committed test source and benchmark example were compiled against the same committed module source and real hanzo-ml/hanzo-quant/sha3/float8 rlibs at workspace dev profile opt-level=3. Default harness path remains direct cargo test/cargo run on CI/normal hosts.",
+  "commands": {
+    "tests": "prebuilt-local-test-exe --nocapture",
+    "benchmark": "prebuilt-local-benchmark-json (exact committed example source, opt-level=3)"
+  },
+  "tests": {
+    "summary_found": true,
+    "tests": {
+      "test_exact_integer_semantics_and_fractional_rejection": "ok",
+      "test_conformance_with_existing_packed_kernels": "ok",
+      "test_ineligible_inputs_fail_closed": "ok",
+      "test_profile_and_eligibility_record": "ok",
+      "test_verify_1000_correct_products": "ok",
+      "test_detect_corrupted_results": "ok"
+    },
+    "status": "ok",
+    "passed": 6,
+    "failed": 0,
+    "ignored": 0,
+    "measured": 0,
+    "filtered": 0,
+    "summary_ok": true,
+    "exit_code": 0,
+    "raw_stdout_tail": "\nrunning 6 tests\ntest test_exact_integer_semantics_and_fractional_rejection ... ok\ntest test_conformance_with_existing_packed_kernels ... ok\ntest test_ineligible_inputs_fail_closed ... ok\ntest test_profile_and_eligibility_record ... ok\npoi_lowbit: verified 1000/1000 correct packed products; formats=[334, 333, 333]; challenge_vectors=2; soundness_bits=122\ntest test_verify_1000_correct_products ... ok\npoi_lowbit: detected 1000/1000 deliberately corrupted packed products; challenge_vectors=2; theoretical miss <= 2^-122\ntest test_detect_corrupted_results ... ok\n\ntest result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s\n\n",
+    "raw_stderr_tail": ""
+  },
+  "verified_products": {
+    "count": 1000,
+    "total": 1000,
+    "formats": [
+      334,
+      333,
+      333
+    ],
+    "challenge_vectors": 2,
+    "soundness_bits": 122
+  },
+  "corrupted_products": {
+    "count": 1000,
+    "total": 1000,
+    "challenge_vectors": 2,
+    "theoretical_miss_bits": 122
+  },
+  "benchmark": {
+    "challenge_overhead": {
+      "derived_vector_bytes_k2": 256,
+      "derived_vector_bytes_per_challenge": 128,
+      "field_ops_per_vector": 8448,
+      "per_extra_vector_ns_median_diff": 35250.0,
+      "seed_bytes": 32
+    },
+    "challenge_vectors": {
+      "default": 2,
+      "measured": [
+        1,
+        2,
+        3
+      ]
+    },
+    "iters": 25,
+    "profile": "hanzo.poi.lowbit/v1",
+    "prover_ratio_verifier": {
+      "prover_median_ns_over_verifier_k2_median_ns": 2.295518207282913
+    },
+    "samples_ns": {
+      "prepare": [
+        98800.0,
+        65000.0,
+        64200.0,
+        64600.0,
+        63400.0,
+        63200.0,
+        62500.0,
+        63400.0,
+        64600.0,
+        62300.0,
+        65700.0,
+        62800.0,
+        63100.0,
+        62500.0,
+        63200.0,
+        62100.0,
+        62700.0,
+        63500.0,
+        63400.0,
+        62900.0,
+        63000.0,
+        61900.0,
+        63400.0,
+        74200.0,
+        61800.0
+      ],
+      "prover_exact_product": [
+        163300.0,
+        164100.0,
+        164400.0,
+        163500.0,
+        164900.0,
+        163800.0,
+        164100.0,
+        163900.0,
+        164300.0,
+        163600.0,
+        163400.0,
+        163900.0,
+        162700.0,
+        164200.0,
+        163300.0,
+        163500.0,
+        164300.0,
+        169700.0,
+        164500.0,
+        167200.0,
+        163500.0,
+        167300.0,
+        164100.0,
+        163700.0,
+        163900.0
+      ],
+      "verifier_k1": [
+        40900.0,
+        36100.0,
+        37500.0,
+        36400.0,
+        36300.0,
+        36100.0,
+        36200.0,
+        36400.0,
+        36000.0,
+        36200.0,
+        36400.0,
+        36400.0,
+        36400.0,
+        37300.0,
+        36100.0,
+        37200.0,
+        36200.0,
+        40000.0,
+        37200.0,
+        36800.0,
+        36200.0,
+        36400.0,
+        36700.0,
+        37000.0,
+        36400.0
+      ],
+      "verifier_k2": [
+        72000.0,
+        71700.0,
+        71000.0,
+        71100.0,
+        71200.0,
+        71500.0,
+        71400.0,
+        71200.0,
+        71000.0,
+        70700.0,
+        70900.0,
+        71300.0,
+        71300.0,
+        72300.0,
+        71400.0,
+        74000.0,
+        71900.0,
+        72500.0,
+        71300.0,
+        71600.0,
+        72100.0,
+        71200.0,
+        71500.0,
+        71700.0,
+        71100.0
+      ],
+      "verifier_k3": [
+        107500.0,
+        107600.0,
+        106900.0,
+        106600.0,
+        106100.0,
+        106100.0,
+        106600.0,
+        106500.0,
+        106000.0,
+        109100.0,
+        106900.0,
+        109800.0,
+        106400.0,
+        106700.0,
+        106500.0,
+        108100.0,
+        109100.0,
+        106900.0,
+        107900.0,
+        106700.0,
+        107400.0,
+        107100.0,
+        107000.0,
+        107300.0,
+        107400.0
+      ]
+    },
+    "scope": "CPU reference prover, packed decode and CPU verifier only; no GPU, no model weights, no f32 rounding claim, matrix product only (not whole LLM response).",
+    "shape": {
+      "a_format": "Q8_0",
+      "b_format": "Q4_0",
+      "k": 256,
+      "n": 16,
+      "t": 16
+    },
+    "summary": {
+      "prepare": {
+        "max_ns": 98800.0,
+        "mean_ns": 65128.0,
+        "median_ns": 63200.0,
+        "min_ns": 61800.0
+      },
+      "prover_exact_product": {
+        "max_ns": 169700.0,
+        "mean_ns": 164364.0,
+        "median_ns": 163900.0,
+        "min_ns": 162700.0
+      },
+      "verifier_k1": {
+        "max_ns": 40900.0,
+        "mean_ns": 36832.0,
+        "median_ns": 36400.0,
+        "min_ns": 36000.0
+      },
+      "verifier_k2": {
+        "max_ns": 74000.0,
+        "mean_ns": 71556.0,
+        "median_ns": 71400.0,
+        "min_ns": 70700.0
+      },
+      "verifier_k3": {
+        "max_ns": 109800.0,
+        "mean_ns": 107208.0,
+        "median_ns": 106900.0,
+        "min_ns": 106000.0
+      }
+    },
+    "warmup": 3
+  },
+  "benchmark_exit_code": 0,
+  "benchmark_parse_error": "",
+  "gates": {
+    "tests_all_passed": true,
+    "benchmark_example_measured": true,
+    "cargo_manifests_lock_unchanged_vs_base": true,
+    "git_clean": true,
+    "all_implementation_gates": true
+  },
+  "decision": "POSITIVE_IMPLEMENTATION_ONLY",
+  "production_claim": "NOT_CLAIMED_IMPLEMENTATION_ONLY_NO_WHOLE_LLM_PROOF_NO_EXTERNAL_AUDIT"
+}
