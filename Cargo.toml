@@ -270,11 +270,11 @@ opt-level = 3
 opt-level = 1
 
 [patch.crates-io]
-hanzo-flash-attn = { git = "https://github.com/hanzoai/ml.git", rev = "028bd986f822e39b24ce72867d3107647d5a174a" }
-hanzo-kernel = { git = "https://github.com/hanzoai/ml.git", rev = "028bd986f822e39b24ce72867d3107647d5a174a" }
-hanzo-kernel-macros = { git = "https://github.com/hanzoai/ml.git", rev = "028bd986f822e39b24ce72867d3107647d5a174a" }
-hanzo-metal-kernels = { git = "https://github.com/hanzoai/ml.git", rev = "028bd986f822e39b24ce72867d3107647d5a174a" }
-hanzo-ml = { git = "https://github.com/hanzoai/ml.git", rev = "028bd986f822e39b24ce72867d3107647d5a174a" }
-hanzo-nn = { git = "https://github.com/hanzoai/ml.git", rev = "028bd986f822e39b24ce72867d3107647d5a174a" }
+hanzo-flash-attn = { git = "https://github.com/hanzoai/ml.git", rev = "f9c433d5a3f4828485114688c36565f602e9ac0d" }
+hanzo-kernel = { git = "https://github.com/hanzoai/ml.git", rev = "f9c433d5a3f4828485114688c36565f602e9ac0d" }
+hanzo-kernel-macros = { git = "https://github.com/hanzoai/ml.git", rev = "f9c433d5a3f4828485114688c36565f602e9ac0d" }
+hanzo-metal-kernels = { git = "https://github.com/hanzoai/ml.git", rev = "f9c433d5a3f4828485114688c36565f602e9ac0d" }
+hanzo-ml = { git = "https://github.com/hanzoai/ml.git", rev = "f9c433d5a3f4828485114688c36565f602e9ac0d" }
+hanzo-nn = { git = "https://github.com/hanzoai/ml.git", rev = "f9c433d5a3f4828485114688c36565f602e9ac0d" }
 
 

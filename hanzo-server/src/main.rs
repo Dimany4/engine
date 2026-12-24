@@ -143,7 +143,7 @@ struct Args {
     #[arg(long)]
     cpu: bool,
 
-    /// Device / memory preset (`auto|ultra|mobile|laptop|console|handheld|desktop`).
+    /// Device / memory preset (`auto|nano|mobile|mini|pro|console|handheld|desktop`).
     #[arg(long = "low-mem", default_value = "auto", value_parser = parse_low_mem)]
     low_mem: hanzo_ml::quantized::expert_stream::LowMemoryProfile,
 
@@ -162,6 +162,11 @@ struct Args {
     /// Dynamically shrink/grow SSD expert LRU cache under live OS RAM pressure (consumer APUs).
     #[arg(long = "adaptive-memory", default_value_t = false)]
     adaptive_memory: bool,
+
+    /// Cauchy-Schwarz bucketed vocabulary head tolerance (`0` = lossless exact greedy/top-k;
+    /// `0 < eps <= 0.5` = certified TV-bounded softmax `TV(p_approx, p_exact) <= eps`).
+    #[arg(long = "vocab-prune-eps", value_parser = parse_vocab_prune_eps)]
+    vocab_prune_eps: Option<f32>,
 
     /// Enable searching compatible with the OpenAI `web_search_options` setting. This loads the selected search embedding model for reranking web results.
     #[arg(long = "enable-search")]
@@ -419,6 +424,7 @@ async fn main() -> Result<()> {
     } else if args.stream_experts {
         hanzo_ml::quantized::expert_stream::set_enabled(true);
     }
+    hanzo_engine::set_vocab_prune_eps(args.vocab_prune_eps);
 
     initialize_logging();
 
@@ -603,6 +609,19 @@ async fn main() -> Result<()> {
     let (_, _) = join!(oai_port, mcp_port);
 
     Ok(())
+}
+
+fn parse_vocab_prune_eps(raw: &str) -> std::result::Result<f32, String> {
+    let v: f32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --vocab-prune-eps `{raw}` (expected float in 0.0..=0.5)"))?;
+    if !v.is_finite() || !(0.0..=0.5).contains(&v) {
+        return Err(format!(
+            "--vocab-prune-eps must be finite and in 0.0..=0.5, got {v}"
+        ));
+    }
+    Ok(v)
 }
 
 fn parse_low_mem(

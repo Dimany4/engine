@@ -117,7 +117,8 @@ fn print_low_memory_bench_summary() {
     let streaming = hanzo_ml::quantized::expert_stream::enabled();
     let evicted = hanzo_ml::quantized::expert_stream::evict_page_cache();
     let no_pc = hanzo_ml::quantized::expert_stream::no_page_cache();
-    if !streaming && !evicted && !no_pc {
+    let vocab_eps = hanzo_engine::vocab_prune_eps();
+    if !streaming && !evicted && !no_pc && vocab_eps.is_none() {
         return;
     }
     let st = hanzo_ml::quantized::expert_stream::stats();
@@ -128,8 +129,12 @@ fn print_low_memory_bench_summary() {
         0.0
     };
     let mem_str = process_memory_summary();
+    let eps_str = match vocab_eps {
+        Some(v) => format!(" vocab_prune_eps={v}"),
+        None => String::new(),
+    };
     eprintln!(
-        "[low-mem-bench] streaming={streaming} no_page_cache={no_pc} evicted={evicted}          banks={} hits={} misses={} ({hit_pct:.1}% hit) read={:.1} MiB resident_cache={:.1} MiB{mem_str}",
+        "[low-mem-bench] streaming={streaming} no_page_cache={no_pc} evicted={evicted}{eps_str} banks={} hits={} misses={} ({hit_pct:.1}% hit) read={:.1} MiB resident_cache={:.1} MiB{mem_str}",
         st.banks,
         st.hits,
         st.misses,
@@ -164,6 +169,15 @@ fn process_memory_summary() -> String {
                 let sw = swap.unwrap_or(0.0);
                 return format!(" VmRSS={r:.1}MiB VmHWM={h:.1}MiB VmSwap={sw:.1}MiB");
             }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `getrusage` fills a POD `libc::rusage` struct; on macOS `ru_maxrss` is bytes.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
+            let peak_mib = usage.ru_maxrss as f64 / (1024.0 * 1024.0);
+            return format!(" PeakRSS={peak_mib:.1}MiB");
         }
     }
     String::new()

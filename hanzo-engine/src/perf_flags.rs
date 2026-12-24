@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 // Perf toggles resolve on two orthogonal axes: the optimization (the "concept": GRAPHS, FUSED_ATTN,
@@ -164,12 +165,59 @@ pub(crate) fn mla_absorb_enabled() -> bool {
     *MLA_ABSORB_ENABLED.get_or_init(|| resolve("MLA_ABSORB", None, false))
 }
 
+/// Sentinel stored in [`VOCAB_PRUNE_EPS_BITS`] when frequency-bucketed vocabulary head pruning
+/// (`--vocab-prune-eps`) is disabled (`None`).
+const VOCAB_PRUNE_DISABLED_BITS: u32 = u32::MAX;
+static VOCAB_PRUNE_EPS_BITS: AtomicU32 = AtomicU32::new(VOCAB_PRUNE_DISABLED_BITS);
+
+/// Configure the Cauchy-Schwarz frequency-bucketed vocabulary head tolerance (`--vocab-prune-eps`).
+///
+/// - `None`: disabled (evaluate dense full LM head).
+/// - `Some(0.0)`: lossless exact greedy / top-k Cauchy-Schwarz early exit.
+/// - `Some(eps)` with `0.0 < eps <= 0.5`: certified TV-bounded softmax (`TV(p_approx, p_exact) <= eps`).
+pub fn set_vocab_prune_eps(eps: Option<f32>) {
+    match eps {
+        Some(v) if v.is_finite() && (0.0..=0.5).contains(&v) => {
+            VOCAB_PRUNE_EPS_BITS.store(v.to_bits(), Ordering::Relaxed);
+        }
+        _ => {
+            VOCAB_PRUNE_EPS_BITS.store(VOCAB_PRUNE_DISABLED_BITS, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Current Cauchy-Schwarz vocabulary head pruning tolerance, if enabled.
+pub fn vocab_prune_eps() -> Option<f32> {
+    let bits = VOCAB_PRUNE_EPS_BITS.load(Ordering::Relaxed);
+    if bits == VOCAB_PRUNE_DISABLED_BITS {
+        None
+    } else {
+        Some(f32::from_bits(bits))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::resolve;
+    use super::{resolve, set_vocab_prune_eps, vocab_prune_eps};
     use std::sync::Mutex;
 
     static LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn vocab_prune_eps_round_trips_and_clamps_invalid() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_vocab_prune_eps(None);
+        assert_eq!(vocab_prune_eps(), None);
+        set_vocab_prune_eps(Some(0.0));
+        assert_eq!(vocab_prune_eps(), Some(0.0));
+        set_vocab_prune_eps(Some(1e-4));
+        assert_eq!(vocab_prune_eps(), Some(1e-4));
+        set_vocab_prune_eps(Some(0.75));
+        assert_eq!(vocab_prune_eps(), None);
+        set_vocab_prune_eps(Some(-0.1));
+        assert_eq!(vocab_prune_eps(), None);
+        set_vocab_prune_eps(None);
+    }
 
     #[test]
     fn engine_prefix_precedes_bare_and_legacy_hanzo() {

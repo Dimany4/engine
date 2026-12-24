@@ -12,8 +12,9 @@ pub struct CacheOptions {
     #[command(flatten)]
     pub paged_attn: PagedAttentionOptions,
 
-    /// Device / memory preset (`auto`, `ultra` [256M SSD], `mobile` [1G SSD], `laptop` [2G SSD],
-    /// `console` [16G UMA], `handheld` [24G UMA], `desktop`). Overridden by explicit `--mem-budget`.
+    /// Device / memory preset (`auto`, `nano` [256M SSD], `mobile` [1G SSD], `mini` [2G SSD],
+    /// `pro` [8G SSD], `console` [16G UMA], `handheld` [24G UMA], `desktop`; aliases `ultra`,
+    /// `laptop`, `workstation`). Overridden by explicit `--mem-budget`.
     #[arg(long = "low-mem", default_value = "auto", value_parser = parse_low_mem_profile)]
     #[serde(default)]
     pub low_mem: LowMemPreset,
@@ -43,10 +44,16 @@ pub struct CacheOptions {
     #[arg(long = "adaptive-memory", default_value_t = false)]
     #[serde(default)]
     pub adaptive_memory: bool,
+
+    /// Cauchy-Schwarz bucketed vocabulary head tolerance (`0` = lossless exact greedy/top-k early
+    /// exit; `0 < eps <= 0.5` = certified TV-bounded softmax `TV(p_approx, p_exact) <= eps`).
+    #[arg(long = "vocab-prune-eps", value_parser = parse_vocab_prune_eps)]
+    #[serde(default)]
+    pub vocab_prune_eps: Option<f32>,
 }
 
 impl CacheOptions {
-    /// Apply low-memory expert streaming and page-cache flags to the global `hanzo_ml::quantized::expert_stream` runtime.
+    /// Apply low-memory expert streaming, page-cache, and vocab-head pruning flags.
     pub fn apply_low_memory_settings(&self) {
         self.low_mem.into_ml().apply();
         if self.no_page_cache {
@@ -65,7 +72,21 @@ impl CacheOptions {
         } else if self.stream_experts {
             hanzo_ml::quantized::expert_stream::set_enabled(true);
         }
+        hanzo_engine::set_vocab_prune_eps(self.vocab_prune_eps);
     }
+}
+
+pub fn parse_vocab_prune_eps(raw: &str) -> Result<f32, String> {
+    let v: f32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --vocab-prune-eps `{raw}` (expected float in 0.0..=0.5)"))?;
+    if !v.is_finite() || !(0.0..=0.5).contains(&v) {
+        return Err(format!(
+            "--vocab-prune-eps must be finite and in 0.0..=0.5, got {v}"
+        ));
+    }
+    Ok(v)
 }
 
 /// Parse human-readable byte sizes (`256M`, `512MiB`, `2G`, `1.5GB`, or raw bytes).
