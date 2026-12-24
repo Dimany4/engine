@@ -44,9 +44,9 @@ Key findings (host-measurable, synthetic/analytic):
 | machine | AMD64 |
 | processor | Intel64 Family 6 Model 94 Stepping 3, GenuineIntel |
 | python | 3.12.8 |
-| commit | `03c9f45` (dirty=True) |
+| commit | `cd56d7f` (dirty=False) |
 | seed / trials | 1348 / 5 |
-| elapsed_ms | 36.666 |
+| elapsed_ms | 30.88 |
 
 ## G1 — operator export inventory (synthetic representative 4B/9B/27B shapes)
 

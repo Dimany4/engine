@@ -145,15 +145,15 @@
     "machine": "AMD64",
     "processor": "Intel64 Family 6 Model 94 Stepping 3, GenuineIntel",
     "python": "3.12.8",
-    "commit": "03c9f45",
-    "git_dirty": true,
+    "commit": "cd56d7f",
+    "git_dirty": false,
     "backend": "cpu-simulation",
     "quantization": "synthetic operator inventory; ternary formats from repo codecs (no model weights)",
     "gpu": "none",
     "npu": "none",
     "devices": "none (iPhone 17 Pro Max and Snapdragon NOT_MEASURED)"
   },
-  "elapsed_ms": 36.666,
+  "elapsed_ms": 30.88,
   "measured": {
     "min_flop_coverage": 0.04946,
     "unlisted_fallback_total": 0,
@@ -986,7 +986,7 @@
           "gpu_npu_cpu_architecture": null,
           "driver_os_version": null,
           "quantization_format": null,
-          "commit": "03c9f45",
+          "commit": "cd56d7f",
           "sustained_decode_window_s": 300,
           "shared_matrix": [
             "4B",
@@ -1014,7 +1014,7 @@
           "gpu_npu_cpu_architecture": null,
           "driver_os_version": null,
           "quantization_format": null,
-          "commit": "03c9f45",
+          "commit": "cd56d7f",
           "sustained_decode_window_s": 300,
           "shared_matrix": [
             "4B",
