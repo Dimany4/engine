@@ -32,6 +32,13 @@ Explicit format names (`q4k`, `afq8`, etc.) bypass the device check. Incompatibl
 - **FP8** (`F8E4M3`): native FP8 matmul on compute capability 8.9+.
 - **MXFP4**: 4-bit microscaling; native fast path on Blackwell.
 - **HQQ** (`HQQ4`, `HQQ8`): alternative 4- and 8-bit schemes.
+- **Hadamard Ternary (`PQ2_0` 2.125 bpw, `PTQ1_0` 1.75 bpw)**: Sylvester-Walsh-Hadamard rotated 128-element ternary blocks (`hanzo-ml` + `hanzo-kernel` portable DSL across CUDA, ROCm, Vulkan, WebGPU, and Metal).
+
+### Zero-padding `PQ2_0` packing, quantized embeddings, and exact early-exit vocab heads
+
+- **17-word paired `PQ2_0` (`Pq2Pair17`):** Two consecutive 34-byte `BlockPQ2_0` blocks pack into `17 × u32` (`68` bytes, 4-byte aligned, zero padding), eliminating naive `34 → 36 B` GPU struct padding (`~384 MiB` saved across 123 MoE expert banks on 35B-A3B).
+- **On-the-fly quantized embedding row lookup (`pq2_pair17_embed_gather`):** Gathers and decodes only the active token rows directly from packed storage (`>1.6 GiB` saved vs FP32 on `248,320`-vocab models).
+- **Cauchy-Schwarz exact early-exit vocabulary head (`BucketedVocabHead` + `pq2_pair17_vocab_subset_matvec`):** Evaluates the frequent hot tier first and prunes tail buckets whenever `max_row_l2_norm * ||h||_2` cannot overtake the running best/top-`k` logit (lossless greedy/top-`k`, plus certified TV-bounded temperature sampling), cutting `248K`-vocab decode bandwidth.
 
 The numeric shorthand picks a format the active device supports; the explicit names override that.
 
