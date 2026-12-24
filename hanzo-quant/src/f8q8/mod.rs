@@ -162,6 +162,18 @@ pub struct F8Q8Linear {
 }
 
 impl F8Q8Linear {
+    /// The exact packed F8Q8 blocks (`BlockF8Q8`, 33 bytes each, row-major), in
+    /// the same layout the `vec_dot` / dequantization kernels consume. Exposed
+    /// so verification profiles can bind and check the bytes a kernel actually
+    /// reads instead of re-quantizing them.
+    pub fn packed_bytes(&self) -> &[u8] {
+        let len = self.data.len() * std::mem::size_of::<BlockF8Q8>();
+        // SAFETY: `BlockF8Q8` is `repr(C)` with a compile-time asserted size of
+        // 33 bytes (one `F8E4M3` byte followed by 32 `i8`s, no padding), and
+        // the slice borrows `self.data` for its lifetime.
+        unsafe { std::slice::from_raw_parts(self.data.as_ptr() as *const u8, len) }
+    }
+
     pub fn from_weight(weight: &Tensor, bias: Option<Tensor>) -> Result<Self> {
         let shape = weight.shape().clone();
         let weight_f32 = weight.to_dtype(DType::F32)?.flatten_all()?;

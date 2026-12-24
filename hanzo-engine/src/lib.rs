@@ -60,6 +60,7 @@ mod ops;
 pub mod poi;
 pub mod poi_forward;
 pub mod poi_graph;
+pub mod poi_lowbit;
 pub mod poi_transcript;
 pub mod policy;
 pub use policy::{
