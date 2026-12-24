@@ -3,10 +3,11 @@
 ## `iphone17promax_warm_smoke_test_model.json`
 
 Real-device **pipeline smoke test** on the user's iPhone 17 Pro Max
-(`iPhone18,2`, iOS `27.3.0`) using the GitHub Actions-built unsigned IPA
-(`scripts/ios/NpuBenchApp`) and the tiny generated Core ML test model
+(`iPhone18,2`, iOS `27.3.0`) using the unsigned IPA built from
+`scripts/ios/NpuBenchApp` and the tiny generated Core ML test model
 (`scripts/ios/make_test_model.py`, `quantization_format = test-fp16`,
-`input_ids [1,4] -> logits [1,8]`), commit `29061a1`.
+`input_ids [1,4] -> logits [1,8]`), commit `29061a1`. Local container paths
+and UUIDs have been scrubbed from the JSON (`model_path` = `model.mlpackage`).
 
 - Mode: `warm`, 4 prompt ids `[1,2,3,4]` -> output ids `[1,2,3,4,7,7,...]`
   (argmax of the test model is token 7, so the decode loop is correct).

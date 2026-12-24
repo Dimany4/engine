@@ -111,21 +111,20 @@ class NpuExportPreregTest(unittest.TestCase):
         self.assertTrue(all(isinstance(p, str) and p.strip() for p in prompts["prompts"]))
         self.assertIn("developer_turn_prompts", prompts["source"])
 
-    def test_ios_app_scaffold_and_workflow(self) -> None:
+    def test_ios_app_scaffold(self) -> None:
         ios = SCRIPTS / "ios"
         project_yml = (ios / "project.yml").read_text(encoding="utf-8")
         self.assertIn("NpuBench:", project_yml)
         self.assertIn("buildPhase: resources", project_yml)
         self.assertIn("model.mlpackage", project_yml)
-        workflow = (ROOT / ".github/workflows/ios-npu-bench-build.yml").read_text(encoding="utf-8")
-        self.assertIn("workflow_dispatch", workflow)
-        self.assertIn("NpuBench-unsigned.ipa", workflow)
-        self.assertIn("xcodebuild", workflow)
+        # Repository CI is Factory-native (.hanzo/workflows/); no GitHub Actions workflow.
+        self.assertFalse((ROOT / ".github/workflows/ios-npu-bench-build.yml").exists())
         app = (ios / "NpuBenchApp/App/NpuBenchApp.swift").read_text(encoding="utf-8")
         self.assertIn("@main", app)
         self.assertIn("runBenchmark", app)
         driver = (ios / "NpuBench.swift").read_text(encoding="utf-8")
         self.assertIn("#if NPU_BENCH_CLI", driver)
+        self.assertNotIn('replacingOccurrences(of: "in"', driver)
         self.assertTrue((ios / "make_test_model.py").is_file())
         ids = json.loads((ios / "NpuBenchApp/Resources/prompt_ids.json").read_text(encoding="utf-8"))
         self.assertEqual(ids, [1, 2, 3, 4])

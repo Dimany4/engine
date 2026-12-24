@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Generate a tiny test Core ML model matching the NpuBench contract.
 
-Runs on the macOS build machine / GitHub Actions runner (needs coremltools).
+Runs on the macOS build machine (needs coremltools).
 The model takes `input_ids` int32 [1, 4] and outputs `logits` float32 [1, 8]
 so the iOS driver and benchmark UI can be validated end to end without a real
 exported 4B/9B/27B model. It is not a performance or quality measurement.

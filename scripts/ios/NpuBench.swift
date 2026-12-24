@@ -246,6 +246,30 @@ func runBenchmark(_ opts: Options) throws -> [String: Any] {
         if name == "input_ids" || name == "position_ids" { continue }
         carried[name] = try zerosLikeConstraint(desc)
     }
+    let hasCarriedState = !carried.isEmpty
+    func resetCarried() {
+        for (name, desc) in inputDescriptions {
+            if name == "input_ids" || name == "position_ids" { continue }
+            if let fresh = try? zerosLikeConstraint(desc) {
+                carried[name] = fresh
+            }
+        }
+    }
+    func carriedOutputNames(_ inputName: String) -> [String] {
+        var names: [String] = []
+        if inputName.hasPrefix("kv_in_") {
+            names.append("kv_out_" + String(inputName.dropFirst("kv_in_".count)))
+        } else if inputName.hasPrefix("in_") {
+            names.append("out_" + String(inputName.dropFirst(3)))
+        }
+        if inputName.hasSuffix("_in") {
+            names.append(String(inputName.dropLast(3)) + "_out")
+        }
+        if !names.contains(inputName) {
+            names.append(inputName)
+        }
+        return names
+    }
 
     let peakLock = NSLock()
     var peakBytes: UInt64 = physicalFootprintBytes() ?? 0
@@ -284,7 +308,7 @@ func runBenchmark(_ opts: Options) throws -> [String: Any] {
         }
         for (name, _) in inputDescriptions {
             if name == "input_ids" || name == "position_ids" { continue }
-            let candidates = [name.replacingOccurrences(of: "in", with: "out"), name]
+            let candidates = carriedOutputNames(name)
             for cand in candidates {
                 if let next = out.featureValue(for: cand)?.multiArrayValue {
                     carried[name] = next
@@ -297,6 +321,13 @@ func runBenchmark(_ opts: Options) throws -> [String: Any] {
 
     // Warmup / cold first token
     let gen = Array(promptIds.prefix(opts.maxSeq))
+    var warmupRuns = 0
+    if opts.mode != "cold" {
+        resetCarried()
+        _ = try step(gen, positionOffset: 0)
+        warmupRuns = 1
+        resetCarried()
+    }
     let firstStart = uptimeSeconds()
     let firstToken = try step(gen, positionOffset: 0)
     let firstTokenAt = uptimeSeconds()
@@ -309,13 +340,25 @@ func runBenchmark(_ opts: Options) throws -> [String: Any] {
     let windowStart = firstTokenAt
     var resets = 0
 
+    func decodeInput(_ currentTokens: [Int32], forcePrefill: Bool) -> ([Int32], Int) {
+        if hasCarriedState && !forcePrefill {
+            return ([currentTokens[currentTokens.count - 1]], currentTokens.count - 1)
+        }
+        return (currentTokens, 0)
+    }
+
     if opts.mode == "warm" {
+        var forcePrefill = false
         for _ in 0..<max(0, opts.warmSteps - 1) {
             if tokens.count >= opts.maxSeq {
                 tokens = gen
+                resetCarried()
                 resets += 1
+                forcePrefill = true
             }
-            let t = try step(tokens, positionOffset: max(0, tokens.count - gen.count))
+            let (inputTokens, posOffset) = decodeInput(tokens, forcePrefill: forcePrefill)
+            forcePrefill = false
+            let t = try step(inputTokens, positionOffset: posOffset)
             tokens.append(t)
             generated += 1
             let now = uptimeSeconds()
@@ -323,15 +366,20 @@ func runBenchmark(_ opts: Options) throws -> [String: Any] {
             prev = now
         }
     } else if opts.mode == "sustained" {
+        var forcePrefill = false
         while true {
             let now = uptimeSeconds()
             if now - windowStart >= opts.sustainedSeconds { break }
             if opts.maxNewTokens > 0 && generated - 1 >= opts.maxNewTokens { break }
             if tokens.count >= opts.maxSeq {
                 tokens = gen
+                resetCarried()
                 resets += 1
+                forcePrefill = true
             }
-            let t = try step(tokens, positionOffset: max(0, tokens.count - gen.count))
+            let (inputTokens, posOffset) = decodeInput(tokens, forcePrefill: forcePrefill)
+            forcePrefill = false
+            let t = try step(inputTokens, positionOffset: posOffset)
             tokens.append(t)
             generated += 1
             let done = uptimeSeconds()
@@ -381,7 +429,8 @@ func runBenchmark(_ opts: Options) throws -> [String: Any] {
         "fixed_input_tokens": fixedInputLen.map { $0 as Any } ?? NSNull(),
         "prompt_tokens": gen.count,
         "generated_tokens": generated,
-        "warmup_steps": opts.mode == "cold" ? 0 : 1,
+        "warmup_steps": warmupRuns,
+        "decode_input_mode": hasCarriedState ? "incremental_carried_state" : "full_sequence",
         "context_resets": resets,
         "load_ms": (loadDone - loadStart) * 1000.0,
         "cold_load_ms": (firstTokenAt - processStart) * 1000.0,
