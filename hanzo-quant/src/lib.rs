@@ -1590,6 +1590,12 @@ pub trait QuantMethod: Send + Sync + Debug + QuantizedSerde {
 
     fn dequantize_w(&self) -> Result<Tensor>;
 
+    /// Underlying quantized GGUF weight tensor when backed by an unbiased `QTensor`
+    /// (used by frequency-bucketed Cauchy-Schwarz vocabulary head pruning).
+    fn gguf_qtensor(&self) -> Option<Arc<hanzo_ml::quantized::QTensor>> {
+        None
+    }
+
     /// Compute matmul of `self` and `a`. `self` should contain the weights.
     /// Automatically casts to the required quantization activation type and back.
     fn forward(&self, a: &Tensor) -> Result<Tensor> {

@@ -651,6 +651,7 @@ pub struct ModelWeights {
     layers: Vec<Layer>,
     head: Mixer,
     pub(crate) output: Arc<dyn QuantMethod>,
+    vocab_head: crate::vocab_prune::CachedVocabHead,
     pub(crate) rotary: Arc<Qwen3VLRotaryEmbedding>,
     /// The indexer shape every attention layer shares, when the layers carry indexers.
     qsa: Option<qsa::Config>,
@@ -1105,6 +1106,7 @@ impl ModelWeights {
             layers,
             head,
             output,
+            vocab_head: crate::vocab_prune::CachedVocabHead::new(),
             rotary,
             qsa: Some(text.qsa()?),
             device,
@@ -1362,6 +1364,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             layers,
             head,
             output,
+            vocab_head: crate::vocab_prune::CachedVocabHead::new(),
             rotary,
             qsa: Some(qsa),
             device: device.clone(),
@@ -4553,7 +4556,9 @@ impl ModelWeights {
                     Some(memory) => memory.read(h)?,
                     None => h,
                 };
-                let logits = self.output.forward(&h.contiguous()?)?;
+                let logits = self
+                    .vocab_head
+                    .forward_or_fallback(self.output.as_ref(), &h.contiguous()?)?;
                 trace("logits", 0, &logits)?;
                 ChunkLogitOutput::Full(logits)
             }

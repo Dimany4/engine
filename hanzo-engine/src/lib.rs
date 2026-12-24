@@ -294,6 +294,8 @@ pub use load_zen6_gguf_for_compile as load_zen7_gguf_for_compile;
 mod paged_attention;
 mod perf_flags;
 pub use perf_flags::{set_vocab_prune_eps, vocab_prune_eps};
+pub mod vocab_prune;
+pub use vocab_prune::{vocab_prune_stats, VocabPruneStats};
 mod pipeline;
 pub mod pipeline_parallel;
 pub mod precompile_bridge;

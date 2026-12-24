@@ -4802,6 +4802,7 @@ pub struct ModelWeights {
     layer_types: Vec<LayerType>,
     norm: QRmsNorm,
     output: Arc<dyn QuantMethod>,
+    vocab_head: crate::vocab_prune::CachedVocabHead,
     output_hadamard: Option<Arc<DeviceHadamard>>,
     rotary: Arc<Qwen3VLRotaryEmbedding>,
     pub device: Device,
@@ -5074,6 +5075,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             layer_types,
             norm,
             output,
+            vocab_head: crate::vocab_prune::CachedVocabHead::new(),
             output_hadamard,
             rotary: default_rotary,
             device: device.clone(),
@@ -5356,7 +5358,7 @@ impl ModelWeights {
         let x = x.to_device(&self.device)?;
         let x = extract_logits(&x, context_lens.clone())?;
         let store_spec = self.store_spec.load(Ordering::Relaxed);
-        if !store_spec {
+        if !store_spec && crate::vocab_prune_eps().is_none() {
             if let Some(ref had) = self.output_hadamard {
                 if self.output.supports_shared_iq_q8()
                     && can_fuse_single_row_iq_q8(&x, had.block_size())
@@ -5422,7 +5424,8 @@ impl ModelWeights {
         };
         let x_in = x.contiguous()?;
         let out = prof::timed(&self.device, &prof::LM_HEAD_NS, || {
-            self.output.forward(&x_in)
+            self.vocab_head
+                .forward_or_fallback(self.output.as_ref(), &x_in)
         })?;
         if let Some(t0) = prof_t0 {
             self.device.synchronize()?;

@@ -190,6 +190,16 @@ impl QuantMethod for GgufMatMul {
         self.w.dequantize_f16()?.to_dtype(DType::F32)
     }
 
+    fn gguf_qtensor(&self) -> Option<Arc<QTensor>> {
+        if self.b.is_some() {
+            return None;
+        }
+        match &self.w {
+            QMatMul::QTensor(qt) => Some(qt.clone()),
+            _ => None,
+        }
+    }
+
     /// The default `QuantMethod::forward` casts the activation to `quantized_act_type()` (F32 here)
     /// and back around `forward_raw` -- the bf16<->f32 round-trip that dominates the measured decode
     /// glue. Override it so a bf16 activation against a bf16-native K-quant weight skips that

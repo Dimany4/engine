@@ -129,7 +129,13 @@ fn print_low_memory_bench_summary() {
         0.0
     };
     let mem_str = process_memory_summary();
+    let vp = hanzo_engine::vocab_prune_stats();
     let eps_str = match vocab_eps {
+        Some(v) if vp.calls > 0 => format!(
+            " vocab_prune_eps={v} vocab_calls={} vocab_pruned={:.1}%",
+            vp.calls,
+            vp.pruned_pct()
+        ),
         Some(v) => format!(" vocab_prune_eps={v}"),
         None => String::new(),
     };

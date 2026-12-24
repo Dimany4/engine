@@ -180,6 +180,7 @@ pub struct ModelWeights {
     layers: Vec<LayerWeights>,
     norm: QRmsNorm,
     output: Arc<dyn QuantMethod>,
+    vocab_head: crate::vocab_prune::CachedVocabHead,
     pub device: Device,
     pub cache: EitherCache,
     pub max_seq_len: usize,
@@ -456,6 +457,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 q_weight: Arc::new(output),
                 b: None,
             })?),
+            vocab_head: crate::vocab_prune::CachedVocabHead::new(),
             device: device.clone(),
             cache: EitherCache::Normal(NormalCache::new(block_count, max_seq_len)),
             max_seq_len,
@@ -586,7 +588,8 @@ impl ModelWeights {
         }
         let x = self.norm.forward(&layer_in)?;
         let x = extract_logits(&x, context_lens)?;
-        self.output.forward(&x.contiguous()?)
+        self.vocab_head
+            .forward_or_fallback(self.output.as_ref(), &x.contiguous()?)
     }
 
     /// Build the shared decode command-graph attention buffers (scale + meta) for the current KV cache
